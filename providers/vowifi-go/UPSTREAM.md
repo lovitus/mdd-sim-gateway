@@ -415,6 +415,18 @@ responder matches DELETE against the installed child rather than a candidate or
   old-SA DELETE validation, and a five-second old-inbound receive grace. Unset
   options retain the upstream adapter behavior; MDD does not enable a disabled
   rekey schedule merely by supplying the transaction hooks.
+- 3GPP TS 23.040 section 9.1.2.5 `TP-OA`/`TP-RA` semi-octet address-length
+  calculation `(digits + 1) / 2` and `(digits * 4) / 7` GSM-7 septet unpacking
+  for alphanumeric originators (`toa&0x70 == 0x50`), plus lossless `0x<hex>`
+  representation and acceptance of non-UTF-8 or empty 8-bit binary SMS payloads
+  without weakening empty 7-bit/UCS-2 validation;
+- RFC 3261 section 12.1.1 ordered `Record-Route` copying on dialog-establishing
+  101--299 responses to `INVITE`/`SUBSCRIBE`/`REFER` and singular replacement of
+  overridden `To`/`From`/`Call-ID`/`CSeq` headers in `BuildSIPResponseWire`;
+- RFC 3261 section 8.2.6.2 UAS `To`-tag stamping (`> 100`) and 3GPP TS 24.229
+  section 5.1.2A.1.1 `P-Access-Network-Info` / `P-Visited-Network-ID` propagation
+  from the live registration profile onto `IMSInboundWireServer` responses and
+  stored MT carrier dialogs (`EndCarrierCallWithResult` `BYE`).
 
 When these seams are nil, the original host-network and Security-Agree behavior
 is unchanged.
@@ -558,3 +570,26 @@ with an authenticated IKE peer and a synthetic SIP registrar. It covers both
 packet loss and IMS lease expiry with healthy DPD, without real SIM operations
 or paid traffic. These simulations do not identify the external cause of the
 original packet interruption or replace real-carrier acceptance testing.
+
+## Carrier SIP presentation defaults, inbound SMS PDUs, and UAS dialog wire fixes
+
+Lines created after the Go catalog cutover left `line.IMS` empty unless manually
+populated, omitting the retired Python `CARRIER_SIP_PROFILES` synthesis and
+causing UK (`MCC 234`/`235`) lines to omit `P-Access-Network-Info` on `REGISTER`
+while falling back to bare `IEEE-802.11` (without `country=GB`) on `INVITE`,
+`MESSAGE`, and `RP-ACK`. Core rendering (`go-runtime/cmd/mdd-core/render.go`)
+and Provider startup (`UpstreamFactory` / `Start`) now deterministically derive
+`IEEE-802.11; i-wlan-node-id="<12-hex-locally-administered-unicast>";country=GB`
+and `access_type="wlan1"` for `MCC 234`/`235` (and `country=FR`, `wlan1` for
+`208-15`) when those fields are blank, without mutating stored blank catalog
+fields or overriding explicit operator values. New `234-10` drafts claimed or
+completed in `linebootstrap` default `user_equals_phone=true`.
+
+In inbound messaging, `inbound_messaging.go` now strips embedded SMS reports
+only on `2xx` SIP responses (where TS 24.341 sends `RP-ACK` as a separate
+`MESSAGE`), preserving `RP-ERROR` payloads on non-`2xx` rejections instead of
+emitting bodyless `SIP 400` responses. Together with the upstream 3GPP TS 23.040
+alphanumeric `TP-OA` semi-octet fix, 8-bit binary SMS handling, and `WireSIPFlow`
+UAS `To`-tag / `Record-Route` / live-profile `P-Access-Network-Info` propagation,
+these changes are covered by deterministic wire and rendering regressions; live
+carrier revalidation and production deployment remain separate steps.

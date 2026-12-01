@@ -274,6 +274,85 @@ jobs:
         working-directory: go-runtime
         run: go mod verify
 
+      - name: Check out pre-fix main baseline for UK VoWiFi Core counterexample
+        uses: actions/checkout@v7
+        with:
+          ref: 76c5d69328c0119b55ec70c939164efeb33b37d1
+          path: uk-vowifi-pre-fix-core
+          persist-credentials: false
+
+      - name: Prove one-time UK VoWiFi Core Red-to-Green regression
+        run: |
+          set -euo pipefail
+          baseline="$GITHUB_WORKSPACE/uk-vowifi-pre-fix-core"
+          test "$(git -C "$baseline" rev-parse HEAD)" = "76c5d69328c0119b55ec70c939164efeb33b37d1"
+          for rel in \
+            go-runtime/cmd/mdd-core/uk_vowifi_regression_test.go \
+            go-runtime/internal/linebootstrap/uk_vowifi_regression_test.go; do
+            cp "$GITHUB_WORKSPACE/$rel" "$baseline/$rel"
+          done
+          proof_dir="$RUNNER_TEMP/uk-vowifi-core-proof"
+          mkdir -p "$proof_dir"
+          set +e
+          GOWORK=off go -C "$baseline/go-runtime" test -json -race -count=1 -timeout 2m \
+            -run '^TestUKVoWiFiRegression' ./cmd/mdd-core ./internal/linebootstrap \
+            > "$proof_dir/core-red.jsonl" 2>&1
+          red_exit=$?
+          set -e
+          if [[ $red_exit -ne 1 ]]; then
+            cat "$proof_dir/core-red.jsonl"
+            exit 1
+          fi
+          GOWORK=off go -C "$GITHUB_WORKSPACE/go-runtime" test -json -race -count=1 -timeout 2m \
+            -run '^TestUKVoWiFiRegression' ./cmd/mdd-core ./internal/linebootstrap \
+            | tee "$proof_dir/core-green.jsonl"
+          PROOF_DIR="$proof_dir" node <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dir = process.env.PROOF_DIR;
+          const expected = new Map([
+            ['TestUKVoWiFiRegressionRenderSynthesizesCarrierSIPDefaults', 'rendered UK/FR provider config omitted automatic carrier SIP defaults'],
+            ['TestUKVoWiFiRegressionBootstrapDefaultsUserEqualsPhoneForO2UK', 'claimed 234-10 draft omitted default user_equals_phone'],
+          ]);
+          const parseJSONL = file => fs.readFileSync(path.join(dir, file), 'utf8')
+            .split('\n')
+            .filter(line => line && !line.startsWith('go: downloading '))
+            .map(line => JSON.parse(line));
+          const redFailed = new Set(), redMatched = new Set();
+          for (const e of parseJSONL('core-red.jsonl')) {
+            if (/DATA RACE|panic:|build failed/.test(e.Output || '')) throw new Error('Invalid Core red counterexample: ' + e.Output);
+            if (e.Test && e.Action === 'fail') {
+              if (!expected.has(e.Test)) throw new Error('Unexpected Core red test failure: ' + e.Test);
+              redFailed.add(e.Test);
+            }
+            if (e.Test && expected.has(e.Test) && (e.Output || '').includes(expected.get(e.Test))) redMatched.add(e.Test);
+          }
+          for (const name of expected.keys()) {
+            if (!redFailed.has(name) || !redMatched.has(name)) throw new Error('Missing expected Core pre-fix failure: ' + name);
+            console.log('CONFIRMED Core pre-fix RED: ' + name);
+          }
+          const greenPassed = new Set();
+          for (const e of parseJSONL('core-green.jsonl')) {
+            if (/DATA RACE|panic:|build failed/.test(e.Output || '')) throw new Error('Invalid Core green run: ' + e.Output);
+            if (e.Test && (e.Action === 'fail' || e.Action === 'skip')) throw new Error('Core green test failed or skipped: ' + e.Test);
+            if (e.Test && e.Action === 'pass' && expected.has(e.Test)) greenPassed.add(e.Test);
+          }
+          for (const name of expected.keys()) {
+            if (!greenPassed.has(name)) throw new Error('Missing Core post-fix pass: ' + name);
+            console.log('CONFIRMED Core post-fix GREEN: ' + name);
+          }
+          JS
+          rm -rf "$baseline"
+
+      - name: Upload one-time UK VoWiFi Core Red-to-Green receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: uk-vowifi-core-red-green-${{ github.sha }}
+          path: ${{ runner.temp }}/uk-vowifi-core-proof/*.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Test Core runtime
         working-directory: go-runtime
         run: go test -timeout 2m ./...
@@ -510,6 +589,105 @@ jobs:
 
       - name: Verify patched upstream module
         run: GOWORK=off go -C providers/vowifi-go/upstream/vowifi-go mod verify
+
+      - name: Set up Node for Provider Red-to-Green verification
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Check out pre-fix main baseline for UK VoWiFi Provider counterexample
+        uses: actions/checkout@v7
+        with:
+          ref: 76c5d69328c0119b55ec70c939164efeb33b37d1
+          path: uk-vowifi-pre-fix-provider
+          persist-credentials: false
+
+      - name: Prove one-time UK VoWiFi Provider and upstream Red-to-Green regression
+        run: |
+          set -euo pipefail
+          baseline="$GITHUB_WORKSPACE/uk-vowifi-pre-fix-provider"
+          test "$(git -C "$baseline" rev-parse HEAD)" = "76c5d69328c0119b55ec70c939164efeb33b37d1"
+          for rel in \
+            providers/vowifi-go/internal/service/uk_vowifi_regression_test.go \
+            providers/vowifi-go/upstream/vowifi-go/runtimehost/messaging/uk_vowifi_regression_test.go \
+            providers/vowifi-go/upstream/vowifi-go/runtimehost/voicehost/uk_vowifi_regression_test.go; do
+            cp "$GITHUB_WORKSPACE/$rel" "$baseline/$rel"
+          done
+          proof_dir="$RUNNER_TEMP/uk-vowifi-provider-proof"
+          mkdir -p "$proof_dir"
+          set +e
+          GOWORK=off go -C "$baseline/providers/vowifi-go" test -json -race -count=1 -timeout 2m \
+            -run '^TestUKVoWiFiRegression' ./internal/service \
+            > "$proof_dir/provider-red.jsonl" 2>&1
+          provider_red=$?
+          GOWORK=off go -C "$baseline/providers/vowifi-go/upstream/vowifi-go" test -json -race -count=1 -timeout 2m \
+            -run '^TestUKVoWiFiRegression' ./runtimehost/messaging ./runtimehost/voicehost \
+            > "$proof_dir/upstream-red.jsonl" 2>&1
+          upstream_red=$?
+          set -e
+          if [[ $provider_red -ne 1 || $upstream_red -ne 1 ]]; then
+            cat "$proof_dir/provider-red.jsonl" "$proof_dir/upstream-red.jsonl"
+            exit 1
+          fi
+          GOWORK=off go -C "$GITHUB_WORKSPACE/providers/vowifi-go" test -json -race -count=1 -timeout 2m \
+            -run '^TestUKVoWiFiRegression' ./internal/service \
+            | tee "$proof_dir/provider-green.jsonl"
+          GOWORK=off go -C "$GITHUB_WORKSPACE/providers/vowifi-go/upstream/vowifi-go" test -json -race -count=1 -timeout 2m \
+            -run '^TestUKVoWiFiRegression' ./runtimehost/messaging ./runtimehost/voicehost \
+            | tee "$proof_dir/upstream-green.jsonl"
+          PROOF_DIR="$proof_dir" node <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dir = process.env.PROOF_DIR;
+          const expected = new Map([
+            ['TestUKVoWiFiRegressionUpstreamFactoryCarrierSIPDefaults', 'UpstreamFactory omitted carrier SIP presentation defaults'],
+            ['TestUKVoWiFiRegressionInboundSIPMessageAlphanumericBinaryAndRPError', 'inbound SIP MESSAGE alphanumeric/binary/RP-ERROR wire contract failed'],
+            ['TestUKVoWiFiRegressionInboundInviteOverWireSIPFlowUASAndByeHeaders', 'inbound INVITE over WireSIPFlow violated UAS To-tag/Record-Route/PANI contract'],
+            ['TestUKVoWiFiRegressionAlphanumericSemiOctetsAndBinarySMS', '3GPP TS 23.040 alphanumeric or 8-bit SMS-DELIVER failed'],
+            ['TestUKVoWiFiRegressionWireSIPFlowUASInviteAndLocalBye', 'IMSInboundWireServer over WireSIPFlow lost UAS dialog headers or PANI'],
+          ]);
+          const parseJSONL = file => fs.readFileSync(path.join(dir, file), 'utf8')
+            .split('\n')
+            .filter(line => line && !line.startsWith('go: downloading '))
+            .map(line => JSON.parse(line));
+          const redFailed = new Set(), redMatched = new Set();
+          for (const file of ['provider-red.jsonl', 'upstream-red.jsonl']) {
+            for (const e of parseJSONL(file)) {
+              if (/DATA RACE|panic:|build failed/.test(e.Output || '')) throw new Error('Invalid Provider red counterexample: ' + e.Output);
+              if (e.Test && e.Action === 'fail') {
+                if (!expected.has(e.Test)) throw new Error('Unexpected Provider red test failure: ' + e.Test);
+                redFailed.add(e.Test);
+              }
+              if (e.Test && expected.has(e.Test) && (e.Output || '').includes(expected.get(e.Test))) redMatched.add(e.Test);
+            }
+          }
+          for (const name of expected.keys()) {
+            if (!redFailed.has(name) || !redMatched.has(name)) throw new Error('Missing expected Provider/upstream pre-fix failure: ' + name);
+            console.log('CONFIRMED Provider/upstream pre-fix RED: ' + name);
+          }
+          const greenPassed = new Set();
+          for (const file of ['provider-green.jsonl', 'upstream-green.jsonl']) {
+            for (const e of parseJSONL(file)) {
+              if (/DATA RACE|panic:|build failed/.test(e.Output || '')) throw new Error('Invalid Provider green run: ' + e.Output);
+              if (e.Test && (e.Action === 'fail' || e.Action === 'skip')) throw new Error('Provider green test failed or skipped: ' + e.Test);
+              if (e.Test && e.Action === 'pass' && expected.has(e.Test)) greenPassed.add(e.Test);
+            }
+          }
+          for (const name of expected.keys()) {
+            if (!greenPassed.has(name)) throw new Error('Missing Provider/upstream post-fix pass: ' + name);
+            console.log('CONFIRMED Provider/upstream post-fix GREEN: ' + name);
+          }
+          JS
+          rm -rf "$baseline"
+
+      - name: Upload one-time UK VoWiFi Provider Red-to-Green receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: uk-vowifi-provider-red-green-${{ github.sha }}
+          path: ${{ runner.temp }}/uk-vowifi-provider-proof/*.jsonl
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Test Provider
         working-directory: providers/vowifi-go

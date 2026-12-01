@@ -168,6 +168,7 @@ func (inbound *inboundMessaging) ConfigureVoice(stack *usernet.Stack, localIP, c
 	inbound.server.ContactURI = binding.ContactURI
 	inbound.server.LocalTag = localTag
 	inbound.server.UserAgent = userAgent
+	inbound.server.ResponseHeaders = responseNetworkHeaders(profile)
 	controller.SetCarrierTerminator(inbound.server)
 	inbound.calls = controller
 	return nil
@@ -182,8 +183,40 @@ func newInboundMessaging(service *messaging.Service, tracker *messageTracker, si
 		return nil, errors.New("invalid inbound messaging configuration")
 	}
 	inbound := &inboundMessaging{service: service, tracker: tracker, sink: sink, done: make(chan struct{})}
-	inbound.server = &voicehost.IMSInboundWireServer{MessageHandler: voicehost.IMSMessageHandlerFunc(inbound.handle)}
+	inbound.server = &voicehost.IMSInboundWireServer{
+		MessageHandler:  voicehost.IMSMessageHandlerFunc(inbound.handle),
+		ProfileSnapshot: inbound.registeredProfile,
+	}
 	return inbound, nil
+}
+
+func (inbound *inboundMessaging) registeredProfile() voiceclient.IMSProfile {
+	if inbound == nil {
+		return voiceclient.IMSProfile{}
+	}
+	if inbound.registrationSnapshot != nil {
+		if registration, _ := inbound.registrationSnapshot(); registration.Registered {
+			return registration.Profile
+		}
+	}
+	if inbound.server != nil {
+		return inbound.server.Profile
+	}
+	return voiceclient.IMSProfile{}
+}
+
+func responseNetworkHeaders(profile voiceclient.IMSProfile) map[string]string {
+	headers := make(map[string]string, 2)
+	if access := strings.TrimSpace(profile.AccessNetworkInfo); access != "" {
+		headers["P-Access-Network-Info"] = access
+	}
+	if visited := voiceclient.FormatVisitedNetworkIDHeader(profile.VisitedNetworkID); visited != "" {
+		headers["P-Visited-Network-ID"] = visited
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
 }
 
 func (inbound *inboundMessaging) Start(flow inboundSIPFlow) error {
@@ -208,13 +241,11 @@ func (inbound *inboundMessaging) HandleSIPIncoming(ctx context.Context, request 
 	logInviteDiagnostic(invite, "handler_complete", 0, err)
 	out := make([]voiceclient.SIPIncomingResponse, 0, len(responses))
 	for _, response := range responses {
-		if isSMSReport(request, response) {
+		if isSMSReport(request, response) && response.StatusCode >= 200 && response.StatusCode < 300 {
 			// Reports require a post-write callback. WireSIPFlow uses the
 			// streaming interface; buffered callers must not silently lose them.
 			response = withoutSMSReport(response)
-			if response.StatusCode >= 200 && response.StatusCode < 300 {
-				response.StatusCode, response.Reason = 503, "SMS report requires streaming transport"
-			}
+			response.StatusCode, response.Reason = 503, "SMS report requires streaming transport"
 		}
 		if !response.NoResponse {
 			logInviteDiagnostic(invite, "response_prepared", response.StatusCode, nil)
@@ -236,15 +267,13 @@ func (inbound *inboundMessaging) HandleSIPIncomingStreaming(ctx context.Context,
 	var reportTransport voiceclient.SIPRequestTransport
 	err := inbound.server.HandleRequestStreaming(ctx, request, func(response voicehost.IMSInboundWireResponse) error {
 		var reportErr error
-		if isSMSReport(request, response) {
-			if response.StatusCode >= 200 && response.StatusCode < 300 {
-				if inbound.registrationSnapshot == nil {
-					reportErr = errors.New("SMS registration owner unavailable")
-				} else {
-					registration, _ := inbound.registrationSnapshot()
-					report, reportErr = inbound.buildSMSReport(request, response, registration)
-					reportTransport = registration.VoiceTransport
-				}
+		if isSMSReport(request, response) && response.StatusCode >= 200 && response.StatusCode < 300 {
+			if inbound.registrationSnapshot == nil {
+				reportErr = errors.New("SMS registration owner unavailable")
+			} else {
+				registration, _ := inbound.registrationSnapshot()
+				report, reportErr = inbound.buildSMSReport(request, response, registration)
+				reportTransport = registration.VoiceTransport
 			}
 			response = withoutSMSReport(response)
 			if reportErr != nil {
