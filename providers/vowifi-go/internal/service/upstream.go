@@ -112,6 +112,7 @@ func NewUpstreamFactory(config UpstreamConfig) (*UpstreamFactory, error) {
 	config.AccessNetworkInfo = strings.TrimSpace(config.AccessNetworkInfo)
 	config.VisitedNetworkID = strings.TrimSpace(config.VisitedNetworkID)
 	config.AccessType = strings.TrimSpace(config.AccessType)
+	applyCarrierSIPDefaults(&config)
 	if config.IKETimeout <= 0 {
 		config.IKETimeout = 30 * time.Second
 	}
@@ -161,6 +162,7 @@ func (factory *UpstreamFactory) Start(ctx context.Context) (startedRuntime Runti
 	factory.peerEpoch++
 	peerEpoch := factory.peerEpoch
 	config := factory.config
+	applyCarrierSIPDefaults(&config)
 	if len(factory.observedPCSCF) > 0 {
 		config.PCSCF = append([]string(nil), factory.observedPCSCF...)
 	}
@@ -504,6 +506,69 @@ func pdnFamilyOrder(mode, mcc, mnc string) []string {
 		}
 	}
 	return order
+}
+
+func applyCarrierSIPDefaults(config *UpstreamConfig) {
+	if config == nil {
+		return
+	}
+	pani, accessType := carrierSIPDefaults(config.Profile.MCC, config.Profile.MNC, config.Profile.IMSI, config.Agent.CardID)
+	if strings.TrimSpace(config.AccessNetworkInfo) == "" && pani != "" {
+		config.AccessNetworkInfo = pani
+	}
+	if strings.TrimSpace(config.AccessType) == "" && accessType != "" {
+		config.AccessType = accessType
+	}
+}
+
+func carrierSIPDefaults(mcc, mnc, imsi, cardID string) (string, string) {
+	mcc = strings.TrimSpace(mcc)
+	mnc = strings.TrimSpace(mnc)
+	imsi = strings.TrimSpace(imsi)
+	cardID = strings.TrimSpace(cardID)
+	if mcc == "" && exactDigits(imsi, 5, 18) {
+		mcc = imsi[:3]
+	}
+	if exactDigits(mcc, 1, 3) && len(mcc) < 3 {
+		mcc = leftPadDigits(mcc, 3)
+	}
+	if mnc == "" && exactDigits(imsi, 5, 18) {
+		switch {
+		case mcc == "234" && strings.HasPrefix(imsi, "23410"):
+			mnc = "10"
+		case mcc == "208" && strings.HasPrefix(imsi, "20815"):
+			mnc = "15"
+		}
+	}
+	shortMNC := ""
+	if exactDigits(mnc, 1, 3) {
+		shortMNC = strings.TrimLeft(mnc, "0")
+		if shortMNC == "" {
+			shortMNC = "0"
+		}
+	}
+	var paniCountry, accessType string
+	switch {
+	case mcc == "234" || mcc == "235":
+		paniCountry = "GB"
+		accessType = "wlan1"
+	case mcc == "208" && shortMNC == "15":
+		paniCountry = "FR"
+		accessType = "wlan1"
+	default:
+		return "", ""
+	}
+	plmnSeed := mcc
+	if shortMNC != "" {
+		plmnSeed = mcc + "-" + shortMNC
+	}
+	seed := firstNonEmpty(cardID, imsi, plmnSeed)
+	sum := sha256.Sum256([]byte("mdd-pani:" + seed))
+	var node [6]byte
+	copy(node[:], sum[:6])
+	node[0] = (node[0] | 0x02) & 0xfe
+	return fmt.Sprintf("IEEE-802.11; i-wlan-node-id=\"%02x%02x%02x%02x%02x%02x\";country=%s",
+		node[0], node[1], node[2], node[3], node[4], node[5], paniCountry), accessType
 }
 
 func swuOpenFailure(err error) *StageError {

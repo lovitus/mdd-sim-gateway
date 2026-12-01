@@ -184,11 +184,18 @@ func providerConfigForLine(settings config, line linecatalog.Line, coreAddress, 
 		line.Network.IMSAPN, line.Network.IDRMode, line.Network.CPMode
 	result.Network.RekeyMinutes = linecatalog.EffectiveRekeyMinutes(line, linecatalog.ProviderDefaults{})
 	result.Network.IKERekeyMinutes = linecatalog.EffectiveIKERekeyMinutes(line, linecatalog.ProviderDefaults{})
+	carrierDefaults := linecatalog.CarrierSIPDefaults(line.SIM.MCC, line.SIM.MNC, line.SIM.IMSI, line.CardID)
 	result.IMS.IMPI, result.IMS.IMPU, result.IMS.Domain = line.IMS.IMPI, line.IMS.IMPU, line.IMS.Domain
 	result.IMS.UserAgent = line.IMS.UserAgent
-	result.IMS.AccessNetworkInfo = line.IMS.AccessNetworkInfo
+	result.IMS.AccessNetworkInfo = strings.TrimSpace(line.IMS.AccessNetworkInfo)
+	if result.IMS.AccessNetworkInfo == "" {
+		result.IMS.AccessNetworkInfo = carrierDefaults.AccessNetworkInfo
+	}
 	result.IMS.VisitedNetworkID = line.IMS.VisitedNetworkID
-	result.IMS.AccessType = line.IMS.AccessType
+	result.IMS.AccessType = strings.TrimSpace(line.IMS.AccessType)
+	if result.IMS.AccessType == "" {
+		result.IMS.AccessType = carrierDefaults.AccessType
+	}
 	result.IMS.UserEqualsPhone = line.IMS.UserEqualsPhone
 	result.IMS.AKAAppPreference = line.IMS.AKAAppPreference
 	result.IMS.Network, result.IMS.Server, result.IMS.Expires = line.IMS.Network, line.IMS.Server, line.IMS.Expires

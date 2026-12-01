@@ -1108,8 +1108,11 @@ func BuildSIPResponseWire(req SIPIncomingRequest, statusCode int, reason string,
 	if reason == "" {
 		reason = defaultSIPReason(statusCode)
 	}
-	outHeaders := make(map[string][]string, len(headers)+6)
+	outHeaders := make(map[string][]string, len(headers)+7)
 	copyIncomingHeader(outHeaders, req.Headers, "Via")
+	if shouldCopyRecordRouteToResponse(req.Method, statusCode) {
+		copyIncomingHeader(outHeaders, req.Headers, "Record-Route")
+	}
 	copyIncomingHeader(outHeaders, req.Headers, "To")
 	copyIncomingHeader(outHeaders, req.Headers, "From")
 	copyIncomingHeader(outHeaders, req.Headers, "Call-ID")
@@ -1121,6 +1124,10 @@ func BuildSIPResponseWire(req SIPIncomingRequest, statusCode int, reason string,
 			continue
 		}
 		canonical := canonicalHeaderName(key)
+		if isSingularResponseHeader(canonical) {
+			outHeaders[canonical] = []string{value}
+			continue
+		}
 		outHeaders[canonical] = append(outHeaders[canonical], value)
 	}
 	outHeaders["Content-Length"] = []string{strconv.Itoa(len(body))}
@@ -1134,6 +1141,27 @@ func BuildSIPResponseWire(req SIPIncomingRequest, statusCode int, reason string,
 	out.WriteString("\r\n")
 	out.Write(body)
 	return out.Bytes(), nil
+}
+
+func shouldCopyRecordRouteToResponse(method string, statusCode int) bool {
+	if statusCode <= 100 || statusCode >= 300 {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "INVITE", "SUBSCRIBE", "REFER":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSingularResponseHeader(canonical string) bool {
+	switch canonical {
+	case "To", "From", "Call-ID", "CSeq", "Record-Route":
+		return true
+	default:
+		return false
+	}
 }
 
 func ReadSIPStreamMessage(r *bufio.Reader) ([]byte, error) {

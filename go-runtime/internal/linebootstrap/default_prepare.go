@@ -84,6 +84,8 @@ func completeDraftIdentity(line linecatalog.Line, observed ObservedIdentity) (li
 	}
 	before := line.SIM
 	beforeCountry := line.Network.EgressCountry
+	beforeIMS := line.IMS
+	hadCarrierIdentity := before.MCC != "" && before.MNC != ""
 	if line.SIM.IMSI == "" && validDigits(observed.IMSI, 5, 18) {
 		line.SIM.IMSI = observed.IMSI
 	}
@@ -105,5 +107,9 @@ func completeDraftIdentity(line linecatalog.Line, observed ObservedIdentity) (li
 	if line.Network.EgressCountry == "" {
 		line.Network.EgressCountry = linecatalog.CountryForMCC(line.SIM.MCC)
 	}
-	return line, before != line.SIM || beforeCountry != line.Network.EgressCountry
+	if !hadCarrierIdentity && line.IMS == (linecatalog.IMSConfig{}) &&
+		linecatalog.DefaultUserEqualsPhone(line.SIM.MCC, line.SIM.MNC, line.SIM.IMSI) {
+		line.IMS.UserEqualsPhone = true
+	}
+	return line, before != line.SIM || beforeCountry != line.Network.EgressCountry || beforeIMS != line.IMS
 }

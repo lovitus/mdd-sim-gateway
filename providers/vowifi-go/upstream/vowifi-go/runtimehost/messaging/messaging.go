@@ -656,7 +656,7 @@ func (s *Service) HandleIncomingSMS(ctx context.Context, msg IncomingSMS) error 
 	if sender == "" {
 		return errors.New("incoming sms sender is empty")
 	}
-	if content == "" && !incomingSMSHasUserDataHeader(msg) {
+	if content == "" && !incomingSMSAllowsEmptyContent(msg) {
 		return errors.New("incoming sms content is empty")
 	}
 	at := msg.Timestamp
@@ -672,6 +672,16 @@ func (s *Service) HandleIncomingSMS(ctx context.Context, msg IncomingSMS) error 
 		})
 	}
 	return nil
+}
+
+func incomingSMSAllowsEmptyContent(msg IncomingSMS) bool {
+	if incomingSMSHasUserDataHeader(msg) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(msg.DataCoding.Alphabet), "8bit") {
+		return true
+	}
+	return msg.DataCodingScheme != 0 && ParseSMSDataCodingScheme(msg.DataCodingScheme).Alphabet == "8bit"
 }
 
 func incomingSMSHasUserDataHeader(msg IncomingSMS) bool {

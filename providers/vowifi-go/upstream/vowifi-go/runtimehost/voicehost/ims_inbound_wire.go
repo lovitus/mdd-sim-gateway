@@ -26,6 +26,7 @@ type IMSInboundWireServer struct {
 	LocalTag         string
 	UserAgent        string
 	ResponseHeaders  map[string]string
+	ProfileSnapshot  func() voiceclient.IMSProfile
 	ReadTimeout      time.Duration
 	TransactionTTL   time.Duration
 	InviteFinalT1    time.Duration
@@ -186,18 +187,18 @@ func (s *IMSInboundWireServer) handleRequest(ctx context.Context, req voiceclien
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method != "ACK" {
 		if !wireValidRequestCSeq(req) {
-			return []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(400, "Bad CSeq"))}, nil
+			return s.finalizeResponses(req, []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(400, "Bad CSeq"))}), nil
 		}
 		if !wireHasRequiredRequestHeaders(req) {
-			return []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(400, "Bad Request"))}, nil
+			return s.finalizeResponses(req, []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(400, "Bad Request"))}), nil
 		}
 		if code, reason, reject := wireMaxForwardsRejection(req); reject {
-			return []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(code, reason))}, nil
+			return s.finalizeResponses(req, []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(code, reason))}), nil
 		}
 		if unsupported := wireUnsupportedRequiredOptions(req); len(unsupported) > 0 {
 			resp := wireResponse(420, "Bad Extension")
 			resp.Headers["Unsupported"] = strings.Join(unsupported, ", ")
-			return []IMSInboundWireResponse{s.withResponseHeaders(resp)}, nil
+			return s.finalizeResponses(req, []IMSInboundWireResponse{s.withResponseHeaders(resp)}), nil
 		}
 	}
 	key := wireTransactionKey(req)
@@ -283,8 +284,11 @@ func (s *IMSInboundWireServer) handleRequest(ctx context.Context, req voiceclien
 		resp.Headers["Allow"] = s.allowHeader()
 		responses = []IMSInboundWireResponse{s.withResponseHeaders(resp)}
 	}
-	if method != "INVITE" && key != "" && len(responses) > 0 {
-		s.storeTransactionForRequest(req, key, responses)
+	if method != "INVITE" {
+		responses = s.finalizeResponses(req, responses)
+		if key != "" && len(responses) > 0 {
+			s.storeTransactionForRequest(req, key, responses)
+		}
 	}
 	return responses, err
 }
@@ -601,7 +605,7 @@ func (s *IMSInboundWireServer) handleInvite(ctx context.Context, req voiceclient
 	pendingResponses := []IMSInboundWireResponse{trying}
 	provisionals := []IMSInboundWireResponse{}
 	final, err := s.handleInviteFinal(ctx, req, func(result InboundCallResult) error {
-		provisional := s.inviteResultResponse(result, 180, "Ringing")
+		provisional := s.applyResponseToTag(req, s.inviteResultResponse(result, 180, "Ringing"))
 		// Publish PRACK admission before making the provisional externally
 		// observable, including through the cached INVITE response. A fast
 		// peer may acknowledge it before the emitter has returned.
@@ -629,7 +633,7 @@ func (s *IMSInboundWireServer) handleInvite(ctx context.Context, req voiceclient
 
 func (s *IMSInboundWireServer) handleInviteFinal(ctx context.Context, req voiceclient.SIPIncomingRequest, onProvisional func(InboundCallResult) error) (IMSInboundWireResponse, error) {
 	if s == nil || s.Agent == nil {
-		return s.withResponseHeaders(wireResponse(503, "Service Unavailable")), ErrIMSInboundAgentNotReady
+		return s.applyResponseToTag(req, s.withResponseHeaders(wireResponse(503, "Service Unavailable"))), ErrIMSInboundAgentNotReady
 	}
 	result, err := s.Agent.HandleInboundInvite(ctx, InboundCallRequest{
 		CallID:          wireCallID(req),
@@ -642,7 +646,7 @@ func (s *IMSInboundWireServer) handleInviteFinal(ctx context.Context, req voicec
 		Headers:         cloneSIPHeaders(req.Headers),
 		onProvisional:   onProvisional,
 	})
-	response := s.inviteResultResponse(result, 500, "Server Internal Error")
+	response := s.applyResponseToTag(req, s.inviteResultResponse(result, 500, "Server Internal Error"))
 	if err == nil && result.Accepted && response.StatusCode >= 200 && response.StatusCode < 300 {
 		s.storeCarrierDialog(req)
 	}
@@ -773,12 +777,21 @@ func (s *IMSInboundWireServer) storeCarrierDialog(req voiceclient.SIPIncomingReq
 		return
 	}
 	routes := inboundUASRouteSet(req.Headers)
+	profile := s.currentProfile()
+	accessNetworkInfo := strings.TrimSpace(profile.AccessNetworkInfo)
+	visitedNetworkID := strings.TrimSpace(profile.VisitedNetworkID)
+	if s.ProfileSnapshot == nil {
+		accessNetworkInfo = firstVoiceNonEmpty(accessNetworkInfo, stringMapHeader(s.ResponseHeaders, "P-Access-Network-Info"))
+		visitedNetworkID = firstVoiceNonEmpty(visitedNetworkID, stringMapHeader(s.ResponseHeaders, "P-Visited-Network-ID"))
+	}
 	config := voiceclient.DialogRequestConfig{
-		Profile: s.Profile, Registration: s.Registration,
+		Profile: profile, Registration: s.Registration,
 		LocalURI: callee, RemoteURI: caller, RemoteTargetURI: target,
 		ContactURI: s.contactURI(), CallID: callID,
 		LocalTag: s.localTag(), RemoteTag: sipHeaderTag(firstVoiceHeader(req.Headers, "From")),
 		CSeq: wireCSeq(req), RouteSet: routes, UserAgent: s.UserAgent,
+		AccessNetworkInfo: accessNetworkInfo,
+		VisitedNetworkID:  visitedNetworkID,
 	}
 	s.mu.Lock()
 	if s.carrierDialogs == nil {
@@ -1062,9 +1075,67 @@ func (s *IMSInboundWireServer) withResponseHeaders(resp IMSInboundWireResponse) 
 			resp.Headers[strings.TrimSpace(key)] = strings.TrimSpace(value)
 		}
 	}
+	profile := s.currentProfile()
+	if s.ProfileSnapshot != nil {
+		delete(resp.Headers, "P-Access-Network-Info")
+		delete(resp.Headers, "P-Visited-Network-ID")
+		if access := strings.TrimSpace(profile.AccessNetworkInfo); access != "" {
+			resp.Headers["P-Access-Network-Info"] = access
+		}
+		if visited := voiceclient.FormatVisitedNetworkIDHeader(profile.VisitedNetworkID); visited != "" {
+			resp.Headers["P-Visited-Network-ID"] = visited
+		}
+	} else {
+		if stringMapHeader(resp.Headers, "P-Access-Network-Info") == "" && strings.TrimSpace(profile.AccessNetworkInfo) != "" {
+			resp.Headers["P-Access-Network-Info"] = strings.TrimSpace(profile.AccessNetworkInfo)
+		}
+		if stringMapHeader(resp.Headers, "P-Visited-Network-ID") == "" {
+			if visited := voiceclient.FormatVisitedNetworkIDHeader(profile.VisitedNetworkID); visited != "" {
+				resp.Headers["P-Visited-Network-ID"] = visited
+			}
+		}
+	}
 	if strings.TrimSpace(s.UserAgent) != "" {
 		resp.Headers["Server"] = strings.TrimSpace(s.UserAgent)
 	}
+	return resp
+}
+
+func (s *IMSInboundWireServer) currentProfile() voiceclient.IMSProfile {
+	if s == nil {
+		return voiceclient.IMSProfile{}
+	}
+	if s.ProfileSnapshot != nil {
+		return s.ProfileSnapshot()
+	}
+	return s.Profile
+}
+
+func (s *IMSInboundWireServer) finalizeResponses(req voiceclient.SIPIncomingRequest, responses []IMSInboundWireResponse) []IMSInboundWireResponse {
+	for i := range responses {
+		responses[i] = s.applyResponseToTag(req, responses[i])
+	}
+	return responses
+}
+
+func (s *IMSInboundWireServer) applyResponseToTag(req voiceclient.SIPIncomingRequest, resp IMSInboundWireResponse) IMSInboundWireResponse {
+	if resp.NoResponse || resp.StatusCode <= 100 {
+		return resp
+	}
+	if resp.Headers == nil {
+		resp.Headers = make(map[string]string)
+	}
+	if stringMapHeader(resp.Headers, "To") != "" {
+		return resp
+	}
+	to := firstVoiceHeader(req.Headers, "To")
+	if to == "" {
+		return resp
+	}
+	if sipHeaderTag(to) == "" {
+		to = to + ";tag=" + s.localTag()
+	}
+	resp.Headers["To"] = to
 	return resp
 }
 

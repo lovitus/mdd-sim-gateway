@@ -284,6 +284,9 @@ func (service *Service) ClaimWithOperation(operationID, candidateID, name string
 			IMSI: selected.Observed.IMSI, MCC: selected.Observed.MCC, MNC: selected.Observed.MNC,
 			IMEI: selected.Observed.IMEI, MSISDN: selected.Observed.MSISDN, SMSC: selected.Observed.SMSC,
 		},
+		IMS: linecatalog.IMSConfig{
+			UserEqualsPhone: linecatalog.DefaultUserEqualsPhone(selected.Observed.MCC, selected.Observed.MNC, selected.Observed.IMSI),
+		},
 	}
 	if line.Name == "" {
 		line.Name = "未命名 SIM"
