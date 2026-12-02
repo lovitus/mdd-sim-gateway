@@ -47,7 +47,7 @@ func TestManagedConnectionTransaction(t *testing.T) {
 			defer cancel()
 			path := filepath.Join(t.TempDir(), "config.json")
 			settings.configPath = path
-			settings.Agent.PINs = map[string]string{"89010000000000000001": "2468"}
+			settings.Agent.PINs = map[string]string{"89010000000000000001": "24681357"}
 			settings.Agent.PINRevisions = map[string]string{"89010000000000000001": strings.Repeat("c", 32)}
 			pinStore, _ := newAgentPINCredentials(path, nil)
 			peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +93,7 @@ func TestManagedConnectionTransaction(t *testing.T) {
 				return state, r.Body.Bytes()
 			}
 			initial, payload := get()
-			for _, secret := range []string{settings.Agent.ServerToken, settings.Control.Token, "2468", "pins", "control"} {
+			for _, secret := range []string{settings.Agent.ServerToken, settings.Control.Token, "24681357", "89010000000000000001", "pins", "control"} {
 				if secret != "" && bytes.Contains(payload, []byte(secret)) {
 					t.Fatal("management response included a secret field")
 				}
