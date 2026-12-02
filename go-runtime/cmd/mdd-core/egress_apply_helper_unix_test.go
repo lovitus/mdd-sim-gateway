@@ -271,8 +271,23 @@ func TestEgressApplyUsesExactSnapshotsAndWaitsForRuntimeGeneration(t *testing.T)
 		t.Fatal(err)
 	}
 	beforeTimeout := len(maintenanceRequests())
-	bounded, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	bounded, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bounded.Done():
+				return
+			case <-ticker.C:
+				if published, readErr := os.ReadFile(desiredPath); readErr == nil && string(published) != string(beforeConcurrent) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	_, err = service.ApplyEgress(bounded, egressSnapshot.Revision, catalogSnapshot.Revision)
 	if !errors.As(err, &failure) || failure.Code != "egress_apply_unconfirmed_maintenance_retained" {
 		t.Fatalf("unknown application error=%v", err)

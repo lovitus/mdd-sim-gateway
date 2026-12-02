@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -72,6 +73,28 @@ func init() {
 	os.Exit(0)
 }
 
+var nextFixturePortBase atomic.Int32
+
+func pickFreeEgressPortBase(t *testing.T) int {
+	t.Helper()
+	for attempt := 0; attempt < 64; attempt++ {
+		slot := int(nextFixturePortBase.Add(1)-1) % 32
+		base := 18000 + slot*300
+		gb, gbErr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", base+157))
+		if gbErr != nil {
+			continue
+		}
+		hk, hkErr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", base+192))
+		_ = gb.Close()
+		if hkErr == nil {
+			_ = hk.Close()
+			return base
+		}
+	}
+	t.Fatal("unable to find free non-ephemeral egress test port base")
+	return 0
+}
+
 func startEgressFixture(t *testing.T, root, desired, status, coreURL string) func() {
 	t.Helper()
 	t.Setenv("MDD_TEST_EGRESS_LISTENER", "1")
@@ -79,12 +102,7 @@ func startEgressFixture(t *testing.T, root, desired, status, coreURL string) fun
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := listener.Addr().(*net.TCPAddr).Port - 157
-	_ = listener.Close()
+	base := pickFreeEgressPortBase(t)
 	tokenPath := filepath.Join(root, "token")
 	if _, err := scopedtoken.Ensure(tokenPath); err != nil {
 		t.Fatal(err)
