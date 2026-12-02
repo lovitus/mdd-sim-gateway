@@ -584,7 +584,7 @@ func TestParseSMSDeliverTPDUGSM7(t *testing.T) {
 }
 
 func TestParseSMSDeliverTPDUAlphanumericSender(t *testing.T) {
-	tpdu := mustHex(t, "0006D0C7F7FBCC2E0300006270502143650005E8329BFD06")
+	tpdu := mustHex(t, "000BD0C7F7FBCC2E0300006270502143650005E8329BFD06")
 	deliver, err := ParseSMSDeliverTPDU(tpdu)
 	if err != nil {
 		t.Fatalf("ParseSMSDeliverTPDU() error = %v", err)

@@ -939,7 +939,7 @@ func TestHandleIMSMessageRejectsMalformedCPIM(t *testing.T) {
 func TestHandleIMSMessageAcceptsAlphanumericSender(t *testing.T) {
 	dispatch := &fakeDispatcher{}
 	svc := NewService("dev-1", "310280233641503", nil, dispatch)
-	tpdu := mustHex(t, "0006D0C7F7FBCC2E0300006270502143650005E8329BFD06")
+	tpdu := mustHex(t, "000BD0C7F7FBCC2E0300006270502143650005E8329BFD06")
 
 	result, err := svc.HandleIMSMessage(context.Background(), IMSMessageRequest{
 		FromURI:     "sip:smsc@ims.example",

@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -1210,12 +1211,9 @@ func decodeRPAddressValue(value []byte) (string, error) {
 	return decodeSMSAddress((len(value)-1)*2, value[0], value[1:])
 }
 
-func smsAddressOctets(digits int, toa byte) (int, error) {
+func smsAddressOctets(digits int, _ byte) (int, error) {
 	if digits < 0 {
 		return 0, errors.New("sms address digit count is invalid")
-	}
-	if toa&0x70 == 0x50 {
-		return (digits*7 + 7) / 8, nil
 	}
 	return (digits + 1) / 2, nil
 }
@@ -1296,8 +1294,11 @@ func decodeSMSAddress(digits int, toa byte, bcd []byte) (string, error) {
 	if digits < 0 {
 		return "", errors.New("sms address digit count is invalid")
 	}
+	if len(bcd) < (digits+1)/2 {
+		return "", errors.New("sms address truncated")
+	}
 	if toa&0x70 == 0x50 {
-		return decodeGSM7(unpackSeptets(bcd, digits, 0)), nil
+		return decodeGSM7(unpackSeptets(bcd, (digits*4)/7, 0)), nil
 	}
 	var b strings.Builder
 	if toa&0x70 == 0x10 {
@@ -1386,7 +1387,14 @@ func decodeSMSUserDataWithHeader(data []byte, udl int, dcs byte, hasUDH bool) (s
 		if err != nil {
 			return "", SMSUserDataHeaderInfo{}, err
 		}
-		return strings.ToValidUTF8(string(payload[:payloadOctets]), ""), headerInfo, nil
+		raw := payload[:payloadOctets]
+		if len(raw) == 0 {
+			return "", headerInfo, nil
+		}
+		if utf8.Valid(raw) && strings.IndexByte(string(raw), 0) < 0 {
+			return string(raw), headerInfo, nil
+		}
+		return "0x" + hex.EncodeToString(raw), headerInfo, nil
 	default:
 		septets := udl
 		if hasUDH {

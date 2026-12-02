@@ -727,6 +727,10 @@ func formatIMEIURN(value string) string {
 	return string(digits[:8]) + "-" + string(digits[8:14]) + "-" + string(digits[14:])
 }
 
+func FormatVisitedNetworkIDHeader(value string) string {
+	return formatVisitedNetworkIDHeader(value)
+}
+
 func formatVisitedNetworkIDHeader(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" || strings.ContainsAny(value, "\r\n") {
