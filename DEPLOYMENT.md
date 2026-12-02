@@ -2,7 +2,7 @@
 
 ## 当前范围与发布基线
 
-- **当前发布基线与线上状态**：仓库主干准备版本为 Go `v2.3.0` 与同源 `android-preview-v2.3.0`（待同源 tag 发布）；当前已发布且生产在运正式版本为 Go `v2.2.0` 与 `android-preview-v2.2.0`（见第七节生产回执）。
+- **当前发布基线与线上状态**：当前正式发布与生产在运版本为 Go `v2.3.0`（`Latest`）与同源 `android-preview-v2.3.0`（`versionCode=259`，见第七节生产回执）。
 - **关键范围决定**：
   - eSIM 删除固定采用 **标准物理删除 + 删除通知留存 + 多重确认手动重放**，不恢复软删除方案。
   - Windows、macOS、Linux 远程统一 Agent 为正式产品目标；三大平台启用 4G 数据时强制独占隔离且 fail-closed，绝不回落宿主机默认网络或覆盖用户保存的开关意图。
@@ -196,20 +196,20 @@ server {
 
 ---
 
-## 七、当前已发布版本与生产部署回执（v2.2.0 在运 / v2.3.0 待发）
+## 七、当前已发布版本与生产部署回执（v2.3.0 在运）
 
-- **v2.3.0 准备边界**：主干源码与下载入口已对齐 `v2.3.0` / `android-preview-v2.3.0`；在同源 tag 完成 CI 发布并经显式授权执行维护切换前，生产集群保持下方 `v2.2.0` 验证基线。
-
-- **同源发布摘要（2026-11-27）**：源码 `c805d1164f64e78bcd979f98f6b334f195e4be3d`，tree `19348a841458a6150bdab7a3bd69585659371ee3`。
-  - `android-preview-v2.2.0`（工作流 `46001913107`，`versionCode=253`）：`mdd-agent-preview.apk` SHA-256 `d78ab4e2a14644589df4ebc546ae23cfd86ab577eeb950df04eef5a37b55bbf7`，保留稳定预览签名与包名。
-  - `v2.2.0` `Latest`（工作流 `46003552438`）：
-    - `mdd-2.2.0-linux-amd64.tar` / `mdd-c805d1164f64-linux-amd64.tar`：`d94c14714666c4eb079cea77d0773c2df5308fde054e3a0657e1b229ffd5db02`
-    - `MDD-Agent-Linux-arm64.tar.gz`：`77bfb4b2fa43efa176cebbfb7f223d4e65dfb5998c0d5c933739a2fbfb71462a`
-    - `MDD-Agent-Windows-amd64.tar.gz`：`9013b42c57b3664ee5660b285e9ee20218009506a5a89c17c8e600d1442082a7`
-    - `MDD-Agent-macOS-arm64.tar.gz`：`50331ce85ff071ddcbb43791d6fe35aff021fe0934dd1b14392a3a5a17d7311f`
-    - `MDD-Agent-macOS-universal.tar.gz`：`c63db180142fe5104868c6267b6d2cddb220d5cb118fa36473d26c33c1a8ed66`
-- **受控生产升级与校验边界（2026-11-27）**：
-  - Linux amd64 网关主机在维护排空保护下切换至 `/usr/lib/mdd/releases/mdd-c805d1164f64`（保留 `mdd-6236b1a6db37` 作为回滚目录并清理更早历史目录），`mdd-core`、`mdd-egress`、`mdd-provider-apply`、`mdd-agent`、`mdd-updater` 及 7 个运行中 `mdd-vowifi@` 实例进程映像 SHA-256 全部匹配 manifest；配置、TLS 指纹与 `mdd-cellular-guard.service`（`active`）保持不变。
-  - `/v1/system/update/check?force=true` 返回 `current="2.2.0"`、`latest="2.2.0"`、`comparison_known=true`、`update_available=false`；`fr`/`gb`/`hk` 三个国家出口均 `ready=true`，蜂窝借用 Donor 会话 `ready`，3 条在线英国 VoWiFi 线路恢复 `ims=ready`（`200 OK`）。
-  - 三台 SSH 可达远端 Agent（Linux ARM64、Windows 11 AMD64、macOS ARM64）升级至同源 `v2.2.0` 并重连（含 Windows 远端 Whole-Modem USB/IP 导出至网关主机及对应出口恢复）；另一台未开放免密 SSH 的 macOS 读卡器主机保持既有 `1bfcf9a` 连接与双读卡器在线未中断；未执行任何付费通话/短信、SIM PIN 或 eSIM profile 写操作。
-  - 2026-12-02 受控宿主机无线链路加固（零服务重启）：网关宿主机持久禁用 NetworkManager Wi-Fi 省电（`wifi.powersave=2`）与无线网卡驱动深层 LPS（`disable_lps_deep=Y`），Linux ARM64 读卡器主机同步持久配置无桌面 Wi-Fi 无限重连与禁用省电（`connection.autoconnect-retries=0`、`psk-flags=0`、`wifi.powersave=2`）；实测 `Power save: off`，6 台在线客户端与全部 3 条在线英国 VoWiFi 线路保持 `ims=ready`（`200 OK`）。
+- **同源发布摘要（2026-12-02）**：源码 `57c0265a806b117ed1a8b559a2996768022e6a07`，tree `6f5a0983f6d5b32f3d9ad79e0430a832bbe8f720`（主干预检 Go 工作流 `46903108045`，同 Android 子树工作流 `46894956009`）。
+  - `android-preview-v2.3.0`（工作流 `46906719875`，`versionCode=259`，7 项资产全部通过 `SHA256SUMS` 校验）：`mdd-agent-preview.apk` SHA-256 `c24e0fa67140c382f42b34d05a62cfd70f53c7192fefd3b88c0f64d86e609fe1`，保留稳定预览签名（证书 SHA-256 `8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2`）与 `com.lovitus.mddagent.preview` 包名。
+  - `v2.3.0` `Latest`（工作流 `46909318834`，8 项资产全部通过 `SHA256SUMS` 校验，Linux 版本归档与 revision 归档字节级一致）：
+    - `mdd-2.3.0-linux-amd64.tar` / `mdd-57c0265a806b-linux-amd64.tar`：`09578ccaa138ad1ca2a6b287baced74111696c5fa068ee31f801219d9f672ead`
+    - `MDD-Agent-Linux-arm64.tar.gz`：`1c29ff03eba38e9862b4ed9750a3e6a4e42d9c883245c71e13245633156311a5`
+    - `MDD-Agent-Windows-amd64.tar.gz`：`eb250dd430c98c07f8d24ce3971f4cceaa749427debf8f8ffe12447b4d2ecc95`
+    - `MDD-Agent-macOS-arm64.tar.gz`：`190b337d78ca7f018208a2222344c919d0b83aa25f6ef454e2a0f4513f80281c`
+    - `MDD-Agent-macOS-universal.tar.gz`：`1e181df643ca1f2ac94d4dc0231f8059a9d958a29ba3d8addebca53f77a35542`
+- **受控生产升级与校验边界（2026-12-02）**：
+  - Linux amd64 网关主机在维护排空保护下切换至 `/usr/lib/mdd/releases/mdd-57c0265a806b`（保留紧邻上一版本 `mdd-ccfd0b6db555` 作为回滚目录，清理更早历史目录与解包暂存文件），运行中的 `mdd-core`、`mdd-egress`、`mdd-provider-apply`（`48e49f183485f2f16dd087e1b18024299624599d271d38e2a85bdd9f8feca5bf`）、`mdd-agent`（`ea247e4217b9d42bfcd101680c80e8989cffe36361db80cffbb1b6eb0ab3a7a7`）、11 个运行中 `mdd-vowifi@` 实例（`955e8b0697352c6306b41d072c4dc5d0ae02fc31795b482cbe796910baf17925`）及 `mdd-updater`（`b3888503600197310c90e38b32effc2662bd03ad75adc3df63e9801cf7ccd89c`）进程映像 SHA-256 全部匹配 `manifest.json`；配置哈希、TLS 指纹与 `mdd-cellular-guard.service`（`active`）保持不变。
+  - `/v1/system/update/check?force=true` 返回 `current="2.3.0"`、`latest="2.3.0"`、`comparison_known=true`、`update_available=false`；`/v1/system/status` 新增 `uplink` 段返回 `status_code="healthy"`（`link_flaps_10m=0`、`packet_loss_percent=0`）；历史重复 VoWiFi 短信通知 outbox 记录自动排空确认（升级后 `mdd-core` 日志 `notification_sms_source_failed` 为 `0` 条、`messages.db` 未确认记录为 `0` 条，且未触发任何历史 Telegram 补发）；`fr`/`gb`/`hk` 三个国家出口均 `ready=true`，蜂窝借用 Donor 会话 `ready`，3 条在线英国 VoWiFi 线路保持 `ims=ready`（`200 OK`）。
+  - 三台 SSH 可达远端 Agent（Linux ARM64 进程 `e8810694d683fede6567e1d8164e0f755d71fdf044bbe02edf9dcc98d6f615d2`、Windows AMD64 服务进程 `ca96e76105afc89bbef0921e603036edb035816a370a5d7f361e37bd0aa42e41`、macOS ARM64 进程 `6d4b5ac332d037b1560ef2d3ea69832db384f9a1405bfca5d4d9492f3f0c3b52`）升级至同源 `v2.3.0`、收敛各自 `releases` 目录仅保留 `{当前版本, 紧邻回滚版本}`，经 `mdd-agent doctor` 核验后全部重连并上报 `agent-host-health-v1` 主机与存储健康事实；另一台未开放免密 SSH 的 macOS GUI 读卡器主机保持既有 `1bfcf9a` 连接与双读卡器在线未中断。
+  - 受隔离测试 Android 15 手机就地覆盖升级（`install -r`，`appId` 与连接配置保留，清理临时 `.testbed` 调试包）至 `android-preview-v2.3.0`（`versionCode=259`，回读 APK SHA-256 与发布资产一致），启动核验 Material 3 首页 `Gateway online` 及线路通话/短信就绪摘要；外接物理读卡器手机实测仍按 owner 决议跳过，全程未执行任何付费通话/短信、SIM PIN 或 eSIM profile 写操作。
+  - 2026-12-02 同日宿主机无线链路加固（零服务重启）：网关宿主机持久禁用 NetworkManager Wi-Fi 省电（`wifi.powersave=2`）与无线网卡驱动深层 LPS（`disable_lps_deep=Y`），Linux ARM64 读卡器主机同步持久配置无桌面 Wi-Fi 无限重连与禁用省电（`connection.autoconnect-retries=0`、`psk-flags=0`、`wifi.powersave=2`）；实测 `Power save: off`。
+- **上一正式版本回执摘要（v2.2.0，2026-11-27）**：源码 `c805d1164f64e78bcd979f98f6b334f195e4be3d`，tree `19348a841458a6150bdab7a3bd69585659371ee3`（`android-preview-v2.2.0` 工作流 `46001913107` / `versionCode=253`，`v2.2.0` 工作流 `46003552438`），标签与资产保留不可变归档。

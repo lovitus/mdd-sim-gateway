@@ -15,7 +15,7 @@ All 59 original general criteria and four macOS criteria remain preserved. Curre
 | ENABLED_4G | required | Enabling 4G requires fail-closed isolation on Windows/macOS/Linux; no host sharing, default-route fallback or user-switch override. Further desktop qualification is deferred from this Android PR, not a waiver of isolation. |
 | ANDROID | accepted | Native Android preview and subsequent client corrections are merged and installed under the owner's reviewed-rollout authorization. Current artifact/version evidence is in FLEET_MAIN_ALIGNMENT and DEPLOYMENT.md, not the superseded PR7 draft. Scoped acceptance remains separate from all-carrier/hardware and endurance qualification. |
 | MACOS_NOTARIZATION | excluded | No notarization and no .p8 credentials in this round; existing signing remains required. |
-| MACOS_UNIVERSAL | required | PR50 closes Universal implementation and signed hosted-artifact qualification, and Developer ID-signed Universal archives are published in v2.1.0/v2.2.0; Universal fleet installation and Intel physical hardware remain separate, notarization excluded. Existing arm64 delivery is preserved. |
+| MACOS_UNIVERSAL | required | PR50 closes Universal implementation and signed hosted-artifact qualification, and Developer ID-signed Universal archives are published in v2.1.0/v2.2.0/v2.3.0; Universal fleet installation and Intel physical hardware remain separate, notarization excluded. Existing arm64 delivery is preserved. |
 
 | Criterion | Implementation | Acceptance / evidence | Current requirement (original preserved in detail) |
 |---|---|---|---|

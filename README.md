@@ -29,7 +29,7 @@ MDD VoWiFi SIM Gateway 是以 **Go Core、Go VoWiFi Provider 和跨平台统一 
 
 ### 1. 发行包下载（v2.3.0）
 
-下载对应平台归档及同版本 `SHA256SUMS`，安装前请先校验 SHA-256 摘要（Linux：`sha256sum`，macOS：`shasum -a 256`，Windows：`Get-FileHash -Algorithm SHA256`）。`RELEASE.json` 记录精确源码 commit、tree 与资产摘要（同源 tag 发布前，GitHub `Latest` 保持上一不可变正式版 `v2.2.0`）。
+下载对应平台归档及同版本 `SHA256SUMS`，安装前请先校验 SHA-256 摘要（Linux：`sha256sum`，macOS：`shasum -a 256`，Windows：`Get-FileHash -Algorithm SHA256`）。`RELEASE.json` 记录精确源码 commit、tree 与资产摘要。
 
 | 用途 | 固定下载入口 | 前提与部署说明 |
 | --- | --- | --- |
