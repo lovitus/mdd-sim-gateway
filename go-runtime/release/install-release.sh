@@ -2,6 +2,7 @@
 # Install and operate an immutable MDD Go release on a Linux systemd host.
 # This entrypoint never builds source and never invokes Docker or Python.
 set -eu
+umask 022
 
 PROGRAM=${0##*/}
 CORE_CONFIG=/etc/mdd/core.json
@@ -42,6 +43,22 @@ device before enabling it explicitly.
 
 Legacy Python/Docker deployment is not reachable through this script.
 EOF
+}
+
+require_systemd_version() {
+  systemctl_bin=$1
+  version_line=$("$systemctl_bin" --version 2>/dev/null | sed -n '1p' || true)
+  case "$version_line" in
+    systemd\ *)
+      rest=${version_line#systemd }
+      systemd_major=${rest%%[!0-9]*}
+      ;;
+    *)
+      systemd_major=
+      ;;
+  esac
+  [ -n "$systemd_major" ] || fail "cannot determine systemd version from $systemctl_bin --version"
+  [ "$systemd_major" -ge 240 ] || fail "systemd >= 240 is required for Type=exec units (found $systemd_major)"
 }
 
 require_host() {
@@ -135,6 +152,7 @@ bootstrap_interactive() {
 
 install_release() {
   require_host
+  require_systemd_version /bin/systemctl
   release=$(canonical_release "$@")
   state=$(bootstrap_state)
   [ "$state" != fresh ] || reject_orphaned_durable_state
@@ -158,6 +176,7 @@ install_release() {
 
 preflight_release() {
   require_host
+  require_systemd_version /bin/systemctl
   release=$(canonical_release "$@")
   "$release/mdd-core" preflight-release -source "$release"
 }
@@ -249,6 +268,7 @@ assert_not_enabled() {
 
 start_services() {
   require_host
+  require_systemd_version /bin/systemctl
   require_configuration
   /bin/systemctl enable $UNITS
   /bin/systemctl start $UNITS
@@ -269,6 +289,7 @@ start_services() {
 
 restart_services() {
   require_host
+  require_systemd_version /bin/systemctl
   require_configuration
   say "explicitly restarting Core, provider apply and country egress"
   /bin/systemctl restart $UNITS

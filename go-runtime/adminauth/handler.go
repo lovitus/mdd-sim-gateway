@@ -126,12 +126,19 @@ func (handler *Handler) agentCredentials(response http.ResponseWriter, request *
 		AgentID      string `json:"agent_id,omitempty"`
 		Mode         string `json:"mode,omitempty"`
 		EnrollmentID string `json:"enrollment_id,omitempty"`
+		Label        string `json:"label,omitempty"`
+		Region       string `json:"region,omitempty"`
+		Notes        string `json:"notes,omitempty"`
 	}
 	if err := decodeStrict(request, &input, 4096); err != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_agent_credential_request"})
 		return
 	}
 	if input.Action != "create" && input.EnrollmentID != "" {
+		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_agent_credential_request"})
+		return
+	}
+	if strings.TrimSpace(input.Action) != "set_metadata" && (input.Label != "" || input.Region != "" || input.Notes != "") {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_agent_credential_request"})
 		return
 	}
@@ -206,6 +213,18 @@ func (handler *Handler) agentCredentials(response http.ResponseWriter, request *
 		}
 		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "changed": changed,
 			"credentials": handler.manager.AgentCredentials()})
+	case "set_metadata":
+		if strings.TrimSpace(input.Mode) != "" {
+			writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_agent_credential_request"})
+			return
+		}
+		meta, err := handler.manager.SetAgentMetadata(input.AgentID, input.Label, input.Region, input.Notes)
+		if err != nil {
+			handler.writeAgentCredentialError(response, err)
+			return
+		}
+		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "agent_id": strings.TrimSpace(input.AgentID),
+			"metadata": meta, "credentials": handler.manager.AgentCredentials()})
 	default:
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_agent_credential_request"})
 	}

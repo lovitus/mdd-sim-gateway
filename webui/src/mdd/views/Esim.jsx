@@ -4,8 +4,9 @@ import { api } from '../api.js'
 import DeletionNotifications from './DeletionNotifications.jsx'
 import { esimReaders, relatedSIMReaders, downloadView, downloadFailureLabel, rememberDownload, rememberedDownload, downloadReceipts, cachedDownloadReceipt, downloadRejectedBeforeDispatch, profileInventoryAvailable } from '../esimAdapter.js'
 import { useI18n } from '../i18n.jsx'
-import { compactReaderName } from '../linePresentation.js'
+import { compactReaderName, euiccActiveProfileMeta, formatMiddleEllipsis } from '../linePresentation.js'
 import { mergeReportedProfiles } from '../esimAdapter.js'
+import RichSelect from './RichSelect.jsx'
 
 const DOWNLOAD_STEPS = [
   ['es10a_get_euicc_configured_addresses', 'Read default SM-DP+'],
@@ -792,20 +793,41 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
-          {t('Reader')}
-          <select aria-label={t('Reader')} value={reader} onChange={(e) => setReader(e.target.value)} style={{ minWidth: 220, maxWidth: '100%' }}>
-            {[true,false].map(online => readers.some(card=>card.online===online) && (
-              <optgroup key={String(online)} label={t(online ? 'Connected readers' : 'Previous reader snapshots')}>
-              {readers.filter(card=>card.online===online).map((c) => (
-              <option key={c.name} value={c.name}>
-                #{c.index ?? c.vpcd_slot} · {compactReaderName(c.displayName)} · {c.agent_id}{c.iccid ? ` · ${c.iccid}` : ''} · {t(online ? 'Online' : 'Historical record')}
-              </option>
-              ))}
-              </optgroup>
-            ))}
-          </select>
-        </label>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, flex: '1 1 320px', maxWidth: 640, minWidth: 0 }}>
+          <span style={{ fontSize: 12, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>{t('Reader')}</span>
+          <RichSelect
+            ariaLabel={t('Reader')}
+            value={reader || readers[0]?.name || ''}
+            onChange={val => setReader(val)}
+            style={{ flex: 1, minWidth: 220, maxWidth: '100%' }}
+            options={[true, false].flatMap(online => readers.filter(card => card.online === online).map(c => {
+              const bound = instanceForCard(c, instances)
+              const profileMeta = euiccActiveProfileMeta(c, c.iccid)
+              const slotNum = c.index ?? c.vpcd_slot
+              const slotTag = slotNum != null ? `#${slotNum}` : ''
+              const readerLabel = compactReaderName(c.displayName || c.name)
+              const simAlias = bound?.name || profileMeta.nickname || profileMeta.profileName || ''
+              const phone = bound?.msisdn || (Array.isArray(c.sim?.msisdns) ? (c.sim.msisdns.find(Boolean) || '') : '')
+              const eid = c.eid || c.euicc?.eid || c.secure_elements?.[0]?.euicc?.eid || ''
+              return {
+                value: c.name,
+                group: t(online ? 'Connected readers' : 'Previous reader snapshots'),
+                title: simAlias ? `${simAlias} · ${readerLabel}` : `${slotTag ? `${slotTag} ` : ''}${readerLabel}`,
+                phone,
+                iccid: c.iccid || '',
+                status: t(online ? 'Online' : 'Historical record'),
+                statusTone: online ? 'ready' : 'muted',
+                badges: [
+                  slotTag && simAlias ? `${slotTag} ${readerLabel}` : '',
+                  profileMeta.providerName || '',
+                  eid ? `EID ${formatMiddleEllipsis(eid, 6, 4)}` : '',
+                  c.agent_id || '',
+                ].filter(Boolean),
+                keywords: [c.name, c.displayName, simAlias, phone, c.iccid, eid, c.agent_id, profileMeta.providerName].filter(Boolean),
+              }
+            }))}
+          />
+        </div>
         <button className="btn btn-ghost" onClick={requestLoad} disabled={!readerOnline || loading || !!busyOp}>
           {t(loading ? 'Loading…' : 'Load')}
         </button>

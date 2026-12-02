@@ -50,6 +50,7 @@ export default function Softphone({
   instances,
   cards,
   devices,
+  agents = [],
   setSelected,
   showToast,
   callCoordinator,
@@ -233,7 +234,7 @@ export default function Softphone({
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       <div style={{ flexShrink: 0 }}>
-        <SimSelector instances={instances} cards={cards} devices={devices} selected={selected}
+        <SimSelector instances={instances} cards={cards} devices={devices} agents={agents} selected={selected}
           setSelected={setSelected} callCoordinator={callCoordinator}
           service="call" />
       </div>
@@ -289,7 +290,7 @@ export default function Softphone({
             <Avatar label={call.number} />
             <div>
               <div className="mono" style={{ fontSize: 22, fontWeight: 700 }}>{call.number}</div>
-              <div style={{ fontSize: 13, color: 'var(--text-mute)', marginTop: 4 }}>{call.state === 'checking' ? t('Checking browser audio…') : call.state === 'ringing' ? 'Ringing…' : 'Calling…'}</div>
+              <div style={{ fontSize: 13, color: 'var(--text-mute)', marginTop: 4 }}>{call.state === 'checking' ? t('Checking browser audio…') : call.state === 'ringing' ? t('Ringing…') : t('Calling…')}</div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'center', marginTop: 10 }}>
               <RoundBtn icon="✕" label={t('End')} color="#fff" bg={RED} onClick={hangup} />
@@ -311,7 +312,7 @@ export default function Softphone({
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', textAlign: 'center', gap: 14 }}>
             <Avatar label={call.number} color={GREEN} size={84} />
             <div>
-              <div className="mono" style={{ fontSize: 20, fontWeight: 700 }}>{call.number || 'Unknown'}</div>
+              <div className="mono" style={{ fontSize: 20, fontWeight: 700 }}>{call.number || t('Unknown')}</div>
               <div style={{ fontSize: 15, color: GREEN, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>{fmtDur(dur)}</div>
               {call.message && <div role="status" style={{ fontSize:12, marginTop:5 }}>{call.message}</div>}
             </div>
@@ -322,7 +323,7 @@ export default function Softphone({
                   background: 'var(--surface-2, rgba(255,255,255,0.06))', border: '1px solid var(--border, rgba(255,255,255,0.12))',
                   fontSize: 20, letterSpacing: 0, textAlign: 'center', overflow: 'hidden', whiteSpace: 'nowrap',
                   direction: 'rtl', color: dtmfSeq ? 'var(--text)' : 'var(--text-mute)' }}>
-                  {dtmfSeq || 'Type or tap keys'}
+                  {dtmfSeq || t('Type or tap keys')}
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 8 }}>
                   {KEYS.map(([k]) => (
@@ -346,7 +347,7 @@ export default function Softphone({
         {call?.state === 'ended' && (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', textAlign: 'center', gap: 12 }}>
             <Avatar label={call.number} color={call.endCause === 'Rejected' ? RED : 'var(--text-mute)'} />
-            <div className="mono" style={{ fontSize: 20, fontWeight: 700 }}>{call.number || 'Unknown'}</div>
+            <div className="mono" style={{ fontSize: 20, fontWeight: 700 }}>{call.number || t('Unknown')}</div>
             <div style={{ fontSize: 14, color: call.endCause === 'Rejected' ? RED : 'var(--text-mute)' }}>{endLabel(call.endCause)}</div>
           </div>
         )}
@@ -392,7 +393,7 @@ export default function Softphone({
           {calls.length > 0 && historyScope === 'line' && (
             callSelMode ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 12, color: 'var(--text-mute)' }}>{callSel.size} selected</span>
+                <span style={{ fontSize: 12, color: 'var(--text-mute)' }}>{t('{count} selected', { count: callSel.size })}</span>
                 <button className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12, color: RED }}
                   disabled={!callSel.size} onClick={deleteSelectedCalls}>{t('Delete')}</button>
                 <button className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }}
@@ -414,7 +415,7 @@ export default function Softphone({
             const s = (c.status || '').toLowerCase()
             const color = s === 'answered' ? GREEN : (s === 'rejected' || s === 'busy' || s === 'failed') ? RED
               : (s === 'no answer' || s === 'cancelled' || s === 'missed') ? '#eab308' : 'var(--text-dim)'
-            const dlabel = c.direction === 'in' ? '↙ Incoming' : '↗ Outgoing'
+            const dlabel = c.direction === 'in' ? `↙ ${t('Incoming')}` : `↗ ${t('Outgoing')}`
             const checked = callSel.has(c.id)
             return (
               <div key={c.id} onClick={() => callSelMode && toggleCallSel(c.id)} className="hover-row"
@@ -428,7 +429,7 @@ export default function Softphone({
                   <div style={{ fontSize: 11, color: 'var(--text-mute)' }}>{dlabel} · {new Date(c.start_ts * 1000).toLocaleString()}{c.transport === 'cellular' ? ` · ${t('Cellular modem')}` : ''}</div>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span style={{ color, fontWeight: 600, textTransform: 'capitalize' }}>{c.status || 'ringing'}</span>
+                  <span style={{ color, fontWeight: 600, textTransform: 'capitalize' }}>{t(c.status || 'ringing')}</span>
                   {!callSelMode && <>
                     <button className="btn btn-ghost" style={{ padding: '5px 10px' }}
                       disabled={Boolean(owned) || !historyCallDraft(c, instances)}

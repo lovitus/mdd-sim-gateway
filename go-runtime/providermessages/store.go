@@ -153,7 +153,7 @@ func (store *Store) accept(event Event, receivedAt time.Time, enqueueNotificatio
 			if !bytes.Equal(prior, rawFingerprint) {
 				return ErrConflict
 			}
-			if enqueueNotification && event.Kind == KindReceived {
+			if enqueueNotification && event.Kind == KindReceived && notificationTransport == "cellular" {
 				return putNotificationSource(tx, event, notificationCardID, notificationTransport, receivedAt)
 			}
 			return nil
@@ -233,17 +233,18 @@ func (store *Store) PendingNotificationSources(limit int) ([]NotificationSource,
 		return nil, errors.New("notification source limit must be between 1 and 500")
 	}
 	result := make([]NotificationSource, 0, limit)
+	var scanErr error
 	err := store.db.View(func(tx *bolt.Tx) error {
 		for _, bucketName := range [][]byte{bucketNotify, bucketCellularNotify} {
 			if err := tx.Bucket(bucketName).ForEach(func(_, value []byte) error {
-				if len(result) >= limit {
-					return nil
-				}
 				var source NotificationSource
 				if json.Unmarshal(value, &source) != nil || source.Validate() != nil {
-					return errors.New("stored notification source is invalid")
+					if scanErr == nil {
+						scanErr = ErrInvalidNotificationSource
+					}
+					return nil
 				}
-				if !source.Acked {
+				if !source.Acked && len(result) < limit {
 					result = append(result, source)
 				}
 				return nil
@@ -259,7 +260,10 @@ func (store *Store) PendingNotificationSources(limit int) ([]NotificationSource,
 		}
 		return result[left].ReceivedAt.Before(result[right].ReceivedAt)
 	})
-	return result, err
+	if err != nil {
+		return result, err
+	}
+	return result, scanErr
 }
 
 func (store *Store) AckNotificationSource(sourceID string) error {
@@ -268,31 +272,41 @@ func (store *Store) AckNotificationSource(sourceID string) error {
 		return errors.New("invalid notification source identity")
 	}
 	return store.db.Update(func(tx *bolt.Tx) error {
-		if strings.HasPrefix(sourceID, "cellular-sms-") {
-			bucket := tx.Bucket(bucketCellularNotify)
-			wire := bucket.Get([]byte(sourceID))
-			if wire == nil {
-				return nil
+		switch {
+		case strings.HasPrefix(sourceID, "cellular-sms-"):
+			return ackNotificationSourceInBucket(tx.Bucket(bucketCellularNotify), sourceID)
+		case strings.HasPrefix(sourceID, "vowifi-sms-"):
+			if tx.Bucket(bucketNotify).Get([]byte(sourceID)) != nil {
+				return ackNotificationSourceInBucket(tx.Bucket(bucketNotify), sourceID)
 			}
-			var source NotificationSource
-			if json.Unmarshal(wire, &source) != nil || source.Validate() != nil {
-				return errors.New("stored notification source is invalid")
-			}
-			if source.Acked {
-				return nil
-			}
-			source.Acked, source.CardID, source.Sender, source.Body = true, "", "", ""
-			encoded, err := json.Marshal(source)
-			if err != nil {
+			return tx.Bucket(bucketCellularNotify).Delete([]byte(sourceID))
+		default:
+			if err := tx.Bucket(bucketNotify).Delete([]byte(sourceID)); err != nil {
 				return err
 			}
-			return bucket.Put([]byte(sourceID), encoded)
+			return tx.Bucket(bucketCellularNotify).Delete([]byte(sourceID))
 		}
-		if err := tx.Bucket(bucketNotify).Delete([]byte(sourceID)); err != nil {
-			return err
-		}
-		return tx.Bucket(bucketCellularNotify).Delete([]byte(sourceID))
 	})
+}
+
+func ackNotificationSourceInBucket(bucket *bolt.Bucket, sourceID string) error {
+	wire := bucket.Get([]byte(sourceID))
+	if wire == nil {
+		return nil
+	}
+	var source NotificationSource
+	if json.Unmarshal(wire, &source) != nil || source.Validate() != nil {
+		return ErrInvalidNotificationSource
+	}
+	if source.Acked {
+		return nil
+	}
+	source.Acked, source.CardID, source.Sender, source.Body = true, "", "", ""
+	encoded, err := json.Marshal(source)
+	if err != nil {
+		return err
+	}
+	return bucket.Put([]byte(sourceID), encoded)
 }
 
 type deliveryLink struct {

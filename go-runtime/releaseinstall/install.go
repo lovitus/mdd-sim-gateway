@@ -416,8 +416,9 @@ func copyOwned(source, destination string, mode os.FileMode, uid, gid int) error
 		return err
 	}
 	_, copyErr := io.Copy(output, input)
+	modeErr := output.Chmod(mode)
 	ownerErr := os.Chown(destination, uid, gid)
-	return errors.Join(copyErr, ownerErr, input.Close(), output.Sync(), output.Close())
+	return errors.Join(copyErr, modeErr, ownerErr, input.Close(), output.Sync(), output.Close())
 }
 
 func writeOwned(path string, payload []byte, mode os.FileMode, uid, gid int) error {
@@ -426,6 +427,7 @@ func writeOwned(path string, payload []byte, mode os.FileMode, uid, gid int) err
 		return err
 	}
 	_, writeErr := file.Write(payload)
+	modeErr := file.Chmod(mode)
 	ownerErr := os.Chown(path, uid, gid)
-	return errors.Join(writeErr, ownerErr, file.Sync(), file.Close())
+	return errors.Join(writeErr, modeErr, ownerErr, file.Sync(), file.Close())
 }

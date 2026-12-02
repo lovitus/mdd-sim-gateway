@@ -244,7 +244,10 @@ func validateCredentialDocument(payload []byte) error {
 			return errors.New("administrator credential document has an invalid Agent token")
 		}
 	}
-	return validateEnrollments(stored.AgentEnrollments)
+	if err := validateEnrollments(stored.AgentEnrollments); err != nil {
+		return err
+	}
+	return validateAgentMetadataMap(stored.AgentMetadata)
 }
 
 func persistCredentialFile(path string, payload []byte, uid, gid int) error {

@@ -248,24 +248,24 @@ func (coordinator *Coordinator) seed(now time.Time) error {
 	}
 	active := make([]HostAlertInput, 0, len(status.Alerts))
 	for _, alert := range status.Alerts {
-		active = append(active, notificationHostAlert(alert))
+		active = append(active, notificationHostAlertWithStatus(alert, status))
 	}
 	return coordinator.config.Store.SeedReceipts(baseline, active)
 }
 
 func (coordinator *Coordinator) drainSMS(now time.Time) error {
-	sources, err := coordinator.config.SMS.PendingNotificationSources(100)
-	if err != nil {
-		return err
-	}
+	sources, readErr := coordinator.config.SMS.PendingNotificationSources(100)
 	var failures []error
+	if readErr != nil {
+		failures = append(failures, readErr)
+	}
 	for _, source := range sources {
 		name, msisdn := coordinator.linePresentation(source.LineID, source.CardID)
 		event := Event{SourceID: source.SourceID, Type: EventIncomingSMS,
 			LineID: source.LineID, LineName: name, CardID: source.CardID, MSISDN: msisdn, Transport: source.Transport,
 			Title: notificationTransportLabel(source.Transport) + " 短信 · " + name,
 			Text:  source.Body, Peer: source.Sender, OccurredAt: source.ReceivedAt}
-		if _, _, _, err := coordinator.config.Store.Intake(event, now); err != nil {
+		if _, _, _, err := coordinator.config.Store.Intake(event, now); err != nil && !errors.Is(err, ErrLinePurged) {
 			failures = append(failures, err)
 			continue
 		}
@@ -277,18 +277,18 @@ func (coordinator *Coordinator) drainSMS(now time.Time) error {
 }
 
 func (coordinator *Coordinator) drainCalls(now time.Time) error {
-	sources, err := coordinator.config.Calls.PendingNotificationSources(now, 100)
-	if err != nil {
-		return err
-	}
+	sources, readErr := coordinator.config.Calls.PendingNotificationSources(now, 100)
 	var failures []error
+	if readErr != nil {
+		failures = append(failures, readErr)
+	}
 	for _, source := range sources {
 		name, msisdn := coordinator.linePresentation(source.LineID, source.CardID)
 		event := Event{SourceID: source.SourceID, Type: EventIncomingCall,
 			LineID: source.LineID, LineName: name, CardID: source.CardID, MSISDN: msisdn, Transport: source.Transport,
 			Title: notificationTransportLabel(source.Transport) + " 呼入 · " + name,
 			Peer:  source.Peer, OccurredAt: source.ReceivedAt}
-		if _, _, _, err := coordinator.config.Store.Intake(event, now); err != nil {
+		if _, _, _, err := coordinator.config.Store.Intake(event, now); err != nil && !errors.Is(err, ErrLinePurged) {
 			failures = append(failures, err)
 			continue
 		}
@@ -310,16 +310,16 @@ func (coordinator *Coordinator) drainRecovery(now time.Time) error {
 	if coordinator.config.Recovery == nil {
 		return nil
 	}
-	notices, err := coordinator.config.Recovery.PendingExitRecoveryNotices(100)
-	if err != nil {
-		return err
-	}
+	notices, readErr := coordinator.config.Recovery.PendingExitRecoveryNotices(100)
 	var failures []error
+	if readErr != nil {
+		failures = append(failures, readErr)
+	}
 	for _, notice := range notices {
 		event := Event{SourceID: "exit-recovery-" + notice.ID, Type: EventLineUnrecoverable, LineID: notice.LineID,
 			LineName: notice.LineName, CardID: notice.CardID, MSISDN: notice.MSISDN,
 			Title: "线路持续异常 · " + notice.LineName, Text: notice.Text, OccurredAt: notice.OccurredAt}
-		if _, _, _, err := coordinator.config.Store.Intake(event, now); err != nil {
+		if _, _, _, err := coordinator.config.Store.Intake(event, now); err != nil && !errors.Is(err, ErrLinePurged) {
 			failures = append(failures, err)
 			continue
 		}
@@ -355,10 +355,11 @@ func (coordinator *Coordinator) reconcileHost(now time.Time) error {
 		"disk":        status.Disk.State == systemstatus.SectionAvailable,
 		"temperature": status.Temperatures.State == systemstatus.SectionAvailable,
 		"systemd":     status.Systemd.State == systemstatus.SectionAvailable,
+		"network":     status.Uplink.State == systemstatus.SectionAvailable && status.Uplink.Value != nil && status.Uplink.Value.StatusCode != "warming_up",
 	}
 	for _, alert := range status.Alerts {
 		if authoritative[hostAlertFamily(alert.Code)] {
-			alerts = append(alerts, notificationHostAlert(alert))
+			alerts = append(alerts, notificationHostAlertWithStatus(alert, status))
 		}
 	}
 	_, err := coordinator.config.Store.ReconcileHostAlerts(alerts, authoritative, *status.SampledAt)
@@ -465,15 +466,34 @@ func hostAlertTitle(alert systemstatus.Alert) string {
 		return "MDD 主机温度告警"
 	case "systemd_unit_failed":
 		return "MDD systemd unit failed"
+	case "network_link_flapping":
+		return "MDD 主机网络闪断告警 · Host network link flapping"
+	case "network_packet_loss":
+		return "MDD 主机网络丢包告警 · Host network packet loss"
 	default:
 		return alert.Code
 	}
 }
 
 func notificationHostAlert(alert systemstatus.Alert) HostAlertInput {
+	return notificationHostAlertWithStatus(alert, systemstatus.Snapshot{})
+}
+
+func notificationHostAlertWithStatus(alert systemstatus.Alert, status systemstatus.Snapshot) HostAlertInput {
+	text := strings.Join([]string{alert.Severity, alert.Code, alert.Scope}, " · ")
+	if (alert.Code == "network_link_flapping" || alert.Code == "network_packet_loss") &&
+		status.Uplink.State == systemstatus.SectionAvailable && status.Uplink.Value != nil {
+		u := status.Uplink.Value
+		iface := u.PrimaryInterface
+		if iface == "" {
+			iface = "-"
+		}
+		text = fmt.Sprintf("%s (iface=%s, flaps_10m=%d, route_changes_10m=%d, agent_bursts_10m=%d, modem_flaps_10m=%d, err_per_s=%.2f, loss_pct=%.2f)",
+			text, iface, u.LinkFlapsWindow, u.RouteChangesWindow, u.AgentBurstDropsWindow, u.ModemFlapsWindow, u.PacketErrorsPerSecond, u.PacketLossPercent)
+	}
 	return HostAlertInput{
 		Key: hostAlertKey(alert), Code: alert.Code, Scope: alert.Scope, Severity: alert.Severity,
-		Title: hostAlertTitle(alert), Text: strings.Join([]string{alert.Severity, alert.Code, alert.Scope}, " · "),
+		Title: hostAlertTitle(alert), Text: text,
 	}
 }
 
@@ -487,7 +507,11 @@ func notificationErrorCode(err error) string {
 	}
 	var stage *coordinatorStageError
 	if errors.As(err, &stage) {
-		return "notification_" + stage.stage + "_source_failed"
+		code := "notification_" + stage.stage + "_source_failed"
+		if sub := stageFailureSubcode(stage.cause); sub != "" {
+			return code + ":" + sub
+		}
+		return code
 	}
 	switch {
 	case err == nil:
@@ -496,6 +520,22 @@ func notificationErrorCode(err error) string {
 		return "notification_coordinator_canceled"
 	default:
 		return "notification_coordinator_failed"
+	}
+}
+
+func stageFailureSubcode(cause error) string {
+	switch {
+	case errors.Is(cause, ErrConflict):
+		return "conflict"
+	case errors.Is(cause, providermessages.ErrInvalidNotificationSource),
+		errors.Is(cause, callhistory.ErrInvalidNotificationSource):
+		return "invalid_source"
+	case errors.Is(cause, ErrInvalidEvent):
+		return "invalid_event"
+	case errors.Is(cause, ErrLinePurged):
+		return "line_purged"
+	default:
+		return ""
 	}
 }
 

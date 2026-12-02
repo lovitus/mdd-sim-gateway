@@ -12,7 +12,6 @@ on:
       - 'agent/call-audio-helper/**'
       - 'agent/cellular-io/**'
       - 'providers/vowifi-go/**'
-      - '**/*.py'
       - 'install.sh'
       - 'offline-install.sh'
       - 'README.md'
@@ -38,7 +37,6 @@ on:
       - 'agent/call-audio-helper/**'
       - 'agent/cellular-io/**'
       - 'providers/vowifi-go/**'
-      - '**/*.py'
       - 'install.sh'
       - 'offline-install.sh'
       - 'README.md'
@@ -267,8 +265,9 @@ jobs:
           if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
             sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev libgl1-mesa-dev libpcsclite-dev pkg-config xorg-dev
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libasound2-dev libgl1-mesa-dev libpcsclite-dev pkg-config xorg-dev
 
       - name: Verify Core module
         working-directory: go-runtime
@@ -498,8 +497,9 @@ jobs:
           if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
             sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libopencore-amrnb-dev pkg-config
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libopencore-amrnb-dev pkg-config
 
       - name: Verify Provider module
         working-directory: providers/vowifi-go
@@ -563,8 +563,13 @@ jobs:
 
       - name: Install native Agent and managed-host dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential binutils pkg-config libpcsclite-dev pcscd libccid \
+          azure_cli_source=/etc/apt/sources.list.d/azure-cli.sources
+          if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
+            sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
+          fi
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq build-essential binutils pkg-config libpcsclite-dev pcscd libccid \
             libasound2-dev modemmanager nftables iproute2 kmod udev jq
           test "$(uname -m)" = aarch64
           test "$(go env GOOS)/$(go env GOARCH)" = linux/arm64
@@ -600,7 +605,7 @@ jobs:
               # This exact Ubuntu modules package requires the regulatory database.
               # No other install/removal, kernel replacement or rolling meta-package.
               awk -v allowed="$package" '$1 == "Inst" && $2 != allowed && $2 != "wireless-regdb" { exit 1 } $1 == "Remv" { exit 1 }' "$BUILD_ROOT/kernel-package-plan.txt"
-              sudo apt-get install -y --no-install-recommends "$package" wireless-regdb
+              sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends "$package" wireless-regdb
               dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' "$package" wireless-regdb
             fi
             if sudo timeout 10 modprobe --dry-run --verbose vhci_hcd; then
@@ -772,8 +777,9 @@ jobs:
           if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
             sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils libasound2-dev libgl1-mesa-dev libopencore-amrnb-dev libpcsclite-dev pcscd pkg-config xorg-dev
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq binutils libasound2-dev libgl1-mesa-dev libopencore-amrnb-dev libpcsclite-dev pcscd pkg-config xorg-dev
 
       - name: Fetch pinned Xray source
         run: |
@@ -1054,8 +1060,9 @@ jobs:
           if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
             sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pcscd libnss3-tools
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq pcscd libnss3-tools
           command -v google-chrome
           cd "$RUNNER_TEMP/update-qualification"
           npm ci --ignore-scripts
@@ -1094,8 +1101,9 @@ jobs:
           if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
             sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pcscd
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq pcscd
 
       - name: Extract artifact and install fail-fast legacy shims
         env:

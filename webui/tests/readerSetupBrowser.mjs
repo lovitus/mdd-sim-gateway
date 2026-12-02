@@ -138,7 +138,7 @@ try{
   // Behavioral red: the old mounted page has no single save-and-enable action.
   assert.equal(await setup.getByRole('button',{name:'Save and enable VoWiFi',exact:true}).count(),1,'SETUP_ACTIVATION: current card needs one save-and-enable action')
   assert.equal(await setup.getByRole('button',{name:'Save configuration',exact:true}).count(),1)
-  assert.match(await page.locator('.u-device-option').first().innerText(),/ICCID \.\.\.2420.*agent/s)
+  assert.match(await page.locator('.u-device-option').first().innerText(),/ICCID 894410…2420.*agent/s)
   for(const action of ['cancel','leave']){
     const candidateStarted=new Promise(resolve=>{candidateSeen=resolve})
     holdCandidate=true

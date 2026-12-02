@@ -6,8 +6,10 @@ The Core, provider-apply and egress units require `Type=exec` support (introduce
 in [systemd 240](https://github.com/systemd/systemd/blob/v240/NEWS#L30-L43)).
 Restart completion must follow execution of the target binary before the updater
 checks its live image. Core maintenance recovery remains a separate check.
-The installer does not enforce this version requirement automatically. The
-systemd 219 compatibility note below applies only to the Provider template.
+`install-release.sh` sets `umask 022` and enforces `systemd >= 240` during host/preflight
+checks, while `releaseinstall` applies explicit `Chmod` on staged directories and files
+independently of caller `umask`. The systemd 219 compatibility note below applies only
+to the Provider template.
 
 ## Linux ARM64 Agent package
 
@@ -23,7 +25,7 @@ ELF/loader/dependency reports, licenses, complete repository source and the exis
 guard and Agent units plus `install-linux-agent.sh`. It requires glibc 2.39 or
 newer and the platform dependencies in the [Agent guide](../../agent/MODEM_AGENT.md#linux).
 The published v2.0.0 asset remains reader-only; the complete package is public
-in v2.1.0. It is never consumed by the server updater.
+in `v2.1.0` and `v2.2.0+`. It is never consumed by the server updater.
 [Managed first installation](../../agent/MODEM_AGENT.md#arm64-独立-managed-agent-首装)
 requires systemd/cgroup and the existing isolation prerequisites, does not adopt
 an existing owner and does not enable/start services during installation.
@@ -57,7 +59,7 @@ into this repository or passed through workflow inputs.
 The macOS job now builds the existing arm64 archive and a separate
 `MDD-Agent-macOS-universal.tar.gz` for macOS15 or newer. Universal is
 not part of the already published v2.0.0 download set. PR50 source and signed
-artifact qualification are complete; `v2.1.0` and `v2.2.0` use exact-tag Developer ID
+artifact qualification are complete; `v2.1.0` and `v2.2.0+` use exact-tag Developer ID
 checks for public release assets. No old tag or asset is replaced. See [DEPLOYMENT.md](../../DEPLOYMENT.md).
 
 `build-macos-agent.sh --arch arm64|amd64` defaults to arm64. Fyne and license
@@ -104,9 +106,9 @@ Schemas 1-3 remain readable; schema 3 still requires the cellular guard.
 The first schema-4 upgrade must use the candidate installer because an older
 updater rejects unfamiliar manifests. Never bypass that validation.
 
-These are implementation contracts, not production acceptance evidence. The
-current development batch still requires real Xray UDP validation and the full
-GitHub workflow before deployment.
+These are implementation contracts, not production acceptance evidence. Linux CI
+exercises real Xray REALITY/XHTTP UDP in a loopback-only namespace; hosted CI
+coverage remains distinct from production upstream node quality.
 
 `build-macos-agent.sh` builds the unified Go Agent into a caller-selected output directory. It uses
 the pinned Fyne packaging tool to create the standard macOS app bundle and produces a separate
@@ -157,10 +159,10 @@ Linux Modem adapter rather than a reduced raw-specific call/SMS implementation.
 The Linux importer enables a persistent boot-before-network guard on first modem takeover. VHCI
 interfaces start unauthorized; every imported parent is durably identified and quarantined, strict
 NetworkManager/udev rules keep cellular netdevs unmanaged, and an isolated nftables table drops host
-output, unsolicited input and forwarding in both directions. Explicit data borrowing accepts only
-ModemManager static IPv4 bearers and only sockets from `mdd-agent.service` carrying the exact session
-mark and bearer interface; it never writes the host main/default route. DHCP, PPP and IPv6 bearer
-setup remain typed fail-closed pending a proven implementation. The socket cgroup boundary requires
+output, unsolicited input and forwarding in both directions. Explicit data borrowing accepts
+ModemManager static IPv4 and hosted-qualified Ethernet DHCPv4 bearers (PR52 `fbe46f3`) and only sockets from `mdd-agent.service` carrying the exact session
+mark and bearer interface; it never writes the host main/default route. Raw-IP DHCP, PPP and IPv6 bearer
+setup remain typed fail-closed. The socket cgroup boundary requires
 cgroup v2 and kernel/nftables socket-cgroup support; absence is an activation error, not a fallback.
 PC/SC/eUICC readers continue to use the existing typed remote-card path and never enter raw USB.
 
@@ -372,9 +374,9 @@ The GitHub workflow publishes standard downloadable archives for the Linux relea
 packages, and keeps them short-lived for its internal cross-job gates. A pushed `v*` tag
 is published only after the Linux fresh-host lifecycle, both desktop builds and
 native ARM64 final-package/managed-install job pass. The release job downloads exactly five artifacts,
-including the separate macOS arm64 and Universal archives. Go v2.1.0 publication
-has eight assets including the Linux alias and both manifests; the previously
-published v2.0.0 and independent Android set remain unchanged.
+including the separate macOS arm64 and Universal archives. Go `v2.1.0` and `v2.2.0+` publications
+each carry eight assets including the Linux alias and both manifests; previously
+published tags and independent Android sets remain immutable.
 `tools/publish-release.mjs` verifies their source/tree/platform metadata and includes
 both the original Linux revision archive and a byte-identical `mdd-<version>-linux-amd64.tar`
 alias required by the unchanged updater. `RELEASE.json` and `SHA256SUMS` identify every
@@ -397,9 +399,10 @@ Never move a tag, delete/recreate a public release or use `--clobber`.
 If Android succeeds and Go fails, keep that preview and the previous Go latest;
 do not claim the matching Go release exists. This is not a cross-release transaction.
 
-Root VERSION and desktop/Android display versions are release labels. Go runtime
-identity still reports its actual module/VCS revision; this batch does not rewrite
-buildidentity or pretend a SHA-only deployed build has semver update comparison.
+Linux Core builds inject root `VERSION` into `main.releaseVersion` (PR56 `2f40d0a`)
+alongside actual Go module/VCS revision metadata so `/v1/system/update/check` compares
+published semantic versions deterministically, while unversioned development builds
+retain SHA-only non-comparable guards.
 Publishing is not a production upgrade or a Python/Docker migration. Existing
 hardware, updater-continuity and endurance deferrals remain separate.
 

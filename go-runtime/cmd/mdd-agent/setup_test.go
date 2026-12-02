@@ -425,3 +425,88 @@ exit [lindex [wait] 3]
 		}
 	}
 }
+
+func TestConfigEnrollStdinAndDoctorSummary(t *testing.T) {
+	authPath := filepath.Join(t.TempDir(), "auth.json")
+	secretToken := "0123456789abcdef0123456789abcdef"
+	authDoc := `{"version":1,"username":"setup-user","salt":"00112233445566778899aabbccddeeff","password_hash":"ecf058348a9bfd4febce50a1ae9205da2720790fccdae3644bf0ed98c9740302","agent_token":"` + secretToken + `"}`
+	if err := os.WriteFile(authPath, []byte(authDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := adminauth.NewManager(authPath, true, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuedToken, err := manager.IssueAgentToken("edge-linux-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := adminauth.NewHandler(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(handler)
+	defer server.Close()
+	digest := sha256.Sum256(server.Certificate().Raw)
+	pin := hex.EncodeToString(digest[:])
+
+	cfgPath := filepath.Join(t.TempDir(), "agent-enroll", "config.json")
+	pkgMap := map[string]any{
+		"kind":         "mdd-agent-connection",
+		"version":      1,
+		"agent_id":     "edge-linux-01",
+		"server_url":   strings.Replace(server.URL, "https://", "wss://", 1) + "/v1/agent/ws",
+		"server_token": issuedToken,
+		"tls_mode":     "pin",
+		"tls_sha256":   pin,
+	}
+	pkgBytes, _ := json.Marshal(pkgMap)
+
+	// Missing -stdin flag must fail closed.
+	var out bytes.Buffer
+	if err := runConfigCommand([]string{"enroll", "-config", cfgPath}, bytes.NewReader(pkgBytes), &out); err == nil {
+		t.Fatal("expected config enroll without -stdin to fail")
+	}
+
+	// Wrong TLS pin must fail closed without writing config.json.
+	badPkgMap := map[string]any{
+		"kind": "mdd-agent-connection", "version": 1, "agent_id": "edge-linux-01",
+		"server_url": strings.Replace(server.URL, "https://", "wss://", 1) + "/v1/agent/ws",
+		"server_token": issuedToken, "tls_mode": "pin", "tls_sha256": strings.Repeat("0", 64),
+	}
+	badBytes, _ := json.Marshal(badPkgMap)
+	badCfgPath := filepath.Join(t.TempDir(), "bad-pin", "config.json")
+	if err := runConfigCommand([]string{"enroll", "-config", badCfgPath, "-stdin"}, bytes.NewReader(badBytes), &out); err == nil {
+		t.Fatal("expected wrong TLS pin to fail enrollment")
+	}
+	if _, statErr := os.Stat(badCfgPath); !os.IsNotExist(statErr) {
+		t.Fatalf("wrong TLS pin wrote config file: %v", statErr)
+	}
+
+	// Valid non-interactive stdin enrollment writes 0600 config and never echoes token.
+	out.Reset()
+	if err := runConfigCommand([]string{"enroll", "-config", cfgPath, "-stdin"}, bytes.NewReader(pkgBytes), &out); err != nil {
+		t.Fatalf("config enroll -stdin failed: %v (out=%s)", err, out.String())
+	}
+	if strings.Contains(out.String(), issuedToken) {
+		t.Fatalf("config enroll leaked secret token in stdout: %s", out.String())
+	}
+	loaded, err := loadConfig(cfgPath)
+	if err != nil || loaded.Agent.ID != "edge-linux-01" || loaded.Agent.TLSMode != "pin" || loaded.Agent.TLSFingerprint != pin {
+		t.Fatalf("loaded=%+v err=%v", loaded, err)
+	}
+
+	// Create-only safety: re-running enroll against a complete config must refuse overwrite.
+	if err := runConfigCommand([]string{"enroll", "-config", cfgPath, "-stdin"}, bytes.NewReader(pkgBytes), &out); err == nil {
+		t.Fatal("expected second config enroll on existing complete config to be refused")
+	}
+
+	// Doctor command reports clear human-readable summary without leaking token.
+	var docOut bytes.Buffer
+	if err := runDoctor(cfgPath, &docOut); err != nil {
+		t.Fatalf("runDoctor on valid config failed: %v\n%s", err, docOut.String())
+	}
+	if !strings.Contains(docOut.String(), "edge-linux-01") || strings.Contains(docOut.String(), issuedToken) {
+		t.Fatalf("unexpected doctor output: %s", docOut.String())
+	}
+}

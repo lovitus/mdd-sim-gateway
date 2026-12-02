@@ -168,6 +168,9 @@ func collectNetwork(ctx context.Context) Section[NetworkInfo] {
 		}
 		sort.Strings(addresses)
 		view := NetworkInterface{Name: current.Name, MTU: current.MTU, Addresses: addresses}
+		if runtime.GOOS == "linux" {
+			view.OperState, view.CarrierChanges = readSysfsInterfaceLink(defaultSysClassNet, current.Name)
+		}
 		if counter, found := byName[current.Name]; found {
 			view.IOAvailable = true
 			view.BytesSent, view.BytesRecv = counter.BytesSent, counter.BytesRecv

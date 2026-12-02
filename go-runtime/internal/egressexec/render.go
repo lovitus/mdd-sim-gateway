@@ -199,7 +199,7 @@ func baseConfig(inbounds, outbounds, rules []map[string]any) map[string]any {
 		rules = []map[string]any{}
 	}
 	return map[string]any{
-		"log": map[string]any{"level": "info"},
+		"log": map[string]any{"disabled": false, "level": "warn"},
 		// Use the system resolver configuration, not resolved's default-link
 		// DBus path: the default route may have no DNS while another link does.
 		"dns":      map[string]any{"servers": []map[string]any{{"type": "local", "tag": "dns-bootstrap", "prefer_go": true}}},

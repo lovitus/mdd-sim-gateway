@@ -2,6 +2,8 @@ package systemstatus
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -61,5 +63,33 @@ func TestGopsutilSourceReadsCoreHostSections(t *testing.T) {
 		result.Memory.Value == nil || result.Memory.Value.TotalBytes == 0 ||
 		result.Disk.Value == nil || result.Disk.Value.TotalBytes == 0 {
 		t.Fatalf("result=%+v", result)
+	}
+}
+
+func TestParseDefaultRouteProcAndSysfsInterfaceLink(t *testing.T) {
+	procSample := "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n" +
+		"eth0\t00000000\t010200C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n" +
+		"wlan0\t00000000\t010200C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+	primary, ok := parseDefaultRouteProc([]byte(procSample))
+	if !ok || primary != "wlan0" {
+		t.Fatalf("expected lowest-metric default route wlan0, got %q (%t)", primary, ok)
+	}
+	sysRoot := t.TempDir()
+	ifaceDir := filepath.Join(sysRoot, "wlan0")
+	if err := os.MkdirAll(ifaceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ifaceDir, "operstate"), []byte("up\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ifaceDir, "carrier_changes"), []byte("12\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	operState, cc := readSysfsInterfaceLink(sysRoot, "wlan0")
+	if operState != "up" || cc == nil || *cc != 12 {
+		t.Fatalf("operState=%q carrier_changes=%v", operState, cc)
+	}
+	if badOper, badCC := readSysfsInterfaceLink(sysRoot, "../wlan0"); badOper != "" || badCC != nil {
+		t.Fatalf("path traversal accepted: %q %v", badOper, badCC)
 	}
 }

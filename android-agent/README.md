@@ -4,6 +4,8 @@ This is a fresh native Android app, not a WebView or an exposed VPCD service. An
 
 ## Current preview milestone
 
+`2.3.0-preview` client UX overhaul: Material 3 layout hierarchy across all five tabs, two-line SIM/line pickers in Calls and Messages (bold nickname + phone number + color-coded readiness pill on line 1, middle-ellipsized ICCID + route/carrier summary on line 2, preserving independent Call vs SMS readiness contracts), phone-style dialpad with recent-call history actions, bubble chat threads with one-tap copy and original-SIM reply confirmation, and a gateway connection hero card with one-paste enrollment import while keeping local OTG USB reader sharing optional.
+
 October23 client-only follow-up: Home separates incomplete/offline observations
 from ready counts and clears stale colors when its local service is unavailable.
 Reply shows the proven original card in long lists without changing card order,
@@ -17,12 +19,14 @@ passed; merge5c4e1a9 retains tree728955ab. Signed main run39875568282 produced
 retained v203, not installed or publicly released. Current phone acceptance
 remains owner-skipped; this does not revoke earlier acceptance.
 
-The current public preview series tracks `2.2.0-preview` at
-[android-preview-v2.2.0](https://github.com/lovitus/mdd-sim-gateway/releases/tag/android-preview-v2.2.0),
-matching the exact source and tree of [Go v2.2.0](https://github.com/lovitus/mdd-sim-gateway/releases/tag/v2.2.0).
-Earlier public previews remain immutable at
+The current preview entrypoint targets `2.3.0-preview` at
+[android-preview-v2.3.0](https://github.com/lovitus/mdd-sim-gateway/releases/tag/android-preview-v2.3.0),
+matching the exact source and tree of [Go v2.3.0](https://github.com/lovitus/mdd-sim-gateway/releases/tag/v2.3.0) once both release tags pass exact-commit CI.
+Published earlier previews remain immutable at
+[2.2.0-preview / v253](https://github.com/lovitus/mdd-sim-gateway/releases/tag/android-preview-v2.2.0)
+(`c805d1164f64`, workflow `46001913107`),
 [2.1.0-preview / v228](https://github.com/lovitus/mdd-sim-gateway/releases/tag/android-preview-v2.1.0)
-(`90e9881`, workflow `40638015971`) and `2.0.0-preview / v182`. The non-debug APK preserves its application ID and
+(`90e9881`, workflow `40638015971`), and `2.0.0-preview / v182`. The non-debug APK preserves its application ID and
 stable preview signer; install as an update without uninstalling a compatible preview, after verifying its own
 `SHA256SUMS` and `signature.txt`.
 

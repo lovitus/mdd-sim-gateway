@@ -16,8 +16,9 @@ import { saveReaderIMEI, readerIMEIBinding } from '../hardwareAdapter.js'
 import { useReaderIMEI } from '../useReaderIMEI.js'
 import { simHomeCountry } from '../../simCountry.js'
 import { networkProbeError } from '../networkAdapter.js'
-import { compactReaderName, lineCallReadinessStatus, intentionalLineStop, unavailableCellularLabel, lineFailureReasons } from '../linePresentation.js'
-import { agentHealthPresentation, agentHeartbeatAge, agentHealthEnumLabel, agentIssueLabel } from '../agentHealthPresentation.js'
+import { buildRichLineOption, compactReaderName, formatMiddleEllipsis, lineCallReadinessStatus, intentionalLineStop, unavailableCellularLabel, lineFailureReasons } from '../linePresentation.js'
+import RichSelect from './RichSelect.jsx'
+import AgentFleetPanel from './AgentFleetPanel.jsx'
 
 
 const CAP_STATES = ['off', 'starting', 'on', 'stopping', 'degraded', 'error', 'unsupported']
@@ -85,7 +86,7 @@ function Badge({ state = 'off', children }) {
   return <span className={`u-badge cap-${state}`}><span className="u-dot" />{children || t(`cap.${state}`)}</span>
 }
 
-function LineVerificationPanel({ instances, callCoordinator, setSelected, setView, showToast }) {
+function LineVerificationPanel({ instances, cards = [], devices = [], agents = [], callCoordinator, setSelected, setView, showToast }) {
   const { t, language } = useI18n()
   const usable = (instances || []).filter(item => item?.id != null)
   const [selectedId, setSelectedId] = useState('')
@@ -196,7 +197,12 @@ function LineVerificationPanel({ instances, callCoordinator, setSelected, setVie
     <p className="u-note">{language === 'zh'
       ? '状态不是“已注册”的同义词。卡路由、隧道、IMS、动作门槛和媒体证据保留各自的故障层级。所有按钮均为手动触发；不会自动拨号或发送短信。'
       : 'Registered is not a health verdict. Card route, tunnel, IMS, action boundaries and media evidence retain their own fault layers. Every action is manual; it never auto-dials or sends SMS.'}</p>
-    <div className="u-form-grid"><div><label>{language === 'zh' ? '线路' : 'Line'}</label><select value={selectedId} onChange={e => setSelectedId(e.target.value)}>{usable.map(item => <option key={item.id} value={item.id}>{item.name || item.msisdn || `Line ${item.id}`}</option>)}</select></div></div>
+    <div className="u-form-grid"><div><label>{language === 'zh' ? '线路' : 'Line'}</label><RichSelect
+      ariaLabel={language === 'zh' ? '线路' : 'Line'}
+      value={selectedId}
+      options={usable.map(item => buildRichLineOption(item, { cards, devices, agents, callCoordinator, translate: t }))}
+      onChange={val => setSelectedId(val)}
+    /></div></div>
     <div className="u-action-grid" style={{ marginTop: 12 }}>
       <button className="btn btn-ghost" disabled={!selectedId || !!running} onClick={() => loadFacts(false)}>{running === 'refresh' ? (language === 'zh' ? '读取中…' : 'Reading…') : (language === 'zh' ? '刷新事实快照' : 'Refresh facts')}</button>
       <button className="btn btn-ghost" disabled={!selectedId || !!running} onClick={() => loadFacts(true)}>{running === 'passive' ? (language === 'zh' ? '采样中…' : 'Sampling…') : (language === 'zh' ? '无收费端到端采样' : 'No-charge passive sample')}</button>
@@ -728,8 +734,26 @@ export function ImeiPoolPanel({ devices, instances, refreshDevices, showToast })
         {rows.map(row => {
           const binding = bindings[row.iccid]
           return <div className="mdd-imei-binding" key={row.iccid}>
-            <div><b>{row.label || 'SIM'}</b>{row.number && <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>{row.number}</div>}<div className="mono" style={{ fontSize: 11, color: 'var(--text-mute)' }}>ICCID {row.iccid}</div></div>
-            <select value={binding?.imei_id || ''} disabled={!!busy || loading || !poolSnapshot} onChange={e => changeBinding(row, e.target.value)}><option value="">{isZh ? '— 未绑定 —' : '— Unbound —'}</option>{pool.map(entry => <option key={entry.id} value={entry.id}>{entry.name} ({entry.imei_masked})</option>)}</select>
+            <div><b>{row.label || 'SIM'}</b>{row.number && <div className="mono" style={{ fontSize: 12, color: 'var(--text-dim)' }}>{row.number}</div>}<div className="mono" style={{ fontSize: 11, color: 'var(--text-mute)' }} title={row.iccid}>ICCID {formatMiddleEllipsis(row.iccid)}</div></div>
+            <RichSelect
+              ariaLabel={`${row.label || 'SIM'} IMEI`}
+              value={binding?.imei_id || ''}
+              disabled={!!busy || loading || !poolSnapshot}
+              placeholder={isZh ? '— 未绑定 —' : '— Unbound —'}
+              options={[
+                { value: '', title: isZh ? '— 未绑定 —' : '— Unbound —', statusTone: 'muted' },
+                ...pool.map(entry => ({
+                  value: entry.id,
+                  title: entry.name,
+                  phone: entry.imei_masked,
+                  status: usedIccids(entry.id).length ? (isZh ? `已绑 ${usedIccids(entry.id).length}` : `${usedIccids(entry.id).length} bound`) : '',
+                  statusTone: usedIccids(entry.id).length ? 'ready' : 'muted',
+                  secondary: entry.notes || '',
+                  keywords: [entry.name, entry.imei_masked, entry.imei, entry.notes].filter(Boolean),
+                })),
+              ]}
+              onChange={val => changeBinding(row, val)}
+            />
             <button className="btn btn-ghost" disabled={!binding || !!busy || loading || !poolSnapshot} onClick={() => unbind(row)}>{isZh ? '解绑' : 'Unbind'}</button>
           </div>
         })}
@@ -877,20 +901,24 @@ function HardwarePanel({ device, refreshDevices, showToast }) {
                 <label htmlFor="hardware-imei-pool" style={{ display: 'block', marginBottom: 4, fontSize: 13, color: 'var(--text-muted)' }}>
                   {isZh ? '从已保存的列表中选择' : 'Select from saved IMEIs'}
                 </label>
-                <select
+                <RichSelect
                   id="hardware-imei-pool"
+                  ariaLabel={isZh ? '从已保存的列表中选择' : 'Select from saved IMEIs'}
                   disabled={editingDisabled}
                   value={selectedPoolId}
-                  onChange={e => handleSelectPool(e.target.value)}
-                  style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-card)', color: 'inherit' }}
-                >
-                  <option value="">{isZh ? '-- 手动输入或选择预存设备 --' : '-- Enter manually or select saved --'}</option>
-                  {pool.map(item => (
-                    <option key={item.id} value={item.id}>
-                      {item.name} ({item.imei_masked})
-                    </option>
-                  ))}
-                </select>
+                  placeholder={isZh ? '-- 手动输入或选择预存设备 --' : '-- Enter manually or select saved --'}
+                  options={[
+                    { value: '', title: isZh ? '-- 手动输入或选择预存设备 --' : '-- Enter manually or select saved --' },
+                    ...pool.map(item => ({
+                      value: item.id,
+                      title: item.name,
+                      phone: item.imei_masked,
+                      secondary: item.notes || '',
+                      keywords: [item.name, item.imei_masked, item.imei, item.notes].filter(Boolean),
+                    })),
+                  ]}
+                  onChange={val => handleSelectPool(val)}
+                />
               </div>
             )}
 
@@ -1098,6 +1126,7 @@ export function DevicesPage({
   refreshDevices,
   instances,
   cards,
+  agents = [],
   selected,
   setSelected,
   refresh,
@@ -1108,20 +1137,63 @@ export function DevicesPage({
   setDeviceTab: setTab,
   subscribe,
   callCoordinator,
+  fleetSummary,
+  setSystemMeta,
 }) {
   const { t, language } = useI18n()
+  const [sectionMode, setSectionMode] = useState('devices')
   const active = devices.some(device => device.id === selectedDeviceId) ? selectedDeviceId : devices[0]?.id
   useEffect(() => { if (active && active !== selectedDeviceId) setSelectedDeviceId(active) }, [active, selectedDeviceId, setSelectedDeviceId])
   const d = devices.find(x => x.id === active)
   useEffect(() => { if (d && !supportsCellular(d) && tab === 'cellular') setTab('status') }, [d, tab])
   const isZh = language === 'zh'
+  const fleetDot = (fleetSummary?.offline > 0 || fleetSummary?.storageCritical > 0)
+    ? 'critical'
+    : (fleetSummary?.outdated > 0 || fleetSummary?.storageWarning > 0) ? 'warning' : ''
+  const topModeBar = (
+    <div className="u-mode-seg">
+      <button type="button" className={sectionMode === 'devices' && tab !== 'trash' ? 'is-active' : ''} onClick={() => { setSectionMode('devices'); if (tab === 'trash') setTab('status') }}>
+        {t('Communication devices')} ({devices.length})
+      </button>
+      <button type="button" className={sectionMode === 'fleet' ? 'is-active' : ''} onClick={() => setSectionMode('fleet')}>
+        {t('Agent Fleet')}
+        {fleetSummary?.total != null ? ` (${fleetSummary.total})` : ''}
+        {fleetDot && <i className={`u-nav-dot ${fleetDot}`} aria-hidden="true" />}
+      </button>
+      {!d && (
+        <button type="button" className={sectionMode === 'devices' && tab === 'trash' ? 'is-active' : ''} onClick={() => { setSectionMode('devices'); setTab('trash') }}>
+          {isZh ? '回收站' : 'Recycle Bin'}
+        </button>
+      )}
+    </div>
+  )
+  if (sectionMode === 'fleet') {
+    return (
+      <section className="u-page">
+        {topModeBar}
+        <AgentFleetPanel
+          devices={devices}
+          subscribe={subscribe}
+          showToast={showToast}
+          onSummaryChange={summary => setSystemMeta?.(s => ({ ...s, fleet_summary: summary }))}
+          onSelectDevice={deviceId => {
+            setSelectedDeviceId(deviceId)
+            setSectionMode('devices')
+            setTab('status')
+          }}
+        />
+      </section>
+    )
+  }
   if (!d) return <section className="u-page">
-    <div className="u-tabs"><button className={tab !== 'trash' ? 'active' : ''} onClick={() => setTab('status')}>{t('Devices')}</button><button className={tab === 'trash' ? 'active' : ''} onClick={() => setTab('trash')}>{isZh ? '回收站' : 'Recycle Bin'}</button></div>
+    {topModeBar}
     {tab === 'trash' ? <RecycleBinPanel refresh={refresh} showToast={showToast}/> : discovering ? <Discovering t={t}/> : <Empty title={t('No communication devices found')} detail={t('Connect a modem or smart-card reader. Discovery updates automatically.')}/>}
   </section>
   const tabs = [['status',t('Status')],['sim','SIM'],...(supportsCellular(d) ? [['cellular',t('4G network / APN')]] : []),['vowifi','VoWiFi'],['hardware',t('Hardware')],['imeis', isZh ? 'IMEI 池' : 'IMEI Pool'],['trash', isZh ? '回收站' : 'Recycle Bin']]
-  return <div className="u-split"><aside className="card u-device-list">{devices.map((x,i)=><button key={x.id} className={`u-device-option ${x.id===active?'active':''}`} onClick={()=>setSelectedDeviceId(x.id)}><b className="u-device-option-name">{deviceTitle(x,i)}</b><span className="u-device-option-sim">{deviceSimLine(x, t, language)}</span><span className="u-device-option-sim" title={x.agent_id || x.go_device?.agent_id}>{x.sim?.iccid && `ICCID ...${x.sim.iccid.slice(-4)} · `}{x.agent_id || x.go_device?.agent_id}</span><span className="u-device-option-status"><Badge state={x.stale ? 'degraded' : x.present === false ? 'error' : 'on'}>{x.stale ? t('Snapshot unavailable') : x.present === false ? t('Offline') : t('Device online')}</Badge><RuntimeHealth health={x.vowifi?.health} compact /></span></button>)}</aside>
-    <section className="u-page"><div className="u-page-heading"><div><h2>{deviceTitle(d, devices.indexOf(d))}</h2><p>{deviceTypeName(d, t)} · {stablePathName(d, t)} · {d.agent_id || d.go_device?.agent_id}{d.sim?.iccid && ` · ICCID ...${d.sim.iccid.slice(-4)}`}</p></div></div><div className="u-tabs">{tabs.map(([k,l])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{l}</button>)}</div>
+  return <div className="u-page">
+    {topModeBar}
+    <div className="u-split"><aside className="card u-device-list">{devices.map((x,i)=><button key={x.id} className={`u-device-option ${x.id===active?'active':''}`} onClick={()=>setSelectedDeviceId(x.id)}><b className="u-device-option-name">{deviceTitle(x,i)}</b><span className="u-device-option-sim">{deviceSimLine(x, t, language)}</span><span className="u-device-option-sim" title={x.agent_id || x.go_device?.agent_id}>{x.sim?.iccid && `ICCID ${formatMiddleEllipsis(x.sim.iccid)} · `}{x.agent_id || x.go_device?.agent_id}</span><span className="u-device-option-status"><Badge state={x.stale ? 'degraded' : x.present === false ? 'error' : 'on'}>{x.stale ? t('Snapshot unavailable') : x.present === false ? t('Offline') : t('Device online')}</Badge><RuntimeHealth health={x.vowifi?.health} compact /></span></button>)}</aside>
+    <section className="u-page"><div className="u-page-heading"><div><h2>{deviceTitle(d, devices.indexOf(d))}</h2><p>{deviceTypeName(d, t)} · {stablePathName(d, t)} · {d.agent_id || d.go_device?.agent_id}{d.sim?.iccid && ` · ICCID ${formatMiddleEllipsis(d.sim.iccid)}`}</p></div></div><div className="u-tabs">{tabs.map(([k,l])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{l}</button>)}</div>
       {d.stale && <p role="status" className="u-note">{t('Showing the last device snapshot; hardware actions are unavailable.')}<button className="btn btn-ghost" onClick={refreshDevices}>{t('Refresh')}</button></p>}
       <fieldset disabled={d.stale && !['status','vowifi','imeis','trash'].includes(tab)} style={{border:0,padding:0,minWidth:0}}>
       {tab==='status' && <div className="card u-panel">{supportsCellular(d) ? <><CapabilitySwitch device={d} kind="connection" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="cellular" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="roaming" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="flight" onChanged={refreshDevices} showToast={showToast}/></> : <p className="u-note">{t(unavailableCellularLabel(d))}</p>}<CapabilitySwitch device={d} kind="vowifi" onChanged={refreshDevices} showToast={showToast} onNavigateToHardware={() => setTab('hardware')} onNavigateToSim={() => setTab('sim')} /><LineActivity device={d}/><BrowserVoiceStatus device={d} instances={instances} callCoordinator={callCoordinator}/><ImsCapabilityBadges device={d}/><SmsAdvisory key={`${d.id}:${d.sim?.iccid || ''}:${d.process_generation || ''}`} device={d} refreshDevices={refreshDevices} showToast={showToast}/><FirmwareAdvice advice={d.firmware_advice}/><p className="u-note">{t('Cellular data, flight mode and VoWiFi are independent controls. Flight mode disables modem RF; the 4G switch only connects or disconnects mobile data.')}</p><p className="u-note">{t('Software support means the technical path is implemented. Actual availability still depends on the SIM plan, carrier, region, modem firmware and device-identity policy.')}</p></div>}
@@ -1133,7 +1205,7 @@ export function DevicesPage({
       {tab==='trash' && <RecycleBinPanel refresh={refresh} showToast={showToast}/>}
       </fieldset>
     </section>
-  </div>
+  </div></div>
 }
 
 
@@ -1278,12 +1350,24 @@ function CountryExitControl({ device, refresh, showToast, onConfigure }) {
   }
   return <div className="u-note" style={{ marginBottom: 16 }}>
     <label>{t('Country exit selection')}</label>
-    <select value={route.override || ''} disabled={saving || !device.instance_id} onChange={event => select(event.target.value)}>
-      <option value="" disabled>{t('Choose an exit country')}</option>
-      {countries.map(country => <option value={country} key={country}>{countryLabel(country, language)}</option>)}
-    </select>
-    {home && <button className="btn btn-ghost" disabled={saving || !device.instance_id} onClick={() => select(home)}>{t('Use SIM home country')} ({home.toUpperCase()})</button>}
-    <button className="btn btn-ghost" onClick={onConfigure}>{t(device.instance_id ? 'Open SIM configuration' : 'Configure SIM')}</button>
+    <RichSelect
+      ariaLabel={t('Country exit selection')}
+      value={route.override || ''}
+      disabled={saving || !device.instance_id}
+      placeholder={t('Choose an exit country')}
+      options={countries.map(country => ({
+        value: country,
+        title: countryLabel(country, language),
+        status: (route.available_countries || []).includes(country) ? t('Configured') : '',
+        statusTone: (route.available_countries || []).includes(country) ? 'ready' : undefined,
+        keywords: [country, ...countryKeywords(country)],
+      }))}
+      onChange={val => select(val)}
+    />
+    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+      {home && <button className="btn btn-ghost" disabled={saving || !device.instance_id} onClick={() => select(home)}>{t('Use SIM home country')} ({home.toUpperCase()})</button>}
+      <button className="btn btn-ghost" onClick={onConfigure}>{t(device.instance_id ? 'Open SIM configuration' : 'Configure SIM')}</button>
+    </div>
     <div style={{ fontSize: 12, color: 'var(--text-mute)', marginTop: 6 }}>
       {device.instance_id
         ? t('Saved configuration and the active route can differ until protected apply succeeds.')
@@ -1323,6 +1407,25 @@ function formatBytes(value) {
 
 function EyeIcon({ open }) {
   return <svg className="u-eye-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.4 12s3.5-6 9.6-6 9.6 6 9.6 6-3.5 6-9.6 6-9.6-6-9.6-6Z"/><circle cx="12" cy="12" r="2.7"/>{!open && <path d="M4 4 20 20"/>}</svg>
+}
+
+function buildModemSimOption(modem, t) {
+  const title = modem.line_name || modem.device_name || t('Data SIM')
+  const carrierPart = [modem.carrier, modem.country ? String(modem.country).toUpperCase() : ''].filter(Boolean).join(' · ')
+  return {
+    value: modem.iccid,
+    title,
+    phone: modem.phone || '',
+    iccid: modem.iccid,
+    status: modem.online ? (modem.allowed ? t('Online') : t('Borrow disabled')) : t('Offline'),
+    statusTone: modem.online ? (modem.allowed ? 'ready' : 'warning') : 'offline',
+    badges: [
+      carrierPart,
+      modem.data_state ? `4G: ${modem.data_state}` : '',
+      modem.agent_label || modem.agent_id || '',
+    ].filter(Boolean),
+    keywords: [title, modem.phone, modem.iccid, modem.carrier, modem.country, modem.agent_label, modem.agent_id, modem.device_name].filter(Boolean),
+  }
 }
 
 export function EgressPage({ showToast }) {
@@ -1461,7 +1564,26 @@ export function EgressPage({ showToast }) {
           {profile.type === 'subscription' && <><label>{t('Subscription URL')}</label><input className="mono" type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profile.url || ''} onChange={e => patchProfile(id, { url: e.target.value })} placeholder="https://…" /></>}
           {profile.type === 'node' && <><label>{t('Node chain (one hop per line)')}</label><textarea className={`mono ${!revealSensitive && profile.value ? 'u-secret-text' : ''}`} rows="3" spellCheck="false" autoComplete="off" value={profile.value || ''} onChange={e => patchProfile(id, { value: e.target.value })} placeholder={t('vless://first-hop…\nsocks5://final-exit…')} /><small>{t('Enter hops in traffic order. The first line is reached first; the last line is the public exit.')}</small></>}
           {profile.type === 'socks5' && <><label>{t('Server')}</label><input className="mono" type={revealSensitive ? 'text' : 'password'} value={profile.server || ''} onChange={e => patchProfile(id, { server: e.target.value })} /></>}
-          {profile.type === 'cellular_sim' && <><label>SIM</label><select value={profile.sim_iccid || ''} onChange={e => patchProfile(id, { sim_iccid: e.target.value })}><option value="">{t('Select a SIM…')}</option>{profile.sim_iccid && !remoteModems.some(modem => modem.iccid === profile.sim_iccid) && <option value={profile.sim_iccid}>{t('Saved SIM (not in current inventory)')} · •••• {profile.sim_iccid.slice(-4)}</option>}{remoteModems.map(modem => <option key={modem.iccid} value={modem.iccid}>{modem.phone || modem.line_name || `•••• ${modem.iccid.slice(-4)}`} · {modem.online ? t('Online') : t('Offline')}</option>)}</select></>}
+          {profile.type === 'cellular_sim' && <><label>SIM</label><RichSelect
+            ariaLabel="SIM"
+            value={profile.sim_iccid || ''}
+            placeholder={t('Select a SIM…')}
+            options={[
+              { value: '', title: t('Select a SIM…') },
+              ...(profile.sim_iccid && !remoteModems.some(modem => modem.iccid === profile.sim_iccid)
+                ? [{
+                  value: profile.sim_iccid,
+                  title: t('Saved SIM (not in current inventory)'),
+                  iccid: profile.sim_iccid,
+                  status: t('Offline'),
+                  statusTone: 'warning',
+                  keywords: [profile.sim_iccid, t('Saved SIM (not in current inventory)')],
+                }]
+                : []),
+              ...remoteModems.map(modem => buildModemSimOption(modem, t)),
+            ]}
+            onChange={val => patchProfile(id, { sim_iccid: val })}
+          /></>}
           {profile.type === 'existing' && <><label>{t('Existing outbound tag')}</label><input value={profile.outbound_tag || ''} onChange={e => patchProfile(id, { outbound_tag: e.target.value })} /></>}
         </div>
         <div className="u-proxy-secondary">
@@ -1476,22 +1598,68 @@ export function EgressPage({ showToast }) {
         {profile.type === 'cellular_sim' && profile.sim_iccid && <DonorBudget key={profile.sim_iccid} card={profile.sim_iccid} lineID={remoteModems.find(modem => modem.iccid === profile.sim_iccid)?.line_id} showToast={showToast}/>}
       </div>
     })}</div>}
-    <div className="u-section-title"><div><h2>{t('Country exits')}</h2><p>{t('If no healthy UDP exit exists, only that SIM’s VoWiFi stops; 4G remains available.')}</p></div><div className="u-inline u-add-exit"><select value={newCountry} onChange={e => setNewCountry(e.target.value)}><option value="">{t('Select a country/region…')}</option>{available.map(code => <option key={code} value={code}>{countryLabel(code, language)}</option>)}</select><button className="btn btn-primary" disabled={!newCountry} onClick={addExit}>{t('+ Add')}</button></div></div>
+    <div className="u-section-title"><div><h2>{t('Country exits')}</h2><p>{t('If no healthy UDP exit exists, only that SIM’s VoWiFi stops; 4G remains available.')}</p></div><div className="u-inline u-add-exit"><RichSelect
+      ariaLabel={t('Country exits')}
+      value={newCountry}
+      placeholder={t('Select a country/region…')}
+      options={[
+        { value: '', title: t('Select a country/region…') },
+        ...available.map(code => ({
+          value: code,
+          title: countryLabel(code, language),
+          keywords: [code, ...countryKeywords(code)],
+        })),
+      ]}
+      onChange={val => setNewCountry(val)}
+      style={{ flex: 1, minWidth: 240 }}
+    /><button className="btn btn-primary" disabled={!newCountry} onClick={addExit}>{t('+ Add')}</button></div></div>
     {!Object.keys(proxy.exits || {}).length ? <Empty title={t('No country exits configured')} detail={t('Choose a country above, then configure its node source and keywords.')} /> : <div className="u-device-grid">{Object.entries(proxy.exits).map(([country, ex]) => {
       const st = liveError ? null : live?.exits?.[country]
       const selected = profiles[ex.profile_id]
       const subscription = selected?.type === 'subscription'
       return <div className="card u-panel" key={country}><div className="u-card-head"><h3>{countryLabel(country, language)}</h3><div className="u-head-actions"><Badge state={st?.ready ? 'on' : st ? 'error' : 'off'}>{st?.ready ? t('Exit running') : t('Not connected')}</Badge><label className="u-title-toggle"><span>{t('Enabled')}</span><input type="checkbox" className="u-toggle" checked={ex.enabled !== false} onChange={e => patchExit(country, { enabled: e.target.checked })} /></label></div></div>
-        <label>{t('Exit proxy')}</label><select value={ex.mode === 'direct' ? '__direct' : ex.profile_id || ''} onChange={e => patchExit(country, e.target.value === '__direct' ? { mode: 'direct', profile_id: '' } : { mode: '', profile_id: e.target.value })}><option value="">{t('Select a proxy…')}</option>{Object.entries(profiles).map(([id, item]) => <option key={id} value={id}>{item.name || t('Unnamed proxy')} · {profileTypeLabel(item)}</option>)}<option value="__direct">{t('Explicit direct connection')}</option></select>
+        <label>{t('Exit proxy')}</label><RichSelect
+          ariaLabel={`${countryLabel(country, language)} ${t('Exit proxy')}`}
+          value={ex.mode === 'direct' ? '__direct' : ex.profile_id || ''}
+          placeholder={t('Select a proxy…')}
+          options={[
+            { value: '', title: t('Select a proxy…') },
+            ...Object.entries(profiles).map(([id, item]) => ({
+              value: id,
+              title: item.name || t('Unnamed proxy'),
+              badges: [profileTypeLabel(item)],
+              iccid: item.type === 'cellular_sim' ? (item.sim_iccid || '') : '',
+              keywords: [item.name, profileTypeLabel(item), item.sim_iccid].filter(Boolean),
+            })),
+            { value: '__direct', title: t('Explicit direct connection'), badges: ['Direct'] },
+          ]}
+          onChange={val => patchExit(country, val === '__direct' ? { mode: 'direct', profile_id: '' } : { mode: '', profile_id: val })}
+        />
         {subscription && <><label>{t('Node-name keywords (comma-separated)')}</label><input value={(ex.keywords || []).join(', ')} onChange={e => patchExit(country, { keywords: e.target.value.split(',').map(x => x.trim()).filter(Boolean) })} /></>}
         {subscription
           ? <><label>{t('Current node')}</label>
             {/* The pinned name is kept in the list even when the live status is missing, so
                 opening this page before the orchestrator answers cannot silently drop it. */}
-            <select className="u-proxy-node-select" value={ex.pinned_node || ''} onChange={e => patchExit(country, { pinned_node: e.target.value })}>
-              <option value="">{st?.node ? t('Automatic — changes only when a line fails ({node})', { node: st.node }) : t('Automatic')}</option>
-              {[...new Set([...(st?.candidates || []), ...(ex.pinned_node ? [ex.pinned_node] : [])])].map(name => <option key={name} value={name}>{name}</option>)}
-            </select>
+            <RichSelect
+              className="u-proxy-node-select"
+              ariaLabel={`${countryLabel(country, language)} ${t('Current node')}`}
+              value={ex.pinned_node || ''}
+              options={[
+                {
+                  value: '',
+                  title: st?.node ? t('Automatic — changes only when a line fails ({node})', { node: st.node }) : t('Automatic'),
+                  renderTitle: <ProxyNodeName text={st?.node ? t('Automatic — changes only when a line fails ({node})', { node: st.node }) : t('Automatic')} />,
+                },
+                ...[...new Set([...(st?.candidates || []), ...(ex.pinned_node ? [ex.pinned_node] : [])])].map(name => ({
+                  value: name,
+                  title: name,
+                  renderTitle: <ProxyNodeName text={name} />,
+                  status: st?.node === name ? t('Active') : '',
+                  statusTone: st?.node === name ? 'ready' : undefined,
+                })),
+              ]}
+              onChange={val => patchExit(country, { pinned_node: val })}
+            />
             {st?.pinned_missing && <p className="u-error u-proxy-node-text"><ProxyNodeName text={t('Pinned node “{node}” is no longer offered by the subscription; automatic selection is in use.', { node: ex.pinned_node })} /></p>}
             {/* Without this the picker shows the chosen node while the exit quietly runs on
                 another one, which reads as "my setting did nothing". */}
@@ -1531,7 +1699,16 @@ export function EgressPage({ showToast }) {
           {profileDraft.type === 'subscription' && <><label>{t('Subscription URL')}</label><input className="mono" type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profileDraft.url} onChange={e => setProfileDraft({ ...profileDraft, url: e.target.value })} placeholder="https://…" /><label>{t('Refresh interval (minutes)')}</label><input type="number" min="1" value={profileDraft.refresh_minutes} onChange={e => setProfileDraft({ ...profileDraft, refresh_minutes: +e.target.value })} /></>}
           {profileDraft.type === 'node' && <><label>{t('Node chain (one hop per line)')}</label><textarea className="mono" rows="5" spellCheck="false" value={profileDraft.value} onChange={e => setProfileDraft({ ...profileDraft, value: e.target.value })} placeholder={t('vless://first-hop…\nsocks5://final-exit…')} /><p className="u-note">{t('Enter hops in traffic order. The first line is reached first; the last line is the public exit.')}</p></>}
           {profileDraft.type === 'socks5' && <div className="u-form-grid"><div><label>{t('Server')}</label><input className="mono" value={profileDraft.server} onChange={e => setProfileDraft({ ...profileDraft, server: e.target.value })} placeholder="proxy.example.com" /></div><div><label>{t('Port')}</label><input type="number" min="1" max="65535" value={profileDraft.port} onChange={e => setProfileDraft({ ...profileDraft, port: +e.target.value })} /></div><div><label>{t('Username (optional)')}</label><input value={profileDraft.username} onChange={e => setProfileDraft({ ...profileDraft, username: e.target.value })} /></div><div><label>{t('Password (optional)')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="new-password" value={profileDraft.password} onChange={e => setProfileDraft({ ...profileDraft, password: e.target.value })} /></div></div>}
-          {profileDraft.type === 'cellular_sim' && <><label>SIM</label><select value={profileDraft.iccid} onChange={e => setProfileDraft({ ...profileDraft, iccid: e.target.value })}><option value="">{t('Select a SIM…')}</option>{remoteModems.map(modem => <option key={modem.iccid} value={modem.iccid}>{modem.phone || modem.line_name || `•••• ${modem.iccid.slice(-4)}`} · {modem.online ? t('Online') : t('Offline')}</option>)}</select><p className="u-note">{t('If the SIM is unplugged, the exit fails closed. Reinsert the same ICCID anywhere and it can recover without editing this profile.')}</p></>}
+          {profileDraft.type === 'cellular_sim' && <><label>SIM</label><RichSelect
+            ariaLabel="SIM"
+            value={profileDraft.iccid}
+            placeholder={t('Select a SIM…')}
+            options={[
+              { value: '', title: t('Select a SIM…') },
+              ...remoteModems.map(modem => buildModemSimOption(modem, t)),
+            ]}
+            onChange={val => setProfileDraft({ ...profileDraft, iccid: val })}
+          /><p className="u-note">{t('If the SIM is unplugged, the exit fails closed. Reinsert the same ICCID anywhere and it can recover without editing this profile.')}</p></>}
         </div>
         <div className="u-modal-actions"><button className="btn btn-ghost" onClick={() => setProfileDraft(null)}>{t('Cancel')}</button><button className="btn btn-primary" disabled={!draftReady} onClick={confirmAddProfile}>{t('Add to proxy library')}</button></div>
       </div>
@@ -1604,7 +1781,7 @@ function AuditHistory() {
   </>
 }
 
-export function SystemPage({ showToast, openUpdateDialog, instances, callCoordinator, setSelected, setView }) {
+export function SystemPage({ showToast, openUpdateDialog, instances, cards, devices, agents, callCoordinator, setSelected, setView }) {
   const { t, language, setLanguage } = useI18n(); const [s, setS] = useState(null); const [tab, setTab] = useState('general'); const [status, setStatus] = useState(null); const [update,setUpdate]=useState(null); const [checking,setChecking]=useState(false); const [passwordForm,setPasswordForm]=useState({current:'',next:'',confirm:''})
   const [settingsError,setSettingsError] = useState('')
   const [settingsBusy,setSettingsBusy] = useState(false)
@@ -1656,7 +1833,7 @@ export function SystemPage({ showToast, openUpdateDialog, instances, callCoordin
     {tab === 'voice' && <><h2>{t('Calls & VoWiFi')}</h2><div className="u-form-grid"><div><label>{t('VoWiFi outgoing call timeout (seconds)')}</label><input type="number" min="5" max="180" disabled={settingsBusy || !s.__ring_timeout_supported} value={s.ring_timeout ?? ''} onChange={event => setS({...s,ring_timeout:Number(event.target.value)})}/></div></div><fieldset disabled={settingsBusy || !s.__retry_supported}>{!s.__retry_supported && <legend>{t('Not available in the current Go settings API')}</legend>}<div className="u-form-grid"><div><label>{t('Max retries')}</label><input type="number" min="1" value={s.retry?.max ?? ''} onChange={e => setS({ ...s, retry: { ...s.retry, max: +e.target.value } })} /></div><div><label>{t('Seconds per attempt')}</label><input type="number" min="5" value={s.retry?.interval ?? ''} onChange={e => setS({ ...s, retry: { ...s.retry, interval: +e.target.value } })} /></div>
     </div></fieldset><div className="u-form-grid"><div><label htmlFor="cellular-audio-buffer-ms">{t('Call audio buffer limit (ms)')}</label><input id="cellular-audio-buffer-ms" disabled={settingsBusy || !s.__voice_supported} type="number" min="100" max="2000" step="1" value={s.cellular_audio_buffer_ms ?? ''} onChange={e => setS({ ...s, cellular_audio_buffer_ms: +e.target.value })} /><p className="u-hint">{t('Call audio buffer hint')}</p></div>
     </div><div className="u-form-grid"><div><label>{t('CHILD rekey minutes (0 disables)')}</label><input type="number" min="0" max="1440" disabled={settingsBusy || !s.__rekey_supported} value={s.rekey?.minutes ?? ''} onChange={event=>setS({...s,rekey:{...s.rekey,minutes:Number(event.target.value)}})}/></div><div><label>{t("IKE rekey minutes (0 disables)")}</label><input type="number" min="0" max="1440" disabled={settingsBusy || !s.__ike_rekey_supported} value={s.rekey?.ikeMinutes ?? ""} onChange={event=>setS({...s,rekey:{...s.rekey,ikeMinutes:Number(event.target.value)}})}/></div></div><div className="u-inline"><button className="btn btn-ghost" disabled={settingsBusy || !s.__rekey_supported} onClick={saveRekey}>{t('Save rekey default')}</button><button className="btn btn-ghost" disabled={settingsBusy || !s.__rekey_supported || s.rekey?.minutes !== s.__saved_rekey_minutes || (s.__ike_rekey_supported && s.rekey?.ikeMinutes !== s.__saved_ike_rekey_minutes)} onClick={applyRekey}>{t('Apply saved catalog')}</button></div></>}
-    {tab === 'verification' && <LineVerificationPanel instances={instances} callCoordinator={callCoordinator} setSelected={setSelected} setView={setView} showToast={showToast} />}
+    {tab === 'verification' && <LineVerificationPanel instances={instances} cards={cards} devices={devices} agents={agents} callCoordinator={callCoordinator} setSelected={setSelected} setView={setView} showToast={showToast} />}
     {tab === 'security' && <>
       <h2>{t('Security')}</h2>
       <div className="u-detail"><span>{t('HTTPS')}</span><b>{status?.public?.transport ? t(status.public.transport === 'https+wss' ? 'Enabled' : 'Disabled') : t('Unknown')}</b></div>
@@ -1664,7 +1841,7 @@ export function SystemPage({ showToast, openUpdateDialog, instances, callCoordin
       <div className="u-detail"><span>{t('Certificate expiry')}</span><b>{Number.isFinite(Date.parse(status?.public?.certificate?.not_after)) ? new Date(status.public.certificate.not_after).toLocaleString() : '—'}</b></div>
       {status?.public?.tls_fingerprint_sha256 && <div className="u-detail"><span>{t('TLS 证书 SHA-256 指纹')}</span><div className="u-inline"><code style={{fontSize:'12px',wordBreak:'break-all'}}>{status.public.tls_fingerprint_sha256}</code><button className="btn btn-ghost" style={{padding:'2px 8px',fontSize:'12px'}} onClick={() => { navigator.clipboard.writeText(status.public.tls_fingerprint_sha256); showToast(t('Copied')) }}>{t('Copy')}</button></div></div>}
 
-      <AgentCredentials showToast={showToast} fingerprint={status?.public?.tls_fingerprint_sha256} />
+      <AgentCredentials showToast={showToast} fingerprint={status?.public?.tls_fingerprint_sha256} releaseVersion={status?.version || '2.3.0'} />
       <h3>{t('Change administrator password')}</h3><div className="u-form-grid"><div><label>{t('Current password')}</label><input type="password" autoComplete="current-password" value={passwordForm.current} onChange={e=>setPasswordForm({...passwordForm,current:e.target.value})}/></div><div><label>{t('New password (at least 10 characters)')}</label><input type="password" autoComplete="new-password" minLength="10" value={passwordForm.next} onChange={e=>setPasswordForm({...passwordForm,next:e.target.value})}/></div><div><label>{t('Confirm password')}</label><input type="password" autoComplete="new-password" minLength="10" value={passwordForm.confirm} onChange={e=>setPasswordForm({...passwordForm,confirm:e.target.value})}/></div></div><button className="btn btn-ghost" disabled={!passwordForm.current||passwordForm.next.length<10||!passwordForm.confirm} onClick={changePassword}>{t('Change password')}</button><fieldset disabled={settingsBusy || !s.__security_supported}>{!s.__security_supported && <legend>{t('Not available in the current Go settings API')}</legend>}<label><input type="checkbox" className="u-toggle" ref={node => {if(node)node.indeterminate=!s.__security_supported}} aria-checked={s.__security_supported ? s.security?.audit_enabled === true : 'mixed'} checked={s.security?.audit_enabled === true} onChange={e => setS({ ...s, security: { ...s.security, audit_enabled: e.target.checked } })} />{t('Record administrative operations')}</label><label>{t('Trusted audit proxies (IP/CIDR, comma-separated)')}</label><input value={(s.security?.trusted_proxies || []).join(', ')} onChange={e => setS({ ...s, security: { ...s.security, trusted_proxies: e.target.value.split(',').map(x => x.trim()).filter(Boolean) } })} /></fieldset>{s.__security_supported && <AuditHistory />}</>}
 
     {tab === 'backup' && <>
@@ -1786,49 +1963,9 @@ function DiagnosticDeviceDetails({ device, language }) {
   return <div style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
     <p>{deviceIdentityLine(device, t)}</p>
     <div className="u-detail"><span>{language === 'zh' ? '线路 ID' : 'Line ID'}</span><b>{device.instance_id || '—'}</b></div>
-    <div className="u-detail"><span>ICCID</span><b>{device.sim?.iccid ? `••••${String(device.sim.iccid).slice(-4)}` : '—'}</b></div>
+    <div className="u-detail"><span>ICCID</span><b title={device.sim?.iccid || ''}>{device.sim?.iccid ? formatMiddleEllipsis(device.sim.iccid) : '—'}</b></div>
     <div className="u-detail"><span>{language === 'zh' ? '设备路径' : 'Device path'}</span><b>{device.stable_path || '—'}</b></div>
   </div>
-}
-
-function AgentHostsPanel({ agents, devices = [], loading, now, language, restarting, onRestart }) {
-  const isZh = language === 'zh'
-  if (loading && !agents.length) return <div className="card u-panel"><p>{isZh ? '正在读取 Agent 状态…' : 'Loading Agent health…'}</p></div>
-  if (!agents.length) return <Empty title={isZh ? '尚无 Agent 健康上报' : 'No Agent health reports'} detail={isZh ? '新版 Windows、macOS Agent 接入后会显示在这里；旧版 Agent 的设备功能不受影响。' : 'Updated Windows and macOS Agents appear here. Older Agent device functions are unaffected.'} />
-  return <>
-    <div className="u-section-title"><div><h2>{isZh ? 'Agent 主机' : 'Agent hosts'}</h2><p>{isZh ? '这是管理程序自身的健康状态；不代表 SIM、4G、短信或通话一定可用。' : 'This is the management process health, not proof that SIM, cellular, SMS or calling is available.'}</p></div></div>
-    <div className="u-device-grid">{agents.map(agent => {
-      const view = agentHealthPresentation(agent, language)
-      const meta = agent.meta || {}; const snapshot = agent.snapshot || {}
-      const manager = snapshot.manager || {}; const runtime = snapshot.runtime || {}
-      const inventory = snapshot.inventory || {}; const attachments = agent.attachments || {}
-      const storage = snapshot.resources?.storage || {}
-      const platform = { windows: 'Windows', macos: 'macOS', linux: 'Linux' }[meta.platform] || (isZh ? '旧版' : 'Legacy')
-      return <div className="card u-panel" key={agent.id}>
-        <div className="u-section-title"><div><h3>{platform} Agent · {agent.display_id}</h3><p>{meta.arch || '—'}{meta.agent_version ? ` · v${meta.agent_version}` : ''}</p></div><Badge state={view.state}>{view.label}</Badge></div>
-        <AgentLocationDetails agent={agent} language={language} />
-        {!!snapshot.issues?.length && <ul className="u-agent-issues">{snapshot.issues.map((issue, index) => <li key={`${issue.code}-${index}`}>
-          {agentIssueLabel(issue, language)}{issue.detail && <div style={{overflowWrap:'anywhere'}}>{issue.detail}</div>}
-        </li>)}</ul>}
-        <button className="btn btn-ghost" disabled={!!restarting || !agent.capabilities?.includes('agent-process-restart-v1')}
-          title={!agent.capabilities?.includes('agent-process-restart-v1') ? (isZh ? '当前 Agent 未提供受控进程重启能力' : 'Managed process restart is unavailable on this Agent') : undefined}
-          onClick={() => onRestart(agent)}>{restarting === agent.id ? (isZh ? '正在等待重新接入…' : 'Waiting for reconnection…') : (isZh ? '软重启 Agent' : 'Restart Agent')}</button>
-        {devices.filter(device => device.agent_id === agent.id).map(device => <section key={device.id}>
-          <h4>{device.name}</h4><DiagnosticDeviceDetails device={device} language={language} />
-          <Badge state={device.present ? 'on' : 'off'}>{isZh ? (device.present ? '在线' : '离线') : (device.present ? 'Online' : 'Offline')}</Badge>
-        </section>)}
-        <div className="u-detail"><span>{isZh ? '运行状态' : 'Runtime'}</span><b>{agentHealthEnumLabel('runtime', runtime.state || (isZh ? '未上报' : 'not reported'), language)}</b></div>
-        <div className="u-detail"><span>{isZh ? '宿主方式' : 'Host mode'}</span><b>{agentHealthEnumLabel('manager', manager.kind || meta.manager, language)}</b></div>
-        <div className="u-detail"><span>{isZh ? '最后心跳' : 'Last heartbeat'}</span><b>{agentHeartbeatAge(agent.seen_at, now, language)}</b></div>
-        <div className="u-detail"><span>{isZh ? '当前硬件连接' : 'Current attachments'}</span><b>{isZh ? `${attachments.modems_online ?? inventory.modems_connected ?? 0} 个模块 · ${attachments.readers_online ?? 0} 个读卡器` : `${attachments.modems_online ?? inventory.modems_connected ?? 0} modem(s) · ${attachments.readers_online ?? 0} reader(s)`}</b></div>
-        {!!snapshot.isolation?.state && <div className="u-detail"><span>{isZh ? '宿主流量隔离' : 'Host traffic isolation'}</span><b>{agentHealthEnumLabel('isolation', snapshot.isolation.state, language)}{snapshot.isolation.backend ? ` · ${snapshot.isolation.backend}` : ''}</b></div>}
-        {!!storage.state && <div className="u-detail"><span>{isZh ? 'Agent 数据磁盘' : 'Agent data storage'}</span><b>{agentHealthEnumLabel('storage', storage.state, language)}{Number.isFinite(storage.used_percent) ? ` · ${storage.used_percent}%` : ''}</b></div>}
-        {Number.isFinite(storage.free_bytes) && storage.state !== 'unknown' && <div className="u-detail"><span>{isZh ? '剩余 / 总容量' : 'Free / total'}</span><b>{formatBytes(storage.free_bytes)} / {formatBytes(storage.total_bytes)}</b></div>}
-        {!!runtime.last_error_code && <p className="u-error">{runtime.last_error_code}</p>}
-        {!!snapshot.isolation?.reason_code && <p className="u-error">{snapshot.isolation.reason_code}</p>}
-      </div>
-    })}</div>
-  </>
 }
 
 export function DiagnosticsPage(props) {
@@ -1837,24 +1974,8 @@ export function DiagnosticsPage(props) {
   const [hostLoading, setHostLoading] = useState(true)
   const [clearingAlerts, setClearingAlerts] = useState(false)
   const [agents, setAgents] = useState([])
-  const [agentsLoading, setAgentsLoading] = useState(true)
+  const [agentsLoading, setAgentsLoading] = useState(false)
   const [agentsError, setAgentsError] = useState('')
-  const [restartingAgent, setRestartingAgent] = useState('')
-  const restartAgent = async agent => {
-    const name = agent.meta?.hostname || agent.display_id || agent.id
-    const question = language === 'zh'
-      ? `软重启 ${name} 的 Agent 进程？该主机下的设备将短暂断开，电脑不会重启。`
-      : `Restart the Agent process on ${name}? Its devices will briefly disconnect. The computer will not reboot.`
-    if (!(await dialogs.confirm(question))) return
-    setRestartingAgent(agent.id)
-    try {
-      await api.restartAgent(agent.id, agent.process_generation)
-      props.showToast(language === 'zh' ? 'Agent 已以新进程重新接入' : 'Agent reconnected with a new process')
-      await loadAgents()
-    } catch (error) {
-      props.showToast(`${language === 'zh' ? '未确认重启完成' : 'Restart completion unconfirmed'}: ${error.message}`)
-    } finally { setRestartingAgent('') }
-  }
   const [hostError, setHostError] = useState('')
   const agentReadBusy = useRef(false)
   const hostReadBusy = useRef(false)
@@ -1870,11 +1991,10 @@ export function DiagnosticsPage(props) {
   const loadHost = useCallback(async () => {
     if(hostReadBusy.current)return
     hostReadBusy.current=true;setHostLoading(true)
-    try {const value=await api.diagnosticSystemStatus();if(mounted.current){setSystem(value);props.setSystemMeta?.(value);setHostError('')}}
+    try {const value=await api.diagnosticSystemStatus();if(mounted.current){setSystem(value);props.setSystemMeta?.(prev=>({...prev,...value}));setHostError('')}}
     catch(error){if(mounted.current)setHostError(error.message)}
     finally{hostReadBusy.current=false;if(mounted.current)setHostLoading(false)}
   },[props.setSystemMeta])
-  const [agentNow, setAgentNow] = useState(Date.now())
   // The host is where an outage that hits every line at once comes from, so this refreshes
   // on its own rather than showing whatever was true when the page was opened.
   useEffect(() => {
@@ -1882,27 +2002,24 @@ export function DiagnosticsPage(props) {
     loadHost(); const timer = setInterval(loadHost, 30 * 1000); return () => clearInterval(timer)
   }, [loadHost,tab])
   useEffect(() => {
-    if (tab === 'advanced') return
+    if (tab !== 'health') return
     loadAgents()
-    // Relative age is local presentation state. Do not replace the Agent array every heartbeat:
-    // only semantic server events do that. The slow fallback repairs a missed browser event.
-    const clock = setInterval(() => setAgentNow(Date.now()), 10 * 1000)
     const fallback = setInterval(loadAgents, 60 * 1000)
     const unsubscribe = props.subscribe?.(message => { if (message.type === 'agent-health') loadAgents() })
-    return () => { clearInterval(clock); clearInterval(fallback); unsubscribe?.() }
+    return () => { clearInterval(fallback); unsubscribe?.() }
   }, [props.subscribe,loadAgents,tab])
   const host = system?.host || {}
   const hostAlerts = system?.host_alerts || []
-  const issueUrl = `${(system?.repository_url || 'https://github.com/MddIdd/mdd-sim-gateway').replace(/\/$/, '')}/issues/new/choose`
-  const clearHostAlerts = async () => { try { setClearingAlerts(true); const next = await api.clearHostAlerts(hostAlerts); setSystem(next); props.setSystemMeta?.(next); props.showToast(t('Host alerts acknowledged')) } catch (e) { props.showToast(e.message) } finally { setClearingAlerts(false) } }
+  const issueUrl = `${(system?.repository_url || 'https://github.com/lovitus/mdd-sim-gateway').replace(/\/$/, '')}/issues/new/choose`
+  const clearHostAlerts = async () => { try { setClearingAlerts(true); const next = await api.clearHostAlerts(hostAlerts); setSystem(next); props.setSystemMeta?.(prev=>({...prev,...next})); props.showToast(t('Host alerts acknowledged')) } catch (e) { props.showToast(e.message) } finally { setClearingAlerts(false) } }
   const run = async d => { try { const result = await api.deviceDiagnostics(d.id); setResults(x => ({ ...x, [d.id]: result })); props.showToast(result.ok ? t('Diagnostics passed') : t('Diagnostics found problems')) } catch (e) { props.showToast(e.message) } }
   return <div className="u-page"><div className="u-tabs"><button className={tab === 'health' ? 'active' : ''} onClick={() => setTab('health')}>{t('Health')}</button><button className={tab === 'agents' ? 'active' : ''} onClick={() => setTab('agents')}>{language === 'zh' ? 'Agent 主机' : 'Agent hosts'}</button><button className={tab === 'host' ? 'active' : ''} onClick={() => setTab('host')}>{language === 'zh' ? '网关主机' : 'Gateway host'}{!!hostAlerts.length && <i className={`u-nav-dot ${hostAlerts.some(a => a.severity === 'critical') ? 'critical' : 'warning'}`} />}</button><button className={tab === 'logs' ? 'active' : ''} onClick={() => setTab('logs')}>{t('Live logs')}</button><button className={tab === 'bundle' ? 'active' : ''} onClick={() => setTab('bundle')}>{t('Support bundle')}</button><button className={tab==='advanced'?'active':''} onClick={()=>setTab('advanced')}>{language==='zh'?'高级诊断':'Advanced diagnostics'}</button></div>
     {tab === 'advanced' && <AdvancedDiagnostics {...props} />}
-    {tab === 'health' && <div className="u-device-grid">{devices.map((d, i) => <div className="card u-panel" key={d.id}>
+    {tab === 'health' && <><div style={{display:'flex',gap:8,alignItems:'center'}}><button className="btn btn-ghost" disabled={agentsLoading} onClick={loadAgents}>{t('Refresh')}</button>{agentsError && <span role="alert" className="u-error">{agentsError}</span>}</div><div className="u-device-grid">{devices.map((d, i) => <div className="card u-panel" key={d.id}>
       <h3>{deviceTitle(d, i)}</h3><DiagnosticDeviceDetails device={d} language={language} />
       <AgentLocationDetails agent={agents.find(agent => agent.id === d.agent_id)} language={language} />
-      <div className="u-detail"><span>{t('4G network')}</span><Badge state={capability(d, 'connection').actual} /></div><div className="u-detail"><span>VoWiFi / IMS</span><Badge state={capability(d, 'vowifi').actual} /></div><button className="btn btn-ghost" onClick={() => run(d)}>{t('Run diagnostics')}</button>{results[d.id]?.checks?.map(check => <div className="u-detail" key={check.name}><span>{check.name}</span><b>{check.ok ? '✓' : '✕'} {check.detail}</b></div>)}</div>)}</div>}
-    {tab === 'agents' && <><button className="btn btn-ghost" disabled={agentsLoading} onClick={loadAgents}>{t('Refresh')}</button>{agentsError && <p role="alert" className="u-error">{agentsError}</p>}{(!agentsError || agents.length>0) && <AgentHostsPanel agents={agents} devices={devices} loading={agentsLoading} now={agentNow} language={language} restarting={restartingAgent} onRestart={restartAgent} />}</>}
+      <div className="u-detail"><span>{t('4G network')}</span><Badge state={capability(d, 'connection').actual} /></div><div className="u-detail"><span>VoWiFi / IMS</span><Badge state={capability(d, 'vowifi').actual} /></div><button className="btn btn-ghost" onClick={() => run(d)}>{t('Run diagnostics')}</button>{results[d.id]?.checks?.map(check => <div className="u-detail" key={check.name}><span>{check.name}</span><b>{check.ok ? '✓' : '✕'} {check.detail}</b></div>)}</div>)}</div></>}
+    {tab === 'agents' && <AgentFleetPanel devices={devices} subscribe={props.subscribe} showToast={props.showToast} onSummaryChange={summary => props.setSystemMeta?.(s => ({ ...s, fleet_summary: summary }))} onSelectDevice={id => { props.setSelectedDeviceId?.(id); props.setView?.('devices') }} />}
     {tab === 'host' && <><button className="btn btn-ghost" disabled={hostLoading} onClick={loadHost}>{t('Refresh')}</button>{hostError && <p role="alert" className="u-error">{hostError}</p>}{(!hostError || system) && <HostPanel host={host} alerts={hostAlerts} loading={hostLoading && !system} clearing={clearingAlerts} onClear={clearHostAlerts} t={t} />}</>}
     {tab === 'logs' && <Logs {...props} />}
     {tab === 'bundle' && <div className="card u-panel"><h2>{t('Redacted support bundle')}</h2><p>{t('Contains status, configuration shape and bounded logs. SIM identities, phone numbers, credentials and cryptographic material are removed.')}</p><div className="u-support-actions"><a className="btn btn-primary" href={api.supportBundleUrl}>{t('Download support bundle')}</a><div><b>{t('Found a problem or have a suggestion?')}</b><p>{t('Open a GitHub Issue. For faults, attach the redacted support bundle when appropriate.')}</p><a href={issueUrl} target="_blank" rel="noreferrer">{t('Submit an Issue')} ↗</a></div></div></div>}

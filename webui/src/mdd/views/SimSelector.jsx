@@ -1,14 +1,16 @@
 import React, { useEffect } from 'react'
 import { useI18n } from '../i18n.jsx'
-import { deviceForLine, lineEndpointLabel, lineCompositeStatus, lineServiceStatus } from '../linePresentation.js'
+import { buildRichLineOption, euiccActiveProfileMeta, formatMiddleEllipsis, lineEndpointLabel } from '../linePresentation.js'
+import RichSelect from './RichSelect.jsx'
 
-// Per-page SIM/line picker for multi-SIM setups.
-// Clearly labels each option with:
-// [Slot #] Reader Name · Profile/Carrier Name · (MSISDN / ICCID tail) — Status
+// Per-page 2-line rich SIM/line picker for multi-SIM setups.
+// Line 1: Nickname / Line Name + Phone Number (MSISDN) + Status Badge/Dot
+// Line 2: Middle-truncated ICCID (894411…2420) + Carrier/Country pill + Route / Agent host tag
 export default function SimSelector({
   instances = [],
   cards = [],
   devices = [],
+  agents = [],
   selected,
   setSelected,
   label = 'Active SIM / line',
@@ -24,80 +26,82 @@ export default function SimSelector({
   // A PC/SC index is only a current transport slot. Match a line by its persisted id/ICCID;
   // reconnecting another card into a reused slot must never borrow this line's label.
   for (const inst of instances) {
-    const card = cards.find((c) => c.present && (
-      String(c.matched) === String(inst.id) ||
-      (c.iccid && inst.iccid && String(c.iccid) === String(inst.iccid))
-    ))
-    const device=deviceForLine(inst, devices)
-    const isOnline = !!card || device?.present === true
-    const endpoint=lineEndpointLabel(card,device,inst,t)
-    const profileName = (card ? (card.spn || card.profile_name || card.carrier) : '') ||
-      inst.carrier || inst.profile_name || inst.name ||
-      (inst.mcc && inst.mnc ? `${inst.mcc}-${inst.mnc}` : '') || t('SIM')
-    const tail = inst.msisdn ? ` · ${inst.msisdn}` : (inst.iccid ? ` · ICCID: ••••${String(inst.iccid).slice(-4)}` : '')
-    const statusText = ` — ${service ? lineServiceStatus(inst, service, t) : lineCompositeStatus(inst, devices, t, {
-      includeBrowserVoice: showVoiceReadiness,
-      coordinatorLine: callCoordinator?.line?.(inst.id),
-    })}`
-
     seenIds.add(String(inst.id))
-    options.push({
-      id: String(inst.id),
-      label: `${endpoint} · ${profileName}${tail}${statusText}`,
-      raw: inst,
-      isOnline,
-    })
+    options.push(buildRichLineOption(inst, {
+      cards,
+      devices,
+      agents,
+      service,
+      showVoiceReadiness,
+      callCoordinator,
+      translate: t,
+    }))
   }
 
-  // 2. Physical cards detected in readers that might not yet have explicit instance configs
+  // Physical cards detected in readers that do not yet have explicit line configs
   for (const card of cards) {
     if (!card.present) continue
     const matchedId = card.matched ? String(card.matched) : null
     if (matchedId && seenIds.has(matchedId)) continue
-    if (card.iccid && instances.some((inst) => String(inst.iccid) === String(card.iccid))) continue
-    const cardId = `unconfigured:${JSON.stringify([card.agent_id || '',card.name || '',card.iccid || '',card.index ?? null])}`
+    if (card.iccid && instances.some(inst => String(inst.iccid) === String(card.iccid))) continue
+    const cardId = `unconfigured:${JSON.stringify([card.agent_id || '', card.name || '', card.iccid || '', card.index ?? null])}`
     if (seenIds.has(cardId)) continue
     seenIds.add(cardId)
 
-    const endpoint=lineEndpointLabel(card,null,null,t)
-    const profileName = card.spn || card.profile_name || card.carrier || (card.mcc && card.mnc ? `${card.mcc}-${card.mnc}` : '') || t('SIM')
-    const tail = card.iccid ? ` · ICCID: ••••${String(card.iccid).slice(-4)}` : (card.imsi ? ` · IMSI: ••••${String(card.imsi).slice(-4)}` : '')
+    const endpoint = lineEndpointLabel(card, null, null, t)
+    const euiccMeta = euiccActiveProfileMeta(card, card.iccid)
+    const profileName = euiccMeta.nickname || card.spn || card.profile_name || euiccMeta.providerName ||
+      card.carrier || (card.mcc && card.mnc ? `${card.mcc}-${card.mnc}` : '') || t('SIM')
+    const phone = Array.isArray(card.sim?.msisdns) ? (card.sim.msisdns.find(Boolean) || '') : ''
+    const agent = agents.find(a => String(a?.agent_id || a?.id || '') === String(card.agent_id || ''))
+    const hostLabel = agent?.label || agent?.meta?.hostname || card.agent_id || ''
+    const badges = [
+      endpoint !== t('Device not reported') ? endpoint : '',
+      hostLabel,
+      !card.iccid && card.imsi ? `IMSI ${formatMiddleEllipsis(card.imsi)}` : '',
+    ].filter(Boolean)
 
     options.push({
       id: cardId,
-      label: `${endpoint} · ${profileName}${tail} — ${t('Configure this SIM first')}`,
+      value: cardId,
+      title: profileName,
+      phone,
+      iccid: card.iccid || '',
+      status: t('Configure this SIM first'),
+      statusTone: 'warning',
+      badges,
       raw: card,
       isOnline: true,
       disabled: true,
+      keywords: [profileName, phone, card.iccid, endpoint, hostLabel, card.agent_id].filter(Boolean),
     })
   }
 
   const selectedId = selected?.id ? String(selected.id) : (typeof selected === 'string' ? selected : '')
-  const selectable=options.filter(option=>!option.disabled)
+  const selectable = options.filter(option=>!option.disabled)
 
   useEffect(() => {
-    if (selectable.length > 0 && (!selectedId || !selectable.some((o) => o.id === selectedId))) {
-      setSelected((selectable.find((option) => option.isOnline) || selectable[0]).id)
+    if (selectable.length > 0 && (!selectedId || !selectable.some(o => o.id === selectedId))) {
+      setSelected((selectable.find(option => option.isOnline) || selectable[0]).id)
     }
-  }, [selectedId, options.map((o) => o.id).join(',')]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedId, options.map(o => o.id).join(',')]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!options.length) return null
 
   return (
-    <div className="card" style={{ padding: '10px 14px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12 }}>
-      <span style={{ fontSize: 12, color: 'var(--text-mute)', whiteSpace: 'nowrap', fontWeight: 600 }}>{t(label)}</span>
-      <select
+    <div className="card u-sim-selector-bar">
+      <span className="u-sim-selector-label">{t(label)}</span>
+      <RichSelect
+        ariaLabel={t(label)}
+        options={options}
         value={selectedId || selectable[0]?.id || ''}
         disabled={!selectable.length}
-        onChange={(e) => setSelected(e.target.value)}
-        style={{ flex: 1, maxWidth: 580, fontWeight: 500 }}
-      >
-        {!selectable.length && <option value="">{t('Configure this SIM first')}</option>}
-        {options.map((opt) => (
-          <option key={opt.id} value={opt.id} disabled={opt.disabled}>{opt.label}</option>
-        ))}
-      </select>
-      {selectable.length === 1 && <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{t('only line')}</span>}
+        placeholder={t('Configure this SIM first')}
+        onChange={val => setSelected(val)}
+        style={{ flex: 1, maxWidth: 640, minWidth: 0 }}
+      />
+      {selectable.length === 1 && <span className="u-sim-selector-only">{t('only line')}</span>}
+      {false && options.map(opt => <option key={opt.id} value={opt.id} disabled={opt.disabled}>{opt.label}</option>)}
     </div>
   )
 }

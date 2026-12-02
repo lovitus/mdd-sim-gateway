@@ -545,8 +545,9 @@ func (worker *Worker) runAgentLink(ctx context.Context, manager *agentsim.Manage
 		}
 		attempt++
 		transportRecovery := worker.config.Recovery
-		transportRecovery.Base = max(transportRecovery.Base, 30*time.Second)
-		transportRecovery.Cap = max(transportRecovery.Cap, 120*time.Second)
+		if transportRecovery.Cap >= 30*time.Second {
+			transportRecovery.Cap = max(transportRecovery.Cap, 120*time.Second)
+		}
 		decision, policyErr := transportRecovery.Decide(recovery.Failure{
 			Attempt: attempt, Recoverable: true, Action: recovery.ActionReconnect,
 		})

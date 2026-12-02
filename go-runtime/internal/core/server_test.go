@@ -273,6 +273,37 @@ func TestAgentFactsExposeOnlyCurrentServerObservedConnectionAndTopology(t *testi
 	}
 }
 
+type fixedAgentMetadata map[string][3]string
+
+func (m fixedAgentMetadata) AgentMetadataFor(agentID string) (string, string, string) {
+	v, ok := m[agentID]
+	if !ok {
+		return "", "", ""
+	}
+	return v[0], v[1], v[2]
+}
+
+func TestAgentEndpointsEnrichAgentMetadata(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	facts := fixedAgentFacts{statuses: []agentlink.ConnectionStatus{
+		{AgentID: "agent-1", ProcessGeneration: "process-1", ConnectedAt: now, LastSeen: now},
+	}}
+	meta := fixedAgentMetadata{"agent-1": {"Office Mac", "ap-east", "USB hub 2"}}
+	server := NewServer(testReplay(t, now), func() time.Time { return now }, WithAgentFacts(facts), WithAgentMetadata(meta))
+
+	listRec := httptest.NewRecorder()
+	server.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v1/agents", nil))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"label":"Office Mac"`) ||
+		!strings.Contains(listRec.Body.String(), `"region":"ap-east"`) || !strings.Contains(listRec.Body.String(), `"notes":"USB hub 2"`) {
+		t.Fatalf("GET /v1/agents did not enrich metadata: %d %s", listRec.Code, listRec.Body.String())
+	}
+	singleRec := httptest.NewRecorder()
+	server.ServeHTTP(singleRec, httptest.NewRequest(http.MethodGet, "/v1/agents/agent-1", nil))
+	if singleRec.Code != http.StatusOK || !strings.Contains(singleRec.Body.String(), `"label":"Office Mac"`) {
+		t.Fatalf("GET /v1/agents/agent-1 did not enrich metadata: %d %s", singleRec.Code, singleRec.Body.String())
+	}
+}
+
 func TestRuntimeAndDiagnosticsExposeFactsWithoutSynthesizingHealth(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	directory := t.TempDir()

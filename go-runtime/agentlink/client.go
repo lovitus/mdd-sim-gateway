@@ -40,6 +40,10 @@ type Client struct {
 	HostHealth             bool
 	Events                 ModemEventSource
 	OperationTimeout       time.Duration
+	DialTimeout            time.Duration
+	WriteTimeout           time.Duration
+	PingEvery              time.Duration
+	PingWait               time.Duration
 	Connected              func()
 	Disconnected           func()
 	HealthReported         func()
@@ -67,6 +71,15 @@ const modemDataPrepareTimeout = 60 * time.Second
 const rawUSBStartTimeout = 2 * time.Minute
 
 const defaultHealthEvery = 10 * time.Second
+
+const (
+	defaultClientDialTimeout  = 20 * time.Second
+	defaultClientWriteTimeout = 15 * time.Second
+	defaultClientPingEvery    = 15 * time.Second
+	defaultClientPingWait     = 10 * time.Second
+)
+
+var ErrKeepaliveTimeout = errors.New("Agent WebSocket keepalive timed out")
 
 const ModemEventRetryEvery = 5 * time.Second
 
@@ -134,10 +147,12 @@ func (client Client) Run(ctx context.Context) (result error) {
 		headers.Set(agentCapabilitiesHeader, strings.Join(capabilities, ","))
 	}
 	httpClient := cloneHTTPClient(client.HTTPClient)
-	socket, upgrade, err := websocket.Dial(ctx, client.URL, &websocket.DialOptions{
+	dialContext, cancelDial := context.WithTimeout(ctx, client.dialTimeout())
+	socket, upgrade, err := websocket.Dial(dialContext, client.URL, &websocket.DialOptions{
 		HTTPClient: httpClient, HTTPHeader: headers,
 		CompressionMode: websocket.CompressionDisabled,
 	})
+	cancelDial()
 	if err != nil {
 		return fmt.Errorf("connect Agent WSS: %w", err)
 	}
@@ -149,7 +164,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 	restartEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), AgentRestartFeature)
 	defer socket.CloseNow()
 	socket.SetReadLimit(maximumMessage)
-	if err := writeEnvelope(ctx, socket, envelope{Kind: kindHello, Hello: &client.Hello}); err != nil {
+	if err := client.writeBounded(ctx, socket, envelope{Kind: kindHello, Hello: &client.Hello}); err != nil {
 		return fmt.Errorf("send Agent hello: %w", err)
 	}
 	ackContext, cancelAck := context.WithTimeout(ctx, 10*time.Second)
@@ -170,6 +185,14 @@ func (client Client) Run(ctx context.Context) (result error) {
 	reportContext, stopReports := context.WithCancel(ctx)
 	var reportDone chan error
 	var eventDone chan error
+	pingDone := make(chan error, 1)
+	go func() {
+		err := client.keepalive(reportContext, socket)
+		if err != nil && reportContext.Err() == nil {
+			socket.CloseNow()
+		}
+		pingDone <- err
+	}()
 	if client.Health != nil {
 		reportDone = make(chan error, 1)
 		go func() {
@@ -192,6 +215,9 @@ func (client Client) Run(ctx context.Context) (result error) {
 	}
 	defer func() {
 		stopReports()
+		if err := <-pingDone; err != nil && !errors.Is(err, context.Canceled) {
+			result = errors.Join(result, err)
+		}
 		if reportDone != nil {
 			if err := <-reportDone; err != nil && !errors.Is(err, context.Canceled) {
 				result = errors.Join(result, fmt.Errorf("Agent health report failed: %w", err))
@@ -270,7 +296,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 				}
 			}
 			writes.Lock()
-			writeErr := writeEnvelope(ctx, socket, envelope{Kind: kindAgentRestartResponse, RequestID: message.RequestID, AgentRestartResult: &result})
+			writeErr := client.writeBounded(ctx, socket, envelope{Kind: kindAgentRestartResponse, RequestID: message.RequestID, AgentRestartResult: &result})
 			writes.Unlock()
 			if writeErr != nil {
 				return writeErr
@@ -314,7 +340,9 @@ func (client Client) Run(ctx context.Context) (result error) {
 		case slots <- struct{}{}:
 		default:
 			writes.Lock()
-			err := client.writeOverload(ctx, socket, requestID, message)
+			writeCtx, cancelWrite := context.WithTimeout(ctx, client.writeTimeout())
+			err := client.writeOverload(writeCtx, socket, requestID, message)
+			cancelWrite()
 			writes.Unlock()
 			if err != nil {
 				return fmt.Errorf("send Agent overload response: %w", err)
@@ -331,7 +359,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 			writes.Lock()
 			defer writes.Unlock()
 			result.RequestID = requestID
-			if err := writeEnvelope(ctx, socket, result); err != nil {
+			if err := client.writeBounded(ctx, socket, result); err != nil {
 				socket.CloseNow()
 			}
 		}()
@@ -354,7 +382,7 @@ func (client Client) reportEvents(ctx context.Context, socket *websocket.Conn, w
 				continue
 			}
 			writes.Lock()
-			err = writeEnvelope(ctx, socket, envelope{Kind: kindModemEvent, ModemEvent: &event})
+			err = client.writeBounded(ctx, socket, envelope{Kind: kindModemEvent, ModemEvent: &event})
 			writes.Unlock()
 			if err != nil {
 				return err
@@ -817,7 +845,7 @@ func (client Client) reportHealth(ctx context.Context, socket *websocket.Conn, w
 			report.Topology = &topology
 		}
 		writes.Lock()
-		err = writeEnvelope(ctx, socket, envelope{Kind: kindHealth, Health: &report})
+		err = client.writeBounded(ctx, socket, envelope{Kind: kindHealth, Health: &report})
 		writes.Unlock()
 		if err != nil {
 			return err
@@ -830,6 +858,67 @@ func (client Client) reportHealth(ctx context.Context, socket *websocket.Conn, w
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+		}
+	}
+}
+
+func (client Client) dialTimeout() time.Duration {
+	if client.DialTimeout > 0 {
+		return client.DialTimeout
+	}
+	return defaultClientDialTimeout
+}
+
+func (client Client) writeTimeout() time.Duration {
+	if client.WriteTimeout > 0 {
+		return client.WriteTimeout
+	}
+	return defaultClientWriteTimeout
+}
+
+func (client Client) pingEvery() time.Duration {
+	if client.PingEvery > 0 {
+		return client.PingEvery
+	}
+	return defaultClientPingEvery
+}
+
+func (client Client) pingWait() time.Duration {
+	if client.PingWait > 0 {
+		return client.PingWait
+	}
+	return defaultClientPingWait
+}
+
+func (client Client) writeBounded(ctx context.Context, socket *websocket.Conn, message envelope) error {
+	writeCtx, cancel := context.WithTimeout(ctx, client.writeTimeout())
+	defer cancel()
+	return writeEnvelope(writeCtx, socket, message)
+}
+
+func (client Client) keepalive(ctx context.Context, socket *websocket.Conn) error {
+	ticker := time.NewTicker(client.pingEvery())
+	defer ticker.Stop()
+	missed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, client.pingWait())
+			err := socket.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				missed++
+				if missed >= 2 {
+					return ErrKeepaliveTimeout
+				}
+				continue
+			}
+			missed = 0
 		}
 	}
 }

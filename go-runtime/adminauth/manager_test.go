@@ -315,6 +315,83 @@ func TestAgentCredentialHTTPReturnsSecretOnceAndInvalidatesConnections(t *testin
 	}
 }
 
+func TestAgentMetadataSetClearReloadAndValidation(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 2, 12, 30, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "auth.json")
+	payload := `{"version":1,"username":"fanli","salt":"00112233445566778899aabbccddeeff","password_hash":"` + testHash + `","agent_token":"0123456789abcdef0123456789abcdef"}`
+	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(path, false, func() time.Time { return fixedNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invalidated []string
+	handler, err := NewHandler(manager, WithAgentCredentialInvalidator(func(agentID string) {
+		invalidated = append(invalidated, agentID)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := manager.Login("fanli", testPassword, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/auth/agent-credentials", strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: SessionCookie, Value: login.Token})
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-MDD-CSRF-Token", login.Session.CSRF)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	setResp := do(http.MethodPost, `{"action":"set_metadata","agent_id":"agent-uk-1","label":"London Pi 4","region":"eu-west","notes":"Rack A\nSlot 2"}`)
+	if setResp.Code != http.StatusOK {
+		t.Fatalf("set_metadata failed: status=%d body=%s", setResp.Code, setResp.Body.String())
+	}
+	if len(invalidated) != 0 {
+		t.Fatalf("set_metadata unexpectedly invalidated live agent connections: %v", invalidated)
+	}
+	getResp := do(http.MethodGet, "")
+	if getResp.Code != http.StatusOK || !strings.Contains(getResp.Body.String(), `"London Pi 4"`) ||
+		!strings.Contains(getResp.Body.String(), `"eu-west"`) {
+		t.Fatalf("GET /api/auth/agent-credentials missing metadata: %s", getResp.Body.String())
+	}
+
+	// Reload from disk and verify persistence.
+	reloaded, err := NewManager(path, false, func() time.Time { return fixedNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedCreds := reloaded.AgentCredentials()
+	rawReloaded, _ := json.Marshal(reloadedCreds)
+	if !strings.Contains(string(rawReloaded), `"London Pi 4"`) {
+		t.Fatalf("reloaded credentials lost metadata: %s", rawReloaded)
+	}
+
+	// Bounds checks: >64 label, >32 region, >256 notes, or control char in label -> 400.
+	for _, bad := range []string{
+		`{"action":"set_metadata","agent_id":"agent-uk-1","label":"` + strings.Repeat("x", 65) + `"}`,
+		`{"action":"set_metadata","agent_id":"agent-uk-1","region":"` + strings.Repeat("r", 33) + `"}`,
+		`{"action":"set_metadata","agent_id":"agent-uk-1","notes":"` + strings.Repeat("n", 257) + `"}`,
+		`{"action":"set_metadata","agent_id":"agent-uk-1","label":"bad\nline"}`,
+	} {
+		if rec := do(http.MethodPost, bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Clearing all 3 fields deletes the entry and omits metadata map when empty.
+	clearResp := do(http.MethodPost, `{"action":"set_metadata","agent_id":"agent-uk-1","label":"","region":"","notes":""}`)
+	if clearResp.Code != http.StatusOK || strings.Contains(clearResp.Body.String(), `"agent-uk-1":{`) {
+		t.Fatalf("clearing metadata failed: status=%d body=%s", clearResp.Code, clearResp.Body.String())
+	}
+}
+
 func testManager(t *testing.T, secure bool, now func() time.Time) *Manager {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "auth.json")

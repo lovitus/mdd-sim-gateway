@@ -20,6 +20,7 @@ function Messages({
   instances,
   cards,
   devices,
+  agents = [],
   setSelected,
   callCoordinator,
 }) {
@@ -289,7 +290,7 @@ function Messages({
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       <div style={{ flexShrink: 0 }}>
-        <SimSelector instances={instances} cards={cards} devices={devices} selected={selected}
+        <SimSelector instances={instances} cards={cards} devices={devices} agents={agents} selected={selected}
           setSelected={setSelected} callCoordinator={callCoordinator}
           service="sms" />
       </div>
@@ -483,6 +484,12 @@ const visibleProps = (props) => ({
     cellular_registration: item.cellular?.registration || '',
     cellular_data_active: Boolean(item.cellular?.data_active),
     vowifi_actual: item.capabilities?.vowifi?.actual || '',
+    agent_id: item.agent_id || '',
+  })),
+  agents: (props.agents || []).map((item) => ({
+    id: String(item.agent_id || item.id || ''),
+    label: item.label || '',
+    hostname: item.meta?.hostname || '',
   })),
   callLines: Object.fromEntries(Object.entries(props.callCoordinator?.lines || {}).map(([id, line]) => [id, {
     reg: line.reg || '',

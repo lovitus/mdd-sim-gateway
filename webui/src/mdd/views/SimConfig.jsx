@@ -5,7 +5,8 @@ import { simPINIdentity, pinProof, runtimeNetworkSelection } from '../lineAdapte
 import ProvisionActions from './ProvisionActions.jsx'
 import ReaderSetupActions from './ReaderSetupActions.jsx'
 import { useI18n } from '../i18n.jsx'
-import { compactReaderName, lineCompositeStatus } from '../linePresentation.js'
+import { buildRichLineOption, compactReaderName, formatMiddleEllipsis, lineCompositeStatus } from '../linePresentation.js'
+import RichSelect from './RichSelect.jsx'
 import { useReaderIMEI } from '../useReaderIMEI.js'
 import { simHomeCountry } from '../../simCountry.js'
 
@@ -363,16 +364,22 @@ function SimConfig({ instances, selected, refresh, cards, setSelected, targetDev
       </div>
       {editorMode==='saved' && <div className="u-saved-lines">
         <div><label>{t('Saved SIM line')}</label><p>{t('Select a saved SIM line to edit or delete it. This list does not depend on whether its former device is connected.')}</p></div>
-        <select value={boundLineId || savedLineId} disabled={saving || loadingConfiguration || !!boundLineId} onChange={event => {
-          const value = event.target.value
-          if (value === savedLineId) return
-          ++draftEpoch.current
-          ++editEpoch.current
-          setSavedLineId(value)
-        }}>
-          <option value="">{t('Choose a saved line')}</option>
-          {instances.map(line => <option value={line.id} key={line.id}>{line.name || `${line.mcc || ''}-${line.mnc || ''}`} · {lineCompositeStatus(line, devices, t)}</option>)}
-        </select>
+        <RichSelect
+          ariaLabel={t('Saved SIM line')}
+          value={boundLineId || savedLineId}
+          disabled={saving || loadingConfiguration || !!boundLineId}
+          placeholder={t('Choose a saved line')}
+          options={[
+            { value: '', title: t('Choose a saved line'), statusTone: 'muted' },
+            ...instances.map(line => buildRichLineOption(line, { cards, devices, translate: t })),
+          ]}
+          onChange={value => {
+            if (value === savedLineId) return
+            ++draftEpoch.current
+            ++editEpoch.current
+            setSavedLineId(value)
+          }}
+        />
       </div>}
       {readerSetup && <ReaderSetupActions form={form} device={targetDevice} save={save} saveConfiguration={saveConfiguration} onSaved={onSaved}
         editorVersion={editEpoch.current} onNavigateToHardware={onNavigateToHardware} onReadIdentity={detect}
@@ -399,10 +406,26 @@ function SimConfig({ instances, selected, refresh, cards, setSelected, targetDev
       <div className="card" style={{ padding: 20 }}>
         <h3 style={{ marginTop: 0 }}>{t('SIM card')}</h3>
         <Field label={t('Reader')}>
-          {targetDevice ? <input readOnly value={targetDevice.go_device?.reader?.reader_name || targetDevice.reader || targetDevice.name || ''} /> : <select value={form.reader_index} onChange={(e) => upd({ reader_index: +e.target.value, reader_port: portForIdx(+e.target.value) || form.reader_port })}>
-            {readers.map((r, i) => <option key={i} value={i}>{i}: {compactReaderName(r)}{portForIdx(i) ? ` — USB ${portForIdx(i)}` : ''}</option>)}
-            {readers.length === 0 && <option>{t('No readers')}</option>}
-          </select>}
+          {targetDevice ? <input readOnly value={targetDevice.go_device?.reader?.reader_name || targetDevice.reader || targetDevice.name || ''} /> : <RichSelect
+            ariaLabel={t('Reader')}
+            value={readers.length ? String(form.reader_index ?? 0) : ''}
+            disabled={!readers.length}
+            placeholder={t('No readers')}
+            options={readers.map((r, i) => {
+              const slotCard = (cards || []).find(c => c.index === i || c.name === r)
+              const port = portForIdx(i)
+              return {
+                value: String(i),
+                title: `[${t('Slot')} ${i}] ${compactReaderName(r)}`,
+                iccid: slotCard?.iccid || '',
+                status: slotCard?.present ? t('Online') : t('Empty'),
+                statusTone: slotCard?.present ? 'ready' : 'muted',
+                badges: [port ? `USB ${port}` : '', slotCard?.agent_id || ''].filter(Boolean),
+                keywords: [r, port, slotCard?.iccid, slotCard?.agent_id].filter(Boolean),
+              }
+            })}
+            onChange={val => upd({ reader_index: +val, reader_port: portForIdx(+val) || form.reader_port })}
+          />}
         </Field>
         {form.reader_port &&
           <div className="mono" style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 4 }}>

@@ -155,4 +155,41 @@ assert.equal(readiness.vowifiBrowserVoiceLabel, '浏览器 WSS 语音不可用')
 assert.equal(readiness.cellularBrowserVoiceReady, true)
 assert.equal(readiness.browserVoiceReady, true)
 assert.equal(readiness.browserVoiceLabel, 'Modem voice hardware ready; browser audio is checked per call.')
+
+import { formatMiddleEllipsis, buildRichLineOption } from '../src/mdd/linePresentation.js'
+
+assert.equal(formatMiddleEllipsis('89441100001234562420'), '894411…2420')
+assert.equal(formatMiddleEllipsis('8944112420'), '8944112420')
+assert.equal(formatMiddleEllipsis(''), '')
+
+const richOpt = buildRichLineOption({
+  id: '12',
+  name: 'London Office',
+  enabled: true,
+  iccid: '89441100001234562420',
+  msisdn: '+447700900123',
+  proxy_country: 'gb',
+  operations: { vowifi_call: { ready: true }, cellular_call: { ready: false } },
+}, {
+  cards: [{
+    present: true,
+    matched: '12',
+    iccid: '89441100001234562420',
+    name: 'ACS ACR39U',
+    agent_id: 'uk-pi',
+    sim: { operator_name: 'Vodafone UK' },
+    euicc: { profiles: [{ iccid: '89441100001234562420', state: 'enabled', nickname: 'Voda eSIM' }] },
+  }],
+  agents: [{ agent_id: 'uk-pi', label: 'UK Lab Pi' }],
+  service: 'call',
+})
+assert.equal(richOpt.title, 'London Office (Voda eSIM)')
+assert.equal(richOpt.phone, '+447700900123')
+assert.equal(richOpt.iccid, '89441100001234562420')
+assert.equal(richOpt.status, 'VoWiFi Ready')
+assert.equal(richOpt.statusTone, 'ready')
+assert.ok(richOpt.keywords.includes('89441100001234562420'))
+assert.ok(richOpt.keywords.includes('2420'))
+assert.ok(richOpt.keywords.includes('UK Lab Pi'))
+
 console.log('Mounted line presentation and independent media-readiness tests passed')

@@ -24,6 +24,8 @@ var (
 	cellularNotificationSourceBucket = []byte("cellular-notification-source-outbox-v1")
 	cellularSourceBucket             = []byte("cellular-call-source-v1")
 	purgedLinesBucket                = []byte("purged-lines-v1")
+
+	ErrInvalidNotificationSource = errors.New("stored call notification source is invalid")
 )
 
 type Record struct {
@@ -552,12 +554,16 @@ func (store *Store) PendingNotificationSources(now time.Time, limit int) ([]Noti
 		return nil, errors.New("invalid call notification source query")
 	}
 	result := make([]NotificationSource, 0, limit)
+	var scanErr error
 	err := store.db.View(func(tx *bolt.Tx) error {
 		for _, bucketName := range [][]byte{notificationSourceBucket, cellularNotificationSourceBucket} {
 			if err := tx.Bucket(bucketName).ForEach(func(_, wire []byte) error {
 				var source NotificationSource
 				if json.Unmarshal(wire, &source) != nil || source.validate() != nil {
-					return errors.New("stored call notification source is invalid")
+					if scanErr == nil {
+						scanErr = ErrInvalidNotificationSource
+					}
+					return nil
 				}
 				if source.Acked || source.NotBefore.After(now) || len(result) >= limit {
 					return nil
@@ -576,7 +582,10 @@ func (store *Store) PendingNotificationSources(now time.Time, limit int) ([]Noti
 		}
 		return result[left].NotBefore.Before(result[right].NotBefore)
 	})
-	return result, err
+	if err != nil {
+		return result, err
+	}
+	return result, scanErr
 }
 
 func (store *Store) AckNotificationSource(sourceID string) error {

@@ -106,3 +106,129 @@ const unknownDiscovery = {...withoutModem, topology:{...withoutModem.topology, m
 assert.equal(present(unknownDiscovery).snapshot.overall,'degraded', 'failed discovery is not proof of hardware absence')
 const {agentHealthPresentation: copiedPresentation} = await import('../src/mdd/agentHealthPresentation.js')
 assert.equal(copiedPresentation, agentHealthPresentation, 'both UIs must use the same health logic')
+
+import {
+  buildAgentDeployCommands,
+  compareAgentVersion,
+  correlateAgentFleet,
+  sanitizeAgentMetadataDraft,
+} from '../src/mdd/agentFleet.js'
+
+assert.equal(compareAgentVersion('v2.3.0', '2.3.0'), 'latest')
+assert.equal(compareAgentVersion('1bfcf9a', '2.3.0'), 'outdated')
+assert.equal(compareAgentVersion('', '2.3.0'), 'unreported')
+
+const sanitized = sanitizeAgentMetadataDraft({
+  label: `  UK Node\x00  `,
+  region: 'EU-West\t',
+  notes: 'Line 1\nLine 2\x07',
+})
+assert.deepEqual(sanitized, { label: 'UK Node', region: 'EU-West', notes: 'Line 1\nLine 2' })
+
+const fleet = correlateAgentFleet({
+  liveAgents: [normalizeCoreAgentHealth({
+    agent_id: 'mac-online',
+    label: 'Mac Reader',
+    region: 'APAC',
+    last_seen: '2026-12-02T12:00:00Z',
+    last_report: '2026-12-02T12:00:00Z',
+    topology: { host: { platform: 'macos', architecture: 'arm64', build_version: '1bfcf9a', storage: { state: 'ok', used_percent: 45 } }, readers: [{ reader_name: 'R1' }], modems: [] },
+  }, '2026-12-02T12:00:02Z')],
+  credentials: {
+    mode: 'scoped',
+    active: ['mac-online', 'arm64-offline'],
+    revoked: ['old-revoked'],
+    metadata: { 'arm64-offline': { label: 'ARM64 Box', region: 'EU' } },
+  },
+  devices: [{ id: 'dev-1', agent_id: 'arm64-offline', device_type: 'reader', present: false, sim: { iccid: '89441100001234562420' } }],
+  coreVersion: '2.3.0',
+})
+assert.equal(fleet.summary.total, 2)
+assert.equal(fleet.summary.connected, 1)
+assert.equal(fleet.summary.offline, 1)
+assert.equal(fleet.summary.outdated, 1)
+assert.equal(fleet.rows[0].id, 'arm64-offline', 'offline hosts with hardware surface first')
+assert.equal(fleet.rows[0].displayTitle, 'ARM64 Box')
+assert.equal(fleet.rows[0].simsCount, 1)
+
+const linuxEnrollMasked = buildAgentDeployCommands({
+  osTab: 'linux-systemd',
+  linuxArch: 'arm64',
+  mode: 'enroll',
+  releaseVersion: '2.3.0',
+  connectionBundle: JSON.stringify({ kind: 'mdd-agent-connection', version: 1, agent_id: 'agent-x', server_token: 'super-secret-token-value' }),
+  maskSecret: true,
+})
+assert.match(linuxEnrollMasked, /config enroll -config \/var\/lib\/mdd-agent\/config\.json -stdin/)
+assert.doesNotMatch(linuxEnrollMasked, /super-secret-token-value/, 'masked preview must hide secret token')
+const linuxEnrollCopy = buildAgentDeployCommands({
+  osTab: 'linux-systemd',
+  linuxArch: 'arm64',
+  mode: 'enroll',
+  releaseVersion: '2.3.0',
+  connectionBundle: JSON.stringify({ kind: 'mdd-agent-connection', version: 1, agent_id: 'agent-x', server_token: 'super-secret-token-value' }),
+  maskSecret: false,
+})
+assert.match(linuxEnrollCopy, /super-secret-token-value/, 'copied runnable command includes scoped token')
+assert.match(linuxEnrollCopy, /install-linux-agent\.sh preflight/, 'Linux ARM64 fresh enroll uses install-linux-agent.sh preflight/install')
+assert.match(linuxEnrollCopy, /start-preflight --candidate/)
+
+const linuxArm64Upgrade = buildAgentDeployCommands({
+  osTab: 'linux-systemd',
+  linuxArch: 'arm64',
+  mode: 'upgrade',
+  releaseVersion: '2.3.0',
+})
+assert.doesNotMatch(linuxArm64Upgrade, /install-linux-agent\.sh\b/, 'Linux ARM64 upgrade must never invoke fresh-only install-linux-agent.sh actions (preflight/install/start-preflight)')
+assert.match(linuxArm64Upgrade, /sha256sum --check --strict SHA256SUMS/)
+assert.match(linuxArm64Upgrade, /\/opt\/mdd-agent\/releases\/\$REV/)
+assert.match(linuxArm64Upgrade, /config show -config \/var\/lib\/mdd-agent\/config\.json \| jq -e '\.ready == true' >\/dev\/null/)
+assert.match(linuxArm64Upgrade, /sudo systemctl daemon-reload && sudo systemctl restart mdd-agent\.service/)
+
+const linuxAmd64Systemd = buildAgentDeployCommands({
+  osTab: 'linux-systemd',
+  linuxArch: 'amd64',
+  mode: 'enroll',
+  releaseVersion: '2.3.0',
+})
+assert.match(linuxAmd64Systemd, /mdd-2\.3\.0-linux-amd64\.tar\b/, 'Linux amd64 must use uncompressed mdd-<ver>-linux-amd64.tar')
+assert.doesNotMatch(linuxAmd64Systemd, /mdd-linux-amd64\.tar\.gz|\/bin\/mdd-agent|\/systemd\/mdd-agent\.service/)
+assert.match(linuxAmd64Systemd, /tar -xf mdd-2\.3\.0-linux-amd64\.tar/)
+assert.match(linuxAmd64Systemd, /install -d -m 0700 \/var\/lib\/mdd-agent/)
+assert.match(linuxAmd64Systemd, /mdd-call-audio-helper/)
+
+const linuxAmd64Embedded = buildAgentDeployCommands({
+  osTab: 'linux-embedded',
+  linuxArch: 'amd64',
+  mode: 'upgrade',
+  releaseVersion: '2.3.0',
+})
+assert.match(linuxAmd64Embedded, /mdd-2\.3\.0-linux-amd64\.tar\b/)
+assert.doesNotMatch(linuxAmd64Embedded, /mdd-linux-amd64\.tar\.gz/)
+
+const winEnroll = buildAgentDeployCommands({
+  osTab: 'windows',
+  mode: 'enroll',
+  releaseVersion: '2.3.0',
+})
+assert.match(winEnroll, /MDD\\GoAgent\\bin/, 'Windows enroll extracts to persistent ProgramData directory')
+assert.match(winEnroll, /service-install -config \$config/)
+assert.match(winEnroll, /service-start -config \$config/)
+assert.doesNotMatch(winEnroll, /install-windows-agent\.ps1/, 'Windows fresh enroll must not call upgrade-only install-windows-agent.ps1')
+
+const winUpgrade = buildAgentDeployCommands({
+  osTab: 'windows',
+  mode: 'upgrade',
+  releaseVersion: '2.3.0',
+})
+assert.match(winUpgrade, /install-windows-agent\.ps1 -Action Preflight/)
+assert.match(winUpgrade, /install-windows-agent\.ps1 -Action Install/)
+assert.doesNotMatch(winUpgrade, /service-install/)
+
+const macCommands = buildAgentDeployCommands({
+  osTab: 'macos',
+  mode: 'upgrade',
+  releaseVersion: '2.3.0',
+})
+assert.match(macCommands, /deployment="\$HOME\/Library\/Application Support\/MDD Agent\/deployment"/)
+assert.doesNotMatch(macCommands, /deployment\.json/, 'macOS --state must pass state directory, never deployment.json')

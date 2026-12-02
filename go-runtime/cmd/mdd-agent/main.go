@@ -98,7 +98,7 @@ func main() {
 		}
 	}
 	if len(arguments) == 0 {
-		fatalf("usage: mdd-agent <config|modem-probe|run|gui|status|topology|raw-modes|raw-mode|start|stop|service|service-install|service-uninstall|service-start|service-stop|service-status|service-access>")
+		fatalf("usage: mdd-agent <config|doctor|modem-probe|run|gui|status|topology|raw-modes|raw-mode|start|stop|service|service-install|service-uninstall|service-start|service-stop|service-status|service-access>")
 	}
 	command := arguments[0]
 	if command == "service-access" {
@@ -141,12 +141,29 @@ func main() {
 		return
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	var statusSummary *bool
+	if command == "status" {
+		statusSummary = flags.Bool("summary", false, "print human-readable status summary")
+	}
 	requested, flagArguments, err := explicitConfigPath(arguments[1:])
 	if err != nil {
 		fatalf("parse config path: %v", err)
 	}
 	if err := flags.Parse(flagArguments); err != nil {
 		fatalf("parse command: %v", err)
+	}
+	if command == "doctor" {
+		if flags.NArg() != 0 {
+			fatalf("doctor accepts only an optional -config path")
+		}
+		doctorPath, pathErr := resolveConfigPath(requested, nil)
+		if doctorPath == "" && pathErr != nil {
+			fatalf("resolve config path: %v", pathErr)
+		}
+		if err := runDoctor(doctorPath, os.Stdout); err != nil {
+			fatalf("doctor: %v", err)
+		}
+		return
 	}
 	if command == "gui" {
 		if err := runGUI(config{}, requested); err != nil {
@@ -205,6 +222,12 @@ func main() {
 	}
 	if command != "status" && command != "topology" && command != "start" && command != "stop" {
 		fatalf("unknown command %q", command)
+	}
+	if command == "status" && statusSummary != nil && *statusSummary {
+		if err := runStatusSummary(settings, os.Stdout); err != nil {
+			fatalf("status: %v", err)
+		}
+		return
 	}
 	if err := runClient(command, settings, os.Stdout); err != nil {
 		fatalf("%s: %v", command, err)

@@ -41,8 +41,9 @@ jobs:
           if [[ -f "$azure_cli_source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$azure_cli_source"; then
             sudo mv "$azure_cli_source" "$azure_cli_source.disabled"
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev libgl1-mesa-dev libopencore-amrnb-dev libpcsclite-dev pkg-config xorg-dev
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libasound2-dev libgl1-mesa-dev libopencore-amrnb-dev libpcsclite-dev pkg-config xorg-dev
       - uses: actions/checkout@v7
         with:
           ref: 0c3a64ca6fa7292b4f3c0fedef9fc2b4b993590c

@@ -413,6 +413,92 @@ func TestStoreEnrichesDeliveryThatArrivedBeforeSubmission(t *testing.T) {
 	}
 }
 
+func TestAckedVoWiFiNotificationTombstoneBlocksDuplicateReEnqueueAndScrubsPII(t *testing.T) {
+	store := openStoreForCellularTest(t)
+	t0 := time.Date(2026, 9, 26, 18, 25, 38, 599463024, time.UTC)
+	event := validEvent()
+	event.EventID = "sip-call:duplicate-carrier-sms"
+	event.ObservedAt = t0
+	if _, stored, err := store.AcceptWithNotification(event, "8944100000000000001", t0); err != nil || !stored {
+		t.Fatalf("initial AcceptWithNotification stored=%t err=%v", stored, err)
+	}
+	sources, err := store.PendingNotificationSources(10)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("initial pending sources=%+v err=%v", sources, err)
+	}
+	sourceID := sources[0].SourceID
+	if err := store.AckNotificationSource(sourceID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		wire := tx.Bucket(bucketNotify).Get([]byte(sourceID))
+		if wire == nil {
+			t.Fatal("acked VoWiFi source deleted instead of retaining scrubbed tombstone")
+		}
+		var storedSource NotificationSource
+		if err := json.Unmarshal(wire, &storedSource); err != nil || !storedSource.Acked ||
+			storedSource.CardID != "" || storedSource.Sender != "" || storedSource.Body != "" {
+			t.Fatalf("tombstone not scrubbed: %+v err=%v", storedSource, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate carrier delivery 80s later must not re-create an unacked source with a drifted ReceivedAt.
+	if _, stored, err := store.AcceptWithNotification(event, "8944100000000000001", t0.Add(80*time.Second)); err != nil || stored {
+		t.Fatalf("duplicate AcceptWithNotification stored=%t err=%v", stored, err)
+	}
+	if replay, err := store.PendingNotificationSources(10); err != nil || len(replay) != 0 {
+		t.Fatalf("acked VoWiFi notification re-enqueued on duplicate delivery: %+v err=%v", replay, err)
+	}
+	// Even if a pre-upgrade DB had no tombstone in bucketNotify, an already-recorded VoWiFi event_id must not re-enqueue.
+	if err := store.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketNotify).Delete([]byte(sourceID))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stored, err := store.AcceptWithNotification(event, "8944100000000000001", t0.Add(90*time.Second)); err != nil || stored {
+		t.Fatalf("pre-upgrade duplicate AcceptWithNotification stored=%t err=%v", stored, err)
+	}
+	if replay, err := store.PendingNotificationSources(10); err != nil || len(replay) != 0 {
+		t.Fatalf("already-recorded VoWiFi event_id re-enqueued notification: %+v err=%v", replay, err)
+	}
+}
+
+func TestPendingNotificationSourcesIsolatesCorruptRowAndValidatesBounds(t *testing.T) {
+	store := openStoreForCellularTest(t)
+	now := time.Unix(1_800_000_000, 0).UTC()
+	vowifi := validEvent()
+	vowifi.EventID = "vowifi-healthy"
+	if _, _, err := store.AcceptWithNotification(vowifi, "8944100000000000001", now); err != nil {
+		t.Fatal(err)
+	}
+	cellular := validEvent()
+	cellular.EventID, cellular.ProviderID, cellular.ProcessGeneration = "cellular-"+strings.Repeat("b", 64), "cellular", "gen-1"
+	if _, _, err := store.AcceptWithNotificationTransport(cellular, "8985200000000000001", "cellular", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketNotify).Put([]byte("000-corrupt-row"), []byte("{not-json"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sources, err := store.PendingNotificationSources(10)
+	if err == nil || len(sources) != 2 {
+		t.Fatalf("corrupt row blocked healthy sources: len=%d sources=%+v err=%v", len(sources), sources, err)
+	}
+	tooLongLine := validEvent()
+	tooLongLine.LineID = strings.Repeat("l", 129)
+	if err := tooLongLine.Validate(); err == nil {
+		t.Fatal("LineID > 128 bytes unexpectedly passed providermessages validation")
+	}
+	tooLongSender := validEvent()
+	tooLongSender.Sender = "+" + strings.Repeat("1", 512)
+	if err := tooLongSender.Validate(); err == nil {
+		t.Fatal("Sender > 512 bytes unexpectedly passed providermessages validation")
+	}
+}
+
 func validEvent() Event {
 	return Event{
 		SchemaVersion: SchemaVersion, EventID: "sip-call:1", LineID: "line-1",

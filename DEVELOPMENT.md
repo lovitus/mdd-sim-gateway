@@ -20,10 +20,13 @@ This guide covers toolchain requirements, local and CI validation commands, core
 Run from a clean checkout before submitting changes:
 
 ```bash
-# 1. Versioned acceptance ledger & repository hygiene gates
+# 1. Versioned acceptance ledger, policy & release-publisher hygiene gates
 node tools/repository-check.mjs --write
 node tools/repository-check.mjs
 node tools/repository-check.test.mjs
+node tools/acceptance-policy.test.mjs
+node tools/acceptance-evolution.test.mjs
+node tools/publish-release.test.mjs
 
 # 2. WebUI import-graph, unit/contract suites, and embedded Go asset parity
 (cd webui && npm ci && npm run test:all && MDD_KEEP_EMBED_SOURCE=1 npm run build:go)
@@ -61,13 +64,15 @@ git diff --check
 ### Cellular Voice and Data Borrowing Coexistence
 - On qualified Linux ModemManager/AT modems (static IPv4 and Ethernet MM DHCPv4 with owned route realms and `nftables` cgroup/mark isolation), cellular voice/SMS and borrowed data coexist under explicit owner coordination without releasing physical isolation guards (`mdd-cellular-guard.service`).
 
-### System Update Continuity and Fresh Bootstrap Identity
-- Linux server units (`mdd-core.service`, `mdd-egress.service`, `mdd-provider-apply.service`) use `Type=exec` and embed semantic `VERSION` metadata so `/v1/system/update/check` can compare published releases deterministically.
+### System Update Continuity, Installer Hardening, and Host Alerts
+- Linux server units (`mdd-core.service`, `mdd-egress.service`, `mdd-provider-apply.service`) use `Type=exec` (`systemd >= 240`, preflighted by `install-release.sh` alongside `umask 022` and explicit `Chmod` in `releaseinstall`) and embed semantic `VERSION` metadata so `/v1/system/update/check` can compare published releases deterministically.
 - Fresh server bootstrap generates P-256 ECDSA self-signed TLS certificates (for NSS/Chrome compatibility), while preserving existing server certificates and Agent pins across upgrades.
 - `mdd-updater` validates archive permissions and full `manifest.json` digests before staging, coordinates Core maintenance sidecars and Provider lease drains before service cutover, and refuses automatic rollback on uncertain activation.
+- Notification outboxes retain scrubbed `Acked: true` tombstones across both cellular and VoWiFi SMS sources, isolate corrupt rows per-key, and idempotently acknowledge already-receipted or permanently purged line sources without replaying notifications; `systemstatus` monitors gateway network/link-flap anomalies with multi-sample hysteresis to emit `host_alert` notifications without single-reconnect false positives.
 
-### Unified Agent Control-Link and Scoped Windows Local Management
-- Local `/v1/status` distinguishes local hardware runtime state (`running`) from Core WSS session state (`core_connection`: `connecting`, `connected`, `disconnected`, `retrying`, `stopped`) via `X-MDD-Agent-Core-Connection: 1`.
+### Carrier VoWiFi Defaults, Unified Agent Enrollment, and Fleet Metadata
+- Blank `AccessNetworkInfo` / `AccessType` on MCC `234`/`235` (`GB`) and `208-15` (`FR`) synthesize deterministic locally-administered `P-Access-Network-Info` (`;country=GB`/`FR`) and `wlan1` at render/runtime without mutating stored blank catalog fields or overriding explicit user values (PR #59 `97ff5bf`).
+- Local `/v1/status` distinguishes local hardware runtime state (`running`) from Core WSS session state (`core_connection`: `connecting`, `connected`, `disconnected`, `retrying`, `stopped`) via `X-MDD-Agent-Core-Connection: 1`; `agentlink` / `agenthost` bound WebSocket dial, write, and bidirectional ping liveness deadlines and perform fast initial reconnect after a previously healthy session before Core's 30s state TTL expires. `mdd-agent config enroll -config <path> -stdin` supports non-interactive `mdd-agent-connection` v1 package enrollment with mandatory `tls_sha256` pin checks, paired with `mdd-agent doctor` / `status -summary` diagnostics and optional Core-stored `label` / `region` / `notes` Agent metadata.
 - On Windows, `MDDAgent` remains the sole `LocalSystem` hardware/isolation owner:
   - When zero smart card readers are present and Windows stops trigger-started `SCardSvr`, `pcscmonitor` verifies via SCM (`StartType != Disabled`, `Stopped`) and SetupAPI (`0` present reader devices/interfaces) before reporting an empty ready reader inventory, reconnecting automatically on reader arrival.
   - Administrators may opt in a specific ordinary-user SID via `mdd-agent service-access -operator-sid <SID> -confirm-connection-authority`. This exposes only redacted state and allowlisted CAS connection edits over a verified local named pipe (granting only `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` on the active service process for peer verification, restored on revoke/shutdown), applied through Core-controlled restart.

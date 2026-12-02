@@ -28,6 +28,13 @@ const SchemaVersion = 1
 
 const NotificationSourceSchemaVersion = 1
 
+const (
+	maxLineIDBytes = 128
+	maxSenderBytes = 512
+)
+
+var ErrInvalidNotificationSource = errors.New("stored notification source is invalid")
+
 type Kind string
 
 const (
@@ -78,9 +85,9 @@ type NotificationSource struct {
 
 func (source NotificationSource) Validate() error {
 	if source.SchemaVersion != NotificationSourceSchemaVersion || !identifier(source.SourceID) ||
-		!identifier(source.LineID) || (source.Transport != "vowifi" && source.Transport != "cellular") ||
+		!identifierMax(source.LineID, maxLineIDBytes) || (source.Transport != "vowifi" && source.Transport != "cellular") ||
 		len(source.Body) > 16<<10 || source.ReceivedAt.IsZero() ||
-		(!source.Acked && (!validCardID(source.CardID) || strings.TrimSpace(source.Sender) == "")) ||
+		(!source.Acked && (!validCardID(source.CardID) || strings.TrimSpace(source.Sender) == "" || len(source.Sender) > maxSenderBytes)) ||
 		(source.Acked && (source.CardID != "" || source.Sender != "" || source.Body != "")) {
 		return errors.New("invalid message notification source")
 	}
@@ -102,7 +109,7 @@ func validCardID(value string) bool {
 
 func (event Event) Validate() error {
 	if event.SchemaVersion != SchemaVersion || !identifier(event.EventID) ||
-		!identifier(event.LineID) || !identifier(event.ProviderID) ||
+		!identifierMax(event.LineID, maxLineIDBytes) || !identifier(event.ProviderID) ||
 		!identifier(event.ProcessGeneration) || event.ObservedAt.IsZero() {
 		return errors.New("invalid provider message identity")
 	}
@@ -112,7 +119,8 @@ func (event Event) Validate() error {
 	}
 	switch event.Kind {
 	case KindReceived:
-		if strings.TrimSpace(event.Sender) == "" || (event.Body == "" && strings.TrimSpace(event.MessageID) == "") {
+		if strings.TrimSpace(event.Sender) == "" || len(event.Sender) > maxSenderBytes ||
+			(event.Body == "" && strings.TrimSpace(event.MessageID) == "") {
 			return errors.New("invalid received SMS")
 		}
 	case KindSubmitted:
@@ -134,8 +142,12 @@ func (event Event) Validate() error {
 }
 
 func identifier(value string) bool {
+	return identifierMax(value, 200)
+}
+
+func identifierMax(value string, maximum int) bool {
 	value = strings.TrimSpace(value)
-	if value == "" || len(value) > 200 {
+	if value == "" || len(value) > maximum {
 		return false
 	}
 	for _, character := range value {

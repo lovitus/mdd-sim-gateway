@@ -526,6 +526,7 @@ func checkConfig(parent context.Context, binary, path string) error {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, binary, "check", "-c", path)
+	command.Env = append(os.Environ(), "NO_COLOR=1", "DISABLE_COLOR=1")
 	payload, err := command.CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(payload))
@@ -547,6 +548,7 @@ type execProcess struct {
 
 func startProcess(binary, config string) (managedProcess, error) {
 	command := exec.Command(binary, "run", "-c", config)
+	command.Env = append(os.Environ(), "NO_COLOR=1", "DISABLE_COLOR=1")
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	if err := command.Start(); err != nil {
 		return nil, err

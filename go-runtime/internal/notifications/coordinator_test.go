@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -411,5 +414,174 @@ func TestActivationReminderIsIdempotentAcrossCyclesOnTheSameLocalDay(t *testing.
 	deliveries, err := store.Deliveries(10)
 	if err != nil || len(deliveries) != 1 {
 		t.Fatalf("deliveries=%+v err=%v", deliveries, err)
+	}
+}
+
+func TestCoordinatorDrainsOccurredAtDriftedDuplicateAndPurgedLineWithoutReplay(t *testing.T) {
+	store := openNotificationStore(t)
+	t0 := time.Date(2026, 9, 26, 18, 25, 38, 599463024, time.UTC)
+	drifted := time.Date(2026, 9, 26, 18, 26, 58, 515921818, time.UTC)
+	enableWebhook(t, store, t0)
+	if err := store.SeedReceipts(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := providermessages.OpenStore(filepath.Join(t.TempDir(), "messages.db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = messages.Close() })
+	smsEvent := providermessages.Event{
+		SchemaVersion: providermessages.SchemaVersion, EventID: "sip-call:sept26-dup",
+		LineID: "line-1", ProviderID: "provider-1", ProcessGeneration: "gen-1",
+		Kind: providermessages.KindReceived, ObservedAt: t0, Sender: "+447700900123", Recipient: "+447700900999", Body: "Verification code",
+	}
+	if _, _, err := messages.AcceptWithNotification(smsEvent, "8944100000000000001", t0); err != nil {
+		t.Fatal(err)
+	}
+	initialSources, err := messages.PendingNotificationSources(10)
+	if err != nil || len(initialSources) != 1 {
+		t.Fatalf("initial sources=%+v err=%v", initialSources, err)
+	}
+	sourceID := initialSources[0].SourceID
+	var sentCount atomic.Int32
+	engine, err := NewEngine(EngineConfig{
+		Context: t.Context(), Store: store,
+		Sender: senderFunc(func(context.Context, Delivery, Event, Config) Outcome {
+			sentCount.Add(1)
+			return Outcome{State: DeliveryDelivered, Code: "notification_delivered", Wrote: true}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := linecatalog.Line{SchemaVersion: 1, ID: "line-1", Name: "Line 1", CardID: "8944100000000000001"}
+	calls := &coordinatorCalls{}
+	sampledAt := drifted
+	logs := []string{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Context: t.Context(), Store: store, Engine: engine, SMS: messages, Calls: calls,
+		SystemStatus: coordinatorSystemStatus{snapshot: systemstatus.Snapshot{State: "complete", SampledAt: &sampledAt}},
+		Catalog:      coordinatorCatalog{snapshot: linecatalog.Snapshot{SchemaVersion: 1, Revision: 1, Lines: []linecatalog.Line{line}}, lines: map[string]linecatalog.Line{"line-1": line}},
+		Allowance:    coordinatorAllowance{"line-1": {SchemaVersion: 1, LineID: "line-1", Revision: 1}},
+		Now:          func() time.Time { return drifted },
+		Logf:         func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	})
+	if err != nil || engine.BindVerifier(coordinator) != nil {
+		t.Fatalf("coordinator err=%v", err)
+	}
+	defer coordinator.Close()
+	// First cycle intakes and acks the original SMS at t0; wait for delivery == 1.
+	if err := coordinator.cycle(); err != nil {
+		t.Fatalf("initial cycle err=%v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for sentCount.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sentCount.Load() != 1 {
+		t.Fatalf("expected 1 initial delivery, got %d", sentCount.Load())
+	}
+	// Simulate the legacy pre-v2.3.0 stuck outbox state: unacked source with drifted ReceivedAt + a purged line's unacked SMS.
+	purgedSMS := smsEvent
+	purgedSMS.LineID, purgedSMS.EventID = "line-purged", "sip-call:purged-line-sms"
+	if _, _, err := messages.AcceptWithNotification(purgedSMS, "8944100000000000002", drifted); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PurgeLine("line-purged"); err != nil {
+		t.Fatal(err)
+	}
+	syntheticSMS := &coordinatorSMS{sources: []providermessages.NotificationSource{
+		{SchemaVersion: 1, SourceID: sourceID, LineID: "line-1", CardID: "8944100000000000001",
+			Transport: "vowifi", Sender: smsEvent.Sender, Body: smsEvent.Body, ReceivedAt: drifted},
+		{SchemaVersion: 1, SourceID: "vowifi-sms-purged-test", LineID: "line-purged", CardID: "8944100000000000002",
+			Transport: "vowifi", Sender: "+447700900456", Body: "stale on purged line", ReceivedAt: drifted},
+	}}
+	coordinator.config.SMS = syntheticSMS
+	if err := coordinator.cycle(); err != nil {
+		t.Fatalf("drifted duplicate or purged line failed to drain cleanly: %v", err)
+	}
+	if len(syntheticSMS.acked) != 2 {
+		t.Fatalf("expected both drifted duplicate and purged-line sources acked, got %v", syntheticSMS.acked)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if sentCount.Load() != 1 {
+		t.Fatalf("drifted duplicate or purged line replayed notification: sent=%d", sentCount.Load())
+	}
+	// Genuine payload conflict on the same SourceID must still fail with a safe typed sub-code.
+	conflictSMS := &coordinatorSMS{sources: []providermessages.NotificationSource{
+		{SchemaVersion: 1, SourceID: sourceID, LineID: "line-1", CardID: "8944100000000000001",
+			Transport: "vowifi", Sender: smsEvent.Sender, Body: "DIFFERENT BODY", ReceivedAt: drifted},
+	}}
+	coordinator.config.SMS = conflictSMS
+	err = coordinator.cycle()
+	if err == nil || len(conflictSMS.acked) != 0 {
+		t.Fatalf("conflicting payload unexpectedly acked: err=%v acked=%v", err, conflictSMS.acked)
+	}
+	if code := notificationErrorCode(err); code != "notification_sms_source_failed:conflict" {
+		t.Fatalf("expected safe sub-code notification_sms_source_failed:conflict, got %q", code)
+	}
+}
+
+func TestCoordinatorEmitsHostAlertForNetworkLinkFlapping(t *testing.T) {
+	store := openNotificationStore(t)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	enableWebhook(t, store, t0)
+	if err := store.SeedReceipts(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var delivered []Event
+	var mu sync.Mutex
+	engine, err := NewEngine(EngineConfig{
+		Context: t.Context(), Store: store,
+		Sender: senderFunc(func(_ context.Context, _ Delivery, event Event, _ Config) Outcome {
+			mu.Lock()
+			delivered = append(delivered, event)
+			mu.Unlock()
+			return Outcome{State: DeliveryDelivered, Code: "notification_delivered", Wrote: true}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := systemstatus.Snapshot{
+		State: "complete", SampledAt: &t0,
+		Uplink: systemstatus.Section[systemstatus.UplinkInfo]{
+			State: systemstatus.SectionAvailable,
+			Value: &systemstatus.UplinkInfo{
+				PrimaryInterface: "wlan0", StatusCode: "network_link_flapping",
+				LinkFlapsWindow: 4, AgentBurstDropsWindow: 3, DisturbedSamplesWindow: 3,
+			},
+		},
+		Alerts: []systemstatus.Alert{{Severity: "warning", Code: "network_link_flapping", Scope: "host.network"}},
+	}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Context: t.Context(), Store: store, Engine: engine,
+		SMS: &coordinatorSMS{}, Calls: &coordinatorCalls{},
+		SystemStatus: coordinatorSystemStatus{snapshot: status},
+		Catalog:      coordinatorCatalog{snapshot: linecatalog.Snapshot{SchemaVersion: 1, Revision: 1}},
+		Allowance:    coordinatorAllowance{},
+		Now:          func() time.Time { return t0 },
+	})
+	if err != nil || engine.BindVerifier(coordinator) != nil {
+		t.Fatalf("coordinator err=%v", err)
+	}
+	defer coordinator.Close()
+	if err := coordinator.cycle(); err != nil {
+		t.Fatalf("reconcileHost network_link_flapping failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(delivered)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delivered) != 1 || delivered[0].Type != EventHostAlert || !strings.Contains(delivered[0].Title, "网络") {
+		t.Fatalf("expected 1 bilingual network host_alert delivery, got %+v", delivered)
 	}
 }

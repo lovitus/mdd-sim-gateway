@@ -58,6 +58,7 @@ func (manager *Manager) CreateAgentToken(id, request string, admit func(string) 
 		}
 		manager.agentTokens = pending.AgentTokens
 		manager.agentEnrollments = pending.AgentEnrollments
+		manager.agentMetadata = cloneAgentMetadata(pending.AgentMetadata)
 		manager.pendingEnrollment = nil
 	}
 	if prior, found := manager.agentEnrollments[id]; found {

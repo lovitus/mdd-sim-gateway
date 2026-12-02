@@ -18,6 +18,48 @@ public class ProtocolTest {
         assertThrows(IllegalArgumentException.class,()->new Setup("{\"version\":1,\"type\":\"mdd-agent-setup\",\"server\":\"https://gateway.test\",\"password\":\"secret\"}"));
         assertThrows(IllegalArgumentException.class,()->new Setup("{\"version\":2}"));
     }
+    @Test public void webuiConnectionPackageImportsPinnedAndSystemEnrollmentSafely()throws Exception{
+        String pin="ab".repeat(32),token="t".repeat(40);
+        Setup pinnedWss=new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1).put("agent_id","agent-android01")
+            .put("server_url","wss://gateway.test:8443/v1/agent/ws").put("server_token",token).put("tls_mode","pin").put("tls_sha256",pin).toString());
+        assertEquals("https://gateway.test:8443",pinnedWss.endpoint.origin);
+        assertEquals(pin,pinnedWss.endpoint.fingerprint);
+        assertEquals("agent-android01",pinnedWss.agentID);
+        assertEquals(token,pinnedWss.agentToken);
+        Setup ipv6Wss=new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1).put("agent_id","agent-v6")
+            .put("server_url","wss://[::1]:8443/v1/agent/ws").put("server_token",token).put("tls_mode","pin").put("tls_sha256",pin).toString());
+        assertEquals("https://[::1]:8443",ipv6Wss.endpoint.origin);
+        assertEquals("::1",ipv6Wss.endpoint.host);
+        Setup system=new Setup("  "+new JSONObject().put("kind","mdd-agent-connection").put("version",1).put("agent_id","agent-sys02")
+            .put("server_url","wss://gateway.test/v1/agent/ws").put("server_token",token).put("tls_mode","system").toString()+" \n");
+        assertEquals("https://gateway.test",system.endpoint.origin);
+        assertEquals("",system.endpoint.fingerprint);
+        assertEquals("agent-sys02",system.agentID);
+        Setup defaultPortWss=new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1).put("agent_id","agent-port443")
+            .put("server_url","wss://gateway.test:443/v1/agent/ws").put("server_token",token).put("tls_mode","system").toString());
+        assertEquals("https://gateway.test",defaultPortWss.endpoint.origin);
+        Setup httpsOrigin=new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1).put("agent_id","agent-https03")
+            .put("server_url","https://gateway.test:8443").put("server_token",token).put("tls_mode","pin").put("tls_sha256",pin).toString());
+        assertEquals("https://gateway.test:8443",httpsOrigin.endpoint.origin);
+        for(String badUrl:new String[]{
+            "ws://gateway.test:8443/v1/agent/ws",
+            "wss://gateway.test:8443/wrong",
+            "wss://gateway.test:8443",
+            "https://gateway.test:8443/v1/agent/ws",
+            "wss://u:p@gateway.test:8443/v1/agent/ws",
+            "wss://gateway.test:8443/v1/agent/ws?token=x",
+            "wss://gateway.test:8443/v1/agent/ws#frag"
+        }){
+            assertThrows(badUrl,IllegalArgumentException.class,()->new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1)
+                .put("agent_id","agent-bad").put("server_url",badUrl).put("server_token",token).put("tls_mode","system").toString()));
+        }
+        assertThrows(IllegalArgumentException.class,()->new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1)
+            .put("agent_id","agent-bad").put("server_url","wss://gateway.test:8443/v1/agent/ws").put("server_token",token).put("tls_mode","pin").toString()));
+        assertThrows(IllegalArgumentException.class,()->new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1)
+            .put("agent_id","agent-bad").put("server_url","wss://gateway.test/v1/agent/ws").put("server_token","short").put("tls_mode","system").toString()));
+        assertThrows(IllegalArgumentException.class,()->new Setup(new JSONObject().put("kind","mdd-agent-connection").put("version",1)
+            .put("agent_id","agent-bad").put("server_url","wss://gateway.test/v1/agent/ws").put("server_token",token).put("tls_mode","system").put("password","no").toString()));
+    }
     @Test public void reconnectIsBoundedWithJitterAndReset(){Retry r=new Retry(new Random(42));Set<Long> values=new HashSet<>();for(int i=0;i<100;i++){long n=r.next();assertTrue(n>=500&&n<120500);values.add(n);}assertTrue(values.size()>20);r.healthy();assertTrue(r.next()<1500);}
     @Test public void incomingUsesProviderCallIdentity()throws Exception{
         JSONObject line=Json.obj("id","line-a","card_id","89012345678901234567","enabled",true),in=Json.obj("call_id","provider-incoming","caller","+12345678900");

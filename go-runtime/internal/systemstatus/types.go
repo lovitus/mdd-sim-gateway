@@ -35,6 +35,7 @@ type Snapshot struct {
 	SwapRateKnown   bool                     `json:"swap_rate_known"`
 	Power           Section[PowerInfo]       `json:"power"`
 	DefaultRoute    Section[RouteInfo]       `json:"default_route"`
+	Uplink          Section[UplinkInfo]      `json:"uplink"`
 	Disk            Section[DiskInfo]        `json:"disk"`
 	Network         Section[NetworkInfo]     `json:"network"`
 	Temperatures    Section[TemperatureInfo] `json:"temperatures"`
@@ -107,19 +108,41 @@ type NetworkInfo struct {
 }
 
 type NetworkInterface struct {
-	Name        string   `json:"name"`
-	MTU         int      `json:"mtu"`
-	Addresses   []string `json:"addresses"`
-	IOAvailable bool     `json:"io_available"`
-	IOCode      string   `json:"io_code,omitempty"`
-	BytesSent   uint64   `json:"bytes_sent"`
-	BytesRecv   uint64   `json:"bytes_recv"`
-	PacketsSent uint64   `json:"packets_sent"`
-	PacketsRecv uint64   `json:"packets_recv"`
-	ErrorsIn    uint64   `json:"errors_in"`
-	ErrorsOut   uint64   `json:"errors_out"`
-	DropsIn     uint64   `json:"drops_in"`
-	DropsOut    uint64   `json:"drops_out"`
+	Name           string   `json:"name"`
+	MTU            int      `json:"mtu"`
+	OperState      string   `json:"oper_state,omitempty"`
+	CarrierChanges *uint64  `json:"carrier_changes,omitempty"`
+	Addresses      []string `json:"addresses"`
+	IOAvailable    bool     `json:"io_available"`
+	IOCode         string   `json:"io_code,omitempty"`
+	BytesSent      uint64   `json:"bytes_sent"`
+	BytesRecv      uint64   `json:"bytes_recv"`
+	PacketsSent    uint64   `json:"packets_sent"`
+	PacketsRecv    uint64   `json:"packets_recv"`
+	ErrorsIn       uint64   `json:"errors_in"`
+	ErrorsOut      uint64   `json:"errors_out"`
+	DropsIn        uint64   `json:"drops_in"`
+	DropsOut       uint64   `json:"drops_out"`
+}
+
+type UplinkInfo struct {
+	PrimaryInterface       string  `json:"primary_interface,omitempty"`
+	OperState              string  `json:"oper_state,omitempty"`
+	StatusCode             string  `json:"status_code"`
+	CarrierChangesTotal    *uint64 `json:"carrier_changes_total,omitempty"`
+	LinkFlapsWindow        int     `json:"link_flaps_10m"`
+	RouteChangesWindow     int     `json:"route_changes_10m"`
+	AgentBurstDropsWindow  int     `json:"agent_burst_drops_10m"`
+	ModemFlapsWindow       int     `json:"modem_flaps_10m"`
+	DisturbedSamplesWindow int     `json:"disturbed_samples_10m"`
+	PacketErrorsPerSecond  float64 `json:"packet_errors_per_second"`
+	PacketLossPercent      float64 `json:"packet_loss_percent"`
+}
+
+type LinkAnomalyCounters struct {
+	AgentDisconnects uint64
+	AgentBurstDrops  uint64
+	ModemFlaps       uint64
 }
 
 type TemperatureInfo struct {
@@ -170,6 +193,7 @@ func unavailableSnapshot(interval time.Duration) Snapshot {
 		Load:         unavailableSection[LoadInfo]("load_pending"),
 		Memory:       unavailableSection[MemoryInfo]("memory_pending"),
 		Swap:         unavailableSection[SwapInfo]("swap_pending"),
+		Uplink:       unavailableSection[UplinkInfo]("uplink_pending"),
 		Disk:         unavailableSection[DiskInfo]("disk_pending"),
 		Network:      unavailableSection[NetworkInfo]("network_pending"),
 		Temperatures: unavailableSection[TemperatureInfo]("temperature_pending"),

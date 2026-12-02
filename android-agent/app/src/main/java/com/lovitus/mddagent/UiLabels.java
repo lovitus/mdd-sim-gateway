@@ -2,10 +2,16 @@ package com.lovitus.mddagent;
 
 import android.content.Context;
 import org.json.JSONObject;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Presentation of existing machine fields; never permission or routing logic. */
 final class UiLabels {
     static final int OK=0xff0c6b64, WARNING=0xff8a5100, ERROR=0xffb3261e, NEUTRAL=0xff52616b;
+    private static final Pattern OTP_PREFIX = Pattern.compile(
+        "(?i)(?:验证码|校验码|动态码|确认码|安全码|认证码|verification\\s*code|security\\s*code|auth(?:entication)?\\s*code|login\\s*code|passcode|otp|\\bcode\\b|\\bG-)[^0-9+]{0,14}(?<![0-9+])([0-9]{4,8})(?![0-9])");
+    private static final Pattern OTP_SUFFIX = Pattern.compile(
+        "(?i)(?<![0-9+-])([0-9]{4,8})(?![0-9-])[^\\n]{0,20}(?:验证码|校验码|动态码|确认码|安全码|is\\s+your\\s+[a-z0-9 _-]{0,24}(?:code|otp|passcode)|for\\s+verification)");
     private UiLabels(){}
     static int routeState(JSONObject line,String mode,boolean sms,boolean online){
         if(!online)return R.string.route_offline;
@@ -28,6 +34,32 @@ final class UiLabels {
         if(state==R.string.route_unavailable)return ERROR;
         if(state==R.string.route_busy||state==R.string.route_unknown||state==R.string.route_connecting)return WARNING;
         return 0xff616161;
+    }
+    static int routePillBg(int state){
+        if(state==R.string.route_ready)return 0xffe6f4ea;
+        if(state==R.string.route_unavailable)return 0xfffce8e6;
+        if(state==R.string.route_busy||state==R.string.route_unknown||state==R.string.route_connecting)return 0xfffef3dc;
+        return 0xffeceff1;
+    }
+    static int routePillStroke(int state){
+        if(state==R.string.route_ready)return 0xffa8dab5;
+        if(state==R.string.route_unavailable)return 0xfff4b8b4;
+        if(state==R.string.route_busy||state==R.string.route_unknown||state==R.string.route_connecting)return 0xfff3cf8a;
+        return 0xffcfd8dc;
+    }
+    static String middleIccid(String card){
+        if(card==null)return "";
+        String clean=card.trim();
+        if(clean.length()<=11)return clean;
+        return clean.substring(0,6)+"…"+clean.substring(clean.length()-4);
+    }
+    static String extractVerificationCode(String body){
+        if(body==null||body.isEmpty())return "";
+        Matcher prefix=OTP_PREFIX.matcher(body);
+        if(prefix.find())return prefix.group(1);
+        Matcher suffix=OTP_SUFFIX.matcher(body);
+        if(suffix.find())return suffix.group(1);
+        return "";
     }
     static String messageTime(Context context,JSONObject event){
         String value=event.optString("received_at",event.optString("observed_at"));
@@ -83,7 +115,11 @@ final class UiLabels {
         }
     }
     static String transport(Context context,String mode){return mode.equals("cellular")?context.getString(R.string.cellular):mode.equals("vowifi")?"VoWiFi":context.getString(R.string.unknown);}
-    static String cardSuffix(Context context,String card){return context.getString(R.string.card_suffix,card.substring(Math.max(0,card.length()-4)));}
+    static String cardSuffix(Context context,String card){
+        if(card==null||card.trim().isEmpty())return "";
+        if(card.trim().length()>11)return middleIccid(card);
+        return context.getString(R.string.card_suffix,card.substring(Math.max(0,card.length()-4)));
+    }
     static String line(Context context,JSONObject line){
         String name=line.optString("name"),number=line.optString("number"),card=line.optString("card_id");
         if(name.isEmpty())name=line.optString("id");

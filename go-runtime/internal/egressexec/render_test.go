@@ -32,6 +32,10 @@ func TestRenderProductionStyleShadowsocksAsLoopbackUDPProxy(t *testing.T) {
 		t.Fatalf("exit=%+v", exit)
 	}
 	var config struct {
+		Log struct {
+			Disabled *bool  `json:"disabled"`
+			Level    string `json:"level"`
+		} `json:"log"`
 		DNS struct {
 			Servers []struct {
 				Type     string `json:"type"`
@@ -44,6 +48,9 @@ func TestRenderProductionStyleShadowsocksAsLoopbackUDPProxy(t *testing.T) {
 	}
 	if err := json.Unmarshal(rendered.Config, &config); err != nil {
 		t.Fatal(err)
+	}
+	if config.Log.Disabled == nil || *config.Log.Disabled || config.Log.Level != "warn" {
+		t.Fatalf("expected sing-box log {disabled:false, level:warn}, got %+v", config.Log)
 	}
 	if len(config.DNS.Servers) != 1 || config.DNS.Servers[0].Type != "local" || !config.DNS.Servers[0].PreferGo {
 		t.Fatal("bootstrap DNS must not depend on the default link having resolved DNS servers")

@@ -14,6 +14,7 @@ func cloneSnapshot(source Snapshot) Snapshot {
 	result.Swap = cloneSimpleSection(source.Swap)
 	result.Power = cloneSimpleSection(source.Power)
 	result.DefaultRoute = cloneSimpleSection(source.DefaultRoute)
+	result.Uplink = cloneUplinkSection(source.Uplink)
 	result.Disk = cloneSimpleSection(source.Disk)
 	result.Network = cloneNetworkSection(source.Network)
 	result.Temperatures = cloneTemperatureSection(source.Temperatures)
@@ -45,6 +46,20 @@ func cloneSimpleSection[T any](source Section[T]) Section[T] {
 	return result
 }
 
+func cloneUplinkSection(source Section[UplinkInfo]) Section[UplinkInfo] {
+	result := source
+	if source.Value == nil {
+		return result
+	}
+	value := *source.Value
+	if source.Value.CarrierChangesTotal != nil {
+		cc := *source.Value.CarrierChangesTotal
+		value.CarrierChangesTotal = &cc
+	}
+	result.Value = &value
+	return result
+}
+
 func cloneNetworkSection(source Section[NetworkInfo]) Section[NetworkInfo] {
 	result := source
 	if source.Value == nil {
@@ -56,6 +71,10 @@ func cloneNetworkSection(source Section[NetworkInfo]) Section[NetworkInfo] {
 	}
 	for index, current := range source.Value.Interfaces {
 		value.Interfaces[index].Addresses = cloneSlice(current.Addresses)
+		if current.CarrierChanges != nil {
+			cc := *current.CarrierChanges
+			value.Interfaces[index].CarrierChanges = &cc
+		}
 	}
 	result.Value = &value
 	return result

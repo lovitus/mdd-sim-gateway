@@ -38,6 +38,7 @@ type Server struct {
 	mux                *http.ServeMux
 	auth               func(http.Handler) http.Handler
 	agents             AgentFacts
+	agentMetadata      AgentMetadataSource
 	modemPolicies      ModemPolicyRuntime
 	browser            BrowserSessionVerifier
 	control            http.Handler
@@ -345,6 +346,14 @@ func WithWebSettings(handler http.Handler) Option {
 
 func WithHostModemSettings(handler http.Handler) Option {
 	return func(server *Server) { server.hostModemSettings = handler }
+}
+
+type AgentMetadataSource interface {
+	AgentMetadataFor(agentID string) (label, region, notes string)
+}
+
+func WithAgentMetadata(source AgentMetadataSource) Option {
+	return func(server *Server) { server.agentMetadata = source }
 }
 
 func WithDevicePresentation(store *DevicePresentation) Option {
@@ -743,7 +752,7 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 	defer cancel()
 	agents := []agentlink.ConnectionStatus{}
 	if s.agents != nil {
-		agents = s.agents.Statuses()
+		agents = s.enrichedAgentStatuses()
 	}
 	at := s.now().UTC()
 	messages := []providermessages.Record{}
@@ -802,7 +811,7 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 func (s *Server) agentList(response http.ResponseWriter, _ *http.Request) {
 	agents := []agentlink.ConnectionStatus{}
 	if s.agents != nil {
-		agents = s.agents.Statuses()
+		agents = s.enrichedAgentStatuses()
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"at": s.now().UTC(), "agents": agents})
 }
@@ -810,11 +819,30 @@ func (s *Server) agentList(response http.ResponseWriter, _ *http.Request) {
 func (s *Server) agent(response http.ResponseWriter, request *http.Request) {
 	if s.agents != nil {
 		if status, found := s.agents.Status(strings.TrimSpace(request.PathValue("agentID"))); found {
-			writeJSON(response, http.StatusOK, status)
+			writeJSON(response, http.StatusOK, s.enrichAgentStatus(status))
 			return
 		}
 	}
 	writeJSON(response, http.StatusNotFound, map[string]string{"code": "agent_offline"})
+}
+
+func (s *Server) enrichedAgentStatuses() []agentlink.ConnectionStatus {
+	statuses := s.agents.Statuses()
+	if s.agentMetadata == nil || len(statuses) == 0 {
+		return statuses
+	}
+	result := make([]agentlink.ConnectionStatus, len(statuses))
+	for idx, status := range statuses {
+		result[idx] = s.enrichAgentStatus(status)
+	}
+	return result
+}
+
+func (s *Server) enrichAgentStatus(status agentlink.ConnectionStatus) agentlink.ConnectionStatus {
+	if s.agentMetadata != nil {
+		status.Label, status.Region, status.Notes = s.agentMetadata.AgentMetadataFor(status.AgentID)
+	}
+	return status
 }
 
 func (s *Server) protect(handler http.Handler) http.Handler {

@@ -6,7 +6,7 @@ import {agentCredentialChange} from '../systemAdapter.js'
 import AgentEnrollment from './AgentEnrollment.jsx'
 
 // Adapted from SystemV1's scoped credential workflow; never read or set a shared token.
-export default function AgentCredentials({ showToast, fingerprint }) {
+export default function AgentCredentials({ showToast, fingerprint, releaseVersion = '2.3.0' }) {
   const { t } = useI18n()
   const [credentials, setCredentials] = useState(null)
   const [agents, setAgents] = useState([])
@@ -42,7 +42,7 @@ export default function AgentCredentials({ showToast, fingerprint }) {
   const ids = [...new Set([...(credentials?.active || []), ...(credentials?.revoked || []), ...agents.map(agent => agent.agent_id)])].sort()
   return <section className="u-agent-credentials">
     <h3>{t('Agent credentials')}</h3>
-    <AgentEnrollment fingerprint={fingerprint} onCreated={setCredentials} showToast={showToast} operationLock={inFlight} disabled={busy || !credentials}/>
+    <AgentEnrollment fingerprint={fingerprint} releaseVersion={releaseVersion} onCreated={setCredentials} showToast={showToast} operationLock={inFlight} disabled={busy || !credentials}/>
     {error && <p role="alert" className="u-error">{error}</p>}
     <div className="u-detail"><span>{t('Authentication mode')}</span><b>{credentials?.mode || t('Unknown')}</b></div>
     <button className="btn btn-ghost" disabled={busy || !credentials} onClick={() => change('set_mode')}>{t(credentials?.mode === 'scoped' ? 'Enable transition mode' : 'Disable shared fallback')}</button>

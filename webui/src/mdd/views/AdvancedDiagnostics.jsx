@@ -2,9 +2,11 @@ import React, {useEffect, useRef, useState} from 'react'
 import {api} from '../api.js'
 import {useI18n} from '../i18n.jsx'
 import {diagnosticReport, runAdvancedDiagnostics} from '../advancedDiagnostics.js'
+import {buildRichLineOption} from '../linePresentation.js'
+import RichSelect from './RichSelect.jsx'
 
-export default function AdvancedDiagnostics({instances=[], callCoordinator, subscribe}) {
-  const {language}=useI18n()
+export default function AdvancedDiagnostics({instances=[], cards=[], devices=[], agents=[], callCoordinator, subscribe}) {
+  const {language, t}=useI18n()
   const zh=language==='zh'
   const [rows,setRows]=useState([])
   const [running,setRunning]=useState(false)
@@ -55,10 +57,18 @@ export default function AdvancedDiagnostics({instances=[], callCoordinator, subs
       <span role="status">{zh?({not_run:'未运行',running:'运行中',completed:'检查结束',cancelled:'已取消'}[outcome]):outcome}</span>
     </div>
     <div className="u-inline" style={{flexWrap:'wrap',gap:8,marginTop:16}}>
-      <select aria-label={zh?'媒体测试线路':'Media test line'} value={lineID} disabled={running} onChange={event=>setLineID(event.target.value)} style={{maxWidth:'100%'}}>
-        <option value="">{zh?'选择线路':'Select line'}</option>
-        {instances.map(line=><option key={line.id} value={line.id}>{line.name||line.id}</option>)}
-      </select>
+      <RichSelect
+        ariaLabel={zh?'媒体测试线路':'Media test line'}
+        value={lineID}
+        disabled={running}
+        placeholder={zh?'选择线路':'Select line'}
+        options={[
+          { value: '', title: zh?'选择线路':'Select line', statusTone: 'muted' },
+          ...instances.map(line => buildRichLineOption(line, { cards, devices, agents, service: 'call', callCoordinator, translate: t })),
+        ]}
+        onChange={value => setLineID(value)}
+        style={{flex:'1 1 280px', maxWidth:520, minWidth:0}}
+      />
       <button className="btn btn-ghost" disabled={running||!selected?.operations?.vowifi_call?.ready||!callCoordinator?.verifyMedia} onClick={media}>{zh?'免费双向媒体测试':'No-charge bidirectional media test'}</button>
     </div>
     <div className="u-inline" style={{flexWrap:'wrap',gap:16,margin:'16px 0'}}>

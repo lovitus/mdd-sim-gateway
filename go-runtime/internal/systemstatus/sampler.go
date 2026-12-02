@@ -15,17 +15,26 @@ const (
 )
 
 type Config struct {
-	Context   context.Context
-	DataPath  string
-	Collector Collector
-	Interval  time.Duration
-	Timeout   time.Duration
-	Now       func() time.Time
+	Context           context.Context
+	DataPath          string
+	Collector         Collector
+	Interval          time.Duration
+	Timeout           time.Duration
+	Now               func() time.Time
+	LinkAnomalySource func(time.Time) LinkAnomalyCounters
 }
 
 type Sampler struct {
-	swapPressureStreak int
-	collector          Collector
+	swapPressureStreak    int
+	uplinkBaselineKnown   bool
+	hasPrevAnomaly        bool
+	prevAnomaly           LinkAnomalyCounters
+	uplinkHistory         []uplinkSampleObservation
+	uplinkFlapActive      bool
+	networkLossStreak     int
+	networkCritLossStreak int
+	anomalySource         func(time.Time) LinkAnomalyCounters
+	collector             Collector
 	interval           time.Duration
 	timeout            time.Duration
 	now                func() time.Time
@@ -67,8 +76,18 @@ func New(config Config) (*Sampler, error) {
 	ctx, cancel := context.WithCancel(config.Context)
 	return &Sampler{
 		collector: config.Collector, interval: config.Interval, timeout: config.Timeout,
-		now: config.Now, ctx: ctx, cancel: cancel, results: make(chan Snapshot, 1),
+		now: config.Now, anomalySource: config.LinkAnomalySource,
+		ctx: ctx, cancel: cancel, results: make(chan Snapshot, 1),
 	}, nil
+}
+
+func (sampler *Sampler) SetLinkAnomalySource(source func(time.Time) LinkAnomalyCounters) {
+	if sampler == nil {
+		return
+	}
+	sampler.mu.Lock()
+	sampler.anomalySource = source
+	sampler.mu.Unlock()
 }
 
 func (sampler *Sampler) Start() {

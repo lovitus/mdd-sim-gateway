@@ -335,11 +335,17 @@ async function goCellularSIMs() {
     if (!/^\d{18,22}$/.test(iccid) || seen.has(iccid)) continue
     seen.add(iccid)
     const line = byLine.get(String(device.instance_id || ''))
+    const agent = (snapshot.agents || []).find(item => item.agent_id === device.agent_id)
     sims.push({
       iccid,
       phone: device.sim?.number || line?.msisdn || '',
       line_name: line?.name || device.sim?.name || '',
       line_id: line?.id || '',
+      carrier: device.cellular?.operator || device.sim?.carrier?.name || (line?.mcc && line?.mnc ? `${line.mcc}-${line.mnc}` : ''),
+      country: line?.proxy_country || '',
+      agent_id: device.agent_id || '',
+      agent_label: agent?.label || agent?.topology?.host?.hostname || device.agent_id || '',
+      device_name: device.name || '',
       online: device.present !== false && device.mode === 'adapted' &&
         device.capabilities?.cellular?.available === true,
       allowed: device.capabilities?.cellular?.desired === true,
@@ -713,7 +719,7 @@ Object.assign(api, {
       j('GET', '/v1/system/status'), j('GET', '/v1/system/runtime'),
     ])
     return { ...status, ...runtime, version: runtime.build_version || runtime.module_version || '',
-      repository_url: 'https://github.com/MddIdd/mdd-sim-gateway', runtime }
+      repository_url: 'https://github.com/lovitus/mdd-sim-gateway', runtime }
   },
   diagnosticsV1: () => j('GET', '/v1/diagnostics'),
   advancedDiagnosticRead: resource => {

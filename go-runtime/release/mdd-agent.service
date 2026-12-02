@@ -2,6 +2,7 @@
 Description=MDD Agent for local PC/SC and eUICC devices
 After=mdd-cellular-guard.service network-online.target pcscd.socket
 Wants=network-online.target pcscd.socket
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

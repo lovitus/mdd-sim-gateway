@@ -384,3 +384,59 @@ func testHostConfig(serverURL string, client *http.Client) Config {
 		Recovery: recovery.Policy{Base: time.Millisecond, Cap: 10 * time.Millisecond},
 	}
 }
+
+func TestAgentHostReconnectsFastInsteadOfClampingFirstRetryTo30Seconds(t *testing.T) {
+	server, err := agentlink.NewServer(agentlink.TokenResolverFunc(func(context.Context, string) (string, error) {
+		return hostTestToken, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server)
+	defer httpServer.Close()
+
+	cfg := testHostConfig(strings.Replace(httpServer.URL, "http://", "ws://", 1)+"/v1/agent/ws", httpServer.Client())
+	cfg.Recovery = recovery.Policy{Base: 50 * time.Millisecond, Cap: 30 * time.Second}
+	worker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx, func() {}) }()
+	defer func() {
+		cancel()
+		<-done
+		_ = worker.Close()
+	}()
+
+	waitConnected := func(label string, maxWait time.Duration) {
+		deadline := time.Now().Add(maxWait)
+		for time.Now().Before(deadline) {
+			if _, ok := server.Status("agent-1"); ok && worker.CoreConnection().State == "connected" {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		conn := worker.CoreConnection()
+		t.Fatalf("%s: agent did not connect within %s (coreConnection=%+v)", label, maxWait, conn)
+	}
+
+	waitConnected("initial connect", 2*time.Second)
+	// Force a transport drop and verify reconnect happens well inside Core's 30s state TTL.
+	server.DisconnectAgent("agent-1")
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		conn := worker.CoreConnection()
+		if conn.State == "retrying" && time.Until(conn.RetryAt) > 5*time.Second {
+			t.Fatalf("first reconnect clamped above 5s (%s remaining), guaranteeing Core 30s TTL expiry", time.Until(conn.RetryAt))
+		}
+		if conn.State == "connected" {
+			if _, ok := server.Status("agent-1"); ok {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitConnected("post-drop fast reconnect", 2*time.Second)
+}

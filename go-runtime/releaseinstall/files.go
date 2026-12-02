@@ -17,6 +17,9 @@ func ensureDirectory(path string, mode os.FileMode, uid, gid, parentUID, parentG
 		if err := os.Mkdir(path, mode); err != nil {
 			return err
 		}
+		if err := os.Chmod(path, mode); err != nil {
+			return err
+		}
 		if err := os.Chown(path, uid, gid); err != nil {
 			return err
 		}

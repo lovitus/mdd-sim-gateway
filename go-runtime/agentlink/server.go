@@ -20,7 +20,7 @@ const (
 	minimumTokenBytes = 32
 	maximumMessage    = 64 << 10
 	defaultPingEvery  = 10 * time.Second
-	defaultPingWait   = 5 * time.Second
+	defaultPingWait   = 10 * time.Second
 )
 
 type TokenResolver interface {
@@ -55,6 +55,11 @@ var (
 	ErrModemAmbiguous               = errors.New("modem and SIM identity is present on multiple Agents")
 )
 
+type disconnectObservation struct {
+	agentID string
+	at      time.Time
+}
+
 type Server struct {
 	maintenance          map[string]string
 	updateMaintenance    string
@@ -65,6 +70,11 @@ type Server struct {
 	admitting            map[string]int
 	enrolling            map[string]bool
 	credentialEpoch      uint64
+	disconnectHistory    []disconnectObservation
+	lastBurstAt          time.Time
+	agentDisconnects     uint64
+	agentBurstDrops      uint64
+	modemFlaps           atomic.Uint64
 	modemAdmission       ModemRouteAdmission
 	events               ModemEventSink
 	nextID               atomic.Uint64
@@ -74,6 +84,8 @@ type Server struct {
 
 type serverConnection struct {
 	defaultsSent bool
+	revoked      bool
+	modemFlaps   *atomic.Uint64
 	lastDefaults *DeviceDefaults
 	hello        Hello
 	socket       *websocket.Conn
@@ -94,6 +106,9 @@ type serverConnection struct {
 
 type ConnectionStatus struct {
 	AgentID           string            `json:"agent_id"`
+	Label             string            `json:"label,omitempty"`
+	Region            string            `json:"region,omitempty"`
+	Notes             string            `json:"notes,omitempty"`
 	ProcessGeneration string            `json:"process_generation"`
 	ConnectedAt       time.Time         `json:"connected_at"`
 	LastSeen          time.Time         `json:"last_seen"`
@@ -342,6 +357,7 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	connection := &serverConnection{
 		hello: *first.Hello, socket: socket, closed: make(chan struct{}),
 		pending: make(map[string]chan envelope), connectedAt: time.Now(),
+		modemFlaps: &server.modemFlaps,
 	}
 	connection.capabilities = append([]string(nil), features...)
 	connection.lastSeen.Store(connection.connectedAt.UnixNano())
@@ -406,6 +422,7 @@ func (server *Server) DisconnectAgent(agentID string) {
 	connections := make([]*serverConnection, 0, len(server.agents))
 	for currentID, connection := range server.agents {
 		if agentID == "" || currentID == agentID {
+			connection.revoked = true
 			connections = append(connections, connection)
 		}
 	}
@@ -1651,9 +1668,13 @@ func (server *Server) add(connection *serverConnection, credentialEpoch uint64) 
 }
 
 func (server *Server) remove(connection *serverConnection) {
+	now := time.Now().UTC()
 	server.mu.Lock()
 	if server.agents[connection.hello.AgentID] == connection {
 		delete(server.agents, connection.hello.AgentID)
+		if !connection.revoked {
+			server.recordUnexpectedDisconnectLocked(connection.hello.AgentID, now)
+		}
 	}
 	server.mu.Unlock()
 	connection.mu.Lock()
@@ -1663,6 +1684,42 @@ func (server *Server) remove(connection *serverConnection) {
 		close(connection.closed)
 	}
 	connection.mu.Unlock()
+}
+
+func (server *Server) recordUnexpectedDisconnectLocked(agentID string, now time.Time) {
+	const burstWindow = 15 * time.Second
+	server.agentDisconnects++
+	cutoff := now.Add(-burstWindow)
+	kept := server.disconnectHistory[:0]
+	distinct := map[string]struct{}{agentID: {}}
+	for _, entry := range server.disconnectHistory {
+		if !entry.at.Before(cutoff) {
+			kept = append(kept, entry)
+			distinct[entry.agentID] = struct{}{}
+		}
+	}
+	kept = append(kept, disconnectObservation{agentID: agentID, at: now})
+	if len(kept) > 128 {
+		kept = append([]disconnectObservation(nil), kept[len(kept)-128:]...)
+	}
+	server.disconnectHistory = kept
+	if len(distinct) >= 2 && (server.lastBurstAt.IsZero() || !now.Before(server.lastBurstAt.Add(burstWindow))) {
+		server.agentBurstDrops++
+		server.lastBurstAt = now
+	}
+}
+
+// LinkAnomalyCounters returns monotonic transport/hardware churn counters observed
+// by Core across authenticated Agent sessions.
+func (server *Server) LinkAnomalyCounters() (agentDisconnects, agentBurstDrops, modemFlaps uint64) {
+	if server == nil {
+		return 0, 0, 0
+	}
+	server.mu.RLock()
+	agentDisconnects = server.agentDisconnects
+	agentBurstDrops = server.agentBurstDrops
+	server.mu.RUnlock()
+	return agentDisconnects, agentBurstDrops, server.modemFlaps.Load()
 }
 
 func (server *Server) readLoop(ctx context.Context, connection *serverConnection) {
@@ -1773,6 +1830,22 @@ func (connection *serverConnection) applyHealth(report HealthReport) error {
 		if err != nil {
 			return err
 		}
+		if connection.modemFlaps != nil && connection.healthSeq > 0 && connection.topology != nil && len(connection.topology.Modems) > 0 {
+			nextByEquip := make(map[string]string, len(report.Topology.Modems))
+			for _, modem := range report.Topology.Modems {
+				if modem.EquipmentID != "" {
+					nextByEquip[modem.EquipmentID] = modem.AttachmentID
+				}
+			}
+			for _, prev := range connection.topology.Modems {
+				if prev.EquipmentID == "" {
+					continue
+				}
+				if nextAttach, ok := nextByEquip[prev.EquipmentID]; !ok || (prev.AttachmentID != "" && nextAttach != prev.AttachmentID) {
+					connection.modemFlaps.Add(1)
+				}
+			}
+		}
 		connection.topology = cloneTopology(report.Topology)
 		// The authenticated Agent's wire revision is valid only for deciding
 		// whether its later lightweight heartbeat refers to the same payload.
@@ -1797,6 +1870,7 @@ func cloneTopology(source *TopologySnapshot) *TopologySnapshot {
 func (connection *serverConnection) keepalive(ctx context.Context, every, wait time.Duration) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
+	missed := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -1806,9 +1880,17 @@ func (connection *serverConnection) keepalive(ctx context.Context, every, wait t
 			err := connection.socket.Ping(pingContext)
 			cancel()
 			if err != nil {
-				connection.socket.CloseNow()
-				return
+				if ctx.Err() != nil {
+					return
+				}
+				missed++
+				if missed >= 2 {
+					connection.socket.CloseNow()
+					return
+				}
+				continue
 			}
+			missed = 0
 			connection.lastSeen.Store(time.Now().UnixNano())
 		}
 	}

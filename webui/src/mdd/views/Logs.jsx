@@ -38,7 +38,7 @@ function ansi(text) {
   return out
 }
 
-export default function Logs({ selected, instances, cards, devices, setSelected, callCoordinator }) {
+export default function Logs({ selected, instances, cards, devices, agents = [], setSelected, callCoordinator }) {
   const { t } = useI18n()
   const id = selected?.id
   const [logs, setLogs] = useState({})
@@ -91,7 +91,7 @@ export default function Logs({ selected, instances, cards, devices, setSelected,
 
   if (!id) return (
     <div>
-      <SimSelector instances={instances} cards={cards} devices={devices} selected={selected}
+      <SimSelector instances={instances} cards={cards} devices={devices} agents={agents} selected={selected}
         setSelected={setSelected} label={t('Show logs for')}
         callCoordinator={callCoordinator} showVoiceReadiness />
       <div style={{ color: 'var(--text-dim)' }}>{t('Select a line to view diagnostic logs.')}</div>
@@ -100,7 +100,7 @@ export default function Logs({ selected, instances, cards, devices, setSelected,
 
   return (
     <div>
-      <SimSelector instances={instances} cards={cards} devices={devices} selected={selected}
+      <SimSelector instances={instances} cards={cards} devices={devices} agents={agents} selected={selected}
         setSelected={setSelected} label={t('Show logs for')}
         callCoordinator={callCoordinator} showVoiceReadiness />
       <div style={{ display: 'flex', flexWrap:'wrap', gap: 8, marginBottom: 12, alignItems: 'center' }}>

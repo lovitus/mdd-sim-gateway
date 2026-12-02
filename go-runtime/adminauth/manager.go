@@ -30,7 +30,7 @@ const (
 	SessionCookie       = "mdd_session"
 	SessionTTL          = 12 * time.Hour
 	maxSessions         = 1024
-	maxAuthBytes        = 16 << 10
+	maxAuthBytes        = 64 << 10
 	maxAgentCredentials = 64
 	maxLoginDerivations = 2
 )
@@ -63,6 +63,14 @@ type credentialFile struct {
 	AgentTokenMode   string                     `json:"agent_token_mode,omitempty"`
 	AgentTokens      map[string]string          `json:"agent_tokens,omitempty"`
 	AgentEnrollments map[string]agentEnrollment `json:"agent_enrollments,omitempty"`
+	AgentMetadata    map[string]AgentMetadata   `json:"agent_metadata,omitempty"`
+}
+
+type AgentMetadata struct {
+	Label     string    `json:"label,omitempty"`
+	Region    string    `json:"region,omitempty"`
+	Notes     string    `json:"notes,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
 type agentEnrollment struct {
@@ -80,6 +88,7 @@ type Manager struct {
 	agentTokenMode    string
 	agentTokens       map[string]string
 	agentEnrollments  map[string]agentEnrollment
+	agentMetadata     map[string]AgentMetadata
 	pendingEnrollment *credentialFile
 	pendingMutation   *credentialFile
 	pendingOperation  string
@@ -182,10 +191,15 @@ func NewManager(path string, secureCookies bool, now func() time.Time, options .
 	if err := validateEnrollments(stored.AgentEnrollments); err != nil {
 		return nil, err
 	}
+	if err := validateAgentMetadataMap(stored.AgentMetadata); err != nil {
+		return nil, err
+	}
 	manager := &Manager{credentialPath: path, username: username, salt: salt, passwordHash: passwordHash,
 		agentToken: strings.TrimSpace(stored.AgentToken), secureCookies: secureCookies,
-		agentTokenMode: mode, agentTokens: agentTokens, agentEnrollments: cloneEnrollments(stored.AgentEnrollments),
-		now: now, sessions: make(map[[32]byte]sessionRecord),
+		agentTokenMode: mode, agentTokens: agentTokens,
+		agentEnrollments: cloneEnrollments(stored.AgentEnrollments),
+		agentMetadata:    cloneAgentMetadata(stored.AgentMetadata),
+		now:              now, sessions: make(map[[32]byte]sessionRecord),
 		failures: make(map[string][]time.Time), persister: &fileCredentialPersister{path: path, uid: -1, gid: -1}}
 	manager.loginInFlight = make(map[string]bool)
 	manager.derivePassword = func(password, salt []byte) ([]byte, error) {
@@ -261,10 +275,11 @@ func (manager *Manager) SecureCookies() bool { return manager.secureCookies }
 func (manager *Manager) AgentToken() string { return manager.agentToken }
 
 type AgentCredentialStatus struct {
-	Mode                  string   `json:"mode"`
-	LegacyFallbackEnabled bool     `json:"legacy_fallback_enabled"`
-	Active                []string `json:"active"`
-	Revoked               []string `json:"revoked"`
+	Mode                  string                   `json:"mode"`
+	LegacyFallbackEnabled bool                     `json:"legacy_fallback_enabled"`
+	Active                []string                 `json:"active"`
+	Revoked               []string                 `json:"revoked"`
+	Metadata              map[string]AgentMetadata `json:"metadata,omitempty"`
 }
 
 func (manager *Manager) AgentCredentials() AgentCredentialStatus {
@@ -280,8 +295,130 @@ func (manager *Manager) AgentCredentials() AgentCredentialStatus {
 			result.Active = append(result.Active, agentID)
 		}
 	}
+	if len(manager.agentMetadata) > 0 {
+		result.Metadata = cloneAgentMetadata(manager.agentMetadata)
+	}
 	sort.Strings(result.Active)
 	sort.Strings(result.Revoked)
+	return result
+}
+
+func (manager *Manager) AgentMetadataFor(agentID string) (label, region, notes string) {
+	if manager == nil {
+		return "", "", ""
+	}
+	agentID = strings.TrimSpace(agentID)
+	manager.mu.Lock()
+	entry := manager.agentMetadata[agentID]
+	manager.mu.Unlock()
+	return entry.Label, entry.Region, entry.Notes
+}
+
+func (manager *Manager) SetAgentMetadata(agentID, label, region, notes string) (AgentMetadata, error) {
+	agentID = strings.TrimSpace(agentID)
+	if !validAgentID(agentID) {
+		return AgentMetadata{}, ErrAgentCredential
+	}
+	normalized, clearEntry, err := normalizeAgentMetadata(label, region, notes, manager.now().UTC())
+	if err != nil {
+		return AgentMetadata{}, ErrAgentCredential
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if !clearEntry {
+		if _, exists := manager.agentMetadata[agentID]; !exists && len(manager.agentMetadata) >= maxAgentCredentials {
+			return AgentMetadata{}, ErrAgentCredential
+		}
+	}
+	op := "metadata:" + agentID
+	stored := manager.credentialLocked()
+	if stored.AgentMetadata == nil {
+		stored.AgentMetadata = map[string]AgentMetadata{}
+	}
+	if clearEntry {
+		delete(stored.AgentMetadata, agentID)
+	} else {
+		if manager.pendingMutation != nil && manager.pendingOperation == op {
+			if pendingMeta, ok := manager.pendingMutation.AgentMetadata[agentID]; ok &&
+				pendingMeta.Label == normalized.Label && pendingMeta.Region == normalized.Region && pendingMeta.Notes == normalized.Notes {
+				normalized.UpdatedAt = pendingMeta.UpdatedAt
+			}
+		}
+		stored.AgentMetadata[agentID] = normalized
+	}
+	if len(stored.AgentMetadata) == 0 {
+		stored.AgentMetadata = nil
+	}
+	if err := manager.writeCredentialLocked(stored, op); err != nil {
+		return AgentMetadata{}, err
+	}
+	if manager.agentMetadata == nil {
+		manager.agentMetadata = map[string]AgentMetadata{}
+	}
+	if clearEntry {
+		delete(manager.agentMetadata, agentID)
+		return AgentMetadata{}, nil
+	}
+	manager.agentMetadata[agentID] = normalized
+	return normalized, nil
+}
+
+func normalizeAgentMetadata(label, region, notes string, now time.Time) (AgentMetadata, bool, error) {
+	if !utf8.ValidString(label) || !utf8.ValidString(region) || !utf8.ValidString(notes) {
+		return AgentMetadata{}, false, ErrAgentCredential
+	}
+	for _, r := range label {
+		if r < 0x20 || r == 0x7f {
+			return AgentMetadata{}, false, ErrAgentCredential
+		}
+	}
+	for _, r := range region {
+		if r < 0x20 || r == 0x7f {
+			return AgentMetadata{}, false, ErrAgentCredential
+		}
+	}
+	notes = strings.ReplaceAll(notes, "\r\n", "\n")
+	for _, r := range notes {
+		if (r < 0x20 && r != '\n') || r == 0x7f {
+			return AgentMetadata{}, false, ErrAgentCredential
+		}
+	}
+	label = strings.TrimSpace(label)
+	region = strings.TrimSpace(region)
+	notes = strings.TrimSpace(notes)
+	if utf8.RuneCountInString(label) > 64 || utf8.RuneCountInString(region) > 32 || utf8.RuneCountInString(notes) > 256 {
+		return AgentMetadata{}, false, ErrAgentCredential
+	}
+	if label == "" && region == "" && notes == "" {
+		return AgentMetadata{}, true, nil
+	}
+	return AgentMetadata{Label: label, Region: region, Notes: notes, UpdatedAt: now}, false, nil
+}
+
+func validateAgentMetadataMap(entries map[string]AgentMetadata) error {
+	if len(entries) > maxAgentCredentials {
+		return errors.New("administrator credential file has too many Agent metadata records")
+	}
+	for rawID, entry := range entries {
+		if rawID != strings.TrimSpace(rawID) || !validAgentID(rawID) {
+			return errors.New("administrator credential file has an invalid Agent metadata identity")
+		}
+		normalized, cleared, err := normalizeAgentMetadata(entry.Label, entry.Region, entry.Notes, entry.UpdatedAt)
+		if err != nil || cleared || normalized.Label != entry.Label || normalized.Region != entry.Region || normalized.Notes != entry.Notes {
+			return errors.New("administrator credential file has invalid Agent metadata fields")
+		}
+	}
+	return nil
+}
+
+func cloneAgentMetadata(source map[string]AgentMetadata) map[string]AgentMetadata {
+	if len(source) == 0 {
+		return nil
+	}
+	result := make(map[string]AgentMetadata, len(source))
+	for id, entry := range source {
+		result[id] = entry
+	}
 	return result
 }
 
@@ -371,10 +508,15 @@ func (manager *Manager) UnenrollAgentToken(agentID string) error {
 	}
 	stored := manager.credentialLocked()
 	delete(stored.AgentTokens, agentID)
+	delete(stored.AgentMetadata, agentID)
+	if len(stored.AgentMetadata) == 0 {
+		stored.AgentMetadata = nil
+	}
 	if err := manager.writeCredentialLocked(stored, "unenroll:"+agentID); err != nil {
 		return err
 	}
 	delete(manager.agentTokens, agentID)
+	delete(manager.agentMetadata, agentID)
 	return nil
 }
 
@@ -408,7 +550,8 @@ func (manager *Manager) credentialLocked() credentialFile {
 	return credentialFile{Version: 1, Username: manager.username,
 		Salt: hex.EncodeToString(manager.salt), PasswordHash: hex.EncodeToString(manager.passwordHash),
 		AgentToken: manager.agentToken, AgentTokenMode: manager.agentTokenMode, AgentTokens: tokens,
-		AgentEnrollments: cloneEnrollments(manager.agentEnrollments)}
+		AgentEnrollments: cloneEnrollments(manager.agentEnrollments),
+		AgentMetadata:    cloneAgentMetadata(manager.agentMetadata)}
 }
 
 func (manager *Manager) writeCredentialLocked(stored credentialFile, operation string) error {

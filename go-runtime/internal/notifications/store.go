@@ -32,10 +32,12 @@ var (
 	keyConfig         = []byte("current")
 	keySeeded         = []byte("producer_baseline_seeded")
 
-	ErrRevision = errors.New("notification config revision changed")
-	ErrConflict = errors.New("notification identity conflict")
-	ErrNotFound = errors.New("notification record not found")
-	ErrNotReady = errors.New("notification delivery is not ready")
+	ErrRevision     = errors.New("notification config revision changed")
+	ErrConflict     = errors.New("notification identity conflict")
+	ErrNotFound     = errors.New("notification record not found")
+	ErrNotReady     = errors.New("notification delivery is not ready")
+	ErrLinePurged   = errors.New("notification line was permanently deleted")
+	ErrInvalidEvent = errors.New("invalid notification event")
 )
 
 type Store struct {
@@ -227,7 +229,7 @@ func (store *Store) Intake(input Event, now time.Time) (Event, []Delivery, bool,
 	created := false
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		if input.LineID != "" && tx.Bucket(bucketPurgedLines).Get([]byte(input.LineID)) != nil {
-			return errors.New("notification line was permanently deleted")
+			return ErrLinePurged
 		}
 		var err error
 		event, deliveries, created, err = intakeTx(tx, input, now)
@@ -246,7 +248,7 @@ func intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool,
 			receipt.Fingerprint != "" && !hexSHA256.MatchString(receipt.Fingerprint) {
 			return Event{}, nil, false, errors.New("stored notification receipt is invalid")
 		}
-		if receipt.Fingerprint != "" && receipt.Fingerprint != fingerprint {
+		if receipt.Fingerprint != "" && receipt.Fingerprint != fingerprint && !sameRealtimeReceiptContent(input, receipt) {
 			return Event{}, nil, false, ErrConflict
 		}
 		event, eventErr := eventFromTx(tx, receipt.EventID)
@@ -270,7 +272,7 @@ func intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool,
 	input.IntakeRevision = config.Revision
 	input.Targets = sortedTargets(config.Targets(input.Type))
 	if err := input.Validate(); err != nil {
-		return Event{}, nil, false, err
+		return Event{}, nil, false, errors.Join(ErrInvalidEvent, err)
 	}
 	receipt := sourceReceipt{SourceID: input.SourceID, EventID: input.EventID, OccurredAt: input.OccurredAt,
 		Type: input.Type, Fingerprint: fingerprint}
@@ -353,7 +355,7 @@ func (store *Store) ReconcileHostAlerts(alerts []HostAlertInput, authoritativeFa
 	}
 	current := make(map[string]HostAlertInput, len(alerts))
 	for family := range authoritativeFamilies {
-		if !oneOf(family, "disk", "temperature", "systemd", "swap", "power", "route") {
+		if !oneOf(family, "disk", "temperature", "systemd", "swap", "power", "route", "network") {
 			return nil, errors.New("invalid host alert authority family")
 		}
 	}
@@ -374,7 +376,7 @@ func (store *Store) ReconcileHostAlerts(alerts []HostAlertInput, authoritativeFa
 		if err := bucket.ForEach(func(key, wire []byte) error {
 			var state hostAlertState
 			if json.Unmarshal(wire, &state) != nil || state.Occurrence > 1<<62 || !machineCode(state.Code) ||
-				!identifier(state.Scope, 256) || !oneOf(state.Family, "disk", "temperature", "systemd", "swap", "power", "route") ||
+				!identifier(state.Scope, 256) || !oneOf(state.Family, "disk", "temperature", "systemd", "swap", "power", "route", "network") ||
 				state.Severity != "" && !oneOf(state.Severity, "warning", "critical") {
 				return errors.New("stored host alert state is invalid")
 			}
@@ -462,6 +464,8 @@ func hostAlertFamily(code string) string {
 		return "temperature"
 	case "systemd_unit_failed":
 		return "systemd"
+	case "network_link_flapping", "network_packet_loss":
+		return "network"
 	default:
 		return ""
 	}
@@ -954,6 +958,18 @@ func recoverSendingTx(tx *bolt.Tx, now time.Time) error {
 func deterministicID(prefix, input string) string {
 	digest := sha256.Sum256([]byte(input))
 	return prefix + "-" + hex.EncodeToString(digest[:16])
+}
+
+func sameRealtimeReceiptContent(input Event, receipt sourceReceipt) bool {
+	if receipt.Fingerprint == "" || receipt.Type != input.Type {
+		return false
+	}
+	if input.Type != EventIncomingSMS && input.Type != EventIncomingCall {
+		return false
+	}
+	candidate := input
+	candidate.OccurredAt = receipt.OccurredAt.UTC()
+	return eventSourceFingerprint(candidate) == receipt.Fingerprint
 }
 
 func eventSourceFingerprint(event Event) string {

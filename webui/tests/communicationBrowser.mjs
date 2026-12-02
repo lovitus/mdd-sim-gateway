@@ -159,7 +159,9 @@ try {
       // The old candidate had no dialog; this case isolates journal ownership.
       if(await page.getByRole('dialog').count())await page.getByRole('dialog').getByRole('button',{name:'Confirm',exact:true}).click()
       await submitted;await settle();assert.equal(sms.length,before+1)
-      await page.getByRole('combobox').first().selectOption('fixture-other');await settle()
+      await page.getByRole('combobox',{name:'Active SIM / line',exact:true}).click()
+      await page.getByRole('option',{name:/Other SIM/}).click()
+      await settle()
       const draft=page.getByPlaceholder('Type a message…')
       if(await draft.isEnabled())await draft.fill('SIM B draft stays')
       await completeSMS(unknown)
@@ -167,7 +169,8 @@ try {
       assert.match(await page.locator('details').innerText(),/Only SIM B journal/,'SMS_VIEW: old A response must refresh the current B journal')
       assert.doesNotMatch(await page.locator('details').innerText(),/delayed SIM A/,'SMS_VIEW: old A journal must not replace B')
       assert.equal(await draft.inputValue(),'SIM B draft stays','SMS_VIEW: B remains editable while A is pending')
-      assert.equal(await page.getByRole('combobox').first().inputValue(),'fixture-other')
+      assert.match(await page.getByRole('combobox',{name:'Active SIM / line',exact:true}).innerText(),/Other SIM/)
+      assert.match(await page.getByRole('combobox',{name:'Active SIM / line',exact:true}).innerText(),/894410…0003/)
     }
   }
   if(!only||only==='sms-history') {
@@ -194,7 +197,9 @@ try {
       }
       await settle();delayOtherHistory=true
       const reading=page.waitForRequest(request=>request.url().includes('/messages/conversations'))
-      await page.getByRole('combobox').first().selectOption('fixture-other');await reading;await settle()
+      await page.getByRole('combobox',{name:'Active SIM / line',exact:true}).click()
+      await page.getByRole('option',{name:/Other SIM/}).click()
+      await reading;await settle()
       await page.getByPlaceholder('Type a message…').fill('SIM B draft stays')
       await completeSMS()
       assert.ok(holdOtherHistory,'B history is held until after the original completion callback')

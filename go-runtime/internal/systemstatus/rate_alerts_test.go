@@ -65,3 +65,153 @@ func TestSwapPressureRequiresThreeDistinctHighRateSamples(t *testing.T) {
 		previous = current
 	}
 }
+
+func TestUplinkLinkFlapAndPacketLossDetectionDebouncesSingleBlipAndFiresOnSustainedFaults(t *testing.T) {
+	u64 := func(v uint64) *uint64 { return &v }
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("single reconnect bounce never fires false positive", func(t *testing.T) {
+		sampler := &Sampler{interval: 30 * time.Second}
+		samples := []uint64{4, 6, 6, 6, 6}
+		for idx, cc := range samples {
+			at := start.Add(time.Duration(idx) * 30 * time.Second)
+			snap := Snapshot{
+				SampledAt:    &at,
+				DefaultRoute: availableSection(RouteInfo{Primary: "wlan0"}),
+				Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{{
+					Name: "wlan0", OperState: "up", CarrierChanges: u64(cc), IOAvailable: true, PacketsRecv: uint64(idx+1) * 500,
+				}}}),
+			}
+			sampler.addRateAlerts(&snap)
+			copy := cloneSnapshot(snap)
+			sampler.current = &copy
+			for _, alert := range snap.Alerts {
+				if alert.Code == "network_link_flapping" || alert.Code == "network_packet_loss" {
+					t.Fatalf("sample %d unexpectedly fired alert on single reconnect: %+v", idx, snap.Alerts)
+				}
+			}
+		}
+	})
+
+	t.Run("repeated carrier flaps across multiple samples fire warning then critical and clear after window", func(t *testing.T) {
+		sampler := &Sampler{interval: 30 * time.Second}
+		carrierSeries := []uint64{4, 6, 8, 10, 14, 16, 16}
+		var severities []string
+		var at time.Time
+		for idx, cc := range carrierSeries {
+			at = start.Add(time.Duration(idx) * 30 * time.Second)
+			snap := Snapshot{
+				SampledAt:    &at,
+				DefaultRoute: availableSection(RouteInfo{Primary: "wlan0"}),
+				Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{{
+					Name: "wlan0", OperState: "up", CarrierChanges: u64(cc), IOAvailable: true, PacketsRecv: uint64(idx+1) * 500,
+				}}}),
+			}
+			sampler.addRateAlerts(&snap)
+			copy := cloneSnapshot(snap)
+			sampler.current = &copy
+			sev := ""
+			for _, alert := range snap.Alerts {
+				if alert.Code == "network_link_flapping" {
+					sev = alert.Severity
+				}
+			}
+			severities = append(severities, sev)
+		}
+		// idx 0: baseline ("")
+		// idx 1: 1 flap, 1 sample ("")
+		// idx 2: 2 flaps, 2 samples ("")
+		// idx 3: 3 flaps, 3 samples ("warning")
+		// idx 5: >=6 flaps, >=3 samples ("critical")
+		if severities[0] != "" || severities[1] != "" || severities[2] != "" || severities[3] != "warning" || severities[5] != "critical" {
+			t.Fatalf("unexpected flap alert progression: %v", severities)
+		}
+		// After 11 minutes of quiet samples, rolling 10m window clears the alert.
+		quietAt := at.Add(11 * time.Minute)
+		quietPrev := quietAt.Add(-30 * time.Second)
+		prevSnap := *sampler.current
+		prevSnap.SampledAt = &quietPrev
+		sampler.current = &prevSnap
+		quietSnap := Snapshot{
+			SampledAt:    &quietAt,
+			DefaultRoute: availableSection(RouteInfo{Primary: "wlan0"}),
+			Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{{
+				Name: "wlan0", OperState: "up", CarrierChanges: u64(16), IOAvailable: true, PacketsRecv: 9000,
+			}}}),
+		}
+		sampler.addRateAlerts(&quietSnap)
+		for _, alert := range quietSnap.Alerts {
+			if alert.Code == "network_link_flapping" {
+				t.Fatalf("expected network_link_flapping to clear after quiet window, got %+v", quietSnap.Alerts)
+			}
+		}
+	})
+
+	t.Run("wifi power-save style simultaneous multi-agent WSS drop bursts fire alert even when carrier stays up", func(t *testing.T) {
+		var bursts uint64
+		sampler := &Sampler{
+			interval:      30 * time.Second,
+			anomalySource: func(time.Time) LinkAnomalyCounters { return LinkAnomalyCounters{AgentBurstDrops: bursts} },
+		}
+		burstSchedule := []uint64{0, 1, 2, 3}
+		var last Snapshot
+		for idx, count := range burstSchedule {
+			bursts = count
+			at := start.Add(time.Duration(idx) * 30 * time.Second)
+			snap := Snapshot{
+				SampledAt:    &at,
+				DefaultRoute: availableSection(RouteInfo{Primary: "wlan0"}),
+				Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{{
+					Name: "wlan0", OperState: "up", CarrierChanges: u64(4), IOAvailable: true, PacketsRecv: uint64(idx+1) * 1000,
+				}}}),
+			}
+			sampler.addRateAlerts(&snap)
+			copy := cloneSnapshot(snap)
+			sampler.current = &copy
+			last = snap
+		}
+		if last.Uplink.State != SectionAvailable || last.Uplink.Value == nil ||
+			last.Uplink.Value.AgentBurstDropsWindow != 3 || last.Uplink.Value.StatusCode != "network_link_flapping" {
+			t.Fatalf("expected uplink burst metrics and status_code, got %+v", last.Uplink)
+		}
+		found := false
+		for _, alert := range last.Alerts {
+			if alert.Code == "network_link_flapping" && alert.Scope == "host.network" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected network_link_flapping alert from multi-agent WSS bursts, got %+v", last.Alerts)
+		}
+	})
+
+	t.Run("sustained packet drops require 3 consecutive samples", func(t *testing.T) {
+		sampler := &Sampler{interval: 30 * time.Second}
+		for idx := 0; idx <= 3; idx++ {
+			at := start.Add(time.Duration(idx) * 30 * time.Second)
+			snap := Snapshot{
+				SampledAt:    &at,
+				DefaultRoute: availableSection(RouteInfo{Primary: "eth0"}),
+				Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{{
+					Name: "eth0", OperState: "up", IOAvailable: true,
+					PacketsRecv: uint64(idx) * 500, DropsIn: uint64(idx) * 90,
+				}}}),
+			}
+			sampler.addRateAlerts(&snap)
+			copy := cloneSnapshot(snap)
+			sampler.current = &copy
+			hasLoss := false
+			for _, alert := range snap.Alerts {
+				if alert.Code == "network_packet_loss" {
+					hasLoss = true
+				}
+			}
+			if idx < 3 && hasLoss {
+				t.Fatalf("sample %d fired network_packet_loss before 3 consecutive samples", idx)
+			}
+			if idx == 3 && !hasLoss {
+				t.Fatalf("sample 3 did not fire network_packet_loss: alerts=%+v uplink=%+v", snap.Alerts, snap.Uplink)
+			}
+		}
+	})
+}

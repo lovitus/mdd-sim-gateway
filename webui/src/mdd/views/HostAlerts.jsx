@@ -4,18 +4,28 @@ import { useI18n } from '../i18n.jsx'
 
 // The old global host-alert banner, using the existing durable Go notification
 // owner rather than a second browser or Core alert state machine.
-export default function HostAlertsV1() {
+export default function HostAlertsV1({ onAlertsChange }) {
   const { t } = useI18n()
   const [alerts, setAlerts] = useState([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [refresh, setRefresh] = useState(0)
+  const onChangeRef = React.useRef(onAlertsChange)
+  onChangeRef.current = onAlertsChange
   useEffect(() => {
     let stopped = false, timer, delay = 30000
     const load = async () => {
       try {
         const result = await api.hostAlerts()
-        if (!stopped) { setAlerts(result.alerts || []); setError(''); delay = 30000 }
+        if (!stopped) {
+          const list = result.alerts || []
+          const active = list.filter(item => !item.acknowledged)
+          setAlerts(list)
+          onChangeRef.current?.(active)
+          globalThis.window?.dispatchEvent?.(new CustomEvent('mdd-host-alerts', { detail: active }))
+          setError('')
+          delay = 30000
+        }
       } catch (err) {
         if (!stopped) { setError(err.message); delay = Math.min(240000, delay * 2) }
       } finally { if (!stopped) timer = setTimeout(load, delay) }

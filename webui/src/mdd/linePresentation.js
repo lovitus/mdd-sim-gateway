@@ -2,6 +2,175 @@ export function compactReaderName(value) {
   return String(value || '').replace(/\bVirtual PCD\b/g, 'V PCD')
 }
 
+export function formatMiddleEllipsis(value, head = 6, tail = 4) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  if (raw.length <= head + tail + 1) return raw
+  return `${raw.slice(0, head)}…${raw.slice(-tail)}`
+}
+
+export function euiccActiveProfileMeta(card, iccid = '') {
+  const euiccs = [
+    ...(card?.secure_elements || []).map(slot => slot?.euicc).filter(Boolean),
+    ...(card?.euicc ? [card.euicc] : []),
+  ]
+  const profiles = euiccs.flatMap(item => Array.isArray(item?.profiles) ? item.profiles : [])
+  const match = (iccid && profiles.find(p => String(p?.iccid || '') === String(iccid))) ||
+    profiles.find(p => p?.state === 'enabled') ||
+    null
+  if (!match) return { nickname: '', profileName: '', providerName: '' }
+  return {
+    nickname: String(match.nickname || '').trim(),
+    profileName: String(match.profile_name || match.profileName || '').trim(),
+    providerName: String(match.service_provider_name || match.serviceProviderName || '').trim(),
+  }
+}
+
+export function buildRichLineOption(inst, {
+  cards = [],
+  devices = [],
+  agents = [],
+  service = '',
+  showVoiceReadiness = false,
+  callCoordinator = null,
+  translate = value => value,
+} = {}) {
+  const card = cards.find(c => c.present && (
+    String(c.matched) === String(inst.id) ||
+    (c.iccid && inst.iccid && String(c.iccid) === String(inst.iccid))
+  ))
+  const device = deviceForLine(inst, devices)
+  const agentId = device?.agent_id || card?.agent_id || ''
+  const agent = agents.find(a => String(a?.agent_id || a?.id || '') === String(agentId)) || null
+  const isOnline = !!card || device?.present === true
+  const iccid = String(inst.iccid || card?.iccid || device?.sim?.iccid || '').trim()
+  const euiccMeta = euiccActiveProfileMeta(card || device?.go_device?.reader, iccid)
+
+  const configuredName = String(inst.name || '').trim()
+  const baseTitle = configuredName || euiccMeta.nickname || inst.profile_name || euiccMeta.profileName ||
+    card?.profile_name || (inst.mcc && inst.mnc ? `${inst.mcc}-${inst.mnc}` : '') || `${translate('Line')} ${inst.id}`
+  const title = configuredName && euiccMeta.nickname && euiccMeta.nickname !== configuredName
+    ? `${configuredName} (${euiccMeta.nickname})`
+    : baseTitle
+
+  const cardMsisdn = Array.isArray(card?.sim?.msisdns) ? card.sim.msisdns.find(Boolean) : ''
+  const phone = String(inst.msisdn || inst.number || device?.sim?.number || cardMsisdn || '').trim()
+
+  const carrierRaw = device?.cellular?.operator || card?.sim?.operator_name || card?.spn ||
+    euiccMeta.providerName || inst.carrier || card?.carrier ||
+    (inst.mcc && inst.mnc ? `${inst.mcc}-${inst.mnc}` : '')
+  const countryCode = String(inst.proxy_country || device?.egress?.country || '').trim().toUpperCase()
+  const carrierBadge = [carrierRaw, countryCode].filter(Boolean).join(' · ')
+
+  const vowifiOpReady = inst.operations?.vowifi_call?.ready === true || inst.operations?.vowifi_sms?.ready === true
+  const cellularOpReady = inst.operations?.cellular_call?.ready === true || inst.operations?.cellular_sms?.ready === true
+  const routeParts = []
+  if (vowifiOpReady || inst.enabled) routeParts.push('VoWiFi')
+  if (cellularOpReady || device?.device_type === 'modem') routeParts.push('4G')
+  const routeBadge = routeParts.join(' + ')
+
+  const endpoint = lineEndpointLabel(card, device, inst, translate)
+  const hostLabel = String(agent?.label || agent?.meta?.hostname || agentId || '').trim()
+  const hostBadge = hostLabel && endpoint !== translate('Device not reported')
+    ? `${endpoint} · ${hostLabel}`
+    : (hostLabel || (endpoint !== translate('Device not reported') ? endpoint : ''))
+
+  const summaryCode = String(inst.facts?.summary?.code || '').toLowerCase()
+  const stoppedIntentionally = inst.enabled === false || intentionalLineStop(inst.facts)
+  let status = ''
+  let statusTone = 'muted'
+
+  if (stoppedIntentionally) {
+    status = translate('Disabled')
+    statusTone = 'muted'
+  } else if (summaryCode.includes('conflict') || summaryCode.includes('duplicate')) {
+    status = translate('Conflict')
+    statusTone = 'conflict'
+  } else if (service === 'call' || service === 'sms') {
+    const vwReady = inst.operations?.[`vowifi_${service}`]?.ready === true
+    const cellReady = inst.operations?.[`cellular_${service}`]?.ready === true
+    if (vwReady && cellReady) {
+      status = translate('Ready')
+      statusTone = 'ready'
+    } else if (vwReady) {
+      status = `VoWiFi ${translate('Ready')}`
+      statusTone = 'ready'
+    } else if (cellReady) {
+      status = `4G ${translate('Ready')}`
+      statusTone = 'ready'
+    } else if (!isOnline && (device?.present === false || card?.stale)) {
+      status = translate('Offline')
+      statusTone = 'offline'
+    } else if (String(inst.status?.state || '').toUpperCase() === 'STARTING') {
+      status = translate('Connecting')
+      statusTone = 'connecting'
+    } else {
+      status = translate('Unavailable')
+      statusTone = 'warning'
+    }
+  } else {
+    const readiness = lineCallReadinessStatus(inst, devices, {
+      includeBrowserVoice: showVoiceReadiness,
+      coordinatorLine: callCoordinator?.line?.(inst.id),
+    }, translate)
+    if (readiness.imsReady || readiness.cellularReady) {
+      status = translate('Ready')
+      statusTone = 'ready'
+    } else if (!isOnline && (device?.present === false || card?.stale)) {
+      status = translate('Offline')
+      statusTone = 'offline'
+    } else if (String(inst.status?.state || '').toUpperCase() === 'STARTING') {
+      status = translate('Connecting')
+      statusTone = 'connecting'
+    } else if (String(inst.status?.state || '').toUpperCase() === 'ERROR') {
+      status = translate('Needs attention')
+      statusTone = 'error'
+    } else {
+      status = translate(inst.status?.label || 'Stopped')
+      statusTone = 'muted'
+    }
+  }
+
+  const badges = [carrierBadge, routeBadge, hostBadge].filter(Boolean)
+  const legacyDetail = service
+    ? lineServiceStatus(inst, service, translate)
+    : lineCompositeStatus(inst, devices, translate, {
+      includeBrowserVoice: showVoiceReadiness,
+      coordinatorLine: callCoordinator?.line?.(inst.id),
+    })
+
+  return {
+    value: String(inst.id),
+    id: String(inst.id),
+    title,
+    phone,
+    iccid,
+    status,
+    statusTone,
+    badges,
+    secondary: !badges.length ? legacyDetail : '',
+    isOnline,
+    raw: inst,
+    label: `${title}${phone ? ` · ${phone}` : ''}${iccid ? ` · ${formatMiddleEllipsis(iccid)}` : ''} — ${status}`,
+    keywords: [
+      inst.id,
+      configuredName,
+      euiccMeta.nickname,
+      euiccMeta.profileName,
+      euiccMeta.providerName,
+      phone,
+      iccid,
+      iccid.slice(-4),
+      carrierRaw,
+      countryCode,
+      endpoint,
+      hostLabel,
+      agentId,
+      agent?.meta?.hostname,
+    ].filter(Boolean),
+  }
+}
+
 export function lineFailureReasons(device) {
   if (intentionalLineStop(device?.facts) || device?.facts?.summary?.state === 'ready') return []
   const facts = device?.facts?.raw?.operations?.vowifi_call?.facts || Object.values(device?.facts?.facts || {})

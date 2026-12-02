@@ -1,10 +1,26 @@
 name: Android native agent preview
 on:
   push:
-    branches: [codex/android-v2]
+    branches: [main]
+    # GitHub never evaluates path filters for tag pushes: every
+    # android-preview-v* tag runs the complete build/device/publish gates.
     tags: ['android-preview-v*']
+    paths:
+      - 'android-agent/**'
+      - 'VERSION'
+      - 'tools/publish-release*'
+      - '.github/workflows/android-agent.yml'
+      - 'go-runtime/internal/core/mobile*'
+      - 'go-runtime/agentlink/**'
   pull_request:
-    branches: [main, codex/android-v2]
+    branches: [main]
+    paths:
+      - 'android-agent/**'
+      - 'VERSION'
+      - 'tools/publish-release*'
+      - '.github/workflows/android-agent.yml'
+      - 'go-runtime/internal/core/mobile*'
+      - 'go-runtime/agentlink/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,15 +53,7 @@ jobs:
       - name: Sign non-debuggable test APK and verify it
         if: >-
           (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-preview-v')) ||
-          (github.event_name == 'push' && github.ref == 'refs/heads/codex/android-v2') ||
-          (github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/android-v2' ||
-          github.ref == 'refs/heads/codex/android-client-focused' ||
-          github.ref == 'refs/heads/codex/android-production-adaptation' ||
-          github.ref == 'refs/heads/codex/android-status-messages-ux' ||
-          github.ref == 'refs/heads/codex/android-sim-readback' ||
-          github.ref == 'refs/heads/codex/android-usb-access-recovery' ||
-          github.ref == 'refs/heads/codex/android-dial-prefix'))
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         shell: bash
         env:
           PREVIEW_KEYSTORE: ${{ secrets.MDD_ANDROID_PREVIEW_KEYSTORE_BASE64 }}
@@ -157,8 +165,9 @@ jobs:
         run: |
           source=/etc/apt/sources.list.d/azure-cli.sources
           if [[ -f "$source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$source"; then sudo mv "$source" "$source.disabled"; fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libpcsclite-dev libopencore-amrnb-dev libasound2-dev pkg-config
+          apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libpcsclite-dev libopencore-amrnb-dev libasound2-dev pkg-config
       - name: Mobile state and existing Agent boundaries
         run: |
           set -o pipefail

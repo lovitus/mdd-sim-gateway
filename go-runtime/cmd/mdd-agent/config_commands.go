@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -9,13 +10,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/moby/sys/atomicwriter"
 )
 
@@ -59,9 +63,11 @@ func runConfigCommand(arguments []string, input io.Reader, output io.Writer) err
 		return err
 	}
 	if len(arguments) == 0 {
-		return errors.New("usage: mdd-agent config <setup|init|show|set>")
+		return errors.New("usage: mdd-agent config <setup|enroll|init|show|set>")
 	}
 	switch arguments[0] {
+	case "enroll":
+		return runConfigEnroll(path, arguments[1:], input, output)
 	case "init":
 		if len(arguments) != 1 {
 			return errors.New("config init accepts only an optional -config path")
@@ -501,4 +507,147 @@ func writeConfigView(output io.Writer, path string, settings config) error {
 		view.Problem = candidate.validate().Error()
 	}
 	return json.NewEncoder(output).Encode(view)
+}
+
+func runConfigEnroll(path string, arguments []string, input io.Reader, output io.Writer) error {
+	if len(arguments) != 1 || (arguments[0] != "-stdin" && arguments[0] != "--stdin") {
+		return errors.New("usage: mdd-agent config enroll [-config <path>] -stdin")
+	}
+	if input == nil {
+		return errors.New("connection package stdin is required")
+	}
+	raw, err := io.ReadAll(io.LimitReader(input, maximumAgentConfigBytes+1))
+	if err != nil {
+		return fmt.Errorf("read connection package from stdin: %w", err)
+	}
+	defer clear(raw)
+	if len(raw) > maximumAgentConfigBytes {
+		return errors.New("connection package exceeds 64 KiB")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return errors.New("connection package stdin is empty")
+	}
+	tx, err := beginSetup(path)
+	if err != nil {
+		return err
+	}
+	defer tx.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	settings, warning, err := tx.enroll(ctx, setupInput{Package: trimmed})
+	if warning != "" {
+		fmt.Fprintln(output, warning)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(output, "Enrolled Agent %s -> %s (saved %s)\n", settings.Agent.ID, settings.Agent.ServerURL, path)
+	return err
+}
+
+func runDoctor(path string, output io.Writer) error {
+	path = strings.TrimSpace(path)
+	if !filepath.IsAbs(path) {
+		return errors.New("configuration path must be absolute")
+	}
+	settings, err := loadConfig(path)
+	if err != nil {
+		fmt.Fprintf(output, "[FAIL] Config:    %s (%v)\n", path, err)
+		fmt.Fprintf(output, "       Remedy:    mdd-agent config enroll -config %q -stdin < package.json\n", path)
+		return err
+	}
+	tlsSummary := settings.Agent.TLSMode
+	if tlsSummary == "" {
+		if settings.Agent.TLSFingerprint != "" {
+			tlsSummary = "pin"
+		} else {
+			tlsSummary = "system"
+		}
+	}
+	if tlsSummary == "pin" && len(settings.Agent.TLSFingerprint) >= 12 {
+		tlsSummary = fmt.Sprintf("pin (sha256:%s...)", settings.Agent.TLSFingerprint[:12])
+	}
+	fmt.Fprintf(output, "[OK]   Config:    %s (0600 verified)\n", path)
+	fmt.Fprintf(output, "[OK]   Identity:  %s\n", settings.Agent.ID)
+	fmt.Fprintf(output, "[OK]   Gateway:   %s (tls=%s)\n", settings.Agent.ServerURL, tlsSummary)
+
+	client, err := agentcontrol.NewClient("http://"+settings.Control.Listen, settings.Control.Token, &http.Client{Timeout: 3 * time.Second})
+	if err != nil {
+		fmt.Fprintf(output, "[FAIL] Control:   %s (%v)\n", settings.Control.Listen, err)
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	snapshot, statusErr := client.Status(ctx)
+	if statusErr != nil {
+		fmt.Fprintf(output, "[WARN] Runtime:   not reachable on %s (start service or run 'mdd-agent run -config %s')\n", settings.Control.Listen, path)
+		return nil
+	}
+	var topology *agentlink.TopologySnapshot
+	if topo, topoErr := client.Topology(ctx); topoErr == nil {
+		topology = &topo
+	}
+	writeRuntimeSummary(output, snapshot, topology)
+	if snapshot.State == agentcontrol.StateFailed {
+		return fmt.Errorf("agent runtime is in failed state: %s", snapshot.Code)
+	}
+	return nil
+}
+
+func runStatusSummary(settings config, output io.Writer) error {
+	timeout := time.Duration(settings.OperationTimeoutSeconds) * time.Second
+	client, err := agentcontrol.NewClient("http://"+settings.Control.Listen, settings.Control.Token, &http.Client{Timeout: timeout})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	snapshot, err := client.Status(ctx)
+	if err != nil {
+		return err
+	}
+	var topology *agentlink.TopologySnapshot
+	if topo, topoErr := client.Topology(ctx); topoErr == nil {
+		topology = &topo
+	}
+	fmt.Fprintf(output, "Agent:    %s\nGateway:  %s\n", settings.Agent.ID, settings.Agent.ServerURL)
+	writeRuntimeSummary(output, snapshot, topology)
+	return nil
+}
+
+func writeRuntimeSummary(output io.Writer, snapshot agentcontrol.Snapshot, topology *agentlink.TopologySnapshot) {
+	tag := "[OK]  "
+	if snapshot.State != agentcontrol.StateRunning {
+		tag = "[WARN]"
+	}
+	fmt.Fprintf(output, "%s Runtime:   %s (generation=%d)\n", tag, snapshot.State, snapshot.Generation)
+	if snapshot.CoreConnection != nil {
+		linkTag := "[OK]  "
+		extra := ""
+		if snapshot.CoreConnection.State != "connected" {
+			linkTag = "[WARN]"
+			if !snapshot.CoreConnection.RetryAt.IsZero() {
+				extra = fmt.Sprintf(" (next retry %s)", snapshot.CoreConnection.RetryAt.UTC().Format(time.RFC3339))
+			}
+		}
+		fmt.Fprintf(output, "%s Core WSS:  %s%s\n", linkTag, snapshot.CoreConnection.State, extra)
+	}
+	if topology != nil {
+		readyReaders := 0
+		for _, reader := range topology.Readers {
+			if reader.IdentityState == agentlink.CardIdentified {
+				readyReaders++
+			}
+		}
+		readyModems := 0
+		for _, modem := range topology.Modems {
+			if modem.SIM.State == "ready" {
+				readyModems++
+			}
+		}
+		fmt.Fprintf(output, "[INFO] Hardware:  readers=%d (%d with SIM, %s) · modems=%d (%d SIM ready, %s)\n",
+			len(topology.Readers), readyReaders, topology.ReaderCondition,
+			len(topology.Modems), readyModems, topology.ModemCondition)
+	}
 }

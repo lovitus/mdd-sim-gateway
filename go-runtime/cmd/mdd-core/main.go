@@ -547,6 +547,14 @@ func run(ctx context.Context, settings config) error {
 	if err != nil {
 		return err
 	}
+	statusSampler.SetLinkAnomalySource(func(time.Time) systemstatus.LinkAnomalyCounters {
+		disconnects, bursts, modemFlaps := agents.LinkAnomalyCounters()
+		return systemstatus.LinkAnomalyCounters{
+			AgentDisconnects: disconnects,
+			AgentBurstDrops:  bursts,
+			ModemFlaps:       modemFlaps,
+		}
+	})
 	defaultAuthority := fmt.Sprintf("%x", sha256.Sum256([]byte("mdd-device-defaults-v1:"+settings.Local.Token)))
 	if err := agents.SetDeviceDefaultsSource(func() (*agentlink.DeviceDefaults, error) {
 		snapshot, err := preferenceStore.Snapshot()
@@ -1000,6 +1008,7 @@ func run(ctx context.Context, settings config) error {
 		core.WithRawModem(rawModemAPI),
 		core.WithCellularMedia(cellularMedia),
 		core.WithAgentFacts(agents),
+		core.WithAgentMetadata(auth),
 		core.WithAgentRestartBusyCheck(func(lineID string) (bool, error) {
 			if active, err := store.ActiveExitRecovery(lineID); err != nil || active {
 				return active, err

@@ -3,8 +3,9 @@ import {dialogs} from '../../dialogs.js'
 import {api} from '../api.js'
 import {useI18n} from '../i18n.jsx'
 import {connectionPackage, loadPendingEnrollment, newAgentEnrollment, savePendingEnrollment} from '../agentEnrollment.js'
+import {AgentDeployTabs} from './AgentDeployWizard.jsx'
 
-export default function AgentEnrollment({fingerprint, onCreated, showToast, operationLock, disabled}) {
+export default function AgentEnrollment({fingerprint, releaseVersion = '2.3.0', onCreated, showToast, operationLock, disabled}) {
   const {t} = useI18n()
   const [open,setOpen] = useState(false)
   const [server,setServer] = useState(location.origin)
@@ -68,6 +69,7 @@ export default function AgentEnrollment({fingerprint, onCreated, showToast, oper
         <input aria-label={t('Agent connection package')} type="password" readOnly value={bundle} autoComplete="off" style={{width:'100%'}}/>
         <div className="u-inline"><button className="btn btn-primary" onClick={copy}>{t('Copy connection package')}</button>
           <button className="btn btn-ghost" onClick={()=>{savePendingEnrollment(null);setBundle('');setPending(null);setOpen(false)}}>{t('Close')}</button></div>
+        <AgentDeployTabs mode="enroll" releaseVersion={releaseVersion} connectionBundle={bundle} agentLabel={pending?.agent_id || ''} showToast={showToast} />
       </> : <div className="u-inline">
         <button className="btn btn-primary" disabled={busy || disabled || invalidPending} onClick={create}>{t(busy ? 'Saving...' : pending ? 'Retry this enrollment' : 'Create credential')}</button>
         <button className="btn btn-ghost" disabled={busy} onClick={()=>setOpen(false)}>{t('Close')}</button>
