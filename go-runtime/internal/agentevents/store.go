@@ -36,6 +36,8 @@ var (
 	bucketOutboxIDs   = []byte("event-outbox-ids-v1")
 	bucketSMSDelete   = []byte("sms-delete-v1")
 	keySchema         = []byte("schema")
+
+	errNoEventStoreMutation = errors.New("no Agent event store mutation required")
 )
 
 type Fence struct {
@@ -125,11 +127,32 @@ func (store *Store) ObserveSMS(fence Fence, messages []agentmodem.SMSMessage, no
 		return errors.New("invalid Agent SMS event observation")
 	}
 	now = now.UTC()
+	needsWrite := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketSMSBaseline).Get([]byte(fence.CardID)) == nil {
+			needsWrite = true
+			return nil
+		}
+		seen := tx.Bucket(bucketSMSSeen)
+		for _, message := range messages {
+			if message.Fingerprint == "" {
+				continue
+			}
+			if seen.Get(smsSeenKey(fence.CardID, message.Fingerprint)) == nil {
+				needsWrite = true
+				return nil
+			}
+		}
+		return nil
+	}); err != nil || !needsWrite {
+		return err
+	}
 	inserted := false
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		baseline := tx.Bucket(bucketSMSBaseline)
 		seen := tx.Bucket(bucketSMSSeen)
 		first := baseline.Get([]byte(fence.CardID)) == nil
+		mutated := false
 		for _, message := range messages {
 			if message.Fingerprint == "" {
 				continue
@@ -142,6 +165,7 @@ func (store *Store) ObserveSMS(fence Fence, messages []agentmodem.SMSMessage, no
 				if err := seen.Put(key, []byte{1}); err != nil {
 					return err
 				}
+				mutated = true
 				continue
 			}
 			event := smsEvent(fence, message, now)
@@ -155,13 +179,20 @@ func (store *Store) ObserveSMS(fence Fence, messages []agentmodem.SMSMessage, no
 			if err := seen.Put(key, []byte{1}); err != nil {
 				return err
 			}
+			mutated = true
 			inserted = inserted || created
 		}
 		if first {
 			return baseline.Put([]byte(fence.CardID), []byte{1})
 		}
+		if !mutated {
+			return errNoEventStoreMutation
+		}
 		return nil
 	})
+	if errors.Is(err, errNoEventStoreMutation) {
+		err = nil
+	}
 	if err == nil && inserted {
 		store.notify()
 	}
@@ -173,6 +204,19 @@ func (store *Store) ObserveCall(fence Fence, call agentmodem.CallResult, now tim
 		return errors.New("invalid Agent call event observation")
 	}
 	now = now.UTC()
+	if call.State == "idle" && call.VoiceCalls == 0 {
+		unchangedIdle := false
+		if err := store.db.View(func(tx *bolt.Tx) error {
+			cursor, found, err := decodeCursor(tx.Bucket(bucketCallCursor).Get([]byte(fence.EquipmentID)))
+			if err != nil {
+				return err
+			}
+			unchangedIdle = found && cursor.Fence == fence && cursor.State == "idle" && cursor.HadIdle
+			return nil
+		}); err != nil || unchangedIdle {
+			return err
+		}
+	}
 	inserted := false
 	validated := ""
 	invalidated := []string{}
@@ -185,6 +229,9 @@ func (store *Store) ObserveCall(fence Fence, call agentmodem.CallResult, now tim
 		if found && (cursor.CardID != fence.CardID || cursor.EquipmentID != fence.EquipmentID) {
 			cursor = callCursor{}
 			found = false
+		}
+		if call.State == "idle" && call.VoiceCalls == 0 && found && cursor.Fence == fence && cursor.State == "idle" && cursor.HadIdle {
+			return errNoEventStoreMutation
 		}
 		if !found {
 			cursor = callCursor{Fence: fence, State: "starting", LastObservedAt: now}
@@ -293,6 +340,9 @@ func (store *Store) ObserveCall(fence Fence, call agentmodem.CallResult, now tim
 		}
 		return bucket.Put([]byte(fence.EquipmentID), wire)
 	})
+	if errors.Is(err, errNoEventStoreMutation) {
+		err = nil
+	}
 	if err == nil {
 		for _, incomingEventID := range invalidated {
 			store.unvalidateCall(incomingEventID)
@@ -469,8 +519,14 @@ func (store *Store) ReconcileFences(topology agentlink.TopologySnapshot) error {
 				return err
 			}
 		}
+		if len(cursorUpdates) == 0 && len(deletionUpdates) == 0 && len(outboxUpdates) == 0 && len(retire) == 0 {
+			return errNoEventStoreMutation
+		}
 		return nil
 	})
+	if errors.Is(err, errNoEventStoreMutation) {
+		err = nil
+	}
 	if err == nil {
 		store.MarkReady()
 	}
@@ -534,11 +590,18 @@ func (store *Store) AckModemEvent(eventID string) error {
 	if strings.TrimSpace(eventID) == "" {
 		return errors.New("Agent event identity is required")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	present := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		present = tx.Bucket(bucketOutboxIDs).Get([]byte(eventID)) != nil
+		return nil
+	}); err != nil || !present {
+		return err
+	}
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		ids := tx.Bucket(bucketOutboxIDs)
 		key := append([]byte(nil), ids.Get([]byte(eventID))...)
 		if key == nil {
-			return nil
+			return errNoEventStoreMutation
 		}
 		var event agentlink.ModemEvent
 		if json.Unmarshal(tx.Bucket(bucketOutbox).Get(key), &event) != nil || event.Validate() != nil {
@@ -553,6 +616,10 @@ func (store *Store) AckModemEvent(eventID string) error {
 		}
 		return removeOutboxTx(tx, eventID, key)
 	})
+	if errors.Is(err, errNoEventStoreMutation) {
+		return nil
+	}
+	return err
 }
 
 func (store *Store) RejectModemEvent(eventID, code string) error {
@@ -566,14 +633,25 @@ func (store *Store) removeOutbox(eventID string) error {
 	if strings.TrimSpace(eventID) == "" {
 		return errors.New("Agent event identity is required")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	present := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		present = tx.Bucket(bucketOutboxIDs).Get([]byte(eventID)) != nil
+		return nil
+	}); err != nil || !present {
+		return err
+	}
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		ids := tx.Bucket(bucketOutboxIDs)
 		key := append([]byte(nil), ids.Get([]byte(eventID))...)
 		if key == nil {
-			return nil
+			return errNoEventStoreMutation
 		}
 		return removeOutboxTx(tx, eventID, key)
 	})
+	if errors.Is(err, errNoEventStoreMutation) {
+		return nil
+	}
+	return err
 }
 
 func removeOutboxTx(tx *bolt.Tx, eventID string, key []byte) error {
