@@ -17,6 +17,7 @@ import (
 
 var discoveryBucket = []byte("equipment-discovery-v1")
 var discoveryBaselineKey = []byte("equipment-discovery-baseline-v1")
+var errNoPolicyStoreMutation = errors.New("no modem policy store mutation required")
 
 // InitialDefaults is a received Core intent, not inferred from a timestamp.
 // Borrowing permission and per-SIM APN selection are never implicit defaults.
@@ -158,21 +159,43 @@ func (store *Store) initializeDiscoveredPolicy(equipmentID, cardID string, expec
 	}
 	var result Policy
 	created := false
-	err := store.db.Update(func(tx *bolt.Tx) error {
+	canInitialize := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
 		discoveries := tx.Bucket(discoveryBucket)
 		if discoveries == nil {
 			return nil
 		}
-		var record Discovery
 		payload := discoveries.Get([]byte(equipmentID))
 		if payload == nil {
 			return nil
 		}
+		var record Discovery
 		if json.Unmarshal(payload, &record) != nil || record.EquipmentID != equipmentID || record.FirstSeen.IsZero() {
 			return errors.New("invalid stored discovery")
 		}
 		if record.Baseline || record.InitializedCard != "" || record.Defaults == nil || *record.Defaults != expected {
 			return nil
+		}
+		canInitialize = true
+		return nil
+	}); err != nil || !canInitialize {
+		return Policy{}, false, err
+	}
+	err := store.db.Update(func(tx *bolt.Tx) error {
+		discoveries := tx.Bucket(discoveryBucket)
+		if discoveries == nil {
+			return errNoPolicyStoreMutation
+		}
+		var record Discovery
+		payload := discoveries.Get([]byte(equipmentID))
+		if payload == nil {
+			return errNoPolicyStoreMutation
+		}
+		if json.Unmarshal(payload, &record) != nil || record.EquipmentID != equipmentID || record.FirstSeen.IsZero() {
+			return errors.New("invalid stored discovery")
+		}
+		if record.Baseline || record.InitializedCard != "" || record.Defaults == nil || *record.Defaults != expected {
+			return errNoPolicyStoreMutation
 		}
 		policies := tx.Bucket(bucketPolicies)
 		// Any existing SIM policy on this equipment represents prior ownership.
@@ -212,6 +235,9 @@ func (store *Store) initializeDiscoveredPolicy(equipmentID, cardID string, expec
 		created = true
 		return nil
 	})
+	if errors.Is(err, errNoPolicyStoreMutation) {
+		err = nil
+	}
 	return result, created, err
 }
 
@@ -288,83 +314,149 @@ func (store *Store) observeEquipmentForEnrollment(equipment, protected []string,
 		protect[id] = true
 	}
 	var result []Discovery
-	err := store.db.Update(func(tx *bolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(discoveryBucket)
+	needsUpdate := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		records, updates, createBucket, writeBaseline, err := planEquipmentDiscovery(
+			tx, current, protect, observedAt, defaults, initialDefaults)
 		if err != nil {
 			return err
 		}
-		meta := tx.Bucket(bucketMeta)
-		baseline := meta.Get(discoveryBaselineKey) == nil
-		if marker := meta.Get(discoveryBaselineKey); marker != nil && !bytes.Equal(marker, []byte{1}) {
-			return errors.New("stored equipment discovery baseline is invalid")
+		if createBucket || writeBaseline || len(updates) != 0 {
+			needsUpdate = true
+			return nil
 		}
-		if err := tx.Bucket(bucketPolicies).ForEach(func(_, value []byte) error {
-			var policy Policy
-			if json.Unmarshal(value, &policy) != nil || policy.normalizeAndValidate() != nil || policy.Revision == 0 {
-				return errors.New("stored modem policy is invalid")
+		result = records
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if needsUpdate {
+		err := store.db.Update(func(tx *bolt.Tx) error {
+			records, updates, createBucket, writeBaseline, err := planEquipmentDiscovery(
+				tx, current, protect, observedAt, defaults, initialDefaults)
+			if err != nil {
+				return err
 			}
-			var discovery Discovery
+			result = records
+			if !createBucket && !writeBaseline && len(updates) == 0 {
+				return errNoPolicyStoreMutation
+			}
+			bucket, err := tx.CreateBucketIfNotExists(discoveryBucket)
+			if err != nil {
+				return err
+			}
+			keys := make([]string, 0, len(updates))
+			for id := range updates {
+				keys = append(keys, id)
+			}
+			sort.Strings(keys)
+			for _, id := range keys {
+				if err := bucket.Put([]byte(id), updates[id]); err != nil {
+					return err
+				}
+			}
+			if writeBaseline {
+				if err := tx.Bucket(bucketMeta).Put(discoveryBaselineKey, []byte{1}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errNoPolicyStoreMutation) {
+			return nil, err
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].EquipmentID < result[j].EquipmentID })
+	return result, nil
+}
+
+func planEquipmentDiscovery(tx *bolt.Tx, current, baseProtect map[string]bool, observedAt time.Time,
+	defaults *InitialDefaults, initialDefaults bool) ([]Discovery, map[string][]byte, bool, bool, error) {
+	bucket := tx.Bucket(discoveryBucket)
+	createBucket := bucket == nil
+	meta := tx.Bucket(bucketMeta)
+	marker := meta.Get(discoveryBaselineKey)
+	if marker != nil && !bytes.Equal(marker, []byte{1}) {
+		return nil, nil, false, false, errors.New("stored equipment discovery baseline is invalid")
+	}
+	baseline := marker == nil
+	protect := make(map[string]bool, len(baseProtect))
+	for id, protected := range baseProtect {
+		if protected {
+			protect[id] = true
+		}
+	}
+	if err := tx.Bucket(bucketPolicies).ForEach(func(_, value []byte) error {
+		var policy Policy
+		if json.Unmarshal(value, &policy) != nil || policy.normalizeAndValidate() != nil || policy.Revision == 0 {
+			return errors.New("stored modem policy is invalid")
+		}
+		var discovery Discovery
+		if bucket != nil {
 			if payload := bucket.Get([]byte(policy.EquipmentID)); payload != nil {
 				if json.Unmarshal(payload, &discovery) != nil || discovery.EquipmentID != policy.EquipmentID || discovery.FirstSeen.IsZero() {
 					return errors.New("stored equipment discovery is invalid")
 				}
 			}
-			if !initializedPolicy(discovery, policy) {
-				protect[policy.EquipmentID] = true
-			}
-			return nil
-		}); err != nil {
-			return err
 		}
-		all := map[string]bool{}
-		for id := range current {
-			all[id] = true
-		}
-		for id := range protect {
-			all[id] = true
-		}
-		for id := range all {
-			record := Discovery{EquipmentID: id, FirstSeen: observedAt.UTC(), Baseline: (baseline && !initialDefaults) || protect[id], ExplicitlyProtected: protect[id]}
-			if !record.Baseline && defaults != nil {
-				value := *defaults
-				record.Defaults = &value
-			}
-			previous := bucket.Get([]byte(id))
-			if previous != nil {
-				record = Discovery{}
-				if json.Unmarshal(previous, &record) != nil || record.EquipmentID != id || record.FirstSeen.IsZero() {
-					return errors.New("stored equipment discovery is invalid")
-				}
-				if record.Defaults != nil && record.Defaults.Validate() != nil {
-					return errors.New("stored initial device defaults are invalid")
-				}
-				// Explicit user policy always outranks potential enrollment.
-				if protect[id] {
-					record.Baseline = true
-					record.ExplicitlyProtected = true
-				}
-			}
-			payload, err := json.Marshal(record)
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(previous, payload) {
-				if err := bucket.Put([]byte(id), payload); err != nil {
-					return err
-				}
-			}
-			if current[id] {
-				result = append(result, record)
-			}
-		}
-		if baseline {
-			return meta.Put(discoveryBaselineKey, []byte{1})
+		if !initializedPolicy(discovery, policy) {
+			protect[policy.EquipmentID] = true
 		}
 		return nil
-	})
-	if err != nil {
-		return nil, err
+	}); err != nil {
+		return nil, nil, false, false, err
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].EquipmentID < result[j].EquipmentID })
-	return result, nil
+	all := make(map[string]bool, len(current)+len(protect))
+	for id := range current {
+		all[id] = true
+	}
+	for id := range protect {
+		all[id] = true
+	}
+	var result []Discovery
+	var updates map[string][]byte
+	for id := range all {
+		record := Discovery{
+			EquipmentID:         id,
+			FirstSeen:           observedAt.UTC(),
+			Baseline:            (baseline && !initialDefaults) || protect[id],
+			ExplicitlyProtected: protect[id],
+		}
+		if !record.Baseline && defaults != nil {
+			value := *defaults
+			record.Defaults = &value
+		}
+		var previous []byte
+		if bucket != nil {
+			previous = bucket.Get([]byte(id))
+		}
+		if previous != nil {
+			record = Discovery{}
+			if json.Unmarshal(previous, &record) != nil || record.EquipmentID != id || record.FirstSeen.IsZero() {
+				return nil, nil, false, false, errors.New("stored equipment discovery is invalid")
+			}
+			if record.Defaults != nil && record.Defaults.Validate() != nil {
+				return nil, nil, false, false, errors.New("stored initial device defaults are invalid")
+			}
+			// Explicit user policy always outranks potential enrollment.
+			if protect[id] {
+				record.Baseline = true
+				record.ExplicitlyProtected = true
+			}
+		}
+		payload, err := json.Marshal(record)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if !bytes.Equal(previous, payload) {
+			if updates == nil {
+				updates = make(map[string][]byte)
+			}
+			updates[id] = payload
+		}
+		if current[id] {
+			result = append(result, record)
+		}
+	}
+	return result, updates, createBucket, baseline, nil
 }

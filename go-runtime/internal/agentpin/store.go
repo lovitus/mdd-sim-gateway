@@ -19,6 +19,8 @@ var (
 	bucketMetadata = []byte("metadata")
 	bucketAttempts = []byte("attempts")
 	keySchema      = []byte("schema_version")
+
+	errNoPINStoreMutation = errors.New("no SIM PIN store mutation required")
 )
 
 type Record struct {
@@ -83,6 +85,19 @@ func (store *Store) Prepare(record Record) (bool, error) {
 	if record.CardID == "" || record.PINRevision == "" || record.AttemptedAt.IsZero() {
 		return false, errors.New("invalid SIM PIN attempt record")
 	}
+	alreadyRecorded := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		if wire := tx.Bucket(bucketAttempts).Get([]byte(record.CardID)); wire != nil {
+			var prior Record
+			if json.Unmarshal(wire, &prior) != nil || prior.SchemaVersion != schemaVersion {
+				return errors.New("invalid persisted SIM PIN attempt")
+			}
+			alreadyRecorded = prior.PINRevision == record.PINRevision
+		}
+		return nil
+	}); err != nil || alreadyRecorded {
+		return false, err
+	}
 	created := false
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketAttempts)
@@ -92,7 +107,7 @@ func (store *Store) Prepare(record Record) (bool, error) {
 				return errors.New("invalid persisted SIM PIN attempt")
 			}
 			if prior.PINRevision == record.PINRevision {
-				return nil
+				return errNoPINStoreMutation
 			}
 		}
 		wire, err := json.Marshal(record)
@@ -105,15 +120,25 @@ func (store *Store) Prepare(record Record) (bool, error) {
 		created = true
 		return nil
 	})
+	if errors.Is(err, errNoPINStoreMutation) {
+		err = nil
+	}
 	return created, err
 }
 
 func (store *Store) Clear(cardID, pinRevision string) error {
-	return store.db.Update(func(tx *bolt.Tx) error {
+	present := false
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		present = tx.Bucket(bucketAttempts).Get([]byte(cardID)) != nil
+		return nil
+	}); err != nil || !present {
+		return err
+	}
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketAttempts)
 		wire := bucket.Get([]byte(cardID))
 		if wire == nil {
-			return nil
+			return errNoPINStoreMutation
 		}
 		var prior Record
 		if json.Unmarshal(wire, &prior) != nil || prior.SchemaVersion != schemaVersion {
@@ -124,6 +149,10 @@ func (store *Store) Clear(cardID, pinRevision string) error {
 		}
 		return bucket.Delete([]byte(cardID))
 	})
+	if errors.Is(err, errNoPINStoreMutation) {
+		return nil
+	}
+	return err
 }
 
 func (store *Store) Close() error { return store.db.Close() }

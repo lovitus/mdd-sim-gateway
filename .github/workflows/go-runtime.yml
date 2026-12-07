@@ -273,6 +273,92 @@ jobs:
         working-directory: go-runtime
         run: go mod verify
 
+      - name: Check out pre-fix main baseline for Agent bbolt write counterexamples
+        uses: actions/checkout@v7
+        with:
+          ref: 4b16380d6c1dff2da65de0e5a5d96302707fdf76
+          path: agent-bbolt-writes-pre-fix
+          persist-credentials: false
+
+      - name: Prove one-time Agent steady-state bbolt write Red-to-Green regressions
+        run: |
+          set -euo pipefail
+          baseline="$GITHUB_WORKSPACE/agent-bbolt-writes-pre-fix"
+          test "$(git -C "$baseline" rev-parse HEAD)" = "4b16380d6c1dff2da65de0e5a5d96302707fdf76"
+          for rel in \
+            go-runtime/internal/agentpolicy/steady_state_writes_regression_test.go \
+            go-runtime/internal/agentevents/steady_state_writes_regression_test.go \
+            go-runtime/internal/agentpin/steady_state_writes_regression_test.go; do
+            cp "$GITHUB_WORKSPACE/$rel" "$baseline/$rel"
+          done
+          proof_dir="$RUNNER_TEMP/agent-bbolt-writes-proof"
+          mkdir -p "$proof_dir"
+          set +e
+          GOWORK=off go -C "$baseline/go-runtime" test -json -race -count=1 -timeout 2m \
+            -run '^TestSteadyStateRegression' ./internal/agentpolicy ./internal/agentevents ./internal/agentpin \
+            > "$proof_dir/agent-red.jsonl" 2>&1
+          red_exit=$?
+          set -e
+          if [[ $red_exit -ne 1 ]]; then
+            cat "$proof_dir/agent-red.jsonl"
+            exit 1
+          fi
+          GOWORK=off go -C "$GITHUB_WORKSPACE/go-runtime" test -json -race -count=1 -timeout 2m \
+            -run '^TestSteadyStateRegression' ./internal/agentpolicy ./internal/agentevents ./internal/agentpin \
+            | tee "$proof_dir/agent-green.jsonl"
+          PROOF_DIR="$proof_dir" node <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dir = process.env.PROOF_DIR;
+          const expected = new Map([
+            ['TestSteadyStateRegressionPolicyReconcileDoesNotWriteDisk', 'steady-state policy reconciliation committed redundant bbolt write transactions'],
+            ['TestSteadyStateRegressionModemEventScansDoNotWriteDisk', 'steady-state modem event scans committed redundant bbolt write transactions'],
+            ['TestSteadyStateRegressionBlockedSIMPINPollsDoNotWriteDisk', 'steady-state blocked SIM PIN polls committed redundant bbolt write transactions'],
+          ]);
+          const parseJSONL = file => fs.readFileSync(path.join(dir, file), 'utf8')
+            .split('\n')
+            .filter(line => line && line.trim().startsWith('{'))
+            .map(line => JSON.parse(line));
+          const redFailed = new Set(), redMatched = new Set();
+          for (const e of parseJSONL('agent-red.jsonl')) {
+            if (e.Action === 'build-fail' || /DATA RACE|panic:|build failed/.test(e.Output || '')) {
+              throw new Error('Invalid Agent red counterexample: ' + JSON.stringify(e));
+            }
+            if (e.Test && e.Action === 'fail') {
+              if (!expected.has(e.Test)) throw new Error('Unexpected Agent red test failure: ' + e.Test);
+              redFailed.add(e.Test);
+            }
+            if (e.Test && expected.has(e.Test) && (e.Output || '').includes(expected.get(e.Test))) redMatched.add(e.Test);
+          }
+          for (const name of expected.keys()) {
+            if (!redFailed.has(name) || !redMatched.has(name)) throw new Error('Missing expected pre-fix failure: ' + name);
+            console.log('CONFIRMED Agent pre-fix RED: ' + name);
+          }
+          const greenPassed = new Set();
+          for (const e of parseJSONL('agent-green.jsonl')) {
+            if (e.Action === 'build-fail' || /DATA RACE|panic:|build failed/.test(e.Output || '')) {
+              throw new Error('Invalid Agent green run: ' + JSON.stringify(e));
+            }
+            if (e.Test && (e.Action === 'fail' || e.Action === 'skip')) throw new Error('Agent green test failed or skipped: ' + e.Test);
+            if (e.Test && e.Action === 'pass' && expected.has(e.Test)) greenPassed.add(e.Test);
+          }
+          for (const name of expected.keys()) {
+            if (!greenPassed.has(name)) throw new Error('Missing post-fix pass: ' + name);
+            console.log('CONFIRMED Agent post-fix GREEN: ' + name);
+          }
+          JS
+          sha256sum "$proof_dir/agent-red.jsonl" "$proof_dir/agent-green.jsonl"
+          rm -rf "$baseline"
+
+      - name: Upload one-time Agent steady-state bbolt write Red-to-Green receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-bbolt-writes-red-green-${{ github.sha }}
+          path: ${{ runner.temp }}/agent-bbolt-writes-proof/*.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Test Core runtime
         working-directory: go-runtime
         run: go test -timeout 2m ./...
