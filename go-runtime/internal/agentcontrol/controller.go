@@ -20,9 +20,32 @@ const (
 )
 
 var (
-	ErrConflict    = errors.New("agent runtime transition conflicts with current state")
-	ErrStartFailed = errors.New("agent runtime exited before becoming ready")
+	ErrConflict          = errors.New("agent runtime transition conflicts with current state")
+	ErrStartFailed       = errors.New("agent runtime exited before becoming ready")
+	ErrRescanUnavailable = errors.New("PC/SC reader rescan is unavailable")
+	ErrGuardUnavailable  = errors.New("Windows data guard is unavailable")
 )
+
+type ReaderRescanner interface {
+	RescanReaders(context.Context) error
+}
+
+type ReaderRescannerFunc func(context.Context) error
+
+func (fn ReaderRescannerFunc) RescanReaders(ctx context.Context) error { return fn(ctx) }
+
+type DataGuardStatus struct {
+	WFPEnforced      bool   `json:"wfp_enforced"`
+	QuarantineActive bool   `json:"quarantine_active"`
+	InterfaceLUID    string `json:"interface_luid,omitempty"`
+	BorrowActive     bool   `json:"borrow_active"`
+	LastError        string `json:"last_error,omitempty"`
+}
+
+type DataGuardController interface {
+	DataGuardStatus(context.Context, []string) DataGuardStatus
+	ReconcileDataGuard(context.Context, []string) (DataGuardStatus, error)
+}
 
 type Worker interface {
 	// Run blocks until the runtime stops. It must call ready exactly when local
@@ -49,13 +72,15 @@ type CoreConnection struct {
 }
 
 type Controller struct {
-	runtimeConfig *RuntimeConfig
-	mu            sync.Mutex
-	worker        Worker
-	now           func() time.Time
-	snapshot      Snapshot
-	cancel        context.CancelFunc
-	done          chan struct{}
+	runtimeConfig   *RuntimeConfig
+	mu              sync.Mutex
+	worker          Worker
+	readerRescanner ReaderRescanner
+	dataGuard       DataGuardController
+	now             func() time.Time
+	snapshot        Snapshot
+	cancel          context.CancelFunc
+	done            chan struct{}
 }
 
 func New(worker Worker, now func() time.Time, runtimeConfig ...RuntimeConfig) (*Controller, error) {
@@ -92,6 +117,64 @@ func (controller *Controller) Status() Snapshot {
 		snapshot.CoreConnection = &connection
 	}
 	return snapshot
+}
+
+func (controller *Controller) SetReaderRescanner(rescanner ReaderRescanner) {
+	controller.mu.Lock()
+	controller.readerRescanner = rescanner
+	controller.mu.Unlock()
+}
+
+func (controller *Controller) RescanReaders(ctx context.Context) error {
+	controller.mu.Lock()
+	rescanner := controller.readerRescanner
+	state := controller.snapshot.State
+	controller.mu.Unlock()
+	if rescanner == nil {
+		if workerRescan, ok := controller.worker.(ReaderRescanner); ok {
+			rescanner = workerRescan
+		}
+	}
+	if rescanner == nil || (state != StateRunning && state != StateStarting) {
+		return ErrRescanUnavailable
+	}
+	return rescanner.RescanReaders(ctx)
+}
+
+func (controller *Controller) SetDataGuard(guard DataGuardController) {
+	controller.mu.Lock()
+	controller.dataGuard = guard
+	controller.mu.Unlock()
+}
+
+func (controller *Controller) DataGuardStatus(ctx context.Context, attachmentIDs []string) (DataGuardStatus, error) {
+	controller.mu.Lock()
+	guard := controller.dataGuard
+	controller.mu.Unlock()
+	if guard == nil {
+		if workerGuard, ok := controller.worker.(DataGuardController); ok {
+			guard = workerGuard
+		}
+	}
+	if guard == nil {
+		return DataGuardStatus{LastError: ErrGuardUnavailable.Error()}, ErrGuardUnavailable
+	}
+	return guard.DataGuardStatus(ctx, attachmentIDs), nil
+}
+
+func (controller *Controller) ReconcileDataGuard(ctx context.Context, attachmentIDs []string) (DataGuardStatus, error) {
+	controller.mu.Lock()
+	guard := controller.dataGuard
+	controller.mu.Unlock()
+	if guard == nil {
+		if workerGuard, ok := controller.worker.(DataGuardController); ok {
+			guard = workerGuard
+		}
+	}
+	if guard == nil {
+		return DataGuardStatus{LastError: ErrGuardUnavailable.Error()}, ErrGuardUnavailable
+	}
+	return guard.ReconcileDataGuard(ctx, attachmentIDs)
 }
 
 func (controller *Controller) Start(ctx context.Context) (Snapshot, error) {

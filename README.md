@@ -17,9 +17,9 @@ MDD VoWiFi SIM Gateway 是以 **Go Core、Go VoWiFi Provider 和跨平台统一 
    - 每个蜂窝借用出口在 `mdd-egress` 内拥有固定回环 SOCKS5 中继端口（持久化于 `cellular-relays.json`）；借用租约续期、切换或回收仅切换中继上游，不会重启共享 `sing-box` 进程或中断无关国家的 VoWiFi 隧道。
 3. **跨平台统一 Agent（Windows / macOS / Linux）与集群批量运维**：
    - 统一 `mdd-agent` 覆盖 **Linux amd64、Linux ARM64（含 systemd managed 与无 systemd reader 手动模式）、Windows amd64、macOS 15+ arm64 及 Universal**，支持无交互管道注册（`mdd-agent config enroll -stdin`）、终端可读自检（`mdd-agent doctor` / `status -summary`）及 Core 侧标签/区域/备注（`label`/`region`/`notes`）元数据管理。
-   - Windows 支持同一 `MDDAgent` 服务下的显式授权普通用户连接管理（`mdd-agent service-access`）与无读卡器主机按需 `SCardSvr` 空库存感知；Linux 支持静态 IPv4 与 Ethernet ModemManager DHCPv4 蜂窝租约及语音/数据借用共存；三大桌面/服务器平台启用 4G 时均强制独占隔离且 fail-closed。
-   - macOS 默认 **PC/SC-only**，保留 Developer ID 签名（`8WPJLUNLY8`，本轮不公证）。
-   - **Android 9+ 原生预览客户端**独立发布，采用 Material 3 信息层级、双行线路选择器、气泡会话与一键粘贴接入包，支持可选 USB 读卡器共享与服务端线路通话/短信。
+   - Windows 支持同一 `MDDAgent` 服务下的显式授权普通用户连接管理（`mdd-agent service-access`）与无读卡器主机按需 `SCardSvr` 空库存感知；`MDD Agent.exe` 桌面端在保留入网/4G 独占隔离/USB-IP 释放能力的基础上新增认证 Core 实时来电与短信提醒、桌面拨号/接听/挂断/WASAPI 双向音频、短信会话回复及 4G WFP 隔离校验与权限分级 USB/IP 释放控制（`CGO_ENABLED=0` CLI/服务零音频依赖）；Linux 支持静态 IPv4 与 Ethernet ModemManager DHCPv4 蜂窝租约及语音/数据借用共存；三大桌面/服务器平台启用 4G 时均强制独占隔离且 fail-closed。
+   - macOS 严格限定于 Agent 接入（注册、Core 连接、PC/SC 读卡器共享，默认 **PC/SC-only**），保留 Developer ID 签名（`8WPJLUNLY8`，本轮不公证）。
+   - **Android 9+ 原生预览客户端**独立发布，采用 Material 3 DayNight Fragment 架构统一**登录态（全量远程线路/通话/短信/eSIM 协同）**与**离线本地模式（`libmddmobile.so` 驱动本地 eSIM 物理删除/通知留存重放与本地 VoWiFi 通话/短信）**，支持 USB CCID 读卡器默认自动连接与单所有者双模仲裁（本地 eSIM/VoWiFi ↔ 远程共享，含 `EUICC_WRITE` 互斥屏障）。上述客户端重构已完成 Hosted CI（`android-agent.yml` `48532115243` 双 API 28/35 模拟器 47/47 与 14 张日/夜截图独立 UI/UX 审计 `4.50/5.00` PASS、`go-runtime.yml` `48534748220` 全 11 项 PASS），实体 USB OTG/运营商硬件、付费通话/短信验收及生产发布仍在台账中单独跟踪。
 4. **同源浏览器软电话、双行富信息选择器与多区域 Agent 控制台**：
    - 内置 WebUI 全站采用双行富信息选择器 `RichSelect`（显示线路昵称、手机号、首尾保留中间省略 ICCID、实时状态与即时检索），提供多区域/多系统 Agent 矩阵（关联已注册离线主机、版本对齐筛选与分系统一键部署命令）、英/法运营商 VoWiFi SIP 默认参数自动合成（PR #59）、eSIM（标准物理删除 + 通知留存 + 多重确认手动重放）、短信会话游标分页、脱敏诊断及可选[浏览器本地双声道录音](docs/features/local-recording.md)。
 

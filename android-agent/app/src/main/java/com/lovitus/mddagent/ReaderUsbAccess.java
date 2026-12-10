@@ -4,10 +4,14 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.SystemClock;
+
+import com.lovitus.mddagent.usb.UsbPreferences;
+
 import java.util.*;
 import java.util.function.LongSupplier;
 
@@ -99,8 +103,21 @@ final class ReaderUsbAccess {
         return failed?R.string.reader_usb_permission_failed:R.string.reader_usb_wait_permission;
     }
 
+    static boolean isCcidDevice(UsbDevice device) {
+        if (device == null) return false;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface intf = device.getInterface(i);
+            if (intf != null && intf.getInterfaceClass() == 11) return true;
+        }
+        return false;
+    }
+
     static String key(UsbDevice device) {
         return device.getDeviceName()+":"+device.getDeviceId()+":"+device.getVendorId()+":"+device.getProductId();
+    }
+
+    static String stableKey(UsbManager usb, UsbDevice device) {
+        return UsbPreferences.resolveReaderKey(usb, device);
     }
 
     static ReaderUsbAccess android(Context context) {
@@ -108,12 +125,10 @@ final class ReaderUsbAccess {
         return new ReaderUsbAccess(context,new Platform() {
             private Map<String,UsbDevice> devices() {
                 Map<String,UsbDevice> found = new TreeMap<>();
+                if (usb == null) return found;
                 for (UsbDevice device : usb.getDeviceList().values()) {
-                    for (int i=0; i<device.getInterfaceCount(); i++) {
-                        if (device.getInterface(i).getInterfaceClass()==11) {
-                            found.put(key(device), device);
-                            break;
-                        }
+                    if (isCcidDevice(device)) {
+                        found.put(key(device), device);
                     }
                 }
                 return found;

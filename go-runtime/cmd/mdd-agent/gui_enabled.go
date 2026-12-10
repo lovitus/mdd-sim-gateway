@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -30,6 +31,7 @@ import (
 var guiIcon []byte
 
 type guiController struct {
+	app            fyne.App
 	settings       config
 	configPath     string
 	window         fyne.Window
@@ -52,10 +54,21 @@ type guiController struct {
 	owner          *guiRuntimeOwner
 	serviceClient  guiServiceClient
 	runningInfo    *widget.Label
+	desktopHooks   desktopViewHooks
 }
 
 type guiServiceClient interface {
 	request(context.Context, *localManagementEdit) (localManagementState, error)
+}
+
+var fyneTestUIMu sync.Mutex
+
+func doFyneUI(fn func()) {
+	fyne.Do(func() {
+		fyneTestUIMu.Lock()
+		defer fyneTestUIMu.Unlock()
+		fn()
+	})
 }
 
 type guiHostResult struct {
@@ -85,13 +98,19 @@ func runGUI(settings config, configPath string) error {
 		started = true
 		settings, configPath = ready, path
 		controller := &guiController{
-			settings: settings, configPath: configPath, window: window,
+			app: application, settings: settings, configPath: configPath, window: window,
 			ctx: ctx, refresh: make(chan struct{}, 1),
 			serviceClient: serviceClient,
 		}
 		window.SetContent(controller.content())
+		if controller.desktopHooks != nil {
+			controller.desktopHooks.startBackground()
+		}
 		window.SetCloseIntercept(window.Hide)
 		quit := func() {
+			if controller.desktopHooks != nil {
+				controller.desktopHooks.onClosed()
+			}
 			cancel()
 			application.Quit()
 		}
@@ -117,13 +136,13 @@ func runGUI(settings config, configPath string) error {
 					host = nil
 				}
 				hostResult <- guiHostResult{host: host, err: err}
-				fyne.Do(func() {
+				doFyneUI(func() {
 					if ctx.Err() == nil {
 						controller.owner = owner
 					}
 				})
 				if err != nil && ctx.Err() == nil {
-					fyne.Do(func() {
+					doFyneUI(func() {
 						if ctx.Err() == nil {
 							dialog.ShowError(err, window)
 						}
@@ -237,36 +256,53 @@ func (controller *guiController) refreshLoop() {
 func (controller *guiController) loadSnapshot() {
 	if controller.serviceClient != nil {
 		state, err := controller.serviceClient.request(controller.ctx, nil)
-		fyne.Do(func() {
+		if controller.ctx.Err() != nil {
+			return
+		}
+		value := map[string]any{}
+		if err != nil {
+			value["saved_config_error"] = true
+			value["raw_modes_error"] = true
+		} else {
+			value["managed_state"] = state
+			value["service"] = map[string]any{"state": "running", "installed": true}
+			value["saved_config"] = guiSavedConfig{Text: guiSavedConnection(state.Saved.guiConfig(), state.Running.guiConfig()).Text, Changed: !state.Loaded}
+			if state.Runtime != nil {
+				value["runtime"] = *state.Runtime
+			}
+			if state.Topology != nil {
+				value["topology"] = *state.Topology
+			}
+			if state.RawModes != nil {
+				modes := rawcapture.Snapshot{Desired: state.RawModes.Desired, ModeSelections: state.RawModes.ModeSelections}
+				for _, capture := range state.RawModes.Captures {
+					modes.Captures = append(modes.Captures, rawcapture.Record{Pair: capture.Pair, Stage: capture.Stage})
+				}
+				value["raw_modes"] = modes
+			} else {
+				value["raw_modes_error"] = true
+			}
+		}
+		payload, _ := json.MarshalIndent(value, "", "  ")
+		summary := guiSummary(value)
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		rendered := summary + "\x00" + errText + "\x00" + string(payload)
+		if rendered == controller.lastRender {
+			return
+		}
+		controller.lastRender = rendered
+		doFyneUI(func() {
 			if controller.ctx.Err() != nil {
 				return
 			}
-			value := map[string]any{}
 			if err != nil {
-				value["saved_config_error"] = true
-				value["raw_modes_error"] = true
 				controller.runningInfo.SetText("当前运行连接：未确认；本机管理读回失败。")
 				controller.actionStatus.SetText(err.Error())
 			} else {
 				controller.settings = state.Running.guiConfig()
-				value["managed_state"] = state
-				value["service"] = map[string]any{"state": "running", "installed": true}
-				value["saved_config"] = guiSavedConfig{Text: guiSavedConnection(state.Saved.guiConfig(), state.Running.guiConfig()).Text, Changed: !state.Loaded}
-				if state.Runtime != nil {
-					value["runtime"] = *state.Runtime
-				}
-				if state.Topology != nil {
-					value["topology"] = *state.Topology
-				}
-				if state.RawModes != nil {
-					modes := rawcapture.Snapshot{Desired: state.RawModes.Desired, ModeSelections: state.RawModes.ModeSelections}
-					for _, capture := range state.RawModes.Captures {
-						modes.Captures = append(modes.Captures, rawcapture.Record{Pair: capture.Pair, Stage: capture.Stage})
-					}
-					value["raw_modes"] = modes
-				} else {
-					value["raw_modes_error"] = true
-				}
 			}
 			controller.renderSnapshot(value)
 		})
@@ -336,7 +372,7 @@ func (controller *guiController) loadSnapshot() {
 	} else {
 		controller.lastRender = rendered
 	}
-	fyne.Do(func() {
+	doFyneUI(func() {
 		if controller.ctx.Err() != nil {
 			return
 		}
@@ -479,7 +515,7 @@ func (controller *guiController) background(preflight, operation func(context.Co
 		ctx, cancel := context.WithTimeout(controller.ctx, time.Duration(controller.settings.OperationTimeoutSeconds)*time.Second)
 		defer cancel()
 		err := runGUIAction(ctx, preflight, operation)
-		fyne.Do(func() {
+		doFyneUI(func() {
 			if controller.ctx.Err() != nil {
 				return
 			}

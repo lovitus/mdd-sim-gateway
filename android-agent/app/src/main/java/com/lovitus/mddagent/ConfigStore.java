@@ -116,6 +116,21 @@ final class ConfigStore {
             } catch (Exception e) { throw new IllegalStateException("Private state update failed; data preserved", e); }
         }
     }
+    JSONObject updateIfChanged(Update update) {
+        synchronized (LOCK) {
+            requireOwner();
+            if (writeFault) throw new IllegalStateException("Storage write uncertain; retry storage first");
+            try {
+                JSONObject current = read();
+                String before = current.toString();
+                update.apply(current);
+                if (!current.toString().equals(before)) {
+                    write(current);
+                }
+                return new JSONObject(current.toString());
+            } catch (Exception e) { throw new IllegalStateException("Private state update failed; data preserved", e); }
+        }
+    }
     void save(JSONObject value) {
         update(current -> {
             if(current.has("pending_call")) throw new IllegalStateException("Resolve previous call before replacing configuration");

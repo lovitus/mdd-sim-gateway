@@ -383,6 +383,14 @@ Acceptance scope / remaining action: Final5180618 passed original review, normal
 
 Resolution (implementation_evidence): Original final review, normal CI, same-tree merge, signed main-artifact qualification, and public v2.1.0/v2.2.0/v2.3.0 release publication close packaging and public distribution; Universal fleet installation and Intel physical-hardware acceptance remain separate.
 
+### CLIENT_OVERHAUL_UNIFIED
+
+**State: completed; release relevance: current.** Core sub-second WSS wake (ws_wake.go with mobileAt cache invalidation and zero-bbolt-write guarantees), Windows desktop live incoming SMS/call alerts, WASAPI 160-sample PCM duplex softphone, 4G WFP quarantine reconciliation and -confirm-hardware-control-gated USB/IP release (CGO_ENABLED=0 CLI invariance preserved; macOS scoped to Agent access via gui_view_darwin.go), and Android unified Online/Offline Material 3 overhaul with embedded libmddmobile.so (euicc-go + vowifi-go mobilevowifi + AMediaCodec AMR-NB), UsbPreferences API 29+ auto-connect, and UsbReaderArbiter dual-mode single-owner mutual exclusion (LOCAL_OWNED <-> REMOTE_SHARED with EUICC_WRITE barrier) are implemented alongside automated unit and instrumentation suites.
+
+Acceptance scope / remaining action: Local Go -race tests (internal/core, internal/desktopmedia, internal/agentcontrol, cmd/mdd-agent -tags gui), vowifi-go/native-core tests, repository-check.mjs, and tools/*.test.mjs pass. Hosted android-agent.yml run 48532115243 (commit 717bc6b) passed all jobs (core, build, device (28) 47/47, device (35) 47/47, and 14/14 Light/Dark PNG screenshots), and the independent Android UI/UX Rubric Judge (08c5376e) re-audit scored PASS (4.50/5.00 unweighted mean, lowest dimension 4/5, 0 hard-fails). Hosted go-runtime.yml run 48534748220 (commit 5ba436b) passed all 11 jobs including Windows GUI + named-pipe service journey (TestGUIOverviewSeparatesRuntimeConnectionAndDevices, TestWindowsLocalManagementJourney), Windows/macOS/Linux builds, and Core/VoWiFi runtime suites. Physical USB OTG reader hardware, live carrier VoWiFi/eSIM hardware, and paid call/SMS live acceptance remain unverified and deferred pending physical authorization; no production rollout is implied.
+
+Resolution (implementation_evidence): Implementation and automated verification are complete across Core, Desktop Agents, and Android (local Go -race/native/policy checks, hosted android-agent.yml run 48532115243 with API 28/35 47/47 + 14 Light/Dark PNGs and UI/UX audit PASS 4.50/5.00, and hosted go-runtime.yml run 48534748220 all 11 jobs green). Physical USB OTG reader, live carrier VoWiFi/eSIM hardware, paid call/SMS live acceptance, and production rollout remain separate.
+
 ## Preserved historical evidence
 
 ### H-LINUX-BEARER

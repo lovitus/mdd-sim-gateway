@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentpin"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentpolicy"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentrawusb"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentreader"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsms"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/pcscmonitor"
@@ -668,10 +670,11 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 		}
 		return nil, err
 	}
+	rescanMonitors := newRescanMonitorFactory(pcscmonitor.Factory{})
 	worker, err := agenthost.New(agenthost.Config{
 		ServerURL: settings.Agent.ServerURL, ServerToken: settings.Agent.ServerToken,
 		AgentID: settings.Agent.ID, HTTPClient: httpClient,
-		Monitors: pcscmonitor.Factory{}, Connector: agentsim.PCSCConnector{}, Modems: modems, Operations: operations, Media: media, Data: data,
+		Monitors: rescanMonitors, Connector: agentsim.PCSCConnector{}, Modems: modems, Operations: operations, Media: media, Data: data,
 		ModemSIMs: modemSIMs, ModemPINRuntime: modemPINRuntime, ModemRecovery: modemRecovery, ModemAuxiliary: auxiliary,
 		ProvisionHardware: provisionHardware,
 		ModemEvents:       modemEvents, ModemPolicies: modemPolicies, ModemEventOperator: modemEventOperator,
@@ -696,6 +699,9 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 		_ = downloadStore.Close()
 	}
 	ownershipTransferred = err == nil
+	if err == nil {
+		registerWorkerRescanner(worker, rescanMonitors)
+	}
 	return worker, err
 }
 
@@ -736,6 +742,7 @@ func runHost(ctx context.Context, settings config, worker agentcontrol.Worker) e
 }
 
 func runHostWithReady(ctx context.Context, settings config, worker agentcontrol.Worker, ready func(context.Context, *agentcontrol.Controller)) error {
+	defer unregisterWorkerRescanner(worker)
 	ownerContext, ownerStopped := context.WithCancel(ctx)
 	defer ownerStopped()
 	if closer, ok := worker.(io.Closer); ok {
@@ -749,6 +756,11 @@ func runHostWithReady(ctx context.Context, settings config, worker agentcontrol.
 	if err != nil {
 		return err
 	}
+	if rescanner := lookupWorkerRescanner(worker); rescanner != nil {
+		controller.SetReaderRescanner(rescanner)
+	}
+	setControllerDataGuard(controller)
+	defer closeControllerDataGuard(controller)
 	timeout := time.Duration(settings.OperationTimeoutSeconds) * time.Second
 	topology, _ := worker.(agentcontrol.TopologyProvider)
 	api, err := agentcontrol.NewAPI(controller, settings.Control.Token, timeout, topology)
@@ -833,4 +845,175 @@ func digits(value string, minimum, maximum int) bool {
 func fatalf(format string, arguments ...any) {
 	log.Printf("mdd-agent: "+format, arguments...)
 	os.Exit(2)
+}
+
+var workerRescannerRegistry = struct {
+	mu    sync.Mutex
+	items map[agentcontrol.Worker]agentcontrol.ReaderRescanner
+}{items: map[agentcontrol.Worker]agentcontrol.ReaderRescanner{}}
+
+func registerWorkerRescanner(worker agentcontrol.Worker, rescanner agentcontrol.ReaderRescanner) {
+	if worker == nil || rescanner == nil {
+		return
+	}
+	workerRescannerRegistry.mu.Lock()
+	workerRescannerRegistry.items[worker] = rescanner
+	workerRescannerRegistry.mu.Unlock()
+}
+
+func lookupWorkerRescanner(worker agentcontrol.Worker) agentcontrol.ReaderRescanner {
+	if worker == nil {
+		return nil
+	}
+	workerRescannerRegistry.mu.Lock()
+	defer workerRescannerRegistry.mu.Unlock()
+	return workerRescannerRegistry.items[worker]
+}
+
+func unregisterWorkerRescanner(worker agentcontrol.Worker) {
+	if worker == nil {
+		return
+	}
+	workerRescannerRegistry.mu.Lock()
+	delete(workerRescannerRegistry.items, worker)
+	workerRescannerRegistry.mu.Unlock()
+}
+
+type rescanMonitorFactory struct {
+	inner   agentreader.MonitorFactory
+	mu      sync.Mutex
+	current *rescanMonitor
+}
+
+func newRescanMonitorFactory(inner agentreader.MonitorFactory) *rescanMonitorFactory {
+	return &rescanMonitorFactory{inner: inner}
+}
+
+func (f *rescanMonitorFactory) Open(ctx context.Context) (agentreader.Monitor, error) {
+	monitor, err := f.inner.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &rescanMonitor{
+		inner:      monitor,
+		scanSignal: make(chan struct{}),
+	}
+	f.mu.Lock()
+	f.current = wrapped
+	f.mu.Unlock()
+	return wrapped, nil
+}
+
+func (f *rescanMonitorFactory) RescanReaders(ctx context.Context) error {
+	f.mu.Lock()
+	current := f.current
+	f.mu.Unlock()
+	if current == nil {
+		return agentcontrol.ErrRescanUnavailable
+	}
+	return current.Rescan(ctx)
+}
+
+type rescanMonitor struct {
+	inner           agentreader.Monitor
+	mu              sync.Mutex
+	closed          bool
+	waitCancel      context.CancelFunc
+	rescanRequested bool
+	scanSeq         uint64
+	scanSignal      chan struct{}
+}
+
+func (m *rescanMonitor) Scan(ctx context.Context) ([]agentreader.Reader, error) {
+	readers, err := m.inner.Scan(ctx)
+	m.mu.Lock()
+	if !m.closed {
+		m.scanSeq++
+		close(m.scanSignal)
+		m.scanSignal = make(chan struct{})
+	}
+	m.mu.Unlock()
+	return readers, err
+}
+
+func (m *rescanMonitor) Wait(ctx context.Context, current []agentreader.Reader, maximum time.Duration) error {
+	waitCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		cancel()
+		return errors.New("PC/SC monitor closed")
+	}
+	if m.rescanRequested {
+		m.rescanRequested = false
+		m.mu.Unlock()
+		cancel()
+		return nil
+	}
+	m.waitCancel = cancel
+	m.mu.Unlock()
+
+	err := m.inner.Wait(waitCtx, current, maximum)
+
+	m.mu.Lock()
+	m.waitCancel = nil
+	rescan := m.rescanRequested
+	m.rescanRequested = false
+	m.mu.Unlock()
+	cancel()
+
+	if err != nil && ctx.Err() == nil && rescan {
+		return nil
+	}
+	return err
+}
+
+func (m *rescanMonitor) Rescan(ctx context.Context) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return agentcontrol.ErrRescanUnavailable
+	}
+	startSeq := m.scanSeq
+	sig := m.scanSignal
+	m.rescanRequested = true
+	cancel := m.waitCancel
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for {
+		m.mu.Lock()
+		done := m.scanSeq > startSeq
+		closed := m.closed
+		sig = m.scanSignal
+		m.mu.Unlock()
+		if done {
+			return nil
+		}
+		if closed {
+			return agentcontrol.ErrRescanUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-sig:
+		}
+	}
+}
+
+func (m *rescanMonitor) Close() error {
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
+		close(m.scanSignal)
+	}
+	cancel := m.waitCancel
+	m.waitCancel = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return m.inner.Close()
 }

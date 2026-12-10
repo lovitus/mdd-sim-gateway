@@ -4,11 +4,13 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -88,6 +90,12 @@ type Server struct {
 	providers          ProviderFacts
 	policyCacheMu      sync.RWMutex
 	policyCache        map[string]policyCacheEntry
+	policyVersion      atomic.Uint64
+	deviceProjCacheMu  sync.Mutex
+	deviceProjValid    bool
+	deviceProjHash     [sha256.Size]byte
+	deviceProjDevices  []DeviceProjection
+	wake               *wssWakeHub
 }
 
 type AgentFacts interface {
@@ -492,6 +500,7 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 	}
 	server := &Server{replay: replay, now: now, mux: http.NewServeMux(), browserEvery: defaultBrowserEvery,
 		policyCache: make(map[string]policyCacheEntry)}
+	server.wake = newWSSWakeHub(server)
 	for _, option := range options {
 		if option != nil {
 			option(server)
@@ -724,6 +733,8 @@ func (s *Server) browserState(response http.ResponseWriter, request *http.Reques
 	}
 	defer socket.CloseNow()
 	readContext := socket.CloseRead(request.Context())
+	wakeCh, unsubscribe := s.subscribeWSS()
+	defer unsubscribe()
 	ticker := time.NewTicker(s.browserEvery)
 	defer ticker.Stop()
 	for sequence := uint64(1); ; sequence++ {
@@ -743,6 +754,7 @@ func (s *Server) browserState(response http.ResponseWriter, request *http.Reques
 		case <-readContext.Done():
 			return
 		case <-ticker.C:
+		case <-wakeCh:
 		}
 	}
 }
@@ -795,7 +807,11 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 		}).Devices
 	}
 	if devices != nil && s.devicePresentation != nil {
-		if projected, err := s.currentDevices(); err == nil {
+		s.overlayCachedPolicies(devices)
+		if projected, ok := s.cachedBrowserDevices(devices); ok {
+			devices = projected
+		} else if projected, err := s.currentDevices(); err == nil {
+			s.rememberBrowserDevices(devices, projected.Devices)
 			devices = projected.Devices
 		} else {
 			devices = nil
@@ -853,14 +869,29 @@ func (s *Server) protect(handler http.Handler) http.Handler {
 }
 
 func (s *Server) ServeHTTP(response http.ResponseWriter, request *http.Request) {
-	if s.audit != nil && (request.Method == "POST" || request.Method == "PUT" || request.Method == "PATCH" || request.Method == "DELETE") {
+	if request.Method == http.MethodPost || request.Method == http.MethodPut ||
+		request.Method == http.MethodPatch || request.Method == http.MethodDelete {
 		recorded := &auditResponse{ResponseWriter: response}
 		s.mux.ServeHTTP(recorded, request)
 		status := recorded.status
 		if status == 0 {
 			status = http.StatusOK
 		}
-		s.audit.record(request, status, s.now())
+		if s.audit != nil {
+			s.audit.record(request, status, s.now())
+		}
+		if status >= 200 && status < 300 && strings.HasPrefix(request.URL.Path, "/v1/") {
+			if strings.HasSuffix(request.URL.Path, "/hide") {
+				s.invalidateBrowserDevices()
+			}
+			if strings.HasSuffix(request.URL.Path, "/policy") ||
+				strings.HasSuffix(request.URL.Path, "/profiles") ||
+				strings.HasSuffix(request.URL.Path, "/raw-modem") {
+				s.policyVersion.Add(1)
+				s.invalidateBrowserDevices()
+			}
+			s.notifyWSSSubscribers()
+		}
 		return
 	}
 	s.mux.ServeHTTP(response, request)
@@ -898,6 +929,46 @@ func writeJSON(response http.ResponseWriter, status int, value any) {
 	response.Header().Set("Cache-Control", "no-store")
 	response.WriteHeader(status)
 	_ = json.NewEncoder(response).Encode(value)
+}
+
+func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjection, bool) {
+	hash, err := hashDeviceProjections(raw)
+	if err != nil {
+		return nil, false
+	}
+	s.deviceProjCacheMu.Lock()
+	defer s.deviceProjCacheMu.Unlock()
+	if !s.deviceProjValid || hash != s.deviceProjHash {
+		return nil, false
+	}
+	return append([]DeviceProjection(nil), s.deviceProjDevices...), true
+}
+
+func (s *Server) rememberBrowserDevices(raw, projected []DeviceProjection) {
+	hash, err := hashDeviceProjections(raw)
+	if err != nil {
+		return
+	}
+	s.deviceProjCacheMu.Lock()
+	s.deviceProjHash = hash
+	s.deviceProjDevices = append([]DeviceProjection(nil), projected...)
+	s.deviceProjValid = true
+	s.deviceProjCacheMu.Unlock()
+}
+
+func (s *Server) invalidateBrowserDevices() {
+	s.deviceProjCacheMu.Lock()
+	s.deviceProjValid = false
+	s.deviceProjDevices = nil
+	s.deviceProjCacheMu.Unlock()
+}
+
+func hashDeviceProjections(devices []DeviceProjection) ([sha256.Size]byte, error) {
+	encoded, err := json.Marshal(devices)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(encoded), nil
 }
 
 func ValidateListenAddress(address string) bool {

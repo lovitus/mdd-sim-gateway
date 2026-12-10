@@ -12,13 +12,15 @@
   <item type="id" name="connect_gateway" />
   <item type="id" name="tab_home" /><item type="id" name="tab_calls" />
   <item type="id" name="tab_messages" /><item type="id" name="tab_readers" />
-  <item type="id" name="tab_settings" /><item type="id" name="gateway_status" /><item type="id" name="bottom_navigation" />
+  <item type="id" name="tab_settings" /><item type="id" name="tab_esim" />
+  <item type="id" name="gateway_status" /><item type="id" name="bottom_navigation" />
   <item type="id" name="home_connection_state" /><item type="id" name="home_availability_state" />
   <item type="id" name="home_availability_toggle" />
   <item type="id" name="home_reader_state" /><item type="id" name="home_line_state" /><item type="id" name="home_activity_state" />
   <item type="id" name="home_directory_notice" />
   <item type="id" name="home_open_readers" /><item type="id" name="home_open_calls" />
-  <item type="id" name="home_open_messages" /><item type="id" name="home_diagnostics" /><item type="id" name="home_settings" />
+  <item type="id" name="home_open_messages" /><item type="id" name="home_open_esim" />
+  <item type="id" name="home_diagnostics" /><item type="id" name="home_settings" />
   <item type="id" name="home_recent_events" />
   <item type="id" name="reader_status_summary" /><item type="id" name="reader_items" />
   <item type="id" name="directory_status" />
@@ -42,10 +44,14 @@
   <item type="id" name="gateway_manage" /><item type="id" name="availability_toggle" />
   <item type="id" name="route_vowifi" /><item type="id" name="route_cellular" />
   <item type="id" name="dial_plus" /><item type="id" name="dial_backspace" />
-    <item name="message_reply" type="id" />
-    <item name="operation_notice" type="id" />
-    <item name="home_usb_state" type="id" />
-    <item name="reader_usb_state" type="id" />
-    <item name="storage_reset" type="id" />
-    <item name="message_history_identity" type="id" />
+  <item type="id" name="message_reply" />
+  <item type="id" name="operation_notice" />
+  <item type="id" name="home_usb_state" />
+  <item type="id" name="reader_usb_state" />
+  <item type="id" name="storage_reset" />
+  <item type="id" name="message_history_identity" />
+  <item type="id" name="esim_eid_pill" />
+  <item type="id" name="esim_download_btn" />
+  <item type="id" name="esim_profile_list" />
+  <item type="id" name="esim_notifications_list" />
 </resources>

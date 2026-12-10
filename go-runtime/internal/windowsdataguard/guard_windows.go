@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -485,6 +486,183 @@ func mustGUID(value string) windows.GUID {
 		panic(err)
 	}
 	return guid
+}
+
+// Status summarizes the live fail-closed WFP quarantine state.
+type Status struct {
+	WFPEnforced      bool   `json:"wfp_enforced"`
+	QuarantineActive bool   `json:"quarantine_active"`
+	InterfaceLUID    string `json:"interface_luid,omitempty"`
+	BorrowActive     bool   `json:"borrow_active"`
+	LastError        string `json:"last_error,omitempty"`
+}
+
+// AttachmentLUID resolves an MBN attachment GUID to its current Windows NET_LUID hex string.
+func AttachmentLUID(attachmentID string) (string, error) {
+	guid, _, err := parseAttachmentID(attachmentID)
+	if err != nil {
+		return "", err
+	}
+	luid, err := interfaceLUID(&guid)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("0x%016x", luid), nil
+}
+
+// Inspect performs a read-only verification of the persistent WFP quarantine
+// sublayer, global rules, and any provided cellular attachment rules.
+func (guard *Guard) Inspect(attachmentIDs []string) Status {
+	if guard == nil {
+		return Status{LastError: "cellular data guard is unavailable"}
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	if guard.session == nil {
+		return Status{LastError: "cellular data guard is closed"}
+	}
+	sublayers, err := guard.session.Sublayers()
+	if err != nil {
+		return Status{LastError: fmt.Sprintf("enumerate WFP sublayers: %v", err)}
+	}
+	sublayerOK := false
+	for _, sublayer := range sublayers {
+		if sublayer.ID == sublayerID && sublayerMatchesContract(sublayer) {
+			sublayerOK = true
+			break
+		}
+	}
+	if !sublayerOK {
+		return Status{LastError: "MDD WFP quarantine sublayer missing or drifted"}
+	}
+	rules, err := guard.session.Rules()
+	if err != nil {
+		return Status{LastError: fmt.Sprintf("enumerate WFP rules: %v", err)}
+	}
+	byID := make(map[wf.RuleID]*wf.Rule, len(rules))
+	borrowActive := false
+	for _, rule := range rules {
+		byID[rule.ID] = rule
+		if rule.Sublayer == sublayerID && rule.Action == wf.ActionPermit && !rule.Persistent {
+			borrowActive = true
+		}
+	}
+	for _, expected := range globalRules() {
+		existing := byID[expected.ID]
+		if existing == nil || !ruleEqual(existing, expected) {
+			return Status{
+				WFPEnforced:  true,
+				BorrowActive: borrowActive,
+				LastError:    fmt.Sprintf("WFP quarantine rule %q missing or drifted", expected.Name),
+			}
+		}
+	}
+	luids, err := verifyAttachmentRulesLocked(byID, attachmentIDs, nil)
+	status := Status{
+		WFPEnforced:      true,
+		QuarantineActive: err == nil,
+		InterfaceLUID:    strings.Join(luids, ","),
+		BorrowActive:     borrowActive,
+	}
+	if err != nil {
+		status.LastError = err.Error()
+	}
+	return status
+}
+
+// Reconcile non-destructively verifies and re-applies the fail-closed WFP
+// quarantine sublayer, global rules, and attachment blocks. It never weakens
+// or removes quarantine rules.
+func (guard *Guard) Reconcile(ctx context.Context, attachmentIDs []string) (Status, error) {
+	if err := ctx.Err(); err != nil {
+		return Status{LastError: err.Error()}, err
+	}
+	if guard == nil {
+		err := errors.New("cellular data guard is unavailable")
+		return Status{LastError: err.Error()}, err
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	if guard.session == nil {
+		err := errors.New("cellular data guard is closed")
+		return Status{LastError: err.Error()}, err
+	}
+	if err := guard.ensureSublayer(); err != nil {
+		return Status{LastError: err.Error()}, err
+	}
+	rules, err := guard.session.Rules()
+	if err != nil {
+		err = fmt.Errorf("enumerate WFP rules: %w", err)
+		return Status{WFPEnforced: true, LastError: err.Error()}, err
+	}
+	guard.rules = make(map[wf.RuleID]*wf.Rule, len(rules))
+	borrowActive := false
+	for _, rule := range rules {
+		guard.rules[rule.ID] = rule
+		if rule.Sublayer == sublayerID && rule.Action == wf.ActionPermit && !rule.Persistent {
+			borrowActive = true
+		}
+	}
+	for _, rule := range globalRules() {
+		if err := guard.ensureRule(rule, false); err != nil {
+			return Status{WFPEnforced: true, BorrowActive: borrowActive, LastError: err.Error()}, err
+		}
+	}
+	luids, err := verifyAttachmentRulesLocked(guard.rules, attachmentIDs, func(rule *wf.Rule) error {
+		return guard.ensureRule(rule, true)
+	})
+	status := Status{
+		WFPEnforced:      true,
+		QuarantineActive: err == nil,
+		InterfaceLUID:    strings.Join(luids, ","),
+		BorrowActive:     borrowActive,
+	}
+	if err != nil {
+		status.LastError = err.Error()
+		return status, err
+	}
+	return status, nil
+}
+
+func verifyAttachmentRulesLocked(byID map[wf.RuleID]*wf.Rule, attachmentIDs []string, apply func(*wf.Rule) error) ([]string, error) {
+	seen := make(map[string]struct{}, len(attachmentIDs))
+	cleaned := make([]string, 0, len(attachmentIDs))
+	for _, raw := range attachmentIDs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	sort.Strings(cleaned)
+	var luids []string
+	for _, attachmentID := range cleaned {
+		guid, canonical, err := parseAttachmentID(attachmentID)
+		if err != nil {
+			return luids, err
+		}
+		luid, err := interfaceLUID(&guid)
+		if err != nil {
+			return luids, fmt.Errorf("resolve cellular interface %s: %w", canonical, err)
+		}
+		luids = append(luids, fmt.Sprintf("0x%016x", luid))
+		for _, rule := range attachmentRules(canonical, luid) {
+			if apply != nil {
+				if err := apply(rule); err != nil {
+					return luids, err
+				}
+				continue
+			}
+			existing := byID[rule.ID]
+			if existing == nil || !ruleEqual(existing, rule) {
+				return luids, fmt.Errorf("WFP attachment rule %q missing or drifted", rule.Name)
+			}
+		}
+	}
+	return luids, nil
 }
 
 // Close releases only the management handle. Persistent WFP objects remain in

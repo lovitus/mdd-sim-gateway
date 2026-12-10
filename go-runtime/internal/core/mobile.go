@@ -55,8 +55,18 @@ func (s *Server) mobileSnapshot(ctx context.Context) mobileData {
 	if !s.mobileAt.IsZero() && time.Since(s.mobileAt) < time.Second {
 		return s.mobileCached
 	}
+	if ctx.Err() != nil {
+		return mobileData{
+			Lines:         []mobileLine{},
+			CellularCalls: []cellularmedia.IncomingCallView{},
+			Messages:      []providermessages.Record{},
+			Incomplete:    true,
+		}
+	}
 	data := s.readMobileSnapshot(ctx)
-	s.mobileCached, s.mobileAt = data, time.Now()
+	if ctx.Err() == nil {
+		s.mobileCached, s.mobileAt = data, time.Now()
+	}
 	return data
 }
 func (s *Server) readMobileSnapshot(ctx context.Context) mobileData {
@@ -179,6 +189,8 @@ func (s *Server) mobileState(response http.ResponseWriter, request *http.Request
 	}
 	defer socket.CloseNow()
 	ctx := socket.CloseRead(request.Context())
+	wakeCh, unsubscribe := s.subscribeWSS()
+	defer unsubscribe()
 	ticker := time.NewTicker(s.browserEvery)
 	defer ticker.Stop()
 	var previous [32]byte
@@ -215,6 +227,7 @@ func (s *Server) mobileState(response http.ResponseWriter, request *http.Request
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-wakeCh:
 		}
 	}
 }

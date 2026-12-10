@@ -21,6 +21,8 @@ import (
 	"unsafe"
 
 	winio "github.com/Microsoft/go-winio"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/windowsdataguard"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
@@ -30,6 +32,7 @@ import (
 const managementPipe = `\\.\pipe\MDD.Agent.Management.v1`
 const managementRegistry = `SYSTEM\CurrentControlSet\Services\MDDAgent\Parameters\LocalManagement`
 const managementValue = "LocalManagement"
+const localManagementEndpointsEnabled = true
 
 // go-winio calls GetNamedPipeInfo, which requires the read/attribute rights.
 // FILE_APPEND_DATA is also FILE_CREATE_PIPE_INSTANCE: never grant generic write.
@@ -38,10 +41,20 @@ const managementProcessAccess = windows.PROCESS_QUERY_LIMITED_INFORMATION | wind
 const managementDeleteChild = 0x00000040 // FILE_DELETE_CHILD, not exported by x/sys/windows.
 
 type managementGrant struct {
-	Version     int    `json:"version"`
-	OperatorSID string `json:"operator_sid"`
-	Revision    string `json:"revision"`
-	ConfigPath  string `json:"config_path"`
+	Version             int    `json:"version"`
+	OperatorSID         string `json:"operator_sid"`
+	Revision            string `json:"revision"`
+	ConfigPath          string `json:"config_path"`
+	ConnectionAuthority bool   `json:"connection_authority,omitempty"`
+	HardwareControl     bool   `json:"hardware_control,omitempty"`
+}
+
+func (g managementGrant) allowsConnectionAuthority() bool {
+	return g.ConnectionAuthority || !g.HardwareControl
+}
+
+func (g managementGrant) allowsHardwareControl() bool {
+	return g.HardwareControl
 }
 
 type managementInstallation struct {
@@ -204,12 +217,13 @@ func runServiceAccess(args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("service-access", flag.ContinueOnError)
 	operator := flags.String("operator-sid", "", "explicit ordinary-user SID")
 	confirm := flags.Bool("confirm-connection-authority", false, "authorize this account to choose the Core and replace its connection credential")
+	confirmHardware := flags.Bool("confirm-hardware-control", false, "authorize this account to release local USB/IP raw-mode hardware via the management pipe")
 	revoke := flags.Bool("revoke", false, "revoke local management without stopping the service")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || (*revoke && (*operator != "" || *confirm)) || (!*revoke && (*operator == "" || !*confirm)) {
-		return errors.New("specify -operator-sid SID -confirm-connection-authority, or -revoke")
+	if flags.NArg() != 0 || (*revoke && (*operator != "" || *confirm || *confirmHardware)) || (!*revoke && (*operator == "" || (!*confirm && !*confirmHardware))) {
+		return errors.New("specify -operator-sid SID with -confirm-connection-authority and/or -confirm-hardware-control, or -revoke")
 	}
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return errors.New("administrator elevation is required to change local management authorization")
@@ -275,7 +289,20 @@ func runServiceAccess(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	grant := managementGrant{localManagementVersion, sid.String(), revision, installed.path}
+	connectionAuthority := *confirm
+	if *confirmHardware && !*confirm {
+		if existingGrant, readErr := readManagementGrant(); readErr == nil && strings.EqualFold(existingGrant.OperatorSID, sid.String()) {
+			connectionAuthority = existingGrant.allowsConnectionAuthority()
+		}
+	}
+	grant := managementGrant{
+		Version:             localManagementVersion,
+		OperatorSID:         sid.String(),
+		Revision:            revision,
+		ConfigPath:          installed.path,
+		ConnectionAuthority: connectionAuthority,
+		HardwareControl:     *confirmHardware,
+	}
 	payload, err := json.Marshal(grant)
 	if err != nil {
 		return err
@@ -283,7 +310,7 @@ func runServiceAccess(args []string, output io.Writer) error {
 	if err = key.SetStringValue(managementValue, string(payload)); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(output, "Authorized %s\\%s (%s) to view and configure this service's Core connection. No SCM or file permissions granted. Apply authorization using the existing maintenance-controlled service restart; no restart was performed.\n", domain, account, sid.String())
+	_, err = fmt.Fprintf(output, "Authorized %s\\%s (%s) for local management (connection_authority=%t, hardware_control=%t). No SCM or file permissions granted. Apply authorization using the existing maintenance-controlled service restart; no restart was performed.\n", domain, account, sid.String(), grant.allowsConnectionAuthority(), grant.allowsHardwareControl())
 	return err
 }
 
@@ -396,27 +423,83 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 		restoreProcess()
 		return nil, err
 	}
-	handler := &localManagementHandler{settings: settings, session: nonce, authorize: authorize, slots: make(chan struct{}, 4)}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
+	handler := &localManagementHandler{
+		settings:  settings,
+		session:   nonce,
+		authorize: authorize,
+		slots:     make(chan struct{}, 4),
+		ops: localManagementOps{
+			resolveLUID: func(attachmentID string) string {
+				luid, luidErr := windowsdataguard.AttachmentLUID(attachmentID)
+				if luidErr != nil {
+					return ""
+				}
+				return luid
+			},
+		},
+	}
+	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, ok := managedConnFromContext(r.Context()); ok {
+			caller, callerErr := conn.callerIdentity()
+			if callerErr != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "application/json")
+				managementError(w, http.StatusForbidden, "management_authorization_changed")
+				return
+			}
+			r = r.WithContext(withLocalManagementCaller(r.Context(), caller))
+		}
+		handler.ServeHTTP(w, r)
+	})
+	server := &http.Server{Handler: wrappedHandler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
 		WriteTimeout: 50 * time.Second, IdleTimeout: time.Second, MaxHeaderBytes: 4096,
 		BaseContext: func(net.Listener) context.Context { return ctx },
+		ConnContext: func(reqCtx context.Context, c net.Conn) context.Context {
+			if accepted, ok := c.(*managedAcceptedConn); ok {
+				return withManagedConn(reqCtx, accepted)
+			}
+			return reqCtx
+		},
 	}
 	server.SetKeepAlivesEnabled(false)
 	go func() {
-		_ = server.Serve(&boundedManagementListener{Listener: listener, slots: make(chan struct{}, 8)})
+		_ = server.Serve(&boundedManagementListener{Listener: listener, grant: grant, slots: make(chan struct{}, 8)})
 	}()
 	return managedServerCloser{server: server, restore: restoreProcess}, nil
 }
 
+type managedConnContextKey struct{}
+
+func withManagedConn(ctx context.Context, conn *managedAcceptedConn) context.Context {
+	return context.WithValue(ctx, managedConnContextKey{}, conn)
+}
+
+func managedConnFromContext(ctx context.Context) (*managedAcceptedConn, bool) {
+	conn, ok := ctx.Value(managedConnContextKey{}).(*managedAcceptedConn)
+	return conn, ok
+}
+
 type boundedManagementListener struct {
 	net.Listener
+	grant managementGrant
 	slots chan struct{}
 }
 type managedAcceptedConn struct {
 	net.Conn
-	release func()
-	once    sync.Once
-	err     error
+	grant        managementGrant
+	release      func()
+	once         sync.Once
+	err          error
+	identifyOnce sync.Once
+	caller       localManagementCaller
+	callerErr    error
+}
+
+func (conn *managedAcceptedConn) callerIdentity() (localManagementCaller, error) {
+	conn.identifyOnce.Do(func() {
+		conn.caller, conn.callerErr = inspectNamedPipeCaller(conn.Conn, conn.grant)
+	})
+	return conn.caller, conn.callerErr
 }
 
 func (conn *managedAcceptedConn) Close() error {
@@ -431,10 +514,165 @@ func (listener *boundedManagementListener) Accept() (net.Conn, error) {
 		}
 		select {
 		case listener.slots <- struct{}{}:
-			return &managedAcceptedConn{Conn: conn, release: func() { <-listener.slots }}, nil
+			accepted := &managedAcceptedConn{Conn: conn, grant: listener.grant, release: func() { <-listener.slots }}
+			_, _ = accepted.callerIdentity()
+			return accepted, nil
 		default:
 			conn.Close()
 		}
+	}
+}
+
+func inspectNamedPipeCaller(conn net.Conn, grant managementGrant) (localManagementCaller, error) {
+	fdProvider, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return localManagementCaller{}, errors.New("named pipe handle unavailable")
+	}
+	var clientPID uint32
+	if err := windows.GetNamedPipeClientProcessId(windows.Handle(fdProvider.Fd()), &clientPID); err != nil {
+		return localManagementCaller{}, fmt.Errorf("query named pipe client PID: %w", err)
+	}
+	if clientPID == 0 {
+		return localManagementCaller{}, errors.New("named pipe client PID is zero")
+	}
+	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, clientPID)
+	if err != nil {
+		return localManagementCaller{}, fmt.Errorf("open pipe client process: %w", err)
+	}
+	defer windows.CloseHandle(proc)
+
+	var token windows.Token
+	if err := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &token); err != nil {
+		return localManagementCaller{}, fmt.Errorf("open pipe client token: %w", err)
+	}
+	defer token.Close()
+
+	user, err := token.GetTokenUser()
+	if err != nil || user.User.Sid == nil {
+		return localManagementCaller{}, errors.New("pipe client SID unavailable")
+	}
+	sidStr := user.User.Sid.String()
+	isElevatedAdmin := false
+	if token.IsElevated() {
+		if sidStr == "S-1-5-18" {
+			isElevatedAdmin = true
+		} else if adminSID, sidErr := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid); sidErr == nil {
+			if groups, grpErr := token.GetTokenGroups(); grpErr == nil {
+				for _, group := range groups.AllGroups() {
+					if windows.EqualSid(group.Sid, adminSID) &&
+						(group.Attributes&windows.SE_GROUP_ENABLED) != 0 &&
+						(group.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY) == 0 {
+						isElevatedAdmin = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if isElevatedAdmin {
+		return localManagementCaller{
+			UserSID:             sidStr,
+			IsElevatedAdmin:     true,
+			ConnectionAuthority: true,
+			HardwareControl:     true,
+		}, nil
+	}
+	if strings.EqualFold(sidStr, grant.OperatorSID) {
+		return localManagementCaller{
+			UserSID:             sidStr,
+			IsElevatedAdmin:     false,
+			ConnectionAuthority: grant.allowsConnectionAuthority(),
+			HardwareControl:     grant.allowsHardwareControl(),
+		}, nil
+	}
+	return localManagementCaller{}, errors.New("pipe caller is not authorized")
+}
+
+var windowsControllerDataGuards = struct {
+	mu    sync.Mutex
+	items map[*agentcontrol.Controller]*windowsDataGuardAdapter
+}{items: map[*agentcontrol.Controller]*windowsDataGuardAdapter{}}
+
+type windowsDataGuardAdapter struct {
+	mu    sync.Mutex
+	guard *windowsdataguard.Guard
+}
+
+func (a *windowsDataGuardAdapter) ensureGuard() (*windowsdataguard.Guard, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.guard != nil {
+		return a.guard, nil
+	}
+	g, err := windowsdataguard.New()
+	if err != nil {
+		return nil, err
+	}
+	a.guard = g
+	return g, nil
+}
+
+func (a *windowsDataGuardAdapter) DataGuardStatus(_ context.Context, attachmentIDs []string) agentcontrol.DataGuardStatus {
+	g, err := a.ensureGuard()
+	if err != nil {
+		return agentcontrol.DataGuardStatus{LastError: err.Error()}
+	}
+	st := g.Inspect(attachmentIDs)
+	return agentcontrol.DataGuardStatus{
+		WFPEnforced:      st.WFPEnforced,
+		QuarantineActive: st.QuarantineActive,
+		InterfaceLUID:    st.InterfaceLUID,
+		BorrowActive:     st.BorrowActive,
+		LastError:        st.LastError,
+	}
+}
+
+func (a *windowsDataGuardAdapter) ReconcileDataGuard(ctx context.Context, attachmentIDs []string) (agentcontrol.DataGuardStatus, error) {
+	g, err := a.ensureGuard()
+	if err != nil {
+		return agentcontrol.DataGuardStatus{LastError: err.Error()}, err
+	}
+	st, recErr := g.Reconcile(ctx, attachmentIDs)
+	return agentcontrol.DataGuardStatus{
+		WFPEnforced:      st.WFPEnforced,
+		QuarantineActive: st.QuarantineActive,
+		InterfaceLUID:    st.InterfaceLUID,
+		BorrowActive:     st.BorrowActive,
+		LastError:        st.LastError,
+	}, recErr
+}
+
+func (a *windowsDataGuardAdapter) close() {
+	a.mu.Lock()
+	g := a.guard
+	a.guard = nil
+	a.mu.Unlock()
+	if g != nil {
+		_ = g.Close()
+	}
+}
+
+func setControllerDataGuard(controller *agentcontrol.Controller) {
+	if controller == nil {
+		return
+	}
+	adapter := &windowsDataGuardAdapter{}
+	windowsControllerDataGuards.mu.Lock()
+	windowsControllerDataGuards.items[controller] = adapter
+	windowsControllerDataGuards.mu.Unlock()
+	controller.SetDataGuard(adapter)
+}
+
+func closeControllerDataGuard(controller *agentcontrol.Controller) {
+	if controller == nil {
+		return
+	}
+	windowsControllerDataGuards.mu.Lock()
+	adapter := windowsControllerDataGuards.items[controller]
+	delete(windowsControllerDataGuards.items, controller)
+	windowsControllerDataGuards.mu.Unlock()
+	if adapter != nil {
+		adapter.close()
 	}
 }
 

@@ -177,6 +177,14 @@ fi
 	cd "$runtime_root"
 	CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go build -tags="$windows_usbip_tags" \
 		-trimpath -ldflags='-s -w' -o "$payload/mdd-agent.exe" ./cmd/mdd-agent
+	if CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go list -deps -tags="$windows_usbip_tags" ./cmd/mdd-agent | grep -Eq 'github\.com/gen2brain/malgo|fyne\.io/fyne/v2'; then
+		printf '%s\n' "CGO_ENABLED=0 mdd-agent.exe unexpectedly depends on malgo or Fyne" >&2
+		exit 1
+	fi
+	if ! CGO_ENABLED=1 GOOS=windows GOARCH="$architecture" go list -deps -tags="gui,$windows_usbip_tags" ./cmd/mdd-agent | grep -Fxq 'github.com/gen2brain/malgo'; then
+		printf '%s\n' "Windows GUI build is missing malgo WASAPI audio dependency" >&2
+		exit 1
+	fi
 )
 (
 	cd "$repository_root/agent/call-audio-helper"

@@ -2,6 +2,19 @@
 
 This is a fresh native Android app, not a WebView or an exposed VPCD service. Android 9/API 28 or newer. The application ID is `com.lovitus.mddagent.preview`; it does not replace an unknown historical Android package.
 
+## Unified Local & Remote Overhaul (Current Development)
+
+Building on the Material 3 `2.3.0-preview` UX, `android-agent` now unifies **Online Unified Mode** and **Offline Local Mode** inside a refactored Material 3 DayNight Fragment architecture (`ui/home`, `ui/dialer`, `ui/messages`, `ui/esim`, `ui/readers`, `ui/settings`) backed by an embedded native Go core (`libmddmobile.so` via `android-agent/native-core/`):
+
+- **Logged-in Online Unified Mode**: Simultaneously displays all remote Core lines, fleet/reader states, remote VoWiFi/Cellular calls, retained SMS conversations, and remote eSIM lines while allowing any attached USB CCID reader to run in either `REMOTE_SHARED` or `LOCAL_OWNED` mode.
+- **Logged-out / Offline Local Mode**: Boots directly into functional local mode with zero login blocking. Uses `libmddmobile.so` (`go-runtime/third_party/euicc-go` + `providers/vowifi-go/mobilevowifi` + Android `ConnectivityManager` DNS bridge + NDK `AMediaCodec` AMR-NB / pure-Go G.711) over `LOCAL_OWNED` USB CCID readers for local eSIM management and local Wi-Fi Calling (VoWiFi) voice calls & SIP `MESSAGE` SMS.
+- **Local eSIM (`ESIM_FINAL`)**: Supports profile listing, enable/disable, QR/activation-code (`LPA:1$...`) download with optional 15-digit IMEI (`MDD-PATCH.md`), double-confirmed **physical profile deletion**, and a dedicated Keystore AES-GCM store (`LocalEsimNotificationStore` under `getNoBackupFilesDir()`) for retained notifications with multi-confirmed manual **Replay** and **Remove** actions.
+- **USB Default Auto-Connect (`UsbPreferences`)**: Derives API 29+ safe persistent keys (`vid:pid:serial[:ifIndex]` — calling `UsbDevice.getSerialNumber()` only after `UsbManager.hasPermission(device) == true` and never persisting `/dev/bus/usb/...` paths) and auto-connects on attach in `auto`, `local`, or `remote` mode with zero-idle-write caching.
+- **Dual-Mode Single-Owner Arbiter (`UsbReaderArbiter`)**: Guarantees at most one open `CardTransport` per `readerKey` (mutually exclusive between `REMOTE_SHARED` `/v1/agent/ws` and `LOCAL_OWNED` `euicc-go`/`vowifi-go`), enforces an intra-local `EUICC_WRITE > VOWIFI_AUTH > READ_INFO` APDU priority barrier, rejects mode switches during active eSIM writes, remote AKA/readbacks, or local calls, and tears down cleanly on detach. Internal OMAPI slots (`OmapiCard`) remain separated and non-blocking.
+- **Licensing (`libmddmobile.so`)**: `libmddmobile.so` links `providers/vowifi-go/**` (`AGPL-3.0-only`), `go-runtime/third_party/euicc-go/**` (`MIT`), and `go-runtime` (`GPL-3.0-only`). Combined `android-agent` distributions remain `GPL-3.0-only` and retain full `AGPL-3.0-only`, `GPL-3.0-only`, and `MIT` notices and corresponding source obligations (see `THIRD_PARTY_LICENSES.md` and `providers/vowifi-go/LICENSE-NOTICE.md`).
+
+> Note: Hosted GitHub Actions run `48532115243` (`717bc6b`) passed `build`, `core`, `device (28)` (`47/47`), `device (35)` (`47/47`), and `14/14` Light/Dark PNG screenshot capture, and the independent UI/UX rubric audit passed (`4.50/5.00`, lowest dimension `4/5`, `0` hard-fails). Physical USB OTG reader hardware, live carrier VoWiFi/eSIM hardware, paid call/SMS live acceptance, and production rollout remain separate from the earlier `v2.3.0-preview` (`v259`) deployment receipts below.
+
 ## Current preview milestone
 
 `2.3.0-preview` client UX overhaul: Material 3 layout hierarchy across all five tabs, two-line SIM/line pickers in Calls and Messages (bold nickname + phone number + color-coded readiness pill on line 1, middle-ellipsized ICCID + route/carrier summary on line 2, preserving independent Call vs SMS readiness contracts), phone-style dialpad with recent-call history actions, bubble chat threads with one-tap copy and original-SIM reply confirmation, and a gateway connection hero card with one-paste enrollment import while keeping local OTG USB reader sharing optional.
@@ -632,14 +645,15 @@ Pinned build: JDK 17, Gradle 8.13, Android Gradle Plugin 8.11.1, compile/target 
 NDK r30 (`30.0.16248370`). From repo root:
 
 ```sh
-gradle -p android-agent testDebugUnitTest lintDebug assembleDebug
-# Connected emulator/device, no SIM or paid call:
-gradle -p android-agent connectedDebugAndroidTest
+gradle -p android-agent --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+# Connected emulator/device (captures 14 Light/Dark PNGs to /data/local/tmp/mdd-screens/):
+gradle -p android-agent --no-daemon connectedDebugAndroidTest
 ```
 
 Only GitHub-hosted workflows run the commands above for delivery. The workflow
-also runs Core tests and builds an installable, **non-debuggable stable-preview-signed**
-APK, verifies its signature/manifest and retains checksums and test reports. Unit tests exercise TLS pin mismatch/redirect refusal, same-origin paths, QR validation, call/SMS identities, CCID framing/bounds, fixed APDUs and jitter. Instrumentation exercises native setup, Keystore and real Android audio callbacks/canary/reconnect on a local TLS fixture, not a carrier.
+also runs Core/Provider/native-core tests (`go -C android-agent/native-core test -race ./...`,
+`go -C providers/vowifi-go test -race ./...`) and builds an installable, **non-debuggable stable-preview-signed**
+APK, verifies its signature/manifest and retains checksums, test reports, and `android-screens/` Light/Dark PNG captures. Unit tests exercise `UsbReaderArbiter` concurrency/barriers/detach, `UsbPreferences` API 29+ pre-permission safety & zero-idle-write caching, `LocalEsimController` LPA/IMEI & `LocalEsimNotificationStore` persistence, unified state projection, TLS pin mismatch/redirect refusal, same-origin paths, QR validation, call/SMS identities, CCID framing/bounds, fixed APDUs and jitter. Instrumentation exercises offline eSIM + local VoWiFi (`UiJourneyOfflineEsimTest`), online unified resources/calls/SMS (`UiJourneyOnlineUnifiedTest`), dual-mode USB switching/busy guards (`UiJourneyDualModeUsbTest`), native setup, Keystore and real Android audio callbacks/canary/reconnect on a local TLS fixture, not a carrier.
 
 Authorized workflow dispatches use the existing stable preview signing identity; pull-request builds do not receive its secrets. Never uninstall a differently signed installed app to bypass verification. Do not install with real administrator credentials on untrusted devices. Field compatibility, notification delivery and battery acceptance remain separate from the build.
 

@@ -27,7 +27,7 @@ used here as proof of license compliance.
 | React | Web interface | MIT | https://github.com/facebook/react |
 | Tailwind CSS | Web interface styling | MIT | https://github.com/tailwindlabs/tailwindcss |
 | Twemoji Mozilla | Bundled color Emoji font used for country flags in proxy node names | Apache-2.0 (font tooling/code); Twemoji artwork CC-BY-4.0 | https://github.com/mozilla/twemoji-colr |
-| gen2brain/malgo / miniaudio | Native capture/playback backend for the Agent call-audio helper | Unlicense / public-domain-compatible | https://github.com/gen2brain/malgo |
+| gen2brain/malgo / miniaudio | Native capture/playback backend for the Agent call-audio helper and Windows desktop GUI audio (`//go:build gui && windows` in `go-runtime/go.mod`, excluded from `CGO_ENABLED=0` CLI/service builds) | Unlicense / public-domain-compatible | https://github.com/gen2brain/malgo |
 | opencore-amr | cgo AMR-NB media codec used by the Provider | Apache-2.0 | https://sourceforge.net/projects/opencore-amr/ |
 | mobile-broadband-provider-info | Embedded APN advisory data; dedication retained in XML | Public domain | https://gitlab.gnome.org/GNOME/mobile-broadband-provider-info |
 
@@ -88,10 +88,32 @@ SOFTWARE.
 
 ## Independently licensed paths and release obligations
 
-`providers/vowifi-go/**` remains AGPL-3.0-only; `go-runtime/third_party/euicc-go/**` retains MIT terms;
+`providers/vowifi-go/**` remains `AGPL-3.0-only`; `go-runtime/third_party/euicc-go/**` retains `MIT` terms;
 font, data and native/driver components retain their original notices. Provider releases must continue to include
-the exact corresponding-source archive and providers/vowifi-go/LICENSE-NOTICE.md and support applicable network
+the exact corresponding-source archive and `providers/vowifi-go/LICENSE-NOTICE.md` and support applicable network
 source-offer obligations. Nothing in this cleanup changes those duties.
+
+### Android native core (`libmddmobile.so` in `android-agent`)
+
+`android-agent/native-core/` builds `libmddmobile.so` (`-buildmode=c-shared`, packaged into the `GPL-3.0-only`
+Android APK alongside `libusbreset.so` and Android NDK `libmediandk`) by linking:
+
+- `providers/vowifi-go/**` (`AGPL-3.0-only`, via `providers/vowifi-go/mobilevowifi` and `internal/media` Android `AMediaCodec` bridge)
+- `go-runtime/third_party/euicc-go/**` (`MIT`, including `MDD-PATCH.md` optional-IMEI compatibility)
+- `go-runtime` (`GPL-3.0-only`)
+
+Because `libmddmobile.so` combines `AGPL-3.0-only` (`providers/vowifi-go/**`), `GPL-3.0-only` (`go-runtime` /
+`android-agent`), and `MIT` (`euicc-go`) code into a single binary distribution, combined `android-agent` distributions
+retain the full `GPL-3.0-only` / `AGPL-3.0-only` notices, `providers/vowifi-go/LICENSE-NOTICE.md`, `euicc-go` MIT
+notices, and corresponding source availability for the exact release commit.
+
+### Windows desktop GUI audio (`github.com/gen2brain/malgo`)
+
+`go-runtime/go.mod` includes `github.com/gen2brain/malgo` (`Unlicense`), imported exclusively behind
+`//go:build gui && windows` (`go-runtime/cmd/mdd-agent/desktop_audio_windows.go`) for Windows WASAPI desktop softphone
+capture/playback. `CGO_ENABLED=0` CLI/service builds of `mdd-agent` and macOS `//go:build gui && darwin` builds do
+not import `malgo`. `go-runtime/release/build-windows-agent.sh` verifies dependency license retention via
+`go-licenses save`.
 
 Historical Asterisk derivative files remain GPL-2.0-only in Git history. Their full license text is preserved in
 [docs/archive/licenses/asterisk-GPL-2.0.txt](docs/archive/licenses/asterisk-GPL-2.0.txt). They are no longer patched,

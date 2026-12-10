@@ -14,6 +14,7 @@ require (
 	github.com/damonto/euicc-go v1.1.2
 	github.com/deploymenttheory/go-bindings-win32 v0.5.0
 	github.com/ebfe/scard v0.0.0-20241214075232-7af069cabc25
+	github.com/gen2brain/malgo v0.11.26
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/insomniacslk/dhcp v0.0.0-20261014062924-c6bb46ad3f3a
 	github.com/jsimonetti/rtnetlink v1.3.5

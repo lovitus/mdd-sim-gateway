@@ -1,0 +1,660 @@
+#include <jni.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "libmddmobile.h"
+
+static JavaVM *g_jvm = NULL;
+static pthread_key_t g_jni_key;
+static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
+static jclass g_string_cls = NULL;
+static jmethodID g_string_ctor = NULL;
+static jstring g_utf8_charset = NULL;
+
+static void detach_current_thread(void *arg) {
+    (void)arg;
+    if (g_jvm != NULL) {
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+}
+
+static void init_jni_key(void) {
+    pthread_key_create(&g_jni_key, detach_current_thread);
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    g_jvm = vm;
+    pthread_once(&g_jni_key_once, init_jni_key);
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env != NULL) {
+        jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+        if (str_cls != NULL) {
+            g_string_cls = (jclass)(*env)->NewGlobalRef(env, str_cls);
+            g_string_ctor = (*env)->GetMethodID(env, str_cls, "<init>", "([BLjava/lang/String;)V");
+            (*env)->DeleteLocalRef(env, str_cls);
+        }
+        jstring utf8 = (*env)->NewStringUTF(env, "UTF-8");
+        if (utf8 != NULL) {
+            g_utf8_charset = (jstring)(*env)->NewGlobalRef(env, utf8);
+            (*env)->DeleteLocalRef(env, utf8);
+        }
+    }
+    return JNI_VERSION_1_6;
+}
+
+/* Standard UTF-8 (including 4-byte supplementary emojis) -> jstring without NewStringUTF Modified UTF-8 aborts. */
+static jstring utf8_to_jstring(JNIEnv *env, const char *utf8) {
+    if (env == NULL || utf8 == NULL || g_string_cls == NULL || g_string_ctor == NULL || g_utf8_charset == NULL) {
+        return NULL;
+    }
+    size_t len = strlen(utf8);
+    if (len > (size_t)INT32_MAX) {
+        return NULL;
+    }
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
+    if (bytes == NULL) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    if (len > 0) {
+        (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)utf8);
+    }
+    jstring out = (jstring)(*env)->NewObject(env, g_string_cls, g_string_ctor, bytes, g_utf8_charset);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        out = NULL;
+    }
+    (*env)->DeleteLocalRef(env, bytes);
+    return out;
+}
+
+static JNIEnv *acquire_jni_env(void) {
+    if (g_jvm == NULL) {
+        return NULL;
+    }
+    JNIEnv *env = NULL;
+    jint status = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_OK) {
+        return env;
+    }
+    if (status == JNI_EDETACHED) {
+        if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+            pthread_once(&g_jni_key_once, init_jni_key);
+            pthread_setspecific(g_jni_key, (void *)1);
+            return env;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    jobject apdu;
+    jobject audio;
+    jobject events;
+    jobject dns;
+    jmethodID mid_apdu_transmit;
+    jmethodID mid_audio_format;
+    jmethodID mid_audio_pcm;
+    jmethodID mid_on_event;
+    jmethodID mid_dns_resolve;
+} mdd_jni_ctx_t;
+
+static char *extract_java_exception(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    jthrowable exc = (*env)->ExceptionOccurred(env);
+    (*env)->ExceptionClear(env);
+    if (exc == NULL) {
+        return strdup("java exception");
+    }
+    jclass cls = (*env)->GetObjectClass(env, exc);
+    jmethodID mid = cls ? (*env)->GetMethodID(env, cls, "toString", "()Ljava/lang/String;") : NULL;
+    char *msg = NULL;
+    if (mid != NULL) {
+        jstring jstr = (jstring)(*env)->CallObjectMethod(env, exc, mid);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else if (jstr != NULL) {
+            const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
+            if (utf != NULL) {
+                msg = strdup(utf);
+                (*env)->ReleaseStringUTFChars(env, jstr, utf);
+            }
+            (*env)->DeleteLocalRef(env, jstr);
+        }
+    }
+    if (cls != NULL) {
+        (*env)->DeleteLocalRef(env, cls);
+    }
+    (*env)->DeleteLocalRef(env, exc);
+    return msg != NULL ? msg : strdup("java exception");
+}
+
+static int jni_apdu_transmit(void *ctx_ptr, const uint8_t *cmd, int cmd_len, uint8_t **out_buf, int *out_len, char **err_out) {
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->apdu == NULL || ctx->mid_apdu_transmit == NULL || cmd == NULL || cmd_len <= 0) {
+        if (err_out) *err_out = strdup("APDU callback unavailable");
+        return -1;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        if (err_out) *err_out = strdup("failed to acquire JNIEnv");
+        return -1;
+    }
+    if ((*env)->PushLocalFrame(env, 16) < 0) {
+        if (err_out) *err_out = strdup("JNI local frame exhausted");
+        return -1;
+    }
+    jbyteArray jcmd = (*env)->NewByteArray(env, cmd_len);
+    if (jcmd == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        if (err_out) *err_out = strdup("failed to allocate APDU byte array");
+        return -1;
+    }
+    (*env)->SetByteArrayRegion(env, jcmd, 0, cmd_len, (const jbyte *)cmd);
+    jbyteArray jresp = (jbyteArray)(*env)->CallObjectMethod(env, ctx->apdu, ctx->mid_apdu_transmit, jcmd);
+    if ((*env)->ExceptionCheck(env)) {
+        if (err_out) *err_out = extract_java_exception(env);
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    if (jresp == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        if (err_out) *err_out = strdup("APDU transmit returned null");
+        return -1;
+    }
+    jsize resp_len = (*env)->GetArrayLength(env, jresp);
+    if (resp_len <= 0) {
+        (*env)->PopLocalFrame(env, NULL);
+        if (err_out) *err_out = strdup("APDU transmit returned empty response");
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)resp_len);
+    if (buf == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        if (err_out) *err_out = strdup("out of memory");
+        return -1;
+    }
+    (*env)->GetByteArrayRegion(env, jresp, 0, resp_len, (jbyte *)buf);
+    (*env)->PopLocalFrame(env, NULL);
+    *out_buf = buf;
+    *out_len = (int)resp_len;
+    return 0;
+}
+
+static void jni_audio_format(void *ctx_ptr, int sample_rate, int channels) {
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->audio == NULL || ctx->mid_audio_format == NULL) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        return;
+    }
+    (*env)->CallVoidMethod(env, ctx->audio, ctx->mid_audio_format, (jint)sample_rate, (jint)channels);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+}
+
+static void jni_audio_pcm(void *ctx_ptr, const uint8_t *pcm, int pcm_len) {
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->audio == NULL || ctx->mid_audio_pcm == NULL || pcm == NULL || pcm_len <= 0) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        return;
+    }
+    if ((*env)->PushLocalFrame(env, 8) < 0) {
+        return;
+    }
+    jbyteArray arr = (*env)->NewByteArray(env, pcm_len);
+    if (arr != NULL) {
+        (*env)->SetByteArrayRegion(env, arr, 0, pcm_len, (const jbyte *)pcm);
+        (*env)->CallVoidMethod(env, ctx->audio, ctx->mid_audio_pcm, arr);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+static void jni_on_event(void *ctx_ptr, const char *event_json) {
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->events == NULL || ctx->mid_on_event == NULL || event_json == NULL) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        return;
+    }
+    if ((*env)->PushLocalFrame(env, 8) < 0) {
+        return;
+    }
+    jstring jstr = utf8_to_jstring(env, event_json);
+    if (jstr != NULL) {
+        (*env)->CallVoidMethod(env, ctx->events, ctx->mid_on_event, jstr);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+static int ensure_json_cap(char **buf, size_t *cap, size_t needed) {
+    if (needed <= *cap) {
+        return 0;
+    }
+    size_t new_cap = *cap;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            return -1;
+        }
+        new_cap *= 2;
+    }
+    char *next = (char *)realloc(*buf, new_cap);
+    if (next == NULL) {
+        return -1;
+    }
+    *buf = next;
+    *cap = new_cap;
+    return 0;
+}
+
+static int append_json_escaped(char **buf, size_t *cap, size_t *len, const char *src) {
+    while (*src != '\0') {
+        unsigned char ch = (unsigned char)*src++;
+        if (ensure_json_cap(buf, cap, *len + 8) != 0) {
+            return -1;
+        }
+        if (ch == '"' || ch == '\\') {
+            (*buf)[(*len)++] = '\\';
+            (*buf)[(*len)++] = (char)ch;
+        } else if (ch >= 0x20) {
+            (*buf)[(*len)++] = (char)ch;
+        }
+    }
+    return 0;
+}
+
+static int jni_dns_resolve(void *ctx_ptr, const char *host, char **ips_json_out) {
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->dns == NULL || ctx->mid_dns_resolve == NULL || host == NULL) {
+        if (ips_json_out) *ips_json_out = strdup("DNS callback unavailable");
+        return -1;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        if (ips_json_out) *ips_json_out = strdup("failed to acquire JNIEnv");
+        return -1;
+    }
+    if ((*env)->PushLocalFrame(env, 32) < 0) {
+        if (ips_json_out) *ips_json_out = strdup("JNI local frame exhausted");
+        return -1;
+    }
+    jstring jhost = utf8_to_jstring(env, host);
+    jobjectArray arr = jhost ? (jobjectArray)(*env)->CallObjectMethod(env, ctx->dns, ctx->mid_dns_resolve, jhost) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        if (ips_json_out) *ips_json_out = extract_java_exception(env);
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    if (arr == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        if (ips_json_out) *ips_json_out = strdup("[]");
+        return 0;
+    }
+    jsize count = (*env)->GetArrayLength(env, arr);
+    size_t cap = 256;
+    size_t len = 0;
+    char *json = (char *)malloc(cap);
+    if (json == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    json[len++] = '[';
+    for (jsize i = 0; i < count; i++) {
+        jstring item = (jstring)(*env)->GetObjectArrayElement(env, arr, i);
+        if (item == NULL) continue;
+        const char *utf = (*env)->GetStringUTFChars(env, item, NULL);
+        if (utf != NULL) {
+            if (len > 1) {
+                if (ensure_json_cap(&json, &cap, len + 4) != 0) {
+                    (*env)->ReleaseStringUTFChars(env, item, utf);
+                    (*env)->DeleteLocalRef(env, item);
+                    free(json);
+                    (*env)->PopLocalFrame(env, NULL);
+                    return -1;
+                }
+                json[len++] = ',';
+            }
+            if (ensure_json_cap(&json, &cap, len + 4) != 0) {
+                (*env)->ReleaseStringUTFChars(env, item, utf);
+                (*env)->DeleteLocalRef(env, item);
+                free(json);
+                (*env)->PopLocalFrame(env, NULL);
+                return -1;
+            }
+            json[len++] = '"';
+            if (append_json_escaped(&json, &cap, &len, utf) != 0) {
+                (*env)->ReleaseStringUTFChars(env, item, utf);
+                (*env)->DeleteLocalRef(env, item);
+                free(json);
+                (*env)->PopLocalFrame(env, NULL);
+                return -1;
+            }
+            if (ensure_json_cap(&json, &cap, len + 4) != 0) {
+                (*env)->ReleaseStringUTFChars(env, item, utf);
+                (*env)->DeleteLocalRef(env, item);
+                free(json);
+                (*env)->PopLocalFrame(env, NULL);
+                return -1;
+            }
+            json[len++] = '"';
+            (*env)->ReleaseStringUTFChars(env, item, utf);
+        }
+        (*env)->DeleteLocalRef(env, item);
+    }
+    if (ensure_json_cap(&json, &cap, len + 2) != 0) {
+        free(json);
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    json[len++] = ']';
+    json[len] = '\0';
+    (*env)->PopLocalFrame(env, NULL);
+    if (ips_json_out) *ips_json_out = json;
+    return 0;
+}
+
+static void jni_free_ctx(void *ctx_ptr, void *unused) {
+    (void)unused;
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env != NULL) {
+        if (ctx->apdu) (*env)->DeleteGlobalRef(env, ctx->apdu);
+        if (ctx->audio) (*env)->DeleteGlobalRef(env, ctx->audio);
+        if (ctx->events) (*env)->DeleteGlobalRef(env, ctx->events);
+        if (ctx->dns) (*env)->DeleteGlobalRef(env, ctx->dns);
+    }
+    free(ctx);
+}
+
+static jstring take_go_string(JNIEnv *env, char *cstr) {
+    if (cstr == NULL) {
+        return NULL;
+    }
+    jstring out = utf8_to_jstring(env, cstr);
+    mdd_free_string(cstr);
+    return out;
+}
+
+static void clear_pending_exception(JNIEnv *env) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeInitRuntime(
+        JNIEnv *env, jclass clazz,
+        jobject apdu, jobject audio, jobject events, jobject dns, jstring dnsServersJson) {
+    (void)clazz;
+    mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)calloc(1, sizeof(mdd_jni_ctx_t));
+    if (ctx == NULL) {
+        return -1;
+    }
+    if (apdu != NULL) {
+        ctx->apdu = (*env)->NewGlobalRef(env, apdu);
+        jclass cls = (*env)->GetObjectClass(env, apdu);
+        ctx->mid_apdu_transmit = cls ? (*env)->GetMethodID(env, cls, "transmit", "([B)[B") : NULL;
+        if (cls) (*env)->DeleteLocalRef(env, cls);
+        if (ctx->mid_apdu_transmit == NULL) {
+            clear_pending_exception(env);
+            jni_free_ctx(ctx, NULL);
+            return -2;
+        }
+    }
+    if (audio != NULL) {
+        ctx->audio = (*env)->NewGlobalRef(env, audio);
+        jclass cls = (*env)->GetObjectClass(env, audio);
+        ctx->mid_audio_format = cls ? (*env)->GetMethodID(env, cls, "onAudioFormat", "(II)V") : NULL;
+        if (ctx->mid_audio_format != NULL) {
+            ctx->mid_audio_pcm = (*env)->GetMethodID(env, cls, "onDownlinkPcm", "([B)V");
+        }
+        if (cls) (*env)->DeleteLocalRef(env, cls);
+        if (ctx->mid_audio_format == NULL || ctx->mid_audio_pcm == NULL) {
+            clear_pending_exception(env);
+            jni_free_ctx(ctx, NULL);
+            return -3;
+        }
+    }
+    if (events != NULL) {
+        ctx->events = (*env)->NewGlobalRef(env, events);
+        jclass cls = (*env)->GetObjectClass(env, events);
+        ctx->mid_on_event = cls ? (*env)->GetMethodID(env, cls, "onEvent", "(Ljava/lang/String;)V") : NULL;
+        if (cls) (*env)->DeleteLocalRef(env, cls);
+        if (ctx->mid_on_event == NULL) {
+            clear_pending_exception(env);
+            jni_free_ctx(ctx, NULL);
+            return -4;
+        }
+    }
+    if (dns != NULL) {
+        ctx->dns = (*env)->NewGlobalRef(env, dns);
+        jclass cls = (*env)->GetObjectClass(env, dns);
+        ctx->mid_dns_resolve = cls ? (*env)->GetMethodID(env, cls, "resolveHost", "(Ljava/lang/String;)[Ljava/lang/String;") : NULL;
+        if (cls) (*env)->DeleteLocalRef(env, cls);
+        if (ctx->mid_dns_resolve == NULL) {
+            clear_pending_exception(env);
+            jni_free_ctx(ctx, NULL);
+            return -5;
+        }
+    }
+
+    const char *dns_servers = dnsServersJson != NULL ? (*env)->GetStringUTFChars(env, dnsServersJson, NULL) : NULL;
+    mdd_callbacks_t cb = {
+        .ctx = ctx,
+        .apdu_transmit = jni_apdu_transmit,
+        .audio_format = jni_audio_format,
+        .audio_downlink_pcm = jni_audio_pcm,
+        .on_event = jni_on_event,
+        .dns_resolve = ctx->dns ? jni_dns_resolve : NULL,
+        .free_ctx = jni_free_ctx,
+    };
+    int64_t handle = mdd_init_runtime(cb, (char *)dns_servers);
+    if (dns_servers != NULL) {
+        (*env)->ReleaseStringUTFChars(env, dnsServersJson, dns_servers);
+    }
+    return (jlong)handle;
+}
+
+JNIEXPORT void JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeDestroyRuntime(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    mdd_destroy_runtime((int64_t)handle);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeUpdateDnsServers(JNIEnv *env, jclass clazz, jlong handle, jstring dnsServersJson) {
+    (void)clazz;
+    const char *raw = dnsServersJson != NULL ? (*env)->GetStringUTFChars(env, dnsServersJson, NULL) : NULL;
+    int rc = mdd_update_dns_servers((int64_t)handle, (char *)raw);
+    if (raw != NULL) {
+        (*env)->ReleaseStringUTFChars(env, dnsServersJson, raw);
+    }
+    return (jint)rc;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeSimReadIdentity(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_sim_read_identity((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimListProfiles(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_esim_list_profiles((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimSetProfileState(JNIEnv *env, jclass clazz, jlong handle, jstring iccid, jboolean enabled) {
+    (void)clazz;
+    const char *c_iccid = iccid != NULL ? (*env)->GetStringUTFChars(env, iccid, NULL) : "";
+    char *res = mdd_esim_set_profile_state((int64_t)handle, (char *)c_iccid, enabled ? 1 : 0);
+    if (iccid != NULL) (*env)->ReleaseStringUTFChars(env, iccid, c_iccid);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimDeleteProfile(JNIEnv *env, jclass clazz, jlong handle, jstring iccid) {
+    (void)clazz;
+    const char *c_iccid = iccid != NULL ? (*env)->GetStringUTFChars(env, iccid, NULL) : "";
+    char *res = mdd_esim_delete_profile((int64_t)handle, (char *)c_iccid);
+    if (iccid != NULL) (*env)->ReleaseStringUTFChars(env, iccid, c_iccid);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimListNotifications(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_esim_list_notifications((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimReplayNotification(JNIEnv *env, jclass clazz, jlong handle, jstring reqJson) {
+    (void)clazz;
+    const char *c_req = reqJson != NULL ? (*env)->GetStringUTFChars(env, reqJson, NULL) : "{}";
+    char *res = mdd_esim_replay_notification((int64_t)handle, (char *)c_req);
+    if (reqJson != NULL) (*env)->ReleaseStringUTFChars(env, reqJson, c_req);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimRemoveNotification(JNIEnv *env, jclass clazz, jlong handle, jlong seq) {
+    (void)clazz;
+    return take_go_string(env, mdd_esim_remove_notification((int64_t)handle, (int64_t)seq));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimDownloadProfile(JNIEnv *env, jclass clazz, jlong handle, jstring reqJson) {
+    (void)clazz;
+    const char *c_req = reqJson != NULL ? (*env)->GetStringUTFChars(env, reqJson, NULL) : "{}";
+    char *res = mdd_esim_download_profile((int64_t)handle, (char *)c_req);
+    if (reqJson != NULL) (*env)->ReleaseStringUTFChars(env, reqJson, c_req);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiRegister(JNIEnv *env, jclass clazz, jlong handle, jstring cfgJson) {
+    (void)clazz;
+    const char *c_cfg = cfgJson != NULL ? (*env)->GetStringUTFChars(env, cfgJson, NULL) : "{}";
+    char *res = mdd_vowifi_register((int64_t)handle, (char *)c_cfg);
+    if (cfgJson != NULL) (*env)->ReleaseStringUTFChars(env, cfgJson, c_cfg);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiUnregister(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_vowifi_unregister((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiStatus(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_vowifi_status((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiDial(JNIEnv *env, jclass clazz, jlong handle, jstring callId, jstring callee) {
+    (void)clazz;
+    const char *c_call = callId != NULL ? (*env)->GetStringUTFChars(env, callId, NULL) : "";
+    const char *c_callee = callee != NULL ? (*env)->GetStringUTFChars(env, callee, NULL) : "";
+    char *res = mdd_vowifi_dial((int64_t)handle, (char *)c_call, (char *)c_callee);
+    if (callId != NULL) (*env)->ReleaseStringUTFChars(env, callId, c_call);
+    if (callee != NULL) (*env)->ReleaseStringUTFChars(env, callee, c_callee);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiAnswer(JNIEnv *env, jclass clazz, jlong handle, jstring callId) {
+    (void)clazz;
+    const char *c_call = callId != NULL ? (*env)->GetStringUTFChars(env, callId, NULL) : "";
+    char *res = mdd_vowifi_answer((int64_t)handle, (char *)c_call);
+    if (callId != NULL) (*env)->ReleaseStringUTFChars(env, callId, c_call);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiReject(JNIEnv *env, jclass clazz, jlong handle, jstring callId) {
+    (void)clazz;
+    const char *c_call = callId != NULL ? (*env)->GetStringUTFChars(env, callId, NULL) : "";
+    char *res = mdd_vowifi_reject((int64_t)handle, (char *)c_call);
+    if (callId != NULL) (*env)->ReleaseStringUTFChars(env, callId, c_call);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiHangup(JNIEnv *env, jclass clazz, jlong handle, jstring callId) {
+    (void)clazz;
+    const char *c_call = callId != NULL ? (*env)->GetStringUTFChars(env, callId, NULL) : "";
+    char *res = mdd_vowifi_hangup((int64_t)handle, (char *)c_call);
+    if (callId != NULL) (*env)->ReleaseStringUTFChars(env, callId, c_call);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiSendDtmf(JNIEnv *env, jclass clazz, jlong handle, jstring callId, jstring signal, jint durationMs) {
+    (void)clazz;
+    const char *c_call = callId != NULL ? (*env)->GetStringUTFChars(env, callId, NULL) : "";
+    const char *c_sig = signal != NULL ? (*env)->GetStringUTFChars(env, signal, NULL) : "";
+    char *res = mdd_vowifi_send_dtmf((int64_t)handle, (char *)c_call, (char *)c_sig, (int)durationMs);
+    if (callId != NULL) (*env)->ReleaseStringUTFChars(env, callId, c_call);
+    if (signal != NULL) (*env)->ReleaseStringUTFChars(env, signal, c_sig);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiSendSms(JNIEnv *env, jclass clazz, jlong handle, jstring messageId, jstring recipient, jstring body) {
+    (void)clazz;
+    const char *c_msg = messageId != NULL ? (*env)->GetStringUTFChars(env, messageId, NULL) : "";
+    const char *c_rec = recipient != NULL ? (*env)->GetStringUTFChars(env, recipient, NULL) : "";
+    const char *c_body = body != NULL ? (*env)->GetStringUTFChars(env, body, NULL) : "";
+    char *res = mdd_vowifi_send_sms((int64_t)handle, (char *)c_msg, (char *)c_rec, (char *)c_body);
+    if (messageId != NULL) (*env)->ReleaseStringUTFChars(env, messageId, c_msg);
+    if (recipient != NULL) (*env)->ReleaseStringUTFChars(env, recipient, c_rec);
+    if (body != NULL) (*env)->ReleaseStringUTFChars(env, body, c_body);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativePushUplinkPcm(JNIEnv *env, jclass clazz, jlong handle, jint sampleRate, jbyteArray pcm, jint length) {
+    (void)clazz;
+    if (pcm == NULL || length <= 0) {
+        return -1;
+    }
+    jsize capacity = (*env)->GetArrayLength(env, pcm);
+    if (length > capacity) {
+        return -1;
+    }
+    jbyte *bytes = (*env)->GetByteArrayElements(env, pcm, NULL);
+    if (bytes == NULL) {
+        return -1;
+    }
+    int rc = mdd_push_uplink_pcm((int64_t)handle, (int)sampleRate, (uint8_t *)bytes, (int)length);
+    (*env)->ReleaseByteArrayElements(env, pcm, bytes, JNI_ABORT);
+    return (jint)rc;
+}

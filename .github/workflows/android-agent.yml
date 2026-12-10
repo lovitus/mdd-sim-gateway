@@ -7,6 +7,8 @@ on:
     tags: ['android-preview-v*']
     paths:
       - 'android-agent/**'
+      - 'providers/vowifi-go/**'
+      - 'go-runtime/third_party/euicc-go/**'
       - 'VERSION'
       - 'tools/publish-release*'
       - '.github/workflows/android-agent.yml'
@@ -16,6 +18,8 @@ on:
     branches: [main]
     paths:
       - 'android-agent/**'
+      - 'providers/vowifi-go/**'
+      - 'go-runtime/third_party/euicc-go/**'
       - 'VERSION'
       - 'tools/publish-release*'
       - '.github/workflows/android-agent.yml'
@@ -41,6 +45,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: |
+            android-agent/native-core/go.sum
+            providers/vowifi-go/go.sum
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
@@ -108,6 +118,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: |
+            android-agent/native-core/go.sum
+            providers/vowifi-go/go.sum
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
@@ -135,8 +151,18 @@ jobs:
           script: |
             gradle -p android-agent --no-daemon connectedDebugAndroidTest
             mkdir -p android-screens
-            if [[ "$GITHUB_REF" == refs/tags/android-preview-v* ]]; then test -s release-bundle/android-evidence/mdd-agent-preview.apk; fi
+            adb -P 5037 -s emulator-5554 pull /data/local/tmp/mdd-screens/. android-screens/
+            case "$GITHUB_REF" in refs/tags/android-preview-v*) test -s release-bundle/android-evidence/mdd-agent-preview.apk ;; esac
             if [ -f release-bundle/android-evidence/mdd-agent-preview.apk ]; then adb -P 5037 -s emulator-5554 install -r release-bundle/android-evidence/mdd-agent-preview.apk; adb -P 5037 -s emulator-5554 shell am start -W -n com.lovitus.mddagent.preview/com.lovitus.mddagent.MainActivity; adb -P 5037 -s emulator-5554 exec-out screencap -p > android-screens/setup.png; fi
+      - name: Verify 14 emulator screenshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          for screen in 01_home_offline 02_home_online 03_calls_active 04_messages_thread 05_esim_profiles 06_readers_dual_mode 07_settings; do
+            for theme in light dark; do
+              test -s "android-screens/${screen}_${theme}.png" || { echo "::error::Missing screenshot android-screens/${screen}_${theme}.png"; exit 1; }
+            done
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -156,8 +182,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go-runtime/go.mod
-          cache-dependency-path: go-runtime/go.sum
+          go-version: '1.26.3'
+          cache-dependency-path: |
+            go-runtime/go.sum
+            providers/vowifi-go/go.sum
+            android-agent/native-core/go.sum
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -173,6 +202,10 @@ jobs:
           set -o pipefail
           go -C go-runtime test -json -race -count=1 -timeout 3m ./internal/core ./agentlink | tee android-core.jsonl
           go -C go-runtime vet ./internal/core ./agentlink
+          go -C providers/vowifi-go test -race -count=1 -timeout 3m ./mobilevowifi/... ./internal/media/...
+          go -C providers/vowifi-go vet ./mobilevowifi/...
+          go -C android-agent/native-core test -race -count=1 -timeout 3m ./...
+          go -C android-agent/native-core vet ./...
           node tools/repository-check.mjs
           node tools/repository-check.test.mjs
       - name: Existing incoming call identity and embedded UI

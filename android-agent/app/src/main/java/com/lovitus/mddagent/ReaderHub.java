@@ -3,37 +3,170 @@ import android.content.Context;
 import android.hardware.usb.*;
 import android.se.omapi.*;
 import android.util.Base64;
+import com.lovitus.mddagent.usb.UsbPreferences;
+import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import org.json.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.nio.charset.StandardCharsets;
 /** One serialized I/O owner per Hub. Readiness is never inferred from USB presence alone. */
 final class ReaderHub implements AutoCloseable {
+    interface RemoteCardPolicy {
+        boolean isRemoteAllowed(UsbDevice device, String readerKey);
+        UsbReaderArbiter.CardTransport borrowTransport(String readerKey);
+        UsbReaderArbiter.ApduLease acquireRemoteLease(String readerKey, String owner, long timeoutMs) throws Exception;
+    }
+
+    static final class UsbCardTransportAdapter implements UsbReaderArbiter.CardTransport, SimProtocol.Card {
+        final UsbCard card;
+        final String readerKey;
+
+        UsbCardTransportAdapter(String readerKey, UsbCard card) {
+            this.readerKey = readerKey;
+            this.card = card;
+        }
+
+        @Override public byte[] transmit(byte[] command) throws Exception { return card.transmit(command); }
+        @Override public void select(String application) throws Exception { card.select(application); }
+        @Override public byte[] getAtr() { return card.atr; }
+        @Override public long getInsertionGeneration() { return card.insertion.get(); }
+        @Override public boolean isClosed() { return card.closed; }
+        @Override public void status() throws Exception { card.status(); }
+        @Override public void close() { card.close(); }
+    }
+
+    private static final class TransportCardWrapper implements SimProtocol.Card {
+        final String readerKey;
+        final RemoteCardPolicy policy;
+        final UsbReaderArbiter.CardTransport transport;
+        final java.util.concurrent.atomic.AtomicLong insertionMirror = new java.util.concurrent.atomic.AtomicLong(1);
+
+        TransportCardWrapper(String readerKey, RemoteCardPolicy policy, UsbReaderArbiter.CardTransport transport) {
+            this.readerKey = readerKey;
+            this.policy = policy;
+            this.transport = transport;
+            this.insertionMirror.set(transport.getInsertionGeneration());
+        }
+
+        @Override public byte[] transmit(byte[] command) throws Exception {
+            if (policy == null) return transport.transmit(command);
+            try (UsbReaderArbiter.ApduLease lease = policy.acquireRemoteLease(readerKey, "remote-hub", 15000L)) {
+                return lease.transport().transmit(command);
+            }
+        }
+
+        @Override public void select(String application) throws Exception {
+            if (policy == null) {
+                transport.select(application);
+                return;
+            }
+            try (UsbReaderArbiter.ApduLease lease = policy.acquireRemoteLease(readerKey, "remote-hub", 15000L)) {
+                lease.transport().select(application);
+            }
+        }
+
+        void status() throws Exception {
+            if (policy == null) {
+                transport.status();
+                return;
+            }
+            try (UsbReaderArbiter.ApduLease lease = policy.acquireRemoteLease(readerKey, "remote-hub", 15000L)) {
+                lease.transport().status();
+            }
+        }
+
+        @Override public void close() {
+            // Owned by UsbReaderArbiter; ReaderHub withdrawal does not close a transport already closed by arbiter,
+            // and arbiter closes it during switch/detach.
+        }
+    }
+
     private final UsbManager usb;private SEService se;private final ConcurrentNavigableMap<String,Entry> entries=new ConcurrentSkipListMap<>();
     volatile boolean closed;volatile UiText diagnostic=UiText.of(R.string.reader_permission_missing);
     private volatile long topologyRevision;
+    private volatile RemoteCardPolicy remotePolicy;
+    private volatile boolean operationBusy;
     private Map<String,UiText> usbFailures=Collections.emptyMap();
     private final Map<String,UsbRecovery> usbRecovery=new HashMap<>();
     synchronized Map<String,UiText> usbFailures(){return new HashMap<>(usbFailures);}
     private final LinkedHashMap<String,Receipt> receipts=new LinkedHashMap<>();
     private static final class Entry{
-        volatile String name,generation=Json.id(),id="";volatile JSONObject sim;final SimProtocol.Card card;
+        volatile String name,generation=Json.id(),id="",readerKey="";volatile JSONObject sim;final SimProtocol.Card card;
         final java.util.concurrent.atomic.AtomicLong insertionSource;
         volatile boolean valid=true;volatile long insertion;long metadataNext;int metadataAttempts;
-        Entry(String name,SimProtocol.Card card){this.name=name;this.card=card;insertionSource=card instanceof UsbCard?((UsbCard)card).insertion:new java.util.concurrent.atomic.AtomicLong();}
+        Entry(String name,SimProtocol.Card card){
+            this.name=name;this.card=card;
+            if(card instanceof UsbCard)insertionSource=((UsbCard)card).insertion;
+            else if(card instanceof UsbCardTransportAdapter)insertionSource=((UsbCardTransportAdapter)card).card.insertion;
+            else if(card instanceof TransportCardWrapper)insertionSource=((TransportCardWrapper)card).insertionMirror;
+            else insertionSource=new java.util.concurrent.atomic.AtomicLong();
+        }
     }
     private static final class Receipt{String fingerprint;JSONObject response;Receipt(String f,JSONObject r){fingerprint=f;response=r;}}
     ReaderHub(Context context){usb=context.getSystemService(UsbManager.class);try{se=new SEService(context,Runnable::run,()->{});}catch(Exception ignored){}}
+    void setRemoteCardPolicy(RemoteCardPolicy policy){this.remotePolicy=policy;}
+    boolean isBusy(){return operationBusy;}
+
+    synchronized void withdrawByReaderKey(String readerKey){
+        if(readerKey==null||readerKey.isEmpty())return;
+        for(Map.Entry<String,Entry> item:new ArrayList<>(entries.entrySet())){
+            Entry e=item.getValue();
+            if(e!=null&&readerKey.equals(e.readerKey)){
+                remove(item.getKey());
+            }
+        }
+        diagnostic=entries.isEmpty()?UiText.EMPTY:UiText.of(R.string.reader_count,entries.size());
+    }
+
     synchronized void scan(boolean explicitMetadata,boolean recheck,java.util.function.BooleanSupplier canRecover){if(closed)return;
+        operationBusy=true;
+        try{
         Set<String> seen=new HashSet<>();Map<String,UiText> failures=new LinkedHashMap<>();boolean omapiFailed=false;
-        for(UsbDevice d:usb.getDeviceList().values()){
+        RemoteCardPolicy policy=remotePolicy;
+        if(usb!=null)for(UsbDevice d:usb.getDeviceList().values()){
             if(!usb.hasPermission(d))continue;boolean ccid=false;for(int i=0;i<d.getInterfaceCount();i++)ccid|=d.getInterface(i).getInterfaceClass()==11;if(!ccid)continue;
+            String stableKey=UsbPreferences.resolveReaderKey(usb,d);
+            if(policy!=null&&!policy.isRemoteAllowed(d,stableKey)){
+                // Reader is LOCAL_OWNED or SWITCHING in UsbReaderArbiter: strictly do NOT claim or scan here!
+                continue;
+            }
             String name="USB-"+d.getVendorId()+"-"+d.getProductId()+"-"+d.getDeviceId()+"-slot0";seen.add(name);
             UsbRecovery recovery=usbRecovery.computeIfAbsent(name,ignored->new UsbRecovery());
             if(recheck)recovery.recheck();
-            try{Entry e=entries.get(name);if(e!=null&&!e.valid){remove(name);e=null;}if(e!=null){UsbCard c=(UsbCard)e.card;c.status();if(c.insertion.get()!=e.insertion){remove(name);e=null;}else repairMetadata(e,explicitMetadata);}
+            try{
+                Entry e=entries.get(name);
+                if(e!=null&&!e.valid){remove(name);e=null;}
+                if(e!=null){
+                    if(e.card instanceof UsbCard){
+                        UsbCard c=(UsbCard)e.card;c.status();
+                        if(c.insertion.get()!=e.insertion){remove(name);e=null;}else repairMetadata(e,explicitMetadata);
+                    }else if(e.card instanceof TransportCardWrapper){
+                        TransportCardWrapper w=(TransportCardWrapper)e.card;
+                        if(w.transport.isClosed()){remove(name);e=null;}
+                        else{
+                            w.status();
+                            w.insertionMirror.set(w.transport.getInsertionGeneration());
+                            if(w.insertionMirror.get()!=e.insertion){remove(name);e=null;}else repairMetadata(e,explicitMetadata);
+                        }
+                    }
+                }
                 if(e==null&&!canRecover.getAsBoolean()){failures.put(name,UiText.of(R.string.reader_usb_recovery_busy));continue;}
-                if(e==null&&entries.size()<8){UsbCard card=new UsbCard(usb,d);e=new Entry(name,card);entries.put(name,e);discover(e);e.insertion=card.insertion.get();}
+                if(e==null&&entries.size()<8){
+                    SimProtocol.Card openedCard;
+                    long ins;
+                    if(policy!=null){
+                        UsbReaderArbiter.CardTransport borrowed=policy.borrowTransport(stableKey);
+                        if(borrowed==null||borrowed.isClosed()){continue;}
+                        TransportCardWrapper wrapper=new TransportCardWrapper(stableKey,policy,borrowed);
+                        openedCard=wrapper;
+                        ins=wrapper.insertionMirror.get();
+                    }else{
+                        UsbCard card=new UsbCard(usb,d);
+                        openedCard=card;
+                        ins=card.insertion.get();
+                    }
+                    e=new Entry(name,openedCard);e.readerKey=stableKey;entries.put(name,e);discover(e);e.insertion=ins;
+                }
                 if(e!=null)recovery.healthy(android.os.SystemClock.elapsedRealtime());
             }catch(Exception failure){remove(name);
                 UiText detail=failure instanceof UsbCard.WriteFailure?UiText.of(R.string.reader_usb_write_failed,((UsbCard.WriteFailure)failure).transferred):UiText.of(R.string.reader_usb_unavailable);
@@ -51,9 +184,9 @@ final class ReaderHub implements AutoCloseable {
                     android.util.Log.i("MDDUSB",diagnostic);
                 }
                 boolean transportFailure=failure instanceof UsbCard.TransportFailure&&!"native_library".equals(((UsbCard.TransportFailure)failure).phase);
-                if(canRecover.getAsBoolean()&&recovery.failed(transportFailure,android.os.SystemClock.elapsedRealtime())){
+                if(policy==null&&canRecover.getAsBoolean()&&recovery.failed(transportFailure,android.os.SystemClock.elapsedRealtime())){
                     try{
-                        UsbCard card=UsbRecovery.reset(usb,d);Entry restored=new Entry(name,card);entries.put(name,restored);
+                        UsbCard card=UsbRecovery.reset(usb,d);Entry restored=new Entry(name,card);restored.readerKey=stableKey;entries.put(name,restored);
                         discover(restored);restored.insertion=card.insertion.get();
                         recovery.resetResult=0;recovery.resetStage="";recovery.healthy(android.os.SystemClock.elapsedRealtime());
                         android.util.Log.i("MDDUSB","USB port recovery result=0 stage=identified");
@@ -89,6 +222,7 @@ final class ReaderHub implements AutoCloseable {
         for(UiText failure:failures.values())diagnostic=diagnostic.empty()?failure:UiText.of(R.string.reader_scan_details,diagnostic,failure);
         if(omapiFailed){UiText failure=UiText.of(R.string.reader_omapi_blocked);diagnostic=diagnostic.empty()?failure:UiText.of(R.string.reader_scan_details,diagnostic,failure);}
         if(diagnostic.empty())diagnostic=UiText.of(R.string.reader_permission_missing);
+        }finally{operationBusy=false;}
     }
     private void discover(Entry e)throws Exception{JSONObject identity=SimProtocol.identity(e.card);e.id=identity.getString("card_id");e.sim=identity.getJSONObject("sim");e.metadataNext=android.os.SystemClock.elapsedRealtime()+60000;topologyRevision++;}
     private void repairMetadata(Entry e,boolean explicit)throws Exception{
@@ -159,9 +293,12 @@ final class ReaderHub implements AutoCloseable {
         }
     }
     synchronized Readback readback(JSONObject q,String process,long deadline,java.util.function.BooleanSupplier current){
-        Entry original=entries.get(q.optString("reader_name"));
-        JSONObject result=readbackResult(q,process,deadline,current);
-        return new Readback(result,original,deadline,current);
+        operationBusy=true;
+        try{
+            Entry original=entries.get(q.optString("reader_name"));
+            JSONObject result=readbackResult(q,process,deadline,current);
+            return new Readback(result,original,deadline,current);
+        }finally{operationBusy=false;}
     }
     private JSONObject readbackResult(JSONObject q,String process,long deadline,java.util.function.BooleanSupplier current){
         JSONObject result=Json.obj("scope",q.optString("scope"),"operation_id",q.optString("operation_id"),
@@ -223,24 +360,33 @@ final class ReaderHub implements AutoCloseable {
         }catch(Exception failure){try{result.put("state","unknown").put("error_code","reader_readback_failed");}catch(JSONException ignored){}return result;}
     }
     private interface RunnableCheck {void run()throws ReadbackFailure;}
-    synchronized JSONObject authenticate(JSONObject q){String op=q.optString("operation_id"),gen=q.optString("session_generation");JSONObject fail=Json.obj("operation_id",op,"session_generation",gen,"failure",Json.obj("kind","not_ready","code","reader_unavailable","retryable",false));
-        if(closed)return fail;
-        String fp=Json.sha(q.toString().getBytes(StandardCharsets.UTF_8));Receipt old=receipts.get(op);if(old!=null)return old.fingerprint.equals(fp)?old.response:Json.obj("operation_id",op,"session_generation",gen,"failure",Json.obj("kind","conflict","code","operation_identity_conflict","retryable",false));
+    synchronized JSONObject authenticate(JSONObject q){
+        operationBusy=true;
         try{
-            if(!op.matches("[A-Za-z0-9_.:-]{1,160}")||(!q.optString("device_kind").isEmpty()&&!q.optString("device_kind").equals("reader")))return fail;
-            byte[] rand=Base64.decode(q.getString("rand"),Base64.NO_WRAP),autn=Base64.decode(q.getString("autn"),Base64.NO_WRAP);
-            String app=q.getString("application");if(rand.length!=16||autn.length!=16||!(app.equals("usim")||app.equals("isim")))return fail;
-            Entry match=null;for(Entry e:entries.values())if(e.valid&&e.generation.equals(gen)&&e.id.equals(q.optString("card_id"))){if(match!=null)return fail;match=e;}
-            if(match==null)return fail;Entry e=match;
-            if(e.card instanceof UsbCard&&((UsbCard)e.card).insertion.get()!=e.insertion)return fail;
-            // Fresh identity under the serialized owner, before authentication.
-            if(!SimProtocol.iccid(e.card).equals(e.id)){remove(e.name);return fail;}
-            receipts.put(op,new Receipt(fp,fail));
-            byte[] r=SimProtocol.aka(e.card,app,rand,autn);
-            if(e.card instanceof UsbCard&&((UsbCard)e.card).insertion.get()!=e.insertion)return fail;
-            JSONObject response=Json.obj("operation_id",op,"session_generation",gen,"body",Base64.encodeToString(Arrays.copyOf(r,r.length-2),Base64.NO_WRAP),"sw1",r[r.length-2]&255,"sw2",r[r.length-1]&255);
-            receipts.put(op,new Receipt(fp,response));while(receipts.size()>128)receipts.remove(receipts.keySet().iterator().next());return response;
-        }catch(Exception failure){receipts.put(op,new Receipt(fp,fail));while(receipts.size()>128)receipts.remove(receipts.keySet().iterator().next());return fail;}
+            String op=q.optString("operation_id"),gen=q.optString("session_generation");JSONObject fail=Json.obj("operation_id",op,"session_generation",gen,"failure",Json.obj("kind","not_ready","code","reader_unavailable","retryable",false));
+            if(closed)return fail;
+            String fp=Json.sha(q.toString().getBytes(StandardCharsets.UTF_8));Receipt old=receipts.get(op);if(old!=null)return old.fingerprint.equals(fp)?old.response:Json.obj("operation_id",op,"session_generation",gen,"failure",Json.obj("kind","conflict","code","operation_identity_conflict","retryable",false));
+            try{
+                if(!op.matches("[A-Za-z0-9_.:-]{1,160}")||(!q.optString("device_kind").isEmpty()&&!q.optString("device_kind").equals("reader")))return fail;
+                byte[] rand=Base64.decode(q.getString("rand"),Base64.NO_WRAP),autn=Base64.decode(q.getString("autn"),Base64.NO_WRAP);
+                String app=q.getString("application");if(rand.length!=16||autn.length!=16||!(app.equals("usim")||app.equals("isim")))return fail;
+                Entry match=null;for(Entry e:entries.values())if(e.valid&&e.generation.equals(gen)&&e.id.equals(q.optString("card_id"))){if(match!=null)return fail;match=e;}
+                if(match==null)return fail;Entry e=match;
+                if(e.card instanceof UsbCard&&((UsbCard)e.card).insertion.get()!=e.insertion)return fail;
+                if(e.card instanceof TransportCardWrapper){
+                    TransportCardWrapper w=(TransportCardWrapper)e.card;
+                    if(w.transport.isClosed()||w.transport.getInsertionGeneration()!=e.insertion)return fail;
+                }
+                // Fresh identity under the serialized owner, before authentication.
+                if(!SimProtocol.iccid(e.card).equals(e.id)){remove(e.name);return fail;}
+                receipts.put(op,new Receipt(fp,fail));
+                byte[] r=SimProtocol.aka(e.card,app,rand,autn);
+                if(e.card instanceof UsbCard&&((UsbCard)e.card).insertion.get()!=e.insertion)return fail;
+                if(e.card instanceof TransportCardWrapper&&((TransportCardWrapper)e.card).transport.getInsertionGeneration()!=e.insertion)return fail;
+                JSONObject response=Json.obj("operation_id",op,"session_generation",gen,"body",Base64.encodeToString(Arrays.copyOf(r,r.length-2),Base64.NO_WRAP),"sw1",r[r.length-2]&255,"sw2",r[r.length-1]&255);
+                receipts.put(op,new Receipt(fp,response));while(receipts.size()>128)receipts.remove(receipts.keySet().iterator().next());return response;
+            }catch(Exception failure){receipts.put(op,new Receipt(fp,fail));while(receipts.size()>128)receipts.remove(receipts.keySet().iterator().next());return fail;}
+        }finally{operationBusy=false;}
     }
     public synchronized void close(){closed=true;for(Entry e:entries.values())e.card.close();entries.clear();receipts.clear();if(se!=null)se.shutdown();}
 }

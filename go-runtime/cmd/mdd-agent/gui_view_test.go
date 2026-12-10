@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -122,8 +123,12 @@ func TestGUIOverviewSeparatesRuntimeConnectionAndDevices(t *testing.T) {
 			break
 		}
 	}
-	if tabs == nil || len(tabs.Items) != 3 {
-		t.Fatal("overview/configuration/diagnostics navigation absent")
+	expectedTabs := 3
+	if runtime.GOOS == "windows" {
+		expectedTabs = 4
+	}
+	if tabs == nil || len(tabs.Items) != expectedTabs {
+		t.Fatalf("navigation tabs = %v, want %d", tabs, expectedTabs)
 	}
 	for _, item := range tabs.Items {
 		tabs.Select(item)

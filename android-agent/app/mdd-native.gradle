@@ -1,0 +1,62 @@
+def mddNativeOutDir = layout.buildDirectory.dir('generated/mdd-native').get().asFile
+def mddNativeCoreDir = file("${projectDir}/../native-core")
+
+def mddNativeAbis = [
+    [abi: 'arm64-v8a',   goarch: 'arm64', goarm: '',  cc: 'aarch64-linux-android28-clang'],
+    [abi: 'armeabi-v7a', goarch: 'arm',   goarm: '7', cc: 'armv7a-linux-androideabi28-clang'],
+    [abi: 'x86_64',      goarch: 'amd64', goarm: '',  cc: 'x86_64-linux-android28-clang'],
+]
+
+def buildMddMobileSo = tasks.register('buildMddMobileSo') {
+    group = 'build'
+    description = 'Cross-compiles libmddmobile.so for arm64-v8a, armeabi-v7a, and x86_64.'
+    inputs.dir(mddNativeCoreDir)
+    inputs.dir(file("${projectDir}/../../providers/vowifi-go/mobilevowifi"))
+    inputs.dir(file("${projectDir}/../../providers/vowifi-go/internal"))
+    inputs.dir(file("${projectDir}/../../go-runtime/third_party/euicc-go"))
+    outputs.dir(mddNativeOutDir)
+
+    doLast {
+        def ndkDir = android.ndkDirectory
+        if (ndkDir == null || !ndkDir.exists()) {
+            def envNdk = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
+            if (envNdk) ndkDir = file(envNdk)
+        }
+        if (ndkDir == null || !ndkDir.exists()) {
+            throw new GradleException('Android NDK directory not found for buildMddMobileSo')
+        }
+        def prebuiltBase = new File(ndkDir, 'toolchains/llvm/prebuilt')
+        def hostDirs = prebuiltBase.listFiles()?.findAll { it.directory } ?: []
+        if (hostDirs.isEmpty()) {
+            throw new GradleException("NDK LLVM prebuilt directory missing under ${prebuiltBase}")
+        }
+        def llvmBin = new File(hostDirs[0], 'bin')
+        def goExe = System.getenv('MDD_GO_BIN') ?: 'go'
+
+        mddNativeAbis.each { target ->
+            def abiOut = new File(mddNativeOutDir, target.abi)
+            abiOut.mkdirs()
+            def ccPath = new File(llvmBin, target.cc)
+            if (!ccPath.exists()) {
+                throw new GradleException("NDK C compiler not found: ${ccPath}")
+            }
+            def soFile = new File(abiOut, 'libmddmobile.so')
+            project.exec {
+                workingDir mddNativeCoreDir
+                environment 'GOOS', 'android'
+                environment 'GOARCH', target.goarch
+                if (target.goarm) {
+                    environment 'GOARM', target.goarm
+                }
+                environment 'CGO_ENABLED', '1'
+                environment 'CC', ccPath.absolutePath
+                environment 'CGO_LDFLAGS', '-Wl,-soname,libmddmobile.so'
+                commandLine goExe, 'build', '-trimpath', '-buildmode=c-shared', '-ldflags', '-s -w', '-o', soFile.absolutePath, '.'
+            }
+        }
+    }
+}
+
+tasks.matching { it.name.startsWith('configureNdkBuild') || it.name.startsWith('externalNativeBuild') }.configureEach {
+    dependsOn(buildMddMobileSo)
+}

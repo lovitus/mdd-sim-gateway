@@ -52,9 +52,70 @@ func NewAPI(controller *Controller, token string, operationTimeout time.Duration
 	api.mux.HandleFunc("GET /v1/topology", api.authorized(api.currentTopology))
 	api.mux.HandleFunc("POST /v1/runtime/start", api.authorized(api.start))
 	api.mux.HandleFunc("POST /v1/runtime/stop", api.authorized(api.stop))
+	api.mux.HandleFunc("POST /v1/readers/rescan", api.authorized(api.rescanReaders))
+	api.mux.HandleFunc("GET /v1/data-guard", api.authorized(api.dataGuardStatus))
+	api.mux.HandleFunc("POST /v1/data-guard/reconcile", api.authorized(api.dataGuardReconcile))
 	api.mux.HandleFunc("GET /v1/raw-modes", api.authorized(api.rawModeList))
 	api.mux.HandleFunc("PUT /v1/raw-modes/{equipmentID}", api.authorized(api.rawModeSet))
 	return api, nil
+}
+
+func (api *API) rescanReaders(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), api.operationTimeout)
+	defer cancel()
+	err := api.controller.RescanReaders(ctx)
+	switch {
+	case err == nil:
+		writeAPIJSON(response, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, ErrRescanUnavailable):
+		writeAPIError(response, http.StatusServiceUnavailable, "reader_rescan_unavailable")
+	default:
+		writeAPIError(response, http.StatusInternalServerError, "reader_rescan_failed")
+	}
+}
+
+func (api *API) modemAttachmentIDs() []string {
+	if api.topology == nil {
+		return nil
+	}
+	runtime := api.controller.Status()
+	if runtime.State != StateStarting && runtime.State != StateRunning && runtime.State != StateStopping {
+		return nil
+	}
+	topology := api.topology.Topology()
+	ids := make([]string, 0, len(topology.Modems))
+	for _, modem := range topology.Modems {
+		if strings.TrimSpace(modem.AttachmentID) != "" {
+			ids = append(ids, modem.AttachmentID)
+		}
+	}
+	return ids
+}
+
+func (api *API) dataGuardStatus(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), api.operationTimeout)
+	defer cancel()
+	status, err := api.controller.DataGuardStatus(ctx, api.modemAttachmentIDs())
+	if err != nil {
+		writeAPIJSON(response, http.StatusServiceUnavailable, map[string]any{
+			"code": "data_guard_unavailable", "data_guard": status,
+		})
+		return
+	}
+	writeAPIJSON(response, http.StatusOK, status)
+}
+
+func (api *API) dataGuardReconcile(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), api.operationTimeout)
+	defer cancel()
+	status, err := api.controller.ReconcileDataGuard(ctx, api.modemAttachmentIDs())
+	if err != nil {
+		writeAPIJSON(response, http.StatusServiceUnavailable, map[string]any{
+			"code": "data_guard_reconcile_failed", "data_guard": status,
+		})
+		return
+	}
+	writeAPIJSON(response, http.StatusOK, status)
 }
 
 func (api *API) rawModeList(response http.ResponseWriter, _ *http.Request) {

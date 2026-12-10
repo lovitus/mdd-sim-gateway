@@ -493,6 +493,10 @@ jobs:
           MDD_GUI_SERVICE_TESTS: '1'
         run: go test -tags gui -timeout 3m ./cmd/mdd-agent
 
+      - name: Test Windows desktop live comms, audio, 4G, and USB-IP UI
+        working-directory: go-runtime
+        run: go test -v -tags gui ./cmd/mdd-agent -run TestGuiWindowsComms
+
       - name: Test fresh Windows single-service installation
         shell: pwsh
         run: |

@@ -66,7 +66,17 @@ func guiStatus(text string, importance widget.Importance) *widget.Label {
 	return label
 }
 
-func (controller *guiController) content() fyne.CanvasObject {
+type desktopViewHooks interface {
+	headerControls() []fyne.CanvasObject
+	headerBanner() fyne.CanvasObject
+	setTabs(tabs *container.AppTabs)
+	startBackground()
+	onSnapshot(value map[string]any)
+	onDiagnosticExtras(result map[string]any)
+	onClosed()
+}
+
+func (controller *guiController) initWidgets() {
 	controller.summary = guiLabel("正在读取本机运行状态", true)
 	controller.connection = guiStatus("Core 连接：未确认", widget.WarningImportance)
 	controller.service = guiStatus("Windows 服务：未确认", widget.WarningImportance)
@@ -84,29 +94,6 @@ func (controller *guiController) content() fyne.CanvasObject {
 		controller.runningInfo.Hide()
 	}
 	controller.showSavedConfig(controller.settings)
-	refresh := widget.NewButtonWithIcon("刷新", theme.ViewRefreshIcon(), controller.requestRefresh)
-	web := widget.NewButtonWithIcon("打开网关", theme.ComputerIcon(), func() {
-		endpoint, err := url.Parse(controller.settings.Agent.ServerURL)
-		if err != nil || endpoint.Scheme != "wss" || endpoint.User != nil {
-			return
-		}
-		endpoint.Scheme, endpoint.Path, endpoint.RawQuery, endpoint.Fragment = "https", "/", "", ""
-		if err = fyne.CurrentApp().OpenURL(endpoint); err != nil {
-			controller.actionStatus.SetText(err.Error())
-		}
-	})
-	header := container.NewBorder(nil, nil, guiLabel("MDD Agent", true), container.NewHBox(web, refresh), nil)
-	overview := container.NewVScroll(container.NewVBox(
-		guiLabel("本机运行状态", true), controller.service, controller.summary, controller.connection,
-		widget.NewSeparator(), guiLabel("当前设备", true), controller.devices,
-	))
-	edit := controller.actionButton("修改连接配置", theme.SettingsIcon(), controller.editConnection)
-	edit.Importance = widget.HighImportance
-	settings := container.NewVScroll(container.NewVBox(
-		controller.runningInfo, guiLabel("下次启动配置", true), controller.savedStatus, controller.savedInfo,
-		container.NewHBox(edit), widget.NewSeparator(), guiLabel("运行管理", true), controller.buttons(),
-		controller.rawModes,
-	))
 	controller.details = widget.NewMultiLineEntry()
 	controller.details.Wrapping = fyne.TextWrapWord
 	// Keep the diagnostic view selectable without rendering disabled low-contrast text.
@@ -115,15 +102,67 @@ func (controller *guiController) content() fyne.CanvasObject {
 			controller.details.SetText(controller.diagnosticText)
 		}
 	}
+}
+
+func (controller *guiController) buildOverviewPanel() fyne.CanvasObject {
+	return container.NewVScroll(container.NewVBox(
+		guiLabel("本机运行状态", true), controller.service, controller.summary, controller.connection,
+		widget.NewSeparator(), guiLabel("当前设备", true), controller.devices,
+	))
+}
+
+func (controller *guiController) buildSettingsPanel() fyne.CanvasObject {
+	edit := controller.actionButton("修改连接配置", theme.SettingsIcon(), controller.editConnection)
+	edit.Importance = widget.HighImportance
+	return container.NewVScroll(container.NewVBox(
+		controller.runningInfo, guiLabel("下次启动配置", true), controller.savedStatus, controller.savedInfo,
+		container.NewHBox(edit), widget.NewSeparator(), guiLabel("运行管理", true), controller.buttons(),
+		controller.rawModes,
+	))
+}
+
+func (controller *guiController) buildDiagnosticsPanel() fyne.CanvasObject {
 	copyDetails := widget.NewButtonWithIcon("复制脱敏诊断", theme.ContentCopyIcon(), func() {
 		controller.window.Clipboard().SetContent(controller.diagnosticText)
 	})
-	diagnostics := container.NewBorder(container.NewHBox(copyDetails), nil, nil, nil, controller.details)
-	tabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("概览", theme.ComputerIcon(), overview),
-		container.NewTabItemWithIcon("配置", theme.SettingsIcon(), settings),
-		container.NewTabItemWithIcon("诊断", theme.InfoIcon(), diagnostics),
-	)
+	return container.NewBorder(container.NewHBox(copyDetails), nil, nil, nil, controller.details)
+}
+
+func (controller *guiController) content() fyne.CanvasObject {
+	controller.initWidgets()
+	refresh := widget.NewButtonWithIcon("刷新", theme.ViewRefreshIcon(), controller.requestRefresh)
+	web := widget.NewButtonWithIcon("打开网关", theme.ComputerIcon(), func() {
+		endpoint, err := url.Parse(controller.settings.Agent.ServerURL)
+		if err != nil || endpoint.Scheme != "wss" || endpoint.User != nil {
+			return
+		}
+		endpoint.Scheme, endpoint.Path, endpoint.RawQuery, endpoint.Fragment = "https", "/", "", ""
+		appInstance := controller.app
+		if appInstance == nil {
+			appInstance = fyne.CurrentApp()
+		}
+		if err = appInstance.OpenURL(endpoint); err != nil {
+			controller.actionStatus.SetText(err.Error())
+		}
+	})
+	tabItems, hooks := buildPlatformTabs(controller)
+	controller.desktopHooks = hooks
+	rightControls := []fyne.CanvasObject{}
+	if hooks != nil {
+		rightControls = append(rightControls, hooks.headerControls()...)
+	}
+	rightControls = append(rightControls, web, refresh)
+	topBar := container.NewBorder(nil, nil, guiLabel("MDD Agent", true), container.NewHBox(rightControls...), nil)
+	var header fyne.CanvasObject = topBar
+	if hooks != nil {
+		if banner := hooks.headerBanner(); banner != nil {
+			header = container.NewVBox(topBar, banner)
+		}
+	}
+	tabs := container.NewAppTabs(tabItems...)
+	if hooks != nil {
+		hooks.setTabs(tabs)
+	}
 	return container.NewPadded(container.NewBorder(header, controller.actionStatus, nil, nil, tabs))
 }
 
@@ -286,8 +325,20 @@ func (controller *guiController) renderSnapshot(value map[string]any) {
 	controller.devices.Objects = rows
 	controller.devices.Refresh()
 	controller.renderRawModes(value)
-	controller.diagnosticText = guiDiagnostic(value)
+	if controller.desktopHooks != nil {
+		controller.desktopHooks.onSnapshot(value)
+	}
+	controller.diagnosticText = controller.buildDiagnosticText(value)
 	controller.details.SetText(controller.diagnosticText)
+}
+
+func (controller *guiController) buildDiagnosticText(value map[string]any) string {
+	result := guiDiagnosticMap(value)
+	if controller.desktopHooks != nil {
+		controller.desktopHooks.onDiagnosticExtras(result)
+	}
+	payload, _ := json.MarshalIndent(result, "", "  ")
+	return string(payload)
 }
 
 func (controller *guiController) renderRawModes(value map[string]any) {
@@ -394,6 +445,11 @@ func guiStateImportance(value string) widget.Importance {
 // Export an allowlist, not raw topology or transport errors. Local device rows
 // remain useful while copied diagnostics omit identities, addresses and secrets.
 func guiDiagnostic(value map[string]any) string {
+	payload, _ := json.MarshalIndent(guiDiagnosticMap(value), "", "  ")
+	return string(payload)
+}
+
+func guiDiagnosticMap(value map[string]any) map[string]any {
 	result := map[string]any{"platform": runtime.GOOS}
 	if modes, ok := value["raw_modes"].(rawcapture.Snapshot); ok {
 		result["saved_mode_count"], result["desired_raw_count"], result["retained_capture_count"] = len(modes.ModeSelections), len(modes.Desired), len(modes.Captures)
@@ -430,6 +486,5 @@ func guiDiagnostic(value map[string]any) string {
 			result[key] = "read_failed"
 		}
 	}
-	payload, _ := json.MarshalIndent(result, "", "  ")
-	return string(payload)
+	return result
 }

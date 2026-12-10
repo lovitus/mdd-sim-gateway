@@ -1,5 +1,5 @@
 <resources>
-  <style name="AppTheme" parent="Theme.Material3.Light.NoActionBar">
+  <style name="AppTheme" parent="Theme.Material3.DayNight.NoActionBar">
     <item name="android:fontFamily">sans-serif</item>
     <item name="android:letterSpacing">0</item>
     <item name="colorPrimary">#0C6B64</item>
@@ -7,20 +7,16 @@
     <item name="colorPrimaryContainer">#D6ECE9</item>
     <item name="colorOnPrimaryContainer">#053330</item>
     <item name="colorSecondary">#355B73</item>
+    <item name="colorOnSecondary">#FFFFFF</item>
     <item name="colorSecondaryContainer">#DFEAF2</item>
     <item name="colorOnSecondaryContainer">#102A3B</item>
-    <item name="colorSurface">#FFFFFF</item>
-    <item name="colorOnSurface">#152232</item>
-    <item name="colorSurfaceVariant">#E7EEF2</item>
-    <item name="colorOnSurfaceVariant">#4B5C68</item>
-    <item name="colorOutline">#C5D2DA</item>
-    <item name="android:colorBackground">#F2F5F8</item>
-    <item name="android:windowLightStatusBar">true</item>
-    <item name="android:statusBarColor">#F2F5F8</item>
-    <item name="android:navigationBarColor">#FFFFFF</item>
-    <item name="android:windowLightNavigationBar">true</item>
+    <item name="colorError">#B3261E</item>
+    <item name="colorOnError">#FFFFFF</item>
+    <item name="colorErrorContainer">#FCEEEE</item>
+    <item name="colorOnErrorContainer">#410E0B</item>
     <item name="android:windowActionModeOverlay">true</item>
   </style>
+
   <style name="NavLabel" parent="TextAppearance.Material3.LabelMedium">
     <item name="android:textSize">11.5sp</item>
     <item name="android:letterSpacing">0</item>

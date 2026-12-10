@@ -11,6 +11,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.TextView;
+import com.lovitus.mddagent.ui.common.ThemeTokens;
 import org.json.JSONObject;
 
 /** Rich 2-line SIM / line presentation with color-coded readiness pill and middle-ellipsized ICCID. */
@@ -47,7 +48,7 @@ final class LineStatusView extends LinearLayout {
         name.setMaxWidth(dp(110));
         identity.addView(name,new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT));
         phone=label(12.5f);
-        phone.setTextColor(0xff2b4c5f);
+        phone.setTextColor(ThemeTokens.isDark(context)?0xffa4d4cf:0xff2b4c5f);
         phone.setSingleLine(true);
         phone.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         LayoutParams phoneParams=new LayoutParams(0,LayoutParams.WRAP_CONTENT,1f);
@@ -74,7 +75,7 @@ final class LineStatusView extends LinearLayout {
         line2Params.topMargin=dp(3);
         iccid=label(11f);
         iccid.setTypeface(Typeface.MONOSPACE);
-        iccid.setTextColor(UiLabels.NEUTRAL);
+        iccid.setTextColor(ThemeTokens.neutral(context));
         iccid.setSingleLine(true);
         LayoutParams iccidParams=new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT);
         iccidParams.setMarginEnd(dp(6));
@@ -95,7 +96,7 @@ final class LineStatusView extends LinearLayout {
 
         chevron=new ImageView(context);
         chevron.setImageResource(R.drawable.ic_mdd_chevron_down);
-        chevron.setImageTintList(ColorStateList.valueOf(0xff4b5c68));
+        chevron.setImageTintList(ColorStateList.valueOf(ThemeTokens.textSecondary(context)));
         chevron.setVisibility(View.GONE);
         LayoutParams chevronParams=new LayoutParams(dp(20),dp(20));
         chevronParams.setMarginStart(dp(6));
@@ -105,7 +106,7 @@ final class LineStatusView extends LinearLayout {
         radio.setClickable(false);
         radio.setFocusable(false);
         radio.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        radio.setButtonTintList(ColorStateList.valueOf(UiLabels.OK));
+        radio.setButtonTintList(ColorStateList.valueOf(ThemeTokens.ok(context)));
         radio.setVisibility(View.GONE);
         LayoutParams radioParams=new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT);
         radioParams.setMarginStart(dp(4));
@@ -121,21 +122,30 @@ final class LineStatusView extends LinearLayout {
         chevron.setVisibility(View.GONE);
         radio.setVisibility(View.VISIBLE);
         radio.setChecked(selected);
+        Context ctx=getContext();
         GradientDrawable bg=new GradientDrawable();
         bg.setCornerRadius(dp(12));
-        bg.setColor(selected?0xffe6f3f1:0xffffffff);
-        bg.setStroke(dp(1),selected?0xff8ac7be:0xffe1e8ec);
+        if(ThemeTokens.isDark(ctx)){
+            bg.setColor(selected?ThemeTokens.tonalTealBg(ctx):ThemeTokens.bgElevated(ctx));
+            bg.setStroke(dp(1),selected?ThemeTokens.tonalTealStroke(ctx):ThemeTokens.strokeCard(ctx));
+        }else{
+            bg.setColor(selected?0xffe6f3f1:0xffffffff);
+            bg.setStroke(dp(1),selected?0xff8ac7be:0xffe1e8ec);
+        }
         setBackground(bg);
     }
 
     void bind(JSONObject line,boolean online,boolean sms){
+        Context ctx=getContext();
         String rawName=line.optString("name",line.optString("id"));
         if(rawName.isEmpty())rawName=line.optString("id");
         name.setText(rawName);
         String value=line.optString("number").trim(),card=line.optString("card_id").trim();
-        phone.setText(value.isEmpty()?getContext().getString(R.string.number_unavailable):value);
-        phone.setTextColor(value.isEmpty()?0xff7b8a94:0xff244558);
-        iccid.setText(card.isEmpty()?getContext().getString(R.string.iccid_missing):UiLabels.middleIccid(card));
+        phone.setText(value.isEmpty()?ctx.getString(R.string.number_unavailable):value);
+        phone.setTextColor(ThemeTokens.isDark(ctx)
+            ?(value.isEmpty()?ThemeTokens.neutral(ctx):0xffa4d4cf)
+            :(value.isEmpty()?0xff7b8a94:0xff244558));
+        iccid.setText(card.isEmpty()?ctx.getString(R.string.iccid_missing):UiLabels.middleIccid(card));
         int wifiState=UiLabels.routeState(line,"vowifi",sms,online);
         int cellState=UiLabels.routeState(line,"cellular",sms,online);
         bindRoute(wifi,"vowifi",wifiState);
@@ -143,21 +153,23 @@ final class LineStatusView extends LinearLayout {
         int overall=bindSummary(wifiState,cellState);
         GradientDrawable badge=new GradientDrawable();
         badge.setCornerRadius(dp(10));
-        badge.setColor(UiLabels.routePillBg(overall));
-        badge.setStroke(dp(1),UiLabels.routePillStroke(overall));
+        badge.setColor(ThemeTokens.routeBg(ctx,overall,UiLabels.routePillBg(overall)));
+        badge.setStroke(dp(1),ThemeTokens.routeStroke(ctx,overall,UiLabels.routePillStroke(overall)));
         icon.setBackground(badge);
-        icon.setImageTintList(ColorStateList.valueOf(UiLabels.routeColor(overall)));
+        icon.setImageTintList(ColorStateList.valueOf(ThemeTokens.routeFg(ctx,overall,UiLabels.routeColor(overall))));
     }
 
     private void bindRoute(TextView view,String mode,int state){
-        String value=UiLabels.transport(getContext(),mode)+" · "+getContext().getString(state);
+        Context ctx=getContext();
+        String value=UiLabels.transport(ctx,mode)+" · "+ctx.getString(state);
         view.setText(value);
-        view.setTextColor(UiLabels.routeColor(state));
+        view.setTextColor(ThemeTokens.routeFg(ctx,state,UiLabels.routeColor(state)));
         view.setTypeface(null,state==R.string.route_ready?Typeface.BOLD:Typeface.NORMAL);
         view.setContentDescription(value);
     }
 
     private int bindSummary(int wifiState,int cellState){
+        Context ctx=getContext();
         boolean wifiReady=wifiState==R.string.route_ready,cellReady=cellState==R.string.route_ready;
         int state,label;
         if(wifiReady||cellReady){
@@ -173,11 +185,11 @@ final class LineStatusView extends LinearLayout {
             label=state;
         }
         summary.setText(label);
-        summary.setTextColor(UiLabels.routeColor(state));
+        summary.setTextColor(ThemeTokens.routeFg(ctx,state,UiLabels.routeColor(state)));
         GradientDrawable pill=new GradientDrawable();
         pill.setCornerRadius(dp(999));
-        pill.setColor(UiLabels.routePillBg(state));
-        pill.setStroke(dp(1),UiLabels.routePillStroke(state));
+        pill.setColor(ThemeTokens.routeBg(ctx,state,UiLabels.routePillBg(state)));
+        pill.setStroke(dp(1),ThemeTokens.routeStroke(ctx,state,UiLabels.routePillStroke(state)));
         summary.setBackground(pill);
         return state;
     }
@@ -185,7 +197,7 @@ final class LineStatusView extends LinearLayout {
     private TextView label(float size){
         TextView view=new TextView(getContext());
         view.setTextSize(size);
-        view.setTextColor(0xff152232);
+        view.setTextColor(ThemeTokens.textPrimary(getContext()));
         view.setEllipsize(TextUtils.TruncateAt.END);
         return view;
     }

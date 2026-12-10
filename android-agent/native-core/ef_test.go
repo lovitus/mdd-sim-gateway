@@ -1,0 +1,247 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"strings"
+	"testing"
+
+	"github.com/boa-z/vowifi-go/runtimehost/simauth"
+)
+
+type mockSIMCard struct {
+	currentApp string
+	currentEF  uint16
+	files      map[string][]byte
+	pinLocked  bool
+}
+
+func (m *mockSIMCard) Transmit(cmd []byte) ([]byte, error) {
+	if len(cmd) < 4 {
+		return []byte{0x67, 0x00}, nil
+	}
+	ins := cmd[1]
+	p1, p2 := cmd[2], cmd[3]
+	switch ins {
+	case 0xA4:
+		if p1 == 0x04 {
+			aid := strings.ToUpper(hex.EncodeToString(cmd[5:]))
+			switch {
+			case strings.HasPrefix(aid, "A0000000871002"):
+				m.currentApp = "usim"
+				return []byte{0x90, 0x00}, nil
+			case strings.HasPrefix(aid, "A0000000871004"):
+				if _, ok := m.files["isim:6F07"]; ok {
+					m.currentApp = "isim"
+					return []byte{0x90, 0x00}, nil
+				}
+				return []byte{0x6A, 0x82}, nil
+			default:
+				return []byte{0x6A, 0x82}, nil
+			}
+		}
+		if p1 == 0x00 && len(cmd) >= 7 {
+			fid := uint16(cmd[5])<<8 | uint16(cmd[6])
+			if fid == 0x3F00 || fid == 0x2F00 || fid == 0x2FE2 {
+				m.currentEF = fid
+				if fid == 0x2FE2 {
+					if _, ok := m.files["mf:2FE2"]; !ok {
+						return []byte{0x6A, 0x82}, nil
+					}
+				}
+				if fid == 0x2F00 {
+					if _, ok := m.files["mf:2F00"]; !ok {
+						return []byte{0x6A, 0x82}, nil
+					}
+				}
+				return []byte{0x90, 0x00}, nil
+			}
+			key := m.currentApp + ":" + hexUpper16(fid)
+			val, ok := m.files[key]
+			if !ok {
+				return []byte{0x6A, 0x82}, nil
+			}
+			m.currentEF = fid
+			if fid == 0x6F40 || (m.currentApp == "isim" && fid == 0x6F04) {
+				// Linear fixed FCP with record length.
+				recLen := byte(len(val))
+				fcp := []byte{0x62, 0x07, 0x82, 0x05, 0x42, 0x21, 0x00, recLen, 0x01}
+				return append(fcp, 0x90, 0x00), nil
+			}
+			// Transparent FCP with size tag 0x80.
+			fcp := []byte{0x62, 0x04, 0x80, 0x02, byte(len(val) >> 8), byte(len(val))}
+			return append(fcp, 0x90, 0x00), nil
+		}
+	case 0xB0:
+		if m.pinLocked && m.currentEF == 0x6F07 && m.currentApp == "usim" {
+			return []byte{0x69, 0x82}, nil
+		}
+		prefix := m.currentApp
+		if m.currentEF == 0x2FE2 {
+			prefix = "mf"
+		}
+		data, ok := m.files[prefix+":"+hexUpper16(m.currentEF)]
+		if !ok {
+			return []byte{0x6A, 0x82}, nil
+		}
+		le := int(cmd[4])
+		if le == 0 || le > len(data) {
+			le = len(data)
+		}
+		return append(append([]byte(nil), data[:le]...), 0x90, 0x00), nil
+	case 0xB2:
+		if m.currentEF == 0x2F00 {
+			if p1 == 1 {
+				if rec, ok := m.files["mf:2F00"]; ok {
+					return append(append([]byte(nil), rec...), 0x90, 0x00), nil
+				}
+			}
+			return []byte{0x6A, 0x83}, nil
+		}
+		if p1 != 1 {
+			return []byte{0x6A, 0x83}, nil
+		}
+		data, ok := m.files[m.currentApp+":"+hexUpper16(m.currentEF)]
+		if !ok {
+			return []byte{0x6A, 0x83}, nil
+		}
+		return append(append([]byte(nil), data...), 0x90, 0x00), nil
+	}
+	_ = p2
+	return []byte{0x6D, 0x00}, nil
+}
+
+func hexUpper16(v uint16) string {
+	return strings.ToUpper(hex.EncodeToString([]byte{byte(v >> 8), byte(v)}))
+}
+
+func TestReadSIMIdentityExtractsAllEFsAndCarrierDefaults(t *testing.T) {
+	imsiBytes, err := simauth.EncodeUSIMIMSI("234100000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	impiBytes, err := simauth.EncodeISIMIdentityString("234100000000001@ims.mnc010.mcc234.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainBytes, err := simauth.EncodeISIMIdentityString("ims.mnc010.mcc234.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	impuBytes, err := simauth.EncodeISIMIdentityString("sip:234100000000001@ims.mnc010.mcc234.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	impuRec, err := simauth.PadISIMIdentityRecord(impuBytes, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// EF_MSISDN record: alpha(4 bytes) + 14 bytes (len=7, TON/NPI=0x91 (+), BCD 447700900123 -> 6 bytes)
+	msisdnRec := make([]byte, 18)
+	copy(msisdnRec[:4], []byte{0xFF, 0xFF, 0xFF, 0xFF})
+	msisdnRec[4] = 7    // TON/NPI + 6 BCD bytes
+	msisdnRec[5] = 0x91 // International E.164
+	copy(msisdnRec[6:12], []byte{0x44, 0x77, 0x00, 0x09, 0x10, 0x32})
+
+	// EF_UST bitmap: enable service 87 (byte 10, bit 6 = 0x40) and service 95 (byte 11, bit 6 = 0x40)
+	ust := make([]byte, 12)
+	ust[10] = 1 << 6
+	ust[11] = 1 << 6
+
+	// EF_IST bitmap: enable service 1 (bit 0), service 6 (bit 5), service 7 (bit 6)
+	ist := []byte{0x01 | (1 << 5) | (1 << 6)}
+
+	card := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":   {0x98, 0x44, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F},
+			"usim:6F07": imsiBytes,
+			"usim:6FAD": {0x00, 0x00, 0x00, 0x02}, // 2-digit MNC
+			"usim:6F40": msisdnRec,
+			"usim:6F38": ust,
+			"isim:6F07": ist,
+			"isim:6F02": impiBytes,
+			"isim:6F03": domainBytes,
+			"isim:6F04": impuRec,
+		},
+	}
+
+	id, err := ReadSIMIdentity(card)
+	if err != nil {
+		t.Fatalf("ReadSIMIdentity error: %v", err)
+	}
+	if id.ICCID != "8944100000000000001" {
+		t.Fatalf("ICCID = %q", id.ICCID)
+	}
+	if id.IMSI != "234100000000001" || id.MCC != "234" || id.MNC != "10" {
+		t.Fatalf("PLMN mismatch: imsi=%q mcc=%q mnc=%q", id.IMSI, id.MCC, id.MNC)
+	}
+	if id.MSISDN != "+447700900123" {
+		t.Fatalf("MSISDN = %q", id.MSISDN)
+	}
+	if !id.USTEPDGSelection || !id.USTIMSConfig {
+		t.Fatalf("UST flags unexpected: %+v", id)
+	}
+	if !id.ISTPCSCF || !id.ISTSMSSupported || !id.ISTIMSConfig {
+		t.Fatalf("IST flags unexpected: %+v", id)
+	}
+	if id.EPDGFQDN != "epdg.epc.mnc010.mcc234.pub.3gppnetwork.org" {
+		t.Fatalf("EPDGFQDN = %q", id.EPDGFQDN)
+	}
+	if !strings.Contains(id.PANI, "country=GB") || id.AccessType != "wlan1" {
+		t.Fatalf("carrier defaults mismatch: pani=%q access=%q", id.PANI, id.AccessType)
+	}
+	if id.IMPI != "234100000000001@ims.mnc010.mcc234.3gppnetwork.org" ||
+		id.IMSDomain != "ims.mnc010.mcc234.3gppnetwork.org" ||
+		len(id.IMPU) != 1 || id.IMPU[0] != "sip:234100000000001@ims.mnc010.mcc234.3gppnetwork.org" {
+		t.Fatalf("ISIM identity mismatch: %+v", id)
+	}
+}
+
+func TestReadSIMIdentityThreeDigitMNCAndPinRequired(t *testing.T) {
+	imsiBytes, err := simauth.EncodeUSIMIMSI("310260123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":   {0x98, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99},
+			"usim:6F07": imsiBytes,
+			"usim:6FAD": {0x00, 0x00, 0x00, 0x03}, // 3-digit MNC
+		},
+	}
+	id, err := ReadSIMIdentity(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.MCC != "310" || id.MNC != "260" || id.EPDGFQDN != "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org" {
+		t.Fatalf("3-digit MNC mismatch: %+v", id)
+	}
+
+	card.pinLocked = true
+	lockedID, err := ReadSIMIdentity(card)
+	if err == nil || !lockedID.PINRequired || lockedID.ErrorCode != "reader_sim_pin_required" {
+		t.Fatalf("expected PIN required error, got id=%+v err=%v", lockedID, err)
+	}
+	_ = bytes.Equal
+}
+
+func TestReadSIMIdentityShortIMSIAndSixByteFCP(t *testing.T) {
+	// F2: 6-byte FCP 0x82 descriptor (with 2-byte record count) must read length from desc[2..3].
+	fcp6 := []byte{0x62, 0x08, 0x82, 0x06, 0x42, 0x21, 0x00, 0x20, 0x00, 0x05}
+	if got := linearFixedRecordLen(fcp6); got != 32 {
+		t.Fatalf("linearFixedRecordLen(6-byte descriptor) = %d, want 32", got)
+	}
+
+	// F2: Short/malformed EF_IMSI (<5 digits) must return reader_sim_imsi_invalid without panicking.
+	shortCard := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":   {0x98, 0x44, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F},
+			"usim:6F07": {0x02, 0x19, 0x23, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, // 3 digits only
+		},
+	}
+	id, err := ReadSIMIdentity(shortCard)
+	if err == nil || id.ErrorCode != "reader_sim_imsi_invalid" {
+		t.Fatalf("expected reader_sim_imsi_invalid for short IMSI, got id=%+v err=%v", id, err)
+	}
+}

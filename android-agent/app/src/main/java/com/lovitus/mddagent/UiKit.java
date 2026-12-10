@@ -14,6 +14,7 @@ import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.TextView;
 import com.google.android.material.button.MaterialButton;
+import com.lovitus.mddagent.ui.common.ThemeTokens;
 import org.json.JSONObject;
 
 /** Cohesive Material 3 surfaces, pills, bubbles, and rich checkable SIM rows. */
@@ -110,12 +111,12 @@ final class UiKit {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextSize(11.5f);
-        b.setMinHeight(dp(context,32));
-        b.setMinimumHeight(dp(context,32));
-        b.setMinimumWidth(0);
-        b.setMinWidth(0);
-        b.setInsetTop(dp(context,2));
-        b.setInsetBottom(dp(context,2));
+        b.setMinHeight(dp(context,48));
+        b.setMinimumHeight(dp(context,48));
+        b.setMinimumWidth(dp(context,48));
+        b.setMinWidth(dp(context,48));
+        b.setInsetTop(dp(context,6));
+        b.setInsetBottom(dp(context,6));
         b.setPadding(dp(context,8),dp(context,2),dp(context,8),dp(context,2));
         b.setCornerRadius(dp(context,999));
         b.setElevation(0);
@@ -142,7 +143,8 @@ final class UiKit {
         Runnable openSheet;
         RichLineSpinner(Context context){
             super(context);
-            setBackground(rounded(context,BG_CARD,0xffbfd0d8,14,1));
+            setBackground(ThemeTokens.rounded(context,ThemeTokens.bgCard(context),
+                ThemeTokens.isDark(context)?ThemeTokens.strokeCard(context):0xffbfd0d8,14,1));
             setPadding(dp(context,2),dp(context,2),dp(context,2),dp(context,2));
         }
         @Override public boolean performClick(){
@@ -185,7 +187,7 @@ final class UiKit {
             name=new TextView(context);
             name.setTextSize(13f);
             name.setTypeface(null,Typeface.BOLD);
-            name.setTextColor(TEXT_PRIMARY);
+            name.setTextColor(ThemeTokens.textPrimary(context));
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.END);
             name.setMaxWidth(dp(context,98));
@@ -193,7 +195,7 @@ final class UiKit {
 
             phone=new TextView(context);
             phone.setTextSize(12f);
-            phone.setTextColor(0xff244558);
+            phone.setTextColor(ThemeTokens.isDark(context)?0xffa4d4cf:0xff244558);
             phone.setSingleLine(true);
             phone.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             LayoutParams phoneLp=new LayoutParams(0,LayoutParams.WRAP_CONTENT,1f);
@@ -203,8 +205,8 @@ final class UiKit {
             provenBadge=new TextView(context);
             provenBadge.setTextSize(10f);
             provenBadge.setTypeface(null,Typeface.BOLD);
-            provenBadge.setTextColor(UiLabels.OK);
-            provenBadge.setBackground(rounded(context,BG_TONAL_TEAL,STROKE_TONAL_TEAL,999,1));
+            provenBadge.setTextColor(ThemeTokens.ok(context));
+            provenBadge.setBackground(rounded(context,ThemeTokens.tonalTealBg(context),ThemeTokens.tonalTealStroke(context),999,1));
             provenBadge.setPadding(dp(context,5),dp(context,1),dp(context,5),dp(context,1));
             provenBadge.setVisibility(View.GONE);
             LayoutParams provenLp=new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT);
@@ -229,7 +231,7 @@ final class UiKit {
             iccid=new TextView(context);
             iccid.setTextSize(11f);
             iccid.setTypeface(Typeface.MONOSPACE);
-            iccid.setTextColor(TEXT_SECONDARY);
+            iccid.setTextColor(ThemeTokens.textSecondary(context));
             iccid.setSingleLine(true);
             LayoutParams iccidLp=new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT);
             iccidLp.setMarginEnd(dp(context,6));
@@ -237,7 +239,7 @@ final class UiKit {
 
             routes=new TextView(context);
             routes.setTextSize(11f);
-            routes.setTextColor(TEXT_SECONDARY);
+            routes.setTextColor(ThemeTokens.textSecondary(context));
             routes.setSingleLine(true);
             routes.setEllipsize(TextUtils.TruncateAt.END);
             row2.addView(routes,new LayoutParams(0,LayoutParams.WRAP_CONTENT,1f));
@@ -247,7 +249,7 @@ final class UiKit {
             radio.setClickable(false);
             radio.setFocusable(false);
             radio.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            radio.setButtonTintList(ColorStateList.valueOf(UiLabels.OK));
+            radio.setButtonTintList(ColorStateList.valueOf(ThemeTokens.ok(context)));
             LayoutParams radioLp=new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT);
             radioLp.setMarginStart(dp(context,4));
             addView(radio,radioLp);
@@ -262,17 +264,22 @@ final class UiKit {
             String card=line.optString("card_id").trim();
             name.setText(rawName);
             phone.setText(num.isEmpty()?ctx.getString(R.string.number_unavailable):num);
-            phone.setTextColor(num.isEmpty()?0xff7b8a94:0xff244558);
+            phone.setTextColor(ThemeTokens.isDark(ctx)
+                ?(num.isEmpty()?ThemeTokens.neutral(ctx):0xffa4d4cf)
+                :(num.isEmpty()?0xff7b8a94:0xff244558));
             provenBadge.setText(R.string.reply_original_badge);
             provenBadge.setVisibility(provenOriginal?View.VISIBLE:View.GONE);
 
             int modeState=UiLabels.routeState(line,preferredMode,true,online);
             readinessPill.setText(modeState);
-            readinessPill.setTextColor(UiLabels.routeColor(modeState));
-            readinessPill.setBackground(rounded(ctx,UiLabels.routePillBg(modeState),UiLabels.routePillStroke(modeState),999,1));
+            int modeFg=ThemeTokens.routeFg(ctx,modeState,UiLabels.routeColor(modeState));
+            int modeBg=ThemeTokens.routeBg(ctx,modeState,UiLabels.routePillBg(modeState));
+            int modeStroke=ThemeTokens.routeStroke(ctx,modeState,UiLabels.routePillStroke(modeState));
+            readinessPill.setTextColor(modeFg);
+            readinessPill.setBackground(rounded(ctx,modeBg,modeStroke,999,1));
 
-            simIcon.setBackground(rounded(ctx,UiLabels.routePillBg(modeState),UiLabels.routePillStroke(modeState),9,1));
-            simIcon.setImageTintList(ColorStateList.valueOf(UiLabels.routeColor(modeState)));
+            simIcon.setBackground(rounded(ctx,modeBg,modeStroke,9,1));
+            simIcon.setImageTintList(ColorStateList.valueOf(modeFg));
 
             String midCard=card.isEmpty()?ctx.getString(R.string.iccid_missing):UiLabels.middleIccid(card);
             iccid.setText(midCard);
@@ -285,7 +292,13 @@ final class UiKit {
 
         private void applyBackground(){
             Context ctx=getContext();
-            setBackground(rounded(ctx,checked?0xffe6f3f1:BG_CARD,checked?0xff8ac7be:0xffe4ecef,12,1));
+            if(ThemeTokens.isDark(ctx)){
+                setBackground(rounded(ctx,
+                    checked?ThemeTokens.tonalTealBg(ctx):ThemeTokens.bgElevated(ctx),
+                    checked?ThemeTokens.tonalTealStroke(ctx):ThemeTokens.strokeCard(ctx),12,1));
+            }else{
+                setBackground(rounded(ctx,checked?0xffe6f3f1:BG_CARD,checked?0xff8ac7be:0xffe4ecef,12,1));
+            }
         }
 
         @Override public void setChecked(boolean value){
