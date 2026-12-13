@@ -196,7 +196,7 @@ jobs:
           if [[ -f "$source" ]] && grep -Fq 'packages.microsoft.com/repos/azure-cli' "$source"; then sudo mv "$source" "$source.disabled"; fi
           apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
           sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
-          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libpcsclite-dev libopencore-amrnb-dev libasound2-dev pkg-config
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libpcsclite-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libasound2-dev pkg-config
       - name: Mobile state and existing Agent boundaries
         run: |
           set -o pipefail

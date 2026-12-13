@@ -214,21 +214,17 @@ func (store *Store) PutConfigExpected(expected uint64, next Config, now time.Tim
 		}
 		next.SchemaVersion, next.Revision = SchemaVersion, current.Revision
 		next.Imported = current.Imported
-		next.Webhook.ConfiguredAt = current.Webhook.ConfiguredAt
-		next.Telegram.ConfiguredAt = current.Telegram.ConfiguredAt
-		next.PushPlus.ConfiguredAt = current.PushPlus.ConfiguredAt
+		for _, spec := range channelRegistry {
+			*spec.configuredAt(&next) = *spec.configuredAt(&current)
+		}
 		if sameConfig(current, next) {
 			return nil
 		}
 		next.Revision++
-		if !sameWebhook(current.Webhook, next.Webhook) {
-			next.Webhook.ConfiguredAt = now
-		}
-		if !sameTelegram(current.Telegram, next.Telegram) {
-			next.Telegram.ConfiguredAt = now
-		}
-		if !samePushPlus(current.PushPlus, next.PushPlus) {
-			next.PushPlus.ConfiguredAt = now
+		for _, spec := range channelRegistry {
+			if !spec.equalConfig(current, next) {
+				*spec.configuredAt(&next) = now
+			}
 		}
 		if err := next.Validate(); err != nil {
 			return err
@@ -296,7 +292,7 @@ func intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool,
 	input.EventID = deterministicID("event", input.SourceID)
 	input.Kind = KindEvent
 	input.IntakeRevision = config.Revision
-	input.Targets = sortedTargets(config.Targets(input.Type))
+	input.Targets = sortedTargets(config.TargetsForEvent(input))
 	if err := input.Validate(); err != nil {
 		return Event{}, nil, false, errors.Join(ErrInvalidEvent, err)
 	}
@@ -511,7 +507,7 @@ func (store *Store) Seeded() (bool, error) {
 
 func (store *Store) Pending(channel string, now time.Time) (Delivery, bool, error) {
 	now = now.UTC()
-	if !oneOf(channel, ChannelWebhook, ChannelTelegram, ChannelPushPlus) || now.IsZero() {
+	if !IsRegisteredChannel(channel) || now.IsZero() {
 		return Delivery{}, false, errors.New("invalid notification pending query")
 	}
 	var result Delivery
@@ -574,7 +570,7 @@ func (store *Store) Claim(deliveryID string, now time.Time) (Delivery, Event, Co
 		if err != nil {
 			return err
 		}
-		if delivery.ConfigRevision != config.Revision || !config.ChannelEnabled(delivery.Channel, delivery.EventType) {
+		if delivery.ConfigRevision != config.Revision || !config.ChannelEnabledForLine(delivery.Channel, delivery.EventType, delivery.LineID) {
 			delivery.State, delivery.Code, delivery.UpdatedAt, delivery.FinishedAt =
 				DeliveryCanceled, "notification_config_changed", now, now
 			if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
@@ -840,7 +836,7 @@ func (store *Store) PurgeLine(lineID string) error {
 
 func (store *Store) EnqueueTest(operationID, channel string, now time.Time) (Delivery, bool, error) {
 	operationID, now = strings.TrimSpace(operationID), now.UTC()
-	if !identifier(operationID, 200) || !oneOf(channel, ChannelWebhook, ChannelTelegram, ChannelPushPlus) || now.IsZero() {
+	if !identifier(operationID, 200) || !IsRegisteredChannel(channel) || now.IsZero() {
 		return Delivery{}, false, errors.New("invalid notification test operation")
 	}
 	var delivery Delivery
@@ -979,7 +975,7 @@ func cancelStalePendingTx(tx *bolt.Tx, config Config, now time.Time) error {
 			return errors.New("stored notification delivery is invalid")
 		}
 		if delivery.State == DeliveryPending &&
-			(delivery.ConfigRevision != config.Revision || !config.ChannelEnabled(delivery.Channel, delivery.EventType)) {
+			(delivery.ConfigRevision != config.Revision || !config.ChannelEnabledForLine(delivery.Channel, delivery.EventType, delivery.LineID)) {
 			delivery.State, delivery.Code = DeliveryCanceled, "notification_config_changed"
 			delivery.UpdatedAt, delivery.FinishedAt = now, now
 			changed = append(changed, delivery)
@@ -1158,24 +1154,57 @@ func putJSON(bucket *bolt.Bucket, key []byte, value any) error {
 	return bucket.Put(key, wire)
 }
 
+type StoreSummary struct {
+	SchemaVersion  int             `json:"schema_version"`
+	ConfigRevision uint64          `json:"config_revision"`
+	Timezone       string          `json:"timezone"`
+	Channels       map[string]bool `json:"channels"`
+	DeliveryCounts map[string]int  `json:"delivery_counts"`
+}
+
+func (store *Store) Summary() (StoreSummary, error) {
+	summary := StoreSummary{
+		SchemaVersion: SchemaVersion,
+		Channels:      map[string]bool{},
+		DeliveryCounts: map[string]int{
+			DeliveryPending:   0,
+			DeliverySending:   0,
+			DeliveryDelivered: 0,
+			DeliveryFailed:    0,
+			DeliveryUncertain: 0,
+			DeliveryCanceled:  0,
+		},
+	}
+	err := store.db.View(func(tx *bolt.Tx) error {
+		config, err := configFromTx(tx)
+		if err != nil {
+			return err
+		}
+		summary.ConfigRevision = config.Revision
+		summary.Timezone = config.Timezone
+		summary.Channels = map[string]bool{
+			ChannelWebhook:  config.Webhook.Enabled,
+			ChannelTelegram: config.Telegram.Enabled,
+			ChannelPushPlus: config.PushPlus.Enabled,
+			ChannelFeishu:   config.Feishu.Enabled,
+			ChannelWeCom:    config.WeCom.Enabled,
+			ChannelBark:     config.Bark.Enabled,
+		}
+		return tx.Bucket(bucketDeliveries).ForEach(func(_, wire []byte) error {
+			var delivery Delivery
+			if json.Unmarshal(wire, &delivery) != nil || delivery.Validate() != nil {
+				return errors.New("stored notification delivery is invalid")
+			}
+			summary.DeliveryCounts[delivery.State]++
+			return nil
+		})
+	})
+	return summary, err
+}
+
 func sameConfig(left, right Config) bool {
 	left.Revision, right.Revision = 0, 0
 	left.SchemaVersion, right.SchemaVersion = 0, 0
-	return bytes.Equal(mustJSON(left), mustJSON(right))
-}
-
-func sameWebhook(left, right WebhookConfig) bool {
-	left.ConfiguredAt, right.ConfiguredAt = time.Time{}, time.Time{}
-	return bytes.Equal(mustJSON(left), mustJSON(right))
-}
-
-func sameTelegram(left, right TelegramConfig) bool {
-	left.ConfiguredAt, right.ConfiguredAt = time.Time{}, time.Time{}
-	return bytes.Equal(mustJSON(left), mustJSON(right))
-}
-
-func samePushPlus(left, right PushPlusConfig) bool {
-	left.ConfiguredAt, right.ConfiguredAt = time.Time{}, time.Time{}
 	return bytes.Equal(mustJSON(left), mustJSON(right))
 }
 
@@ -1186,6 +1215,21 @@ func mustJSON(value any) []byte {
 
 func cloneConfig(config Config) Config {
 	config.Webhook.Headers = cloneStringMap(config.Webhook.Headers)
+	if config.Feishu.LineIDs != nil {
+		config.Feishu.LineIDs = append([]string(nil), config.Feishu.LineIDs...)
+	}
+	cloneTemplate := func(src *EventTemplate) *EventTemplate {
+		if src == nil {
+			return nil
+		}
+		copy := *src
+		return &copy
+	}
+	config.Templates.IncomingSMS = cloneTemplate(config.Templates.IncomingSMS)
+	config.Templates.IncomingCall = cloneTemplate(config.Templates.IncomingCall)
+	config.Templates.ActivationReminder = cloneTemplate(config.Templates.ActivationReminder)
+	config.Templates.HostAlert = cloneTemplate(config.Templates.HostAlert)
+	config.Templates.LineUnrecoverable = cloneTemplate(config.Templates.LineUnrecoverable)
 	if config.Imported != nil {
 		proof := *config.Imported
 		proof.Warnings = append([]string(nil), config.Imported.Warnings...)

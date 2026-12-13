@@ -44,4 +44,39 @@ assert.equal(notificationSettingsPatch(recoveryView).telegram.events.line_unreco
 recoveryView.telegram.events.line_unrecoverable=true
 assert.equal(notificationSettingsPatch(recoveryView).telegram.events.line_unrecoverable,true)
 assert.equal(Object.hasOwn(notificationSettingsPatch(recoveryView).telegram,'bot_token'),false)
+
+const fullSource = {
+  ...source,
+  telegram: { ...source.telegram, proxy_mode: 'library', proxy_profile_id: 'node-hk' },
+  feishu: { enabled: true, events: { incoming_sms: true }, url: { configured: true }, secret: { configured: false }, line_ids: ['line-1', 'line-2'] },
+  wecom: { enabled: true, events: { incoming_call: true }, url: { configured: true } },
+  bark: { enabled: true, events: { host_alert: true }, url: { configured: true }, group: 'mdd', icon: 'https://example.com/i.png', level: 'timeSensitive' },
+  templates: { incoming_sms: { title: 'SMS {{sender}}', content: '{{content}}' } },
+}
+const fullDraft = notificationSettingsView(fullSource, { gb: { enabled: true } }, { 'node-hk': { name: 'HK Node', type: 'node' } })
+assert.equal(fullDraft.telegram.proxy_mode, 'library')
+assert.equal(fullDraft.telegram.proxy_profile_id, 'node-hk')
+assert.equal(fullDraft.feishu.__configured.url, true)
+assert.deepEqual(fullDraft.feishu.line_ids, ['line-1', 'line-2'])
+assert.equal(fullDraft.bark.group, 'mdd')
+assert.equal(fullDraft.bark.level, 'timeSensitive')
+assert.equal(fullDraft.templates.incoming_sms.title, 'SMS {{sender}}')
+fullDraft.feishu.secret = 'hmac-secret'
+fullDraft.wecom.__clear.url = true
+const fullPatch = notificationSettingsPatch(fullDraft)
+assert.equal(fullPatch.telegram.proxy_profile_id, 'node-hk')
+assert.equal(Object.hasOwn(fullPatch.feishu, 'url'), false)
+assert.equal(fullPatch.feishu.secret, 'hmac-secret')
+assert.deepEqual(fullPatch.feishu.line_ids, ['line-1', 'line-2'])
+assert.equal(fullPatch.wecom.url, '')
+assert.equal(fullPatch.bark.group, 'mdd')
+assert.equal(fullPatch.templates.incoming_sms.title, 'SMS {{sender}}')
+fullDraft.templates.incoming_sms = { title: '', content: '' }
+const clearedPatch = notificationSettingsPatch(fullDraft)
+assert.deepEqual(clearedPatch.templates, {}, 'clearing all custom templates must emit empty templates object so server clears old templates')
+fullDraft.feishu.line_ids = 'line-1, '
+assert.deepEqual(notificationSettingsPatch(fullDraft).feishu.line_ids, ['line-1'])
+assert.equal(typeof notificationAPI.testFeishu, 'function')
+assert.equal(typeof notificationAPI.testWeCom, 'function')
+assert.equal(typeof notificationAPI.testBark, 'function')
 console.log('Customized MDD notification credential-preservation adapter contracts passed')

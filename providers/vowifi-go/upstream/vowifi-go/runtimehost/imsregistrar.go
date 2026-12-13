@@ -106,6 +106,8 @@ type WireIMSRegistrar struct {
 	DialContext                    voiceclient.DialContextFunc
 	DialContextLocal               voiceclient.DialContextLocalFunc
 	ListenContext                  func(context.Context, string, string) (net.Listener, error)
+	ListenPacketContext            func(context.Context, string, string) (net.PacketConn, error)
+	AllowTCPUDPFallback            bool
 }
 
 // ClassifyIMSRegisterResponse maps SIP REGISTER status codes to conservative local recovery hints.
@@ -315,6 +317,8 @@ func (r WireIMSRegistrar) defaultSIPFlow(cfg IMSRegistrationConfig) *voiceclient
 		DialContext:           r.DialContext,
 		DialContextLocal:      r.DialContextLocal,
 		ListenContext:         r.ListenContext,
+		ListenPacketContext:   r.ListenPacketContext,
+		AllowTCPUDPFallback:   r.AllowTCPUDPFallback,
 		SecurityInstaller:     r.SecurityAssociationInstaller,
 		IncomingHandler:       r.IncomingHandler,
 	}

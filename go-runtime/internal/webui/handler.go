@@ -80,7 +80,7 @@ func assetName(requestPath string) (string, string, bool) {
 }
 
 func reservedPath(value string) bool {
-	for _, prefix := range []string{"/api", "/v1", "/ws", "/healthz"} {
+	for _, prefix := range []string{"/api", "/v1", "/ws", "/healthz", "/readyz", "/metrics"} {
 		if value == prefix || strings.HasPrefix(value, prefix+"/") {
 			return true
 		}

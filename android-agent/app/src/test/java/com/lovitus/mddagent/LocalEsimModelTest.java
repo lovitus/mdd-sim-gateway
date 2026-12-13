@@ -43,8 +43,10 @@ public class LocalEsimModelTest {
     private static final class FakeEsimBridge implements UsbReaderArbiter.CoreBridgeClient {
         final AtomicReference<String> lastDownloadRequest = new AtomicReference<>("");
         final AtomicReference<String> lastReplayRequest = new AtomicReference<>("");
+        final AtomicReference<String> lastNicknameRequest = new AtomicReference<>("");
         final AtomicInteger removedCount = new AtomicInteger();
         boolean ackReplay = true;
+        String structuredDownloadErrorCode = "";
         MddCoreBridge.EventCallbacks eventCb;
 
         @Override
@@ -64,6 +66,12 @@ public class LocalEsimModelTest {
                 "eid", EID,
                 "default_smdp", "smdp.carrier.test",
                 "free_nvm_bytes", 131072,
+                "aid_hex", "A0000005591010FFFFFFFF8900000100",
+                "available_aids", new JSONArray().put("A0000005591010FFFFFFFF8900000100"),
+                "firmware", "4.3.0",
+                "root_smds", "test.smds.gsma.com",
+                "certificates", new JSONArray().put("GSMA Live CI"),
+                "ci_pkids", new JSONArray().put("81370f5125d0b1d408d4c3b232e6d25e795bebfb"),
                 "profiles", new JSONArray().put(Json.obj(
                     "iccid", "8944110000000002420",
                     "state", "disabled",
@@ -75,6 +83,12 @@ public class LocalEsimModelTest {
         }
 
         @Override public String esimSetProfileState(long handle, String iccid, boolean enabled) { return "{\"ok\":true}"; }
+
+        @Override
+        public String esimSetNickname(long handle, String requestJson) {
+            lastNicknameRequest.set(requestJson);
+            return "{\"ok\":true}";
+        }
 
         @Override
         public String esimDeleteProfile(long handle, String iccid) {
@@ -113,6 +127,14 @@ public class LocalEsimModelTest {
         @Override
         public String esimDownloadProfile(long handle, String requestJson) {
             lastDownloadRequest.set(requestJson);
+            if (!structuredDownloadErrorCode.isEmpty()) {
+                return Json.obj(
+                    "ok", false,
+                    "error", "Insufficient NVM free space on eUICC",
+                    "error_code", structuredDownloadErrorCode,
+                    "details", "Insufficient memory"
+                ).toString();
+            }
             if (eventCb != null) {
                 eventCb.onEvent("{\"kind\":\"esim_download_progress\",\"stage\":\"authenticate_server\"}");
                 eventCb.onEvent("{\"kind\":\"esim_download_progress\",\"stage\":\"install\"}");
@@ -350,5 +372,56 @@ public class LocalEsimModelTest {
             READER, "Updated Reader", false, UsbPreferences.PreferredMode.REMOTE, true));
         assertEquals("Updated Reader", prefs.getReaderPref(READER, "Fallback").label);
         assertEquals(UsbPreferences.PreferredMode.REMOTE, prefs.getReaderPref(READER, "Fallback").preferredMode);
+    }
+
+    @Test
+    public void inventoryCapturesEuiccInfo2SetNicknameAndStructuredDownloadError() throws Exception {
+        UsbReaderArbiter arbiter = localArbiter();
+        FakeEsimBridge bridge = new FakeEsimBridge();
+        LocalEsimNotificationStore store = LocalEsimNotificationStore.inMemory();
+        LocalEsimController ctrl = new LocalEsimController(null, arbiter, bridge, store);
+
+        LocalEsimController.InventorySnapshot snap = ctrl.loadInventory(READER);
+        assertEquals("A0000005591010FFFFFFFF8900000100", snap.aidHex);
+        assertEquals(1, snap.availableAidHexes.size());
+        assertEquals("4.3.0", snap.firmware);
+        assertEquals("test.smds.gsma.com", snap.rootSmds);
+        assertEquals("GSMA Live CI", snap.certificates.get(0));
+        assertEquals("81370f5125d0b1d408d4c3b232e6d25e795bebfb", snap.ciPkids.get(0));
+
+        ctrl.setProfileNickname(READER, "8944110000000002420", "Work UK", snap.aidHex);
+        JSONObject nickReq = new JSONObject(bridge.lastNicknameRequest.get());
+        assertEquals("8944110000000002420", nickReq.getString("iccid"));
+        assertEquals("Work UK", nickReq.getString("nickname"));
+        assertEquals("A0000005591010FFFFFFFF8900000100", nickReq.getString("aid_hex"));
+        assertThrows(IllegalArgumentException.class,
+            () -> ctrl.setProfileNickname(READER, "8944110000000002420",
+                "01234567890123456789012345678901234567890123456789012345678901234", snap.aidHex));
+
+        bridge.structuredDownloadErrorCode = "bpp_memory";
+        LocalEsimController.EsimDownloadException dex = assertThrows(
+            LocalEsimController.EsimDownloadException.class,
+            () -> ctrl.downloadProfile(READER, EID, "LPA:1$smdp.carrier.test$MATCH-02", "", "", null));
+        assertEquals("bpp_memory", dex.errorCode);
+        assertEquals("Insufficient memory", dex.details);
+    }
+
+    @Test
+    public void parseActivationCodePreviewCoversLpaVariants() {
+        LocalEsimController.ParsedActivationCode valid = LocalEsimController.parseActivationCode(
+            "LPA:1$smdp.example.com$MATCH-123$1.2.3.4$1");
+        assertTrue(valid.valid);
+        assertEquals("smdp.example.com", valid.smdpHost);
+        assertEquals("MATCH-123", valid.matchingId);
+        assertEquals("1.2.3.4", valid.oid);
+        assertTrue(valid.confirmationRequired);
+
+        LocalEsimController.ParsedActivationCode noCc = LocalEsimController.parseActivationCode(
+            "LPA:1$rsp.carrier.net$ABC");
+        assertTrue(noCc.valid);
+        assertFalse(noCc.confirmationRequired);
+
+        assertFalse(LocalEsimController.parseActivationCode("not-an-lpa-code").valid);
+        assertFalse(LocalEsimController.parseActivationCode(null).valid);
     }
 }

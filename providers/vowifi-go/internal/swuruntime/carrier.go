@@ -18,6 +18,7 @@ import (
 	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
 	"github.com/boa-z/vowifi-go/runtimehost/identity"
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/carriercompat"
 )
 
 type IdentityConfig struct {
@@ -46,53 +47,13 @@ func DeriveEPDGFQDN(mcc, mnc string) (string, error) {
 // P-Access-Network-Info and AccessType defaults for MCC 234/235 (GB) and
 // MCC 208 MNC 15 (FR), matching PR #59 without mutating explicit overrides.
 func ApplyCarrierSIPDefaults(mcc, mnc, imsi, cardID string) (pani string, accessType string) {
-	mcc = strings.TrimSpace(mcc)
-	mnc = strings.TrimSpace(mnc)
-	imsi = strings.TrimSpace(imsi)
-	cardID = strings.TrimSpace(cardID)
-	if mcc == "" && ExactDigits(imsi, 5, 18) {
-		mcc = imsi[:3]
-	}
-	if ExactDigits(mcc, 1, 3) && len(mcc) < 3 {
-		mcc = LeftPadDigits(mcc, 3)
-	}
-	if mnc == "" && ExactDigits(imsi, 5, 18) {
-		switch {
-		case mcc == "234" && strings.HasPrefix(imsi, "23410"):
-			mnc = "10"
-		case mcc == "208" && strings.HasPrefix(imsi, "20815"):
-			mnc = "15"
-		}
-	}
-	shortMNC := ""
-	if ExactDigits(mnc, 1, 3) {
-		shortMNC = strings.TrimLeft(mnc, "0")
-		if shortMNC == "" {
-			shortMNC = "0"
-		}
-	}
-	var country string
-	switch {
-	case mcc == "234" || mcc == "235":
-		country = "GB"
-		accessType = "wlan1"
-	case mcc == "208" && shortMNC == "15":
-		country = "FR"
-		accessType = "wlan1"
-	default:
-		return "", ""
-	}
-	plmnSeed := mcc
-	if shortMNC != "" {
-		plmnSeed = mcc + "-" + shortMNC
-	}
-	seed := FirstNonEmpty(cardID, imsi, plmnSeed)
-	sum := sha256.Sum256([]byte("mdd-pani:" + seed))
-	var node [6]byte
-	copy(node[:], sum[:6])
-	node[0] = (node[0] | 0x02) & 0xfe
-	return fmt.Sprintf("IEEE-802.11; i-wlan-node-id=\"%02x%02x%02x%02x%02x%02x\";country=%s",
-		node[0], node[1], node[2], node[3], node[4], node[5], country), accessType
+	return carriercompat.ApplyLegacyGBFRSIPDefaults(mcc, mnc, imsi, cardID)
+}
+
+// ResolveCarrierProfile resolves the highest-specificity built-in carrier
+// compatibility profile for the subscriber identity.
+func ResolveCarrierProfile(id carriercompat.SIMIdentity) carriercompat.CarrierProfile {
+	return carriercompat.ResolveCarrierProfile(id)
 }
 
 // PrepareIdentity validates and prepares SIM/IMS identity and ePDG/P-CSCF
@@ -300,6 +261,8 @@ func ParseCodec(value string) (string, error) {
 	switch strings.ToUpper(strings.TrimSpace(value)) {
 	case "", "AMR", "AMR-NB":
 		return "AMR", nil
+	case "AMR-WB", "AMRWB":
+		return "AMR-WB", nil
 	case "PCMU":
 		return "PCMU", nil
 	case "PCMA":

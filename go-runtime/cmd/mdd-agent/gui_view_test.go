@@ -3,8 +3,11 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -311,5 +314,143 @@ func TestGUIPersistentModesRemainVisibleWithoutSessions(t *testing.T) {
 	text = guiVisibleText(controller.rawModes)
 	if strings.Contains(text, "private-") || !strings.Contains(text, "不可读取") {
 		t.Fatal("read failure retained stale selection")
+	}
+}
+
+func TestGUIDiagnosticsPanelIncludesRedactedZipButton(t *testing.T) {
+	application := test.NewApp()
+	defer application.Quit()
+	window := application.NewWindow("MDD Agent")
+	defer window.Close()
+	controller := &guiController{ctx: t.Context(), window: window}
+	window.SetContent(controller.content())
+
+	var tabs *container.AppTabs
+	for _, object := range test.LaidOutObjects(window.Content()) {
+		if found, ok := object.(*container.AppTabs); ok {
+			tabs = found
+			break
+		}
+	}
+	if tabs == nil {
+		t.Fatal("expected AppTabs")
+	}
+	var diagTab *container.TabItem
+	for _, item := range tabs.Items {
+		if item.Text == "诊断" {
+			diagTab = item
+			break
+		}
+	}
+	if diagTab == nil {
+		t.Fatal("missing 诊断 tab")
+	}
+	tabs.Select(diagTab)
+	foundZipBtn := false
+	for _, object := range test.LaidOutObjects(window.Content()) {
+		if btn, ok := object.(*widget.Button); ok && btn.Text == "导出脱敏诊断包 (.zip)" {
+			foundZipBtn = true
+			break
+		}
+	}
+	if !foundZipBtn {
+		t.Fatal("diagnostics panel missing 导出脱敏诊断包 (.zip) button")
+	}
+}
+
+func TestGUIDiagnosticsZipExportContainsRedactedEntriesAndZeroSecrets(t *testing.T) {
+	diagJSON := guiDiagnostic(map[string]any{
+		"runtime": agentcontrol.Snapshot{State: agentcontrol.StateRunning},
+	})
+	rawZip, err := buildRedactedDiagnosticsZip(
+		diagJSON,
+		[]string{"gui connect iccid=8944100000000001234 token=secret_gui_tok_4321"},
+		[]string{"svc dial msisdn=+447700908899 pin=1357 Bearer bearer_tok_6543"},
+		"v2.3.0-gui",
+		"v2.3.0-svc",
+	)
+	if err != nil {
+		t.Fatalf("buildRedactedDiagnosticsZip failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rawZip), int64(len(rawZip)))
+	if err != nil {
+		t.Fatalf("zip.NewReader failed: %v", err)
+	}
+	entries := map[string]string{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", f.Name, err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read zip entry %s: %v", f.Name, err)
+		}
+		entries[f.Name] = string(b)
+	}
+	for _, name := range []string{"manifest.json", "diagnostic-redacted.json", "logs-redacted.txt"} {
+		if _, ok := entries[name]; !ok {
+			t.Fatalf("zip missing required entry %q", name)
+		}
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(entries["manifest.json"]), &manifest); err != nil {
+		t.Fatalf("invalid manifest.json: %v", err)
+	}
+	if manifest["redacted"] != true || manifest["contains_credentials"] != false {
+		t.Fatalf("unexpected manifest flags: %+v", manifest)
+	}
+	logsText := entries["logs-redacted.txt"]
+	for _, secret := range []string{"894410000000000", "secret_gui_tok_", "+44770090", "1357", "bearer_tok_"} {
+		if strings.Contains(logsText, secret) {
+			t.Fatalf("exported logs leaked secret %q in:\n%s", secret, logsText)
+		}
+	}
+	for _, want := range []string{"****1234", "****4321", "****8899", "****6543", "pin=****"} {
+		if !strings.Contains(logsText, want) {
+			t.Fatalf("exported logs missing expected redacted form %q in:\n%s", want, logsText)
+		}
+	}
+}
+
+func TestGUIVersionSkewBanner(t *testing.T) {
+	application := test.NewApp()
+	defer application.Quit()
+	window := application.NewWindow("MDD Agent")
+	defer window.Close()
+	controller := &guiController{
+		ctx:          t.Context(),
+		window:       window,
+		buildVersion: "v2.3.0",
+	}
+	window.SetContent(controller.content())
+
+	if !controller.versionSkewBanner.Hidden {
+		t.Fatal("versionSkewBanner should start hidden")
+	}
+
+	controller.renderSnapshot(map[string]any{
+		"managed_state": localManagementState{BuildVersion: "v2.3.0"},
+	})
+	if !controller.versionSkewBanner.Hidden {
+		t.Fatal("versionSkewBanner should stay hidden when versions match")
+	}
+
+	controller.renderSnapshot(map[string]any{
+		"managed_state": localManagementState{BuildVersion: "v2.2.0"},
+	})
+	if controller.versionSkewBanner.Hidden {
+		t.Fatal("versionSkewBanner should be visible on version skew")
+	}
+	if !strings.Contains(controller.versionSkewBanner.Text, "v2.3.0") || !strings.Contains(controller.versionSkewBanner.Text, "v2.2.0") {
+		t.Fatalf("versionSkewBanner missing versions: %q", controller.versionSkewBanner.Text)
+	}
+
+	controller.renderSnapshot(map[string]any{
+		"managed_state": localManagementState{BuildVersion: "v2.3.0"},
+	})
+	if !controller.versionSkewBanner.Hidden {
+		t.Fatal("versionSkewBanner should hide once versions match again")
 	}
 }

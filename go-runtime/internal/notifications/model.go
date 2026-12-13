@@ -12,6 +12,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/netguard"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/updatenetwork"
 )
 
 const SchemaVersion = 1
@@ -27,6 +30,9 @@ const (
 	ChannelWebhook  = "webhook"
 	ChannelTelegram = "telegram"
 	ChannelPushPlus = "pushplus"
+	ChannelFeishu   = "feishu"
+	ChannelWeCom    = "wecom"
+	ChannelBark     = "bark"
 
 	DeliveryPending   = "pending"
 	DeliverySending   = "sending"
@@ -84,14 +90,15 @@ type WebhookConfig struct {
 }
 
 type TelegramConfig struct {
-	Enabled      bool          `json:"enabled"`
-	Events       Subscriptions `json:"events"`
-	BotToken     string        `json:"bot_token,omitempty"`
-	ChatID       string        `json:"chat_id,omitempty"`
-	ProxyMode    string        `json:"proxy_mode"`
-	ProxyURL     string        `json:"proxy_url,omitempty"`
-	ProxyCountry string        `json:"proxy_country,omitempty"`
-	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+	Enabled        bool          `json:"enabled"`
+	Events         Subscriptions `json:"events"`
+	BotToken       string        `json:"bot_token,omitempty"`
+	ChatID         string        `json:"chat_id,omitempty"`
+	ProxyMode      string        `json:"proxy_mode"`
+	ProxyURL       string        `json:"proxy_url,omitempty"`
+	ProxyCountry   string        `json:"proxy_country,omitempty"`
+	ProxyProfileID string        `json:"proxy_profile_id,omitempty"`
+	ConfiguredAt   time.Time     `json:"configured_at,omitempty"`
 }
 
 type PushPlusConfig struct {
@@ -104,6 +111,45 @@ type PushPlusConfig struct {
 	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
 }
 
+type FeishuConfig struct {
+	Enabled      bool          `json:"enabled"`
+	Events       Subscriptions `json:"events"`
+	URL          string        `json:"url,omitempty"`
+	Secret       string        `json:"secret,omitempty"`
+	LineIDs      []string      `json:"line_ids,omitempty"`
+	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+}
+
+type WeComConfig struct {
+	Enabled      bool          `json:"enabled"`
+	Events       Subscriptions `json:"events"`
+	URL          string        `json:"url,omitempty"`
+	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+}
+
+type BarkConfig struct {
+	Enabled      bool          `json:"enabled"`
+	Events       Subscriptions `json:"events"`
+	URL          string        `json:"url,omitempty"`
+	Group        string        `json:"group,omitempty"`
+	Icon         string        `json:"icon,omitempty"`
+	Level        string        `json:"level,omitempty"`
+	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+}
+
+type EventTemplate struct {
+	Title   string `json:"title,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
+type TemplateConfig struct {
+	IncomingSMS        *EventTemplate `json:"incoming_sms,omitempty"`
+	IncomingCall       *EventTemplate `json:"incoming_call,omitempty"`
+	ActivationReminder *EventTemplate `json:"activation_reminder,omitempty"`
+	HostAlert          *EventTemplate `json:"host_alert,omitempty"`
+	LineUnrecoverable  *EventTemplate `json:"line_unrecoverable,omitempty"`
+}
+
 type Config struct {
 	SchemaVersion int                `json:"schema_version"`
 	Revision      uint64             `json:"revision"`
@@ -111,6 +157,10 @@ type Config struct {
 	Webhook       WebhookConfig      `json:"webhook"`
 	Telegram      TelegramConfig     `json:"telegram"`
 	PushPlus      PushPlusConfig     `json:"pushplus"`
+	Feishu        FeishuConfig       `json:"feishu"`
+	WeCom         WeComConfig        `json:"wecom"`
+	Bark          BarkConfig         `json:"bark"`
+	Templates     TemplateConfig     `json:"templates,omitempty"`
 	Imported      *LegacyImportProof `json:"imported,omitempty"`
 }
 
@@ -126,6 +176,9 @@ func DefaultConfig() Config {
 		Webhook:  WebhookConfig{Events: defaultSubscriptions(), Format: "generic", Method: http.MethodPost, BodyMode: "json"},
 		Telegram: TelegramConfig{Events: defaultSubscriptions(), ProxyMode: "direct"},
 		PushPlus: PushPlusConfig{Events: defaultSubscriptions(), Template: "html", Channel: "wechat"},
+		Feishu:   FeishuConfig{Events: defaultSubscriptions()},
+		WeCom:    WeComConfig{Events: defaultSubscriptions()},
+		Bark:     BarkConfig{Events: defaultSubscriptions()},
 	}
 }
 
@@ -143,6 +196,18 @@ func (config Config) Validate() error {
 		return err
 	}
 	if err := config.PushPlus.validate(); err != nil {
+		return err
+	}
+	if err := config.Feishu.validate(); err != nil {
+		return err
+	}
+	if err := config.WeCom.validate(); err != nil {
+		return err
+	}
+	if err := config.Bark.validate(); err != nil {
+		return err
+	}
+	if err := config.Templates.validate(); err != nil {
 		return err
 	}
 	if config.Imported != nil {
@@ -204,8 +269,8 @@ func (config WebhookConfig) validate() error {
 }
 
 func (config TelegramConfig) validate() error {
-	if len(config.BotToken) > 512 || len(config.ChatID) > 256 || len(config.ProxyURL) > 4096 ||
-		config.ProxyMode != "direct" && config.ProxyMode != "manual" && config.ProxyMode != "country" {
+	if len(config.BotToken) > 512 || len(config.ChatID) > 256 || len(config.ProxyURL) > 4096 || len(config.ProxyProfileID) > 80 ||
+		!oneOf(config.ProxyMode, "direct", "manual", "country", "library") {
 		return errors.New("invalid Telegram notification config")
 	}
 	if config.ProxyMode == "manual" {
@@ -217,6 +282,11 @@ func (config TelegramConfig) validate() error {
 	}
 	if config.ProxyMode == "country" && !countryCode(config.ProxyCountry) {
 		return errors.New("invalid Telegram proxy country")
+	}
+	if config.ProxyMode == "library" {
+		if err := (updatenetwork.Selection{Mode: "library", ProfileID: config.ProxyProfileID}).Validate(); err != nil {
+			return errors.New("invalid Telegram proxy library selection")
+		}
 	}
 	if config.Enabled && (strings.TrimSpace(config.BotToken) == "" || strings.TrimSpace(config.ChatID) == "") {
 		return errors.New("enabled Telegram requires bot token and chat ID")
@@ -236,23 +306,211 @@ func (config PushPlusConfig) validate() error {
 	return nil
 }
 
-func (config Config) ChannelEnabled(channel, event string) bool {
-	switch channel {
-	case ChannelWebhook:
-		return config.Webhook.Enabled && (event == EventTest || config.Webhook.Events.Enabled(event))
-	case ChannelTelegram:
-		return config.Telegram.Enabled && (event == EventTest || config.Telegram.Events.Enabled(event))
-	case ChannelPushPlus:
-		return config.PushPlus.Enabled && (event == EventTest || config.PushPlus.Events.Enabled(event))
+func (config FeishuConfig) validate() error {
+	if len(config.URL) > 4096 || len(config.Secret) > 512 || hasControl(config.Secret) || len(config.LineIDs) > 64 {
+		return errors.New("invalid Feishu notification config")
+	}
+	seenLines := make(map[string]bool, len(config.LineIDs))
+	for _, lineID := range config.LineIDs {
+		trimmed := strings.TrimSpace(lineID)
+		if trimmed == "" || trimmed != lineID || !identifier(trimmed, 128) || seenLines[trimmed] {
+			return errors.New("invalid Feishu line filter")
+		}
+		seenLines[trimmed] = true
+	}
+	if config.URL != "" {
+		if _, err := validateFeishuURL(config.URL); err != nil {
+			return err
+		}
+	}
+	if config.Enabled && strings.TrimSpace(config.URL) == "" {
+		return errors.New("enabled Feishu requires a webhook URL")
+	}
+	return nil
+}
+
+func validateFeishuURL(raw string) (*url.URL, error) {
+	parsed, err := netguard.ValidatePublicURL(raw)
+	if err != nil {
+		return nil, errors.New("invalid Feishu webhook URL")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "open.feishu.cn" && host != "open.larksuite.com" {
+		return nil, errors.New("Feishu webhook must use open.feishu.cn or open.larksuite.com")
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return nil, errors.New("Feishu webhook must use default HTTPS port")
+	}
+	const prefix = "/open-apis/bot/v2/hook/"
+	token := strings.TrimPrefix(parsed.Path, prefix)
+	if token == parsed.Path || token == "" || strings.Contains(token, "/") ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return nil, errors.New("invalid Feishu webhook path")
+	}
+	return parsed, nil
+}
+
+func (config WeComConfig) validate() error {
+	if len(config.URL) > 4096 {
+		return errors.New("invalid WeCom notification config")
+	}
+	if config.URL != "" {
+		if _, err := validateWeComURL(config.URL); err != nil {
+			return err
+		}
+	}
+	if config.Enabled && strings.TrimSpace(config.URL) == "" {
+		return errors.New("enabled WeCom requires a webhook URL")
+	}
+	return nil
+}
+
+func validateWeComURL(raw string) (*url.URL, error) {
+	parsed, err := netguard.ValidatePublicURL(raw)
+	if err != nil {
+		return nil, errors.New("invalid WeCom webhook URL")
+	}
+	if !strings.EqualFold(parsed.Hostname(), "qyapi.weixin.qq.com") {
+		return nil, errors.New("WeCom webhook must use qyapi.weixin.qq.com")
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return nil, errors.New("WeCom webhook must use default HTTPS port")
+	}
+	if parsed.Path != "/cgi-bin/webhook/send" || parsed.Fragment != "" {
+		return nil, errors.New("invalid WeCom webhook path")
+	}
+	key := parsed.Query().Get("key")
+	if key == "" || strings.ContainsAny(key, " \t\r\n/") {
+		return nil, errors.New("invalid WeCom webhook key")
+	}
+	return parsed, nil
+}
+
+func (config BarkConfig) validate() error {
+	if len(config.URL) > 4096 || len(config.Group) > 128 || len(config.Icon) > 2048 ||
+		hasControl(config.Group) || hasControl(config.Icon) ||
+		!oneOf(config.Level, "", "active", "timeSensitive", "passive", "critical") {
+		return errors.New("invalid Bark notification config")
+	}
+	if config.URL != "" {
+		if _, err := validateBarkURL(config.URL); err != nil {
+			return err
+		}
+	}
+	if config.Icon != "" {
+		if _, err := netguard.ValidatePublicURL(config.Icon); err != nil {
+			return errors.New("invalid Bark icon URL")
+		}
+	}
+	if config.Enabled && strings.TrimSpace(config.URL) == "" {
+		return errors.New("enabled Bark requires a push URL")
+	}
+	return nil
+}
+
+func validateBarkURL(raw string) (*url.URL, error) {
+	parsed, err := netguard.ValidatePublicURL(raw)
+	if err != nil {
+		return nil, errors.New("invalid Bark push URL")
+	}
+	if parsed.Fragment != "" || strings.Trim(parsed.Path, "/") == "" {
+		return nil, errors.New("Bark push URL must include a device key path")
+	}
+	return parsed, nil
+}
+
+var allowedTemplatePlaceholders = map[string]bool{
+	"delivery_id": true, "event_id": true, "event": true, "event_type": true,
+	"line_id": true, "instance": true, "line_name": true, "sim_name": true,
+	"card_id": true, "iccid": true, "msisdn": true, "recipient": true, "transport": true,
+	"title": true, "text": true, "content": true, "from": true, "peer": true, "sender": true,
+	"occurred_at": true, "time": true,
+}
+
+func (templates TemplateConfig) validate() error {
+	for _, entry := range []*EventTemplate{
+		templates.IncomingSMS,
+		templates.IncomingCall,
+		templates.ActivationReminder,
+		templates.HostAlert,
+		templates.LineUnrecoverable,
+	} {
+		if entry == nil {
+			continue
+		}
+		if err := entry.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (template *EventTemplate) validate() error {
+	if len(template.Title) > 1024 || len(template.Content) > 4096 ||
+		hasControl(template.Title) || hasControlAllowingNewlines(template.Content) {
+		return errors.New("invalid notification message template")
+	}
+	if err := validateTemplateText(template.Title); err != nil {
+		return err
+	}
+	return validateTemplateText(template.Content)
+}
+
+func validateTemplateText(value string) error {
+	if value == "" {
+		return nil
+	}
+	remainder := notificationPlaceholder.ReplaceAllStringFunc(value, func(token string) string {
+		matches := notificationPlaceholder.FindStringSubmatch(token)
+		if len(matches) != 2 || !allowedTemplatePlaceholders[matches[1]] {
+			return "{{"
+		}
+		return ""
+	})
+	if strings.Contains(remainder, "{{") || strings.Contains(remainder, "}}") {
+		return errors.New("notification template contains an unsupported placeholder")
+	}
+	return nil
+}
+
+func (templates TemplateConfig) ForEvent(eventType string) *EventTemplate {
+	switch eventType {
+	case EventIncomingSMS:
+		return templates.IncomingSMS
+	case EventIncomingCall:
+		return templates.IncomingCall
+	case EventActivationReminder:
+		return templates.ActivationReminder
+	case EventHostAlert:
+		return templates.HostAlert
+	case EventLineUnrecoverable:
+		return templates.LineUnrecoverable
 	default:
-		return false
+		return nil
 	}
 }
 
+func (config Config) ChannelEnabled(channel, event string) bool {
+	return config.ChannelEnabledForLine(channel, event, "")
+}
+
+func (config Config) ChannelEnabledForLine(channel, eventType, lineID string) bool {
+	spec, ok := channelRegistry[channel]
+	if !ok {
+		return false
+	}
+	return spec.enabled(config, Event{Type: eventType, LineID: lineID})
+}
+
 func (config Config) Targets(event string) []string {
-	targets := make([]string, 0, 3)
-	for _, channel := range []string{ChannelWebhook, ChannelTelegram, ChannelPushPlus} {
-		if config.ChannelEnabled(channel, event) {
+	return config.TargetsForEvent(Event{Type: event})
+}
+
+func (config Config) TargetsForEvent(event Event) []string {
+	channels := RegisteredChannels()
+	targets := make([]string, 0, len(channels))
+	for _, channel := range channels {
+		if spec, ok := channelRegistry[channel]; ok && spec.enabled(config, event) {
 			targets = append(targets, channel)
 		}
 	}
@@ -309,13 +567,13 @@ func (event Event) Validate() error {
 	if event.SchemaVersion != SchemaVersion || !identifier(event.EventID, 200) || !identifier(event.SourceID, 256) ||
 		!oneOf(event.Kind, KindEvent, KindTest) || !oneOf(event.Type, EventIncomingSMS, EventIncomingCall,
 		EventHostAlert, EventActivationReminder, EventLineUnrecoverable, EventTest) || event.OccurredAt.IsZero() || event.IntakeRevision == 0 ||
-		len(event.Targets) > 3 || len(event.LineName) > 256 || len(event.MSISDN) > 128 ||
+		len(event.Targets) > len(channelOrder) || len(event.LineName) > 256 || len(event.MSISDN) > 128 ||
 		len(event.Title) > 1024 || len(event.Text) > 32<<10 || len(event.Peer) > 512 {
 		return errors.New("invalid notification event")
 	}
 	seen := map[string]bool{}
 	for _, target := range event.Targets {
-		if !oneOf(target, ChannelWebhook, ChannelTelegram, ChannelPushPlus) || seen[target] {
+		if !IsRegisteredChannel(target) || seen[target] {
 			return errors.New("invalid notification targets")
 		}
 		seen[target] = true
@@ -376,7 +634,7 @@ type Delivery struct {
 func (delivery Delivery) Validate() error {
 	if delivery.SchemaVersion != SchemaVersion || !identifier(delivery.DeliveryID, 200) ||
 		!identifier(delivery.EventID, 200) || !oneOf(delivery.Kind, KindEvent, KindTest) ||
-		!oneOf(delivery.Channel, ChannelWebhook, ChannelTelegram, ChannelPushPlus) ||
+		!IsRegisteredChannel(delivery.Channel) ||
 		!oneOf(delivery.State, DeliveryPending, DeliverySending, DeliveryDelivered, DeliveryFailed,
 			DeliveryUncertain, DeliveryCanceled) || delivery.ConfigRevision == 0 || delivery.Attempts < 0 ||
 		delivery.Attempts > 3 || delivery.NotBefore.IsZero() || delivery.CreatedAt.IsZero() || delivery.UpdatedAt.IsZero() ||
@@ -431,6 +689,18 @@ func machineCode(value string) bool {
 
 func hasControl(value string) bool {
 	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlAllowingNewlines(value string) bool {
+	for _, character := range value {
+		if character == '\n' || character == '\r' || character == '\t' {
+			continue
+		}
 		if character < 0x20 || character == 0x7f {
 			return true
 		}

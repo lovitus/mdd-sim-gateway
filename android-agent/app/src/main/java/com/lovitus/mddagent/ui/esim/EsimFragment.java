@@ -5,8 +5,11 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.text.format.Formatter;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -303,6 +306,23 @@ public final class EsimFragment extends Fragment {
                 smdp.setTextColor(ThemeTokens.textSecondary(c));
                 headerCard.addView(smdp);
             }
+            if (inventory != null && (inventory.freeNvmBytes > 0 || !inventory.firmware.isEmpty() || !inventory.certificates.isEmpty())) {
+                StringBuilder meta = new StringBuilder();
+                if (inventory.freeNvmBytes > 0) {
+                    meta.append(getString(R.string.esim_free_nvm_label, Formatter.formatShortFileSize(c, inventory.freeNvmBytes)));
+                }
+                if (!inventory.firmware.isEmpty()) {
+                    if (meta.length() > 0) meta.append(" · ");
+                    meta.append(getString(R.string.esim_firmware_label, inventory.firmware));
+                }
+                if (!inventory.certificates.isEmpty()) {
+                    if (meta.length() > 0) meta.append(" · ");
+                    meta.append(TextUtils.join(", ", inventory.certificates));
+                }
+                TextView metaTv = ThemeTokens.text(c, meta.toString(), 11.5f);
+                metaTv.setTextColor(ThemeTokens.textSecondary(c));
+                headerCard.addView(metaTv);
+            }
 
             MaterialButton downloadBtn = ThemeTokens.primaryButton(c, getString(R.string.esim_download_button), R.drawable.ic_mdd_add);
             downloadBtn.setId(R.id.esim_download_btn);
@@ -349,6 +369,40 @@ public final class EsimFragment extends Fragment {
             }
         }
         content.addView(notifCard);
+
+        List<LocalEsimNotificationStore.DownloadReceipt> receipts = inventory != null
+            ? inventory.receipts
+            : (bridge.localEsim() == null ? java.util.Collections.emptyList()
+                : bridge.localEsim().notificationStore().listReceipts());
+        if (!receipts.isEmpty()) {
+            LinearLayout receiptsCard = ThemeTokens.surfaceCard(c);
+            receiptsCard.addView(ThemeTokens.sectionTitle(c, R.string.esim_receipts_section));
+            java.text.DateFormat df = android.text.format.DateFormat.getMediumDateFormat(c);
+            java.text.DateFormat tf = android.text.format.DateFormat.getTimeFormat(c);
+            for (LocalEsimNotificationStore.DownloadReceipt r : receipts) {
+                LinearLayout row = ThemeTokens.card(c, ThemeTokens.bgElevated(c), ThemeTokens.strokeCard(c), 10, 8, 6);
+                String name = !r.profileName.isEmpty() ? r.profileName : (!r.serviceProviderName.isEmpty() ? r.serviceProviderName : UiLabels.middleIccid(r.iccid));
+                TextView title = ThemeTokens.text(c, name, 13f);
+                title.setTypeface(null, Typeface.BOLD);
+                row.addView(title);
+                StringBuilder sub = new StringBuilder();
+                if (!r.iccid.isEmpty()) sub.append(UiLabels.middleIccid(r.iccid));
+                if (!r.smdpHost.isEmpty()) {
+                    if (sub.length() > 0) sub.append(" · ");
+                    sub.append(r.smdpHost);
+                }
+                if (r.downloadedAtMs > 0) {
+                    if (sub.length() > 0) sub.append(" · ");
+                    java.util.Date d = new java.util.Date(r.downloadedAtMs);
+                    sub.append(df.format(d)).append(' ').append(tf.format(d));
+                }
+                TextView subTv = ThemeTokens.text(c, sub.toString(), 11.5f);
+                subTv.setTextColor(ThemeTokens.textSecondary(c));
+                row.addView(subTv);
+                receiptsCard.addView(row);
+            }
+            content.addView(receiptsCard);
+        }
     }
 
     private View buildProfileCard(Context c, String readerKey, String eid, LocalEsimController.EsimProfileItem p) {
@@ -390,6 +444,10 @@ public final class EsimFragment extends Fragment {
         }));
         ThemeTokens.addWeighted(btns, toggleBtn, 0);
 
+        MaterialButton renameBtn = ThemeTokens.tonalButton(c, getString(R.string.esim_rename), 0);
+        renameBtn.setOnClickListener(v -> openRenameDialog(c, readerKey, p, inventory == null ? "" : inventory.aidHex));
+        ThemeTokens.addWeighted(btns, renameBtn, 8);
+
         MaterialButton delBtn = ThemeTokens.dangerButton(c, getString(R.string.esim_delete), R.drawable.ic_mdd_delete);
         delBtn.setOnClickListener(v -> {
             if (p.isEnabled()) {
@@ -404,6 +462,24 @@ public final class EsimFragment extends Fragment {
         ThemeTokens.addWeighted(btns, delBtn, 8);
         card.addView(btns);
         return card;
+    }
+
+    private void openRenameDialog(Context c, String readerKey, LocalEsimController.EsimProfileItem p, String aidHex) {
+        LinearLayout box = new LinearLayout(c);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(ThemeTokens.dp(c, 16), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 16), ThemeTokens.dp(c, 4));
+        EditText nickInput = ThemeTokens.outlinedInput(c, box, 0, R.string.esim_nickname_hint,
+            InputType.TYPE_CLASS_TEXT, true, null);
+        nickInput.setText(p.nickname);
+        new AlertDialog.Builder(c)
+            .setTitle(R.string.esim_rename_title)
+            .setView(box)
+            .setPositiveButton(R.string.confirm, (d, w) -> {
+                String nextNick = nickInput.getText().toString().trim();
+                runEsimAction(() -> bridge.localEsim().setProfileNickname(readerKey, p.iccid, nextNick, aidHex));
+            })
+            .setNegativeButton(R.string.cancel, null)
+            .show();
     }
 
     private View buildNotificationCard(Context c, String readerKey, LocalEsimNotificationStore.RetainedNotification n) {
@@ -451,6 +527,27 @@ public final class EsimFragment extends Fragment {
 
         EditText acInput = ThemeTokens.outlinedInput(c, box, 0, R.string.esim_activation_code,
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false, null);
+        TextView acPreview = ThemeTokens.text(c, getString(R.string.esim_lpa_preview_invalid), 12f);
+        acPreview.setTextColor(ThemeTokens.textSecondary(c));
+        acPreview.setPadding(0, ThemeTokens.dp(c, 4), 0, ThemeTokens.dp(c, 8));
+        box.addView(acPreview);
+        acInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                LocalEsimController.ParsedActivationCode parsed = LocalEsimController.parseActivationCode(s == null ? "" : s.toString());
+                if (parsed.valid) {
+                    acPreview.setText(getString(R.string.esim_lpa_preview_valid,
+                        parsed.smdpHost,
+                        parsed.matchingId.isEmpty() ? "-" : parsed.matchingId,
+                        parsed.confirmationRequired ? getString(R.string.esim_lpa_preview_cc) : ""));
+                    acPreview.setTextColor(ThemeTokens.tonalTealText(c));
+                } else {
+                    acPreview.setText(R.string.esim_lpa_preview_invalid);
+                    acPreview.setTextColor(ThemeTokens.textSecondary(c));
+                }
+            }
+        });
         MaterialButton scanBtn = ThemeTokens.tonalButton(c, getString(R.string.esim_scan_qr), R.drawable.ic_mdd_qr);
         scanBtn.setOnClickListener(v -> bridge.launchQrScanner(qr -> {
             if (qr != null && !qr.trim().isEmpty()) {
@@ -513,7 +610,14 @@ public final class EsimFragment extends Fragment {
                                 if (!isAdded() || binding == null) return;
                                 loading = false;
                                 downloadStage = "";
-                                lastError = e.getMessage() == null ? "Download failed" : e.getMessage();
+                                if (e instanceof LocalEsimController.EsimDownloadException) {
+                                    LocalEsimController.EsimDownloadException dex = (LocalEsimController.EsimDownloadException) e;
+                                    lastError = dex.errorCode.isEmpty()
+                                        ? dex.getMessage()
+                                        : getString(R.string.esim_error_code_label, dex.errorCode) + "\n" + dex.getMessage();
+                                } else {
+                                    lastError = e.getMessage() == null ? "Download failed" : e.getMessage();
+                                }
                                 render();
                             });
                         }

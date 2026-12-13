@@ -1,6 +1,7 @@
 package systemstatus
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
@@ -214,4 +215,58 @@ func TestUplinkLinkFlapAndPacketLossDetectionDebouncesSingleBlipAndFiresOnSustai
 			}
 		}
 	})
+}
+
+func TestInterfaceThroughputRatesExposeRxBpsAndTxBps(t *testing.T) {
+	sampler := &Sampler{interval: 30 * time.Second}
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	t2 := t1.Add(10 * time.Second)
+
+	snap0 := Snapshot{
+		SampledAt: &t0,
+		Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{
+			{Name: "eth0", IOAvailable: true, BytesRecv: 1000, BytesSent: 2000},
+		}}),
+	}
+	sampler.addRateAlerts(&snap0)
+	copy0 := cloneSnapshot(snap0)
+	sampler.current = &copy0
+
+	snap1 := Snapshot{
+		SampledAt: &t1,
+		Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{
+			{Name: "eth0", IOAvailable: true, BytesRecv: 1000 + 25000, BytesSent: 2000 + 12500},
+		}}),
+	}
+	sampler.addRateAlerts(&snap1)
+	copy1 := cloneSnapshot(snap1)
+	sampler.current = &copy1
+
+	raw, err := json.Marshal(snap1.Network.Value.Interfaces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["rx_bps"] != float64(2500) || decoded["tx_bps"] != float64(1250) {
+		t.Fatalf("unexpected rates JSON=%s", raw)
+	}
+
+	// Counter reset (wrap/reconnect) must not produce negative or bogus huge rates.
+	snap2 := Snapshot{
+		SampledAt: &t2,
+		Network: availableSection(NetworkInfo{Interfaces: []NetworkInterface{
+			{Name: "eth0", IOAvailable: true, BytesRecv: 100, BytesSent: 50},
+		}}),
+	}
+	sampler.addRateAlerts(&snap2)
+	raw2, _ := json.Marshal(snap2.Network.Value.Interfaces[0])
+	var decoded2 map[string]any
+	_ = json.Unmarshal(raw2, &decoded2)
+	if decoded2["rx_bps"] != float64(0) || decoded2["tx_bps"] != float64(0) {
+		t.Fatalf("counter reset produced non-zero rate JSON=%s", raw2)
+	}
 }

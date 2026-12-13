@@ -3,10 +3,17 @@
 package main
 
 import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/gen2brain/malgo"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
@@ -223,5 +230,182 @@ func (d *wasapiDuplexDevice) Close() error {
 		_ = ctx.Uninit()
 		ctx.Free()
 	}
+	return nil
+}
+
+// AudioProbeResult reports the outcome of a 500 ms pre-call duplex self-test.
+type AudioProbeResult struct {
+	CaptureFrames uint64
+	CapturePeak   uint32
+	Silent        bool
+	Message       string
+}
+
+// ProbeAudioEndpoints opens the selected audio endpoints for duration (default 500 ms),
+// plays silence, and counts captured 20 ms frames and peak S16LE sample amplitude.
+func ProbeAudioEndpoints(ctx context.Context, factory AudioDeviceFactory, playbackID, captureID string, duration time.Duration) (AudioProbeResult, error) {
+	if factory == nil {
+		return AudioProbeResult{}, errors.New("audio device factory is unavailable")
+	}
+	if duration <= 0 {
+		duration = 500 * time.Millisecond
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dev, err := factory.OpenDuplex(playbackID, captureID)
+	if err != nil {
+		return AudioProbeResult{}, fmt.Errorf("打开音频设备失败：%w", err)
+	}
+	defer dev.Close()
+
+	var captureBytes atomic.Uint64
+	var playbackCalls atomic.Uint64
+	var peak atomic.Uint32
+
+	if err := dev.Start(func(pcm []byte) {
+		captureBytes.Add(uint64(len(pcm)))
+		var local uint32
+		for offset := 0; offset+1 < len(pcm); offset += 2 {
+			sample := int32(int16(binary.LittleEndian.Uint16(pcm[offset:])))
+			if sample < 0 {
+				sample = -sample
+			}
+			if uint32(sample) > local {
+				local = uint32(sample)
+			}
+		}
+		for prev := peak.Load(); local > prev && !peak.CompareAndSwap(prev, local); prev = peak.Load() {
+		}
+	}, func(out []byte) int {
+		playbackCalls.Add(1)
+		clear(out)
+		return len(out)
+	}); err != nil {
+		return AudioProbeResult{}, fmt.Errorf("启动音频自检失败：%w", err)
+	}
+
+	timer := time.NewTimer(duration)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		_ = dev.Stop()
+		return AudioProbeResult{}, ctx.Err()
+	case <-timer.C:
+	}
+	if err := dev.Stop(); err != nil {
+		return AudioProbeResult{}, fmt.Errorf("停止音频自检失败：%w", err)
+	}
+
+	totalBytes := captureBytes.Load()
+	if totalBytes == 0 || playbackCalls.Load() == 0 {
+		return AudioProbeResult{}, errors.New("未收到音频设备回调，请检查麦克风和扬声器")
+	}
+	frames := totalBytes / desktopmedia.FrameBytes
+	if frames == 0 {
+		frames = 1
+	}
+	p := peak.Load()
+	silent := p == 0
+	msg := fmt.Sprintf("音频就绪：采集帧 %d，峰值 %d", frames, p)
+	if silent {
+		msg = fmt.Sprintf("未检测到麦克风信号（采集帧 %d，峰值 0）", frames)
+	}
+	return AudioProbeResult{
+		CaptureFrames: frames,
+		CapturePeak:   p,
+		Silent:        silent,
+		Message:       msg,
+	}, nil
+}
+
+const desktopPrefsVersion = 1
+
+type desktopAudioPrefs struct {
+	Version    int    `json:"version"`
+	PlaybackID string `json:"playback_id,omitempty"`
+	CaptureID  string `json:"capture_id,omitempty"`
+}
+
+func defaultDesktopPrefsPath() string {
+	appData := strings.TrimSpace(os.Getenv("APPDATA"))
+	if !filepath.IsAbs(appData) {
+		dir, err := os.UserConfigDir()
+		if err != nil || !filepath.IsAbs(dir) {
+			return ""
+		}
+		appData = dir
+	}
+	return filepath.Join(appData, "MDD", "desktop-prefs.json")
+}
+
+func loadDesktopAudioPrefs(path string) (desktopAudioPrefs, error) {
+	if strings.TrimSpace(path) == "" {
+		return desktopAudioPrefs{Version: desktopPrefsVersion}, nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return desktopAudioPrefs{Version: desktopPrefsVersion}, nil
+	}
+	if err != nil {
+		return desktopAudioPrefs{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 8192 {
+		return desktopAudioPrefs{}, errors.New("invalid desktop-prefs.json file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return desktopAudioPrefs{}, err
+	}
+	var prefs desktopAudioPrefs
+	if err := json.Unmarshal(data, &prefs); err != nil {
+		return desktopAudioPrefs{}, err
+	}
+	return prefs, nil
+}
+
+func saveDesktopAudioPrefs(path string, prefs desktopAudioPrefs) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("desktop-prefs.json path is empty")
+	}
+	prefs.Version = desktopPrefsVersion
+	prefs.PlaybackID = strings.TrimSpace(prefs.PlaybackID)
+	prefs.CaptureID = strings.TrimSpace(prefs.CaptureID)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(prefs, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	tmp, err := os.CreateTemp(dir, ".desktop-prefs-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }

@@ -60,7 +60,7 @@ type UpstreamConfig struct {
 	MTU                       int
 	SIPNetwork, SIPServer     string
 	SIPExpires                int
-	Codec                     string // "AMR" (default), "PCMU", "PCMA"
+	Codec                     string // "AMR" (default), "AMR-WB", "PCMU", "PCMA"
 }
 
 type UpstreamFactory struct {
@@ -215,6 +215,7 @@ func (factory *UpstreamFactory) Start(ctx context.Context) (startedRuntime Runti
 		IKETimeout: config.IKETimeout, SIPTimeout: config.SIPTimeout, CloseTimeout: config.CloseTimeout,
 		RekeyMinutes: config.RekeyMinutes, IKERekeyMinutes: config.IKERekeyMinutes, MTU: config.MTU,
 		SIPNetwork: config.SIPNetwork, SIPServer: config.SIPServer, SIPExpires: config.SIPExpires,
+		Codec: codec,
 		UserAgent: config.UserAgent, AccessNetworkInfo: config.AccessNetworkInfo,
 		VisitedNetworkID: config.VisitedNetworkID, AccessType: config.AccessType, UserEqualsPhone: config.UserEqualsPhone,
 		UpdatePCSCF: func(addresses []string) { factory.observePeerPCSCF(peerEpoch, addresses) },

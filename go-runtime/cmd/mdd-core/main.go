@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -506,9 +507,24 @@ func run(ctx context.Context, settings config) error {
 		return fmt.Errorf("open notification store: %w", err)
 	}
 	defer notificationStore.Close()
+	egressRouteSource := func() (egressconfig.Snapshot, egressstatus.Snapshot, string, error) {
+		exits, err := egressStore.Snapshot()
+		if err != nil {
+			return egressconfig.Snapshot{}, egressstatus.Snapshot{}, "", err
+		}
+		expected := ""
+		if desired, readErr := egressdesired.Read(settings.ProviderApply.EgressDesiredPath); readErr == nil && desired.EgressConfigRevision == exits.Revision {
+			expected = desired.Generation
+		}
+		actual, _ := egressstatus.Load(settings.ProviderApply.EgressStatusPath)
+		return exits, actual, expected, nil
+	}
 	notificationEngine, err := notifications.NewEngine(notifications.EngineConfig{
 		Context: ctx, Store: notificationStore,
-		Sender: notifications.HTTPSender{EgressStatusPath: settings.ProviderApply.EgressStatusPath},
+		Sender: notifications.HTTPSender{
+			EgressStatusPath:  settings.ProviderApply.EgressStatusPath,
+			EgressRouteSource: egressRouteSource,
+		},
 	})
 	if err != nil {
 		return err
@@ -1034,6 +1050,61 @@ func run(ctx context.Context, settings config) error {
 		core.WithEgressProbe(egressProbeAPI),
 		core.WithEgressProfileTest(egressProfileTestAPI),
 		core.WithEgressConfig(egressConfigAPI, egressApplyAPI),
+		core.WithEgressBundleSource(func() (core.EgressBundleStatus, error) {
+			snapshot, err := egressStore.Snapshot()
+			if err != nil {
+				return core.EgressBundleStatus{}, err
+			}
+			bundle := core.EgressBundleStatus{
+				Available:      true,
+				ConfigEnabled:  snapshot.Config.Enabled,
+				ConfigRevision: snapshot.Revision,
+				Profiles:       make([]core.EgressBundleProfile, 0, len(snapshot.Config.Profiles)),
+				Exits:          []core.EgressBundleExit{},
+			}
+			profileIDs := make([]string, 0, len(snapshot.Config.Profiles))
+			for id := range snapshot.Config.Profiles {
+				profileIDs = append(profileIDs, id)
+			}
+			sort.Strings(profileIDs)
+			for _, id := range profileIDs {
+				profile := snapshot.Config.Profiles[id]
+				bundle.Profiles = append(bundle.Profiles, core.EgressBundleProfile{
+					ID:   id,
+					Name: profile.Name,
+					Type: profile.Type,
+				})
+			}
+			if desired, readErr := egressdesired.Read(settings.ProviderApply.EgressDesiredPath); readErr == nil && desired.EgressConfigRevision == snapshot.Revision {
+				bundle.DesiredGeneration = desired.Generation
+			}
+			actual, loadErr := egressstatus.Load(settings.ProviderApply.EgressStatusPath)
+			if loadErr == nil {
+				if bundle.DesiredGeneration == "" {
+					bundle.DesiredGeneration = actual.DesiredGeneration
+				}
+				bundle.Error = actual.Error
+				countries := make([]string, 0, len(actual.Exits))
+				for country := range actual.Exits {
+					countries = append(countries, country)
+				}
+				sort.Strings(countries)
+				for _, country := range countries {
+					exit := actual.Exits[country]
+					bundle.Exits = append(bundle.Exits, core.EgressBundleExit{
+						Country:        country,
+						Ready:          exit.Ready,
+						Mode:           exit.Mode,
+						Node:           exit.Node,
+						CandidateCount: exit.CandidateCount,
+						Error:          exit.Error,
+					})
+				}
+			}
+			return bundle, nil
+		}),
+		core.WithNotificationsSummarySource(notificationStore.Summary),
+		core.WithSystemStatusSource(statusSampler.Snapshot),
 	)
 	calls.SetOnChange(publicHandler.NotifyStateChanged)
 	localMux := http.NewServeMux()
@@ -1101,6 +1172,7 @@ func run(ctx context.Context, settings config) error {
 	case <-ctx.Done():
 	case serveFailure = <-errorsFromServers:
 	}
+	publicHandler.SetShuttingDown(true)
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	publicErr := publicServer.Shutdown(shutdownContext)
 	localErr := localServer.Shutdown(shutdownContext)

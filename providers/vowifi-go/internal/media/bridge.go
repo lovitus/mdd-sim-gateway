@@ -39,9 +39,10 @@ var (
 type Codec string
 
 const (
-	CodecPCMU Codec = "PCMU"
-	CodecPCMA Codec = "PCMA"
-	CodecAMR  Codec = "AMR"
+	CodecPCMU  Codec = "PCMU"
+	CodecPCMA  Codec = "PCMA"
+	CodecAMR   Codec = "AMR"
+	CodecAMRWB Codec = "AMR-WB"
 )
 
 func (codec Codec) PayloadType() uint8 {
@@ -50,9 +51,25 @@ func (codec Codec) PayloadType() uint8 {
 		return 8
 	case CodecAMR:
 		return 96
+	case CodecAMRWB:
+		return 97
 	default:
 		return 0
 	}
+}
+
+func (codec Codec) ClockRate() int {
+	if codec == CodecAMRWB {
+		return 16000
+	}
+	return SampleRate
+}
+
+func (codec Codec) RTPFrameSamples() uint32 {
+	if codec == CodecAMRWB {
+		return FrameSamples * 2
+	}
+	return FrameSamples
 }
 
 type Config struct {
@@ -64,6 +81,7 @@ type Config struct {
 	// Nil preserves the local offer's default. Incoming calls use the negotiated mapping.
 	PayloadType *uint8
 	AMRNB       AMRNBConfig
+	AMRWB       AMRWBConfig
 	BufferMS    int
 
 	SSRC             uint32
@@ -149,8 +167,8 @@ func Open(ctx context.Context, stack *usernet.Stack, config Config) (*Bridge, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if config.Codec != CodecPCMU && config.Codec != CodecPCMA && config.Codec != CodecAMR {
-		return nil, fmt.Errorf("%w: codec must be PCMU, PCMA, or AMR", ErrInvalidConfig)
+	if config.Codec != CodecPCMU && config.Codec != CodecPCMA && config.Codec != CodecAMR && config.Codec != CodecAMRWB {
+		return nil, fmt.Errorf("%w: codec must be PCMU, PCMA, AMR, or AMR-WB", ErrInvalidConfig)
 	}
 	payloadType := config.Codec.PayloadType()
 	if config.PayloadType != nil {
@@ -193,7 +211,7 @@ func Open(ctx context.Context, stack *usernet.Stack, config Config) (*Bridge, er
 			config.SSRC = 1
 		}
 	}
-	frames, err := openFrameCodec(config.Codec, config.AMRNB)
+	frames, err := openFrameCodec(config.Codec, config.AMRNB, config.AMRWB)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +467,7 @@ func (bridge *Bridge) writeRTP(frame PCMFrame, silence bool) bool {
 	bridge.mu.Lock()
 	bridge.advanceClockLocked()
 	if !bridge.sendEnabled || (!silence && frame.CapturedAt.Before(bridge.sendAfter)) {
-		bridge.timestamp += FrameSamples
+		bridge.timestamp += bridge.codec.RTPFrameSamples()
 		bridge.mu.Unlock()
 		return true
 	}
@@ -484,7 +502,7 @@ func (bridge *Bridge) writeRTP(frame PCMFrame, silence bool) bool {
 	}
 	bridge.mu.Lock()
 	bridge.sequence++
-	bridge.timestamp += FrameSamples
+	bridge.timestamp += bridge.codec.RTPFrameSamples()
 	bridge.sentOctets += uint32(len(payload))
 	bridge.previousSilence = silence
 	bridge.stats.RTPPacketsSent++
@@ -495,14 +513,14 @@ func (bridge *Bridge) writeRTP(frame PCMFrame, silence bool) bool {
 	return true
 }
 
-// Audio and telephone events share a monotonic 8 kHz timeline even before PCM
+// Audio and telephone events share a monotonic clock timeline even before PCM
 // starts. Retain the next audio sample and catch up after silent/held intervals.
 func (bridge *Bridge) advanceClockLocked() {
 	if bridge.clockStart.IsZero() {
 		bridge.clockStart, bridge.clockBase = time.Now(), bridge.timestamp
 		return
 	}
-	current := bridge.clockBase + uint32(time.Since(bridge.clockStart)/FrameDuration)*FrameSamples
+	current := bridge.clockBase + uint32(time.Since(bridge.clockStart)/FrameDuration)*bridge.codec.RTPFrameSamples()
 	if int32(current-bridge.timestamp) > 0 {
 		bridge.timestamp = current
 	}
@@ -649,6 +667,7 @@ func (bridge *Bridge) receivePacket(wire []byte, source net.Addr) {
 		bridge.changeStats(func(stats *Stats) { stats.RTPPacketsRejected++ })
 		return
 	}
+	bridge.learnRTPPeer(source)
 	if !bridge.acceptSequence(packet.SequenceNumber, packet.SSRC) {
 		return
 	}
@@ -724,6 +743,7 @@ func (bridge *Bridge) runRTCP() {
 			}
 			packets, err := rtcp.Unmarshal(buffer[:size])
 			if err == nil {
+				bridge.learnRTCPPeer(source)
 				bridge.changeStats(func(stats *Stats) { stats.RTCPPacketsReceived += uint64(len(packets)) })
 			}
 		}
@@ -809,24 +829,48 @@ func udpEndpoint(value string) (*net.UDPAddr, error) {
 	return net.UDPAddrFromAddrPort(endpoint), nil
 }
 
-func sameEndpoint(got net.Addr, want *net.UDPAddr) bool {
+func samePeerIP(got net.Addr, want *net.UDPAddr) bool {
 	if want == nil {
 		return false
 	}
 	address, ok := got.(*net.UDPAddr)
-	return ok && address.AddrPort() == want.AddrPort()
+	return ok && address.Port > 0 && address.IP.Equal(want.IP)
 }
 
 func (bridge *Bridge) sameRTPPeer(address net.Addr) bool {
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
-	return sameEndpoint(address, bridge.rtpPeer)
+	return samePeerIP(address, bridge.rtpPeer)
+}
+
+func (bridge *Bridge) learnRTPPeer(address net.Addr) {
+	addr, ok := address.(*net.UDPAddr)
+	if !ok || addr.Port <= 0 {
+		return
+	}
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if bridge.receiveEnabled && bridge.rtpPeer != nil && addr.IP.Equal(bridge.rtpPeer.IP) && addr.AddrPort() != bridge.rtpPeer.AddrPort() {
+		bridge.rtpPeer = &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+	}
 }
 
 func (bridge *Bridge) sameRTCPPeer(address net.Addr) bool {
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
-	return sameEndpoint(address, bridge.rtcpPeer)
+	return samePeerIP(address, bridge.rtcpPeer)
+}
+
+func (bridge *Bridge) learnRTCPPeer(address net.Addr) {
+	addr, ok := address.(*net.UDPAddr)
+	if !ok || addr.Port <= 0 {
+		return
+	}
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if bridge.receiveEnabled && bridge.rtcpPeer != nil && addr.IP.Equal(bridge.rtcpPeer.IP) && addr.AddrPort() != bridge.rtcpPeer.AddrPort() {
+		bridge.rtcpPeer = &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+	}
 }
 
 func ntpTimestamp(value time.Time) uint64 {

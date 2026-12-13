@@ -32,6 +32,8 @@
 # Manifest components, Fragments, and ViewBinding
 -keep public class com.lovitus.mddagent.MainActivity
 -keep public class com.lovitus.mddagent.AgentService
+-keep public class com.lovitus.mddagent.AgentTileService
+-keep public class com.lovitus.mddagent.NotificationActionReceiver
 -keep class com.lovitus.mddagent.ui.** { *; }
 -keepclassmembers class * implements androidx.viewbinding.ViewBinding {
     public static ** bind(android.view.View);

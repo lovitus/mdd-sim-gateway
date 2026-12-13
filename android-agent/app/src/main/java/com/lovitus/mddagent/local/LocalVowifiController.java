@@ -40,15 +40,66 @@ public final class LocalVowifiController {
         public final String pani;
         public final String codec;
         public final boolean autoRegisterOnLocal;
+        public final String idrMode;
+        public final String pdnFamily;
+        public final String sipNetwork;
+        public final String userAgent;
+        public final boolean userEqualsPhone;
+        public final String presetId;
 
         public Overrides(String epdgAddress, String pcscf, String imsApn,
                          String pani, String codec, boolean autoRegisterOnLocal) {
+            this(epdgAddress, pcscf, imsApn, pani, codec, autoRegisterOnLocal,
+                "", "auto", "tcp", "", false, "auto");
+        }
+
+        public Overrides(String epdgAddress, String pcscf, String imsApn,
+                         String pani, String codec, boolean autoRegisterOnLocal,
+                         String idrMode, String pdnFamily, String sipNetwork,
+                         String userAgent, boolean userEqualsPhone, String presetId) {
             this.epdgAddress = epdgAddress == null ? "" : epdgAddress.trim();
             this.pcscf = pcscf == null ? "" : pcscf.trim();
             this.imsApn = imsApn == null ? "" : imsApn.trim();
             this.pani = pani == null ? "" : pani.trim();
-            this.codec = (codec == null || codec.trim().isEmpty()) ? "AMR" : codec.trim().toUpperCase(java.util.Locale.ROOT);
+            this.codec = normalizeCodec(codec);
             this.autoRegisterOnLocal = autoRegisterOnLocal;
+            this.idrMode = normalizeIdrMode(idrMode);
+            this.pdnFamily = normalizePdnFamily(pdnFamily);
+            this.sipNetwork = normalizeSipNetwork(sipNetwork);
+            this.userAgent = userAgent == null ? "" : userAgent.trim();
+            this.userEqualsPhone = userEqualsPhone;
+            this.presetId = (presetId == null || presetId.trim().isEmpty()) ? "auto" : presetId.trim();
+        }
+
+        private static String normalizeCodec(String raw) {
+            if (raw == null || raw.trim().isEmpty()) return "AMR";
+            String v = raw.trim().toUpperCase(java.util.Locale.ROOT);
+            if ("AMR-NB".equals(v)) return "AMR";
+            if ("AMR-WB".equals(v) || "PCMU".equals(v) || "PCMA".equals(v) || "AMR".equals(v)) {
+                return v;
+            }
+            return "AMR";
+        }
+
+        private static String normalizeIdrMode(String raw) {
+            if (raw == null) return "";
+            String v = raw.trim().toLowerCase(java.util.Locale.ROOT);
+            if ("apn".equals(v) || "fqdn".equals(v)) return v;
+            return "";
+        }
+
+        private static String normalizePdnFamily(String raw) {
+            if (raw == null) return "auto";
+            String v = raw.trim().toLowerCase(java.util.Locale.ROOT);
+            if ("v4".equals(v) || "v6".equals(v) || "dual".equals(v) || "auto".equals(v)) return v;
+            return "auto";
+        }
+
+        private static String normalizeSipNetwork(String raw) {
+            if (raw == null) return "tcp";
+            String v = raw.trim().toLowerCase(java.util.Locale.ROOT);
+            if ("udp".equals(v) || "tcp".equals(v)) return v;
+            return "tcp";
         }
 
         public static Overrides defaults() {
@@ -63,6 +114,12 @@ public final class LocalVowifiController {
             obj.put("access_network_info", pani);
             obj.put("codec", codec);
             obj.put("auto_register_local", autoRegisterOnLocal);
+            obj.put("idr_mode", idrMode);
+            obj.put("pdn_family", pdnFamily);
+            obj.put("sip_network", sipNetwork);
+            obj.put("user_agent", userAgent);
+            obj.put("user_equals_phone", userEqualsPhone);
+            obj.put("preset_id", presetId);
             return obj;
         }
 
@@ -74,7 +131,13 @@ public final class LocalVowifiController {
                 obj.optString("ims_apn"),
                 obj.optString("access_network_info"),
                 obj.optString("codec", "AMR"),
-                obj.optBoolean("auto_register_local", false)
+                obj.optBoolean("auto_register_local", false),
+                obj.optString("idr_mode"),
+                obj.optString("pdn_family", "auto"),
+                obj.optString("sip_network", "tcp"),
+                obj.optString("user_agent"),
+                obj.optBoolean("user_equals_phone", false),
+                obj.optString("preset_id", "auto")
             );
         }
     }
@@ -88,9 +151,19 @@ public final class LocalVowifiController {
         public final String epdgFqdn;
         public final boolean pinRequired;
         public final String errorCode;
+        public final String efSpn;
+        public final String efGid1;
+        public final String efGid2;
+        public final String carrierProfile;
 
         public SimIdentity(String iccid, String imsi, String mcc, String mnc,
                            String msisdn, String epdgFqdn, boolean pinRequired, String errorCode) {
+            this(iccid, imsi, mcc, mnc, msisdn, epdgFqdn, pinRequired, errorCode, "", "", "", "");
+        }
+
+        public SimIdentity(String iccid, String imsi, String mcc, String mnc,
+                           String msisdn, String epdgFqdn, boolean pinRequired, String errorCode,
+                           String efSpn, String efGid1, String efGid2, String carrierProfile) {
             this.iccid = iccid == null ? "" : iccid;
             this.imsi = imsi == null ? "" : imsi;
             this.mcc = mcc == null ? "" : mcc;
@@ -99,6 +172,10 @@ public final class LocalVowifiController {
             this.epdgFqdn = epdgFqdn == null ? "" : epdgFqdn;
             this.pinRequired = pinRequired;
             this.errorCode = errorCode == null ? "" : errorCode;
+            this.efSpn = efSpn == null ? "" : efSpn;
+            this.efGid1 = efGid1 == null ? "" : efGid1;
+            this.efGid2 = efGid2 == null ? "" : efGid2;
+            this.carrierProfile = carrierProfile == null ? "" : carrierProfile;
         }
 
         static SimIdentity fromJson(JSONObject obj) {
@@ -111,7 +188,11 @@ public final class LocalVowifiController {
                 obj.optString("msisdn"),
                 obj.optString("epdg_fqdn"),
                 obj.optBoolean("pin_required"),
-                obj.optString("error_code")
+                obj.optString("error_code"),
+                obj.optString("ef_spn"),
+                obj.optString("ef_gid1"),
+                obj.optString("ef_gid2"),
+                obj.optString("carrier_profile")
             );
         }
     }
@@ -266,6 +347,7 @@ public final class LocalVowifiController {
     private Overrides overrides = Overrides.defaults();
     private String lastOverridesEncoded = "";
     private final File overridesFile;
+    private final LocalHistoryStore historyStore;
     private volatile java.util.function.BooleanSupplier externalCallBusyCheck;
     private boolean callOperationInFlight;
 
@@ -273,13 +355,24 @@ public final class LocalVowifiController {
                                  UsbReaderArbiter arbiter,
                                  UsbReaderArbiter.CoreBridgeClient bridge,
                                  boolean hardwareAudioEnabled) {
+        this(context, arbiter, bridge, hardwareAudioEnabled, null);
+    }
+
+    public LocalVowifiController(Context context,
+                                 UsbReaderArbiter arbiter,
+                                 UsbReaderArbiter.CoreBridgeClient bridge,
+                                 boolean hardwareAudioEnabled,
+                                 LocalHistoryStore customHistoryStore) {
         this.appContext = context == null ? null : context.getApplicationContext();
         this.arbiter = arbiter;
         this.bridge = bridge;
         this.hardwareAudioEnabled = hardwareAudioEnabled;
         this.overridesFile = this.appContext == null ? null
             : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-overrides-v1.json");
+        this.historyStore = customHistoryStore != null ? customHistoryStore
+            : (this.appContext == null ? LocalHistoryStore.inMemory() : new LocalHistoryStore(this.appContext));
         loadOverrides();
+        loadHistory();
     }
 
     public void addListener(Listener listener) {
@@ -336,6 +429,27 @@ public final class LocalVowifiController {
             lastOverridesEncoded = raw;
         } catch (Exception ignored) {
         }
+    }
+
+    private void loadHistory() {
+        List<LocalCallRecord> calls = historyStore.loadCalls();
+        List<LocalSmsRecord> sms = historyStore.loadSms();
+        synchronized (stateLock) {
+            callHistory.clear();
+            callHistory.addAll(calls);
+            smsMessages.clear();
+            smsMessages.addAll(sms);
+        }
+    }
+
+    private void persistHistory(List<LocalCallRecord> callsSnap, List<LocalSmsRecord> smsSnap) {
+        if (callsSnap == null && smsSnap == null) return;
+        historyStore.saveHistory(callsSnap, smsSnap);
+    }
+
+    public String resolveCarrierCompatJson(JSONObject config) {
+        if (bridge == null) return "{\"ok\":false}";
+        return bridge.vowifiResolveCarrierCompat(config == null ? "{}" : config.toString());
     }
 
     public State state() {
@@ -415,13 +529,23 @@ public final class LocalVowifiController {
         notifyListeners();
 
         Overrides ov;
+        SimIdentity sim;
         synchronized (stateLock) {
             ov = overrides;
+            sim = simIdentity;
         }
         JSONObject cfg = new JSONObject();
         cfg.put("line_id", "local:" + key);
         cfg.put("device_id", "android-local");
         cfg.put("codec", ov.codec);
+        if (!sim.iccid.isEmpty()) cfg.put("iccid", sim.iccid);
+        if (!sim.imsi.isEmpty()) cfg.put("imsi", sim.imsi);
+        if (!sim.mcc.isEmpty()) cfg.put("mcc", sim.mcc);
+        if (!sim.mnc.isEmpty()) cfg.put("mnc", sim.mnc);
+        if (!sim.mcc.isEmpty() && !sim.mnc.isEmpty()) cfg.put("hplmn", sim.mcc + sim.mnc);
+        if (!sim.efSpn.isEmpty()) cfg.put("ef_spn", sim.efSpn);
+        if (!sim.efGid1.isEmpty()) cfg.put("ef_gid1", sim.efGid1);
+        if (!sim.efGid2.isEmpty()) cfg.put("ef_gid2", sim.efGid2);
         if (!ov.epdgAddress.isEmpty()) cfg.put("epdg_address", ov.epdgAddress);
         if (!ov.pcscf.isEmpty()) {
             JSONArray pcscfArr = new JSONArray();
@@ -433,6 +557,11 @@ public final class LocalVowifiController {
         }
         if (!ov.imsApn.isEmpty()) cfg.put("ims_apn", ov.imsApn);
         if (!ov.pani.isEmpty()) cfg.put("access_network_info", ov.pani);
+        if (!ov.idrMode.isEmpty()) cfg.put("idr_mode", ov.idrMode);
+        if (!ov.pdnFamily.isEmpty() && !"auto".equals(ov.pdnFamily)) cfg.put("pdn_family", ov.pdnFamily);
+        if (!ov.sipNetwork.isEmpty()) cfg.put("sip_network", ov.sipNetwork);
+        if (!ov.userAgent.isEmpty()) cfg.put("user_agent", ov.userAgent);
+        if (ov.userEqualsPhone) cfg.put("user_equals_phone", true);
         if (appContext != null) {
             cfg.put("dns_servers", new JSONArray(MddCoreBridge.activeDnsServersJson(appContext)));
         }
@@ -465,6 +594,8 @@ public final class LocalVowifiController {
     public void unregister() {
         long oldHandle;
         LocalAudioBridge oldAudio;
+        List<LocalCallRecord> callsSnap = null;
+        List<LocalSmsRecord> smsSnap = null;
         synchronized (stateLock) {
             oldHandle = runtimeHandle;
             runtimeHandle = 0;
@@ -472,6 +603,8 @@ public final class LocalVowifiController {
             audioBridge = null;
             if (activeCall != null) {
                 recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction, "ended", activeCall.startedAtMs);
+                callsSnap = new ArrayList<>(callHistory);
+                smsSnap = new ArrayList<>(smsMessages);
             }
             activeCall = null;
             pendingIncoming = null;
@@ -496,6 +629,7 @@ public final class LocalVowifiController {
             }
             bridge.destroyRuntime(oldHandle);
         }
+        persistHistory(callsSnap, smsSnap);
         notifyListeners();
     }
 
@@ -634,12 +768,17 @@ public final class LocalVowifiController {
             }
         }
         parseOkJson(bridge.vowifiReject(handle, targetCallId), "Failed to reject local call");
+        List<LocalCallRecord> callsSnap = null;
+        List<LocalSmsRecord> smsSnap = null;
         synchronized (stateLock) {
             if (pendingIncoming != null && targetCallId.equals(pendingIncoming.callId)) {
                 recordCallHistoryLocked(targetCallId, peer, "in", "rejected", System.currentTimeMillis());
                 pendingIncoming = null;
+                callsSnap = new ArrayList<>(callHistory);
+                smsSnap = new ArrayList<>(smsMessages);
             }
         }
+        persistHistory(callsSnap, smsSnap);
         notifyListeners();
     }
 
@@ -656,12 +795,17 @@ public final class LocalVowifiController {
                 try {
                     parseOkJson(bridge.vowifiHangup(handle, current.callId), "Failed to hang up local call");
                 } finally {
+                    List<LocalCallRecord> callsSnap = null;
+                    List<LocalSmsRecord> smsSnap = null;
                     synchronized (stateLock) {
                         if (activeCall != null && activeCall.callId.equals(current.callId)) {
                             recordCallHistoryLocked(current.callId, current.peer, current.direction, "ended", current.startedAtMs);
                             activeCall = null;
+                            callsSnap = new ArrayList<>(callHistory);
+                            smsSnap = new ArrayList<>(smsMessages);
                         }
                     }
+                    persistHistory(callsSnap, smsSnap);
                     notifyListeners();
                 }
             }
@@ -719,10 +863,15 @@ public final class LocalVowifiController {
         LocalSmsRecord record = new LocalSmsRecord(
             messageId, "submitted", target, body, "submitted", cardId, System.currentTimeMillis()
         );
+        List<LocalCallRecord> callsSnap;
+        List<LocalSmsRecord> smsSnap;
         synchronized (stateLock) {
             smsMessages.add(0, record);
-            if (smsMessages.size() > 200) smsMessages.remove(smsMessages.size() - 1);
+            if (smsMessages.size() > LocalHistoryStore.MAX_SMS) smsMessages.remove(smsMessages.size() - 1);
+            callsSnap = new ArrayList<>(callHistory);
+            smsSnap = new ArrayList<>(smsMessages);
         }
+        persistHistory(callsSnap, smsSnap);
         notifyListeners();
         return record;
     }
@@ -841,6 +990,9 @@ public final class LocalVowifiController {
             boolean audioToClose = false;
             long rejectHandle = 0;
             String rejectCallId = null;
+            boolean historyChanged = false;
+            List<LocalCallRecord> callsSnap = null;
+            List<LocalSmsRecord> smsSnap = null;
             synchronized (stateLock) {
                 switch (kind) {
                     case "registration_state": {
@@ -902,12 +1054,14 @@ public final class LocalVowifiController {
                             recordCallHistoryLocked(pendingIncoming.callId, pendingIncoming.caller, "in",
                                 "rejected".equals(code) ? "rejected" : "missed", pendingIncoming.observedAtMs);
                             pendingIncoming = null;
+                            historyChanged = true;
                         }
                         if (activeCall != null && (cid.isEmpty() || cid.equals(activeCall.callId))) {
                             recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction,
                                 "failed".equals(code) ? "failed" : "ended", activeCall.startedAtMs);
                             activeCall = null;
                             audioToClose = true;
+                            historyChanged = true;
                         }
                         break;
                     }
@@ -918,7 +1072,8 @@ public final class LocalVowifiController {
                         smsMessages.add(0, new LocalSmsRecord(
                             msgId, "received", sender, body, "received", simIdentity.iccid, System.currentTimeMillis()
                         ));
-                        if (smsMessages.size() > 200) smsMessages.remove(smsMessages.size() - 1);
+                        if (smsMessages.size() > LocalHistoryStore.MAX_SMS) smsMessages.remove(smsMessages.size() - 1);
+                        historyChanged = true;
                         break;
                     }
                     case "sms_delivery": {
@@ -929,6 +1084,7 @@ public final class LocalVowifiController {
                             if (r.messageId.equals(msgId)) {
                                 smsMessages.set(i, new LocalSmsRecord(r.messageId, r.kind, r.peer, r.body,
                                     "failed".equalsIgnoreCase(st) ? "failed" : "delivered", r.cardId, r.observedAtMs));
+                                historyChanged = true;
                                 break;
                             }
                         }
@@ -941,6 +1097,13 @@ public final class LocalVowifiController {
                     default:
                         break;
                 }
+                if (historyChanged) {
+                    callsSnap = new ArrayList<>(callHistory);
+                    smsSnap = new ArrayList<>(smsMessages);
+                }
+            }
+            if (historyChanged) {
+                persistHistory(callsSnap, smsSnap);
             }
             if (rejectHandle > 0 && rejectCallId != null && !rejectCallId.isEmpty()) {
                 try {
@@ -989,7 +1152,7 @@ public final class LocalVowifiController {
 
     private void recordCallHistoryLocked(String callId, String peer, String direction, String status, long startedAtMs) {
         callHistory.add(0, new LocalCallRecord(callId, peer, direction, status, simIdentity.iccid, startedAtMs));
-        if (callHistory.size() > 100) callHistory.remove(callHistory.size() - 1);
+        if (callHistory.size() > LocalHistoryStore.MAX_CALLS) callHistory.remove(callHistory.size() - 1);
     }
 
     private void notifyListeners() {

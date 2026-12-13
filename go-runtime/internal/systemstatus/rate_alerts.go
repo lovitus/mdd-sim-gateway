@@ -41,6 +41,7 @@ func (sampler *Sampler) addRateAlerts(result *Snapshot) {
 	if !previous.Stale && previous.DefaultRoute.State == SectionAvailable && result.DefaultRoute.State == SectionAvailable && previous.DefaultRoute.Value != nil && result.DefaultRoute.Value != nil && previous.DefaultRoute.Value.Primary != result.DefaultRoute.Value.Primary {
 		result.Alerts = append(result.Alerts, Alert{Severity: "warning", Code: "default_route_changed", Scope: "host.default_route"})
 	}
+	updateNetworkRates(result, previous)
 	sampler.updateUplinkHealth(result, previous)
 	high, known := swapPressure(*result, previous)
 	result.SwapRateKnown = known
@@ -246,6 +247,39 @@ func findNetworkInterface(section Section[NetworkInfo], name string) (NetworkInt
 		}
 	}
 	return NetworkInterface{}, false
+}
+
+func updateNetworkRates(result *Snapshot, previous Snapshot) {
+	if result.SampledAt == nil || previous.Stale || previous.SampledAt == nil ||
+		result.Network.State != SectionAvailable || previous.Network.State != SectionAvailable ||
+		result.Network.Value == nil || previous.Network.Value == nil {
+		return
+	}
+	elapsed := result.SampledAt.Sub(*previous.SampledAt).Seconds()
+	if elapsed <= 0 || elapsed > 120 {
+		return
+	}
+	prevByName := make(map[string]NetworkInterface, len(previous.Network.Value.Interfaces))
+	for _, iface := range previous.Network.Value.Interfaces {
+		prevByName[iface.Name] = iface
+	}
+	for idx := range result.Network.Value.Interfaces {
+		curr := &result.Network.Value.Interfaces[idx]
+		curr.RxBytesPerSec, curr.TxBytesPerSec = 0, 0
+		if !curr.IOAvailable {
+			continue
+		}
+		prev, ok := prevByName[curr.Name]
+		if !ok || !prev.IOAvailable {
+			continue
+		}
+		if curr.BytesRecv >= prev.BytesRecv {
+			curr.RxBytesPerSec = round(float64(curr.BytesRecv-prev.BytesRecv)/elapsed, 2)
+		}
+		if curr.BytesSent >= prev.BytesSent {
+			curr.TxBytesPerSec = round(float64(curr.BytesSent-prev.BytesSent)/elapsed, 2)
+		}
+	}
 }
 
 func minUint64(left, right uint64) uint64 {

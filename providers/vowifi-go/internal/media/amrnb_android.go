@@ -180,7 +180,10 @@ import (
 	"unsafe"
 )
 
-const mediaCodecTotalWaitBudget = time.Duration(C.MDD_MEDIACODEC_TOTAL_BUDGET_US) * time.Microsecond
+const (
+	amrNBSupported          = true
+	mediaCodecTotalWaitBudget = time.Duration(C.MDD_MEDIACODEC_TOTAL_BUDGET_US) * time.Microsecond
+)
 
 var amrNBModeBitrates = [...]int32{
 	4750,  // Mode 0: MR475

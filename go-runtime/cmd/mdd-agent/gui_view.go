@@ -3,20 +3,27 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image/color"
 	"net/url"
 	"runtime"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/buildidentity"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 )
 
 type agentTheme struct{ fyne.Theme }
@@ -76,7 +83,13 @@ type desktopViewHooks interface {
 	onClosed()
 }
 
+type desktopDiagnosticsProvider interface {
+	fetchServiceDiagnostics(ctx context.Context) ([]string, string, error)
+}
+
 func (controller *guiController) initWidgets() {
+	controller.versionSkewBanner = guiStatus("", widget.WarningImportance)
+	controller.versionSkewBanner.Hide()
 	controller.summary = guiLabel("正在读取本机运行状态", true)
 	controller.connection = guiStatus("Core 连接：未确认", widget.WarningImportance)
 	controller.service = guiStatus("Windows 服务：未确认", widget.WarningImportance)
@@ -125,7 +138,182 @@ func (controller *guiController) buildDiagnosticsPanel() fyne.CanvasObject {
 	copyDetails := widget.NewButtonWithIcon("复制脱敏诊断", theme.ContentCopyIcon(), func() {
 		controller.window.Clipboard().SetContent(controller.diagnosticText)
 	})
-	return container.NewBorder(container.NewHBox(copyDetails), nil, nil, nil, controller.details)
+	exportZip := widget.NewButtonWithIcon("导出脱敏诊断包 (.zip)", theme.DocumentSaveIcon(), controller.exportDiagnosticsZip)
+	return container.NewBorder(container.NewHBox(copyDetails, exportZip), nil, nil, nil, controller.details)
+}
+
+func (controller *guiController) localBuildVersion() string {
+	if controller != nil && strings.TrimSpace(controller.buildVersion) != "" {
+		return strings.TrimSpace(controller.buildVersion)
+	}
+	return buildidentity.Read().DisplayVersion()
+}
+
+func (controller *guiController) updateVersionSkewBanner(serviceVersion string) {
+	if controller == nil || controller.versionSkewBanner == nil {
+		return
+	}
+	serviceVersion = strings.TrimSpace(serviceVersion)
+	localVersion := controller.localBuildVersion()
+	if serviceVersion != "" && localVersion != "" && serviceVersion != localVersion {
+		controller.versionSkewBanner.SetText(fmt.Sprintf("GUI 版本 (%s) 与本机服务版本 (%s) 不一致，请确认维护升级", localVersion, serviceVersion))
+		controller.versionSkewBanner.Show()
+		return
+	}
+	controller.versionSkewBanner.Hide()
+}
+
+func serviceBuildVersion(value map[string]any) string {
+	if state, ok := value["managed_state"].(localManagementState); ok && strings.TrimSpace(state.BuildVersion) != "" {
+		return strings.TrimSpace(state.BuildVersion)
+	}
+	if ver, ok := value["service_build_version"].(string); ok && strings.TrimSpace(ver) != "" {
+		return strings.TrimSpace(ver)
+	}
+	return ""
+}
+
+func buildRedactedDiagnosticsZip(diagnosticJSON string, guiLogs, serviceLogs []string, localVersion, serviceVersion string) ([]byte, error) {
+	if strings.TrimSpace(diagnosticJSON) == "" {
+		diagnosticJSON = "{}"
+	}
+	cleanGUILogs := make([]string, 0, len(guiLogs))
+	for _, line := range guiLogs {
+		if redacted := redactedlog.RedactString(strings.TrimSpace(line)); redacted != "" {
+			cleanGUILogs = append(cleanGUILogs, redacted)
+		}
+	}
+	cleanServiceLogs := make([]string, 0, len(serviceLogs))
+	for _, line := range serviceLogs {
+		if redacted := redactedlog.RedactString(strings.TrimSpace(line)); redacted != "" {
+			cleanServiceLogs = append(cleanServiceLogs, redacted)
+		}
+	}
+
+	manifest := map[string]any{
+		"format":               1,
+		"created_at":           time.Now().UTC().Format(time.RFC3339),
+		"platform":             runtime.GOOS,
+		"architecture":         runtime.GOARCH,
+		"gui_build_version":    strings.TrimSpace(localVersion),
+		"redacted":             true,
+		"contains_credentials": false,
+		"gui_log_lines":        len(cleanGUILogs),
+		"service_log_lines":    len(cleanServiceLogs),
+	}
+	if strings.TrimSpace(serviceVersion) != "" {
+		manifest["service_build_version"] = strings.TrimSpace(serviceVersion)
+	}
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	manifestBytes = append(manifestBytes, '\n')
+
+	var logsBuf strings.Builder
+	logsBuf.WriteString("=== GUI Rolling Logs (Redacted) ===\n")
+	if len(cleanGUILogs) == 0 {
+		logsBuf.WriteString("(empty)\n")
+	} else {
+		for _, line := range cleanGUILogs {
+			logsBuf.WriteString(line)
+			logsBuf.WriteByte('\n')
+		}
+	}
+	if len(cleanServiceLogs) > 0 {
+		logsBuf.WriteString("\n=== Local Service Rolling Logs (Redacted) ===\n")
+		for _, line := range cleanServiceLogs {
+			logsBuf.WriteString(line)
+			logsBuf.WriteByte('\n')
+		}
+	}
+
+	var out bytes.Buffer
+	zw := zip.NewWriter(&out)
+	entries := []struct {
+		name string
+		data []byte
+	}{
+		{"manifest.json", manifestBytes},
+		{"diagnostic-redacted.json", []byte(strings.TrimSpace(diagnosticJSON) + "\n")},
+		{"logs-redacted.txt", []byte(logsBuf.String())},
+	}
+	for _, item := range entries {
+		w, createErr := zw.CreateHeader(&zip.FileHeader{
+			Name:     item.name,
+			Method:   zip.Deflate,
+			Modified: time.Now().UTC(),
+		})
+		if createErr != nil {
+			_ = zw.Close()
+			return nil, createErr
+		}
+		if _, writeErr := w.Write(item.data); writeErr != nil {
+			_ = zw.Close()
+			return nil, writeErr
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func (controller *guiController) exportDiagnosticsZip() {
+	if controller == nil || controller.window == nil {
+		return
+	}
+	diagText := controller.diagnosticText
+	if strings.TrimSpace(diagText) == "" {
+		diagText = guiDiagnostic(map[string]any{})
+	}
+	localVersion := controller.localBuildVersion()
+	saveDialog := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
+		if err != nil {
+			dialog.ShowError(err, controller.window)
+			return
+		}
+		if writer == nil {
+			return
+		}
+		go func() {
+			defer writer.Close()
+			var serviceLogs []string
+			var serviceVersion string
+			if provider, ok := controller.desktopHooks.(desktopDiagnosticsProvider); ok && provider != nil {
+				baseCtx := controller.ctx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+				logs, ver, diagErr := provider.fetchServiceDiagnostics(ctx)
+				cancel()
+				if diagErr == nil {
+					serviceLogs = logs
+					serviceVersion = ver
+				}
+			}
+			guiLogs := redactedlog.Default().Lines(redactedlog.DefaultCapacity)
+			payload, zipErr := buildRedactedDiagnosticsZip(diagText, guiLogs, serviceLogs, localVersion, serviceVersion)
+			if zipErr == nil {
+				_, zipErr = writer.Write(payload)
+			}
+			doFyneUI(func() {
+				if controller.ctx != nil && controller.ctx.Err() != nil {
+					return
+				}
+				if zipErr != nil {
+					dialog.ShowError(zipErr, controller.window)
+					return
+				}
+				if controller.actionStatus != nil {
+					controller.actionStatus.SetText("已导出脱敏诊断包 (.zip)")
+				}
+			})
+		}()
+	}, controller.window)
+	saveDialog.SetFileName(fmt.Sprintf("mdd-diagnostics-redacted-%s.zip", time.Now().UTC().Format("20060102-150405")))
+	saveDialog.Show()
 }
 
 func (controller *guiController) content() fyne.CanvasObject {
@@ -153,11 +341,15 @@ func (controller *guiController) content() fyne.CanvasObject {
 	}
 	rightControls = append(rightControls, web, refresh)
 	topBar := container.NewBorder(nil, nil, guiLabel("MDD Agent", true), container.NewHBox(rightControls...), nil)
-	var header fyne.CanvasObject = topBar
+	headerItems := []fyne.CanvasObject{topBar, controller.versionSkewBanner}
 	if hooks != nil {
 		if banner := hooks.headerBanner(); banner != nil {
-			header = container.NewVBox(topBar, banner)
+			headerItems = append(headerItems, banner)
 		}
+	}
+	var header fyne.CanvasObject = topBar
+	if len(headerItems) > 1 {
+		header = container.NewVBox(headerItems...)
 	}
 	tabs := container.NewAppTabs(tabItems...)
 	if hooks != nil {
@@ -219,6 +411,11 @@ func (controller *guiController) renderSnapshot(value map[string]any) {
 		if state.Loaded {
 			controller.savedStatus.SetText("当前服务运行连接与已保存连接一致")
 		}
+	}
+	if ver := serviceBuildVersion(value); ver != "" {
+		controller.updateVersionSkewBanner(ver)
+	} else if _, hasManaged := value["managed_state"]; hasManaged {
+		controller.updateVersionSkewBanner("")
 	}
 	local, localImportance := "本地 Agent：状态不可读取", widget.WarningImportance
 	connection, importance := "Core 连接：未确认", widget.WarningImportance

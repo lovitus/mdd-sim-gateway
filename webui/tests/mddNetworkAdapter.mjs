@@ -65,4 +65,18 @@ assert.ok(page.includes("['existing', t('Imported outbound')"))
 assert.ok(page.includes("outbound_tag: (profileDraft.outbound_tag || '').trim()"))
 const apiSource=readFileSync(new URL('../src/api.js',import.meta.url),'utf8')
 assert.ok(apiSource.includes("if (device.device_type !== 'modem') continue"))
+
+const ipCalls=[]
+go.testEgressProfile=async (...args)=>{ipCalls.push(args);return {config_revision:8,result:{node:'Node A',latency_ms:21,target:'1.1.1.1',public_ip:{ip:'198.51.100.7',country_code:'GB'}}}}
+const ipResult=await networkAPI.testProxyProfile('node-a',{type:'node',name:'Node A',value:'ss://fixture'},true)
+assert.deepEqual(ipCalls,[['node-a',8,{type:'node',name:'Node A',value:'ss://fixture'},true]])
+assert.equal(ipResult.public_ip.ip,'198.51.100.7')
+
+const exitProbeRequests=[]
+try {
+  globalThis.fetch=async (url,init)=>{exitProbeRequests.push({url,body:JSON.parse(init.body)});return new Response(JSON.stringify({ok:true,latency_ms:10,public_ip:{ip:'203.0.113.8',country_code:'US'}}),{status:200})}
+  const exitResp=await go.testEgress('us',true)
+  assert.deepEqual(exitProbeRequests[0].body,{check_public_ip:true})
+  assert.equal(exitResp.public_ip.country_code,'US')
+} finally {globalThis.fetch=originalFetch}
 console.log('Customized MDD data profile mapping and single-request failure contracts passed')

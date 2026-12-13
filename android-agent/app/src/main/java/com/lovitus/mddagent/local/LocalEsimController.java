@@ -55,6 +55,12 @@ public final class LocalEsimController {
         public final String eid;
         public final String defaultSmdp;
         public final long freeNvmBytes;
+        public final String aidHex;
+        public final List<String> availableAidHexes;
+        public final String firmware;
+        public final String rootSmds;
+        public final List<String> certificates;
+        public final List<String> ciPkids;
         public final List<EsimProfileItem> profiles;
         public final List<LocalEsimNotificationStore.RetainedNotification> notifications;
         public final List<LocalEsimNotificationStore.DownloadReceipt> receipts;
@@ -63,14 +69,77 @@ public final class LocalEsimController {
                                  List<EsimProfileItem> profiles,
                                  List<LocalEsimNotificationStore.RetainedNotification> notifications,
                                  List<LocalEsimNotificationStore.DownloadReceipt> receipts) {
+            this(readerKey, eid, defaultSmdp, freeNvmBytes, "", Collections.emptyList(), "", "",
+                Collections.emptyList(), Collections.emptyList(), profiles, notifications, receipts);
+        }
+
+        public InventorySnapshot(String readerKey, String eid, String defaultSmdp, long freeNvmBytes,
+                                 String aidHex, List<String> availableAidHexes,
+                                 String firmware, String rootSmds,
+                                 List<String> certificates, List<String> ciPkids,
+                                 List<EsimProfileItem> profiles,
+                                 List<LocalEsimNotificationStore.RetainedNotification> notifications,
+                                 List<LocalEsimNotificationStore.DownloadReceipt> receipts) {
             this.readerKey = readerKey;
             this.eid = eid;
             this.defaultSmdp = defaultSmdp;
             this.freeNvmBytes = freeNvmBytes;
+            this.aidHex = aidHex == null ? "" : aidHex;
+            this.availableAidHexes = Collections.unmodifiableList(
+                availableAidHexes == null ? Collections.emptyList() : availableAidHexes);
+            this.firmware = firmware == null ? "" : firmware;
+            this.rootSmds = rootSmds == null ? "" : rootSmds;
+            this.certificates = Collections.unmodifiableList(
+                certificates == null ? Collections.emptyList() : certificates);
+            this.ciPkids = Collections.unmodifiableList(
+                ciPkids == null ? Collections.emptyList() : ciPkids);
             this.profiles = Collections.unmodifiableList(profiles);
             this.notifications = Collections.unmodifiableList(notifications);
             this.receipts = Collections.unmodifiableList(receipts);
         }
+    }
+
+    public static final class EsimDownloadException extends IOException {
+        public final String errorCode;
+        public final String details;
+
+        public EsimDownloadException(String message, String errorCode, String details) {
+            super(message == null || message.isEmpty() ? "Failed to download eSIM profile" : message);
+            this.errorCode = errorCode == null ? "" : errorCode;
+            this.details = details == null ? "" : details;
+        }
+    }
+
+    public static final class ParsedActivationCode {
+        public final boolean valid;
+        public final String smdpHost;
+        public final String matchingId;
+        public final String oid;
+        public final boolean confirmationRequired;
+
+        public ParsedActivationCode(boolean valid, String smdpHost, String matchingId,
+                                    String oid, boolean confirmationRequired) {
+            this.valid = valid;
+            this.smdpHost = smdpHost;
+            this.matchingId = matchingId;
+            this.oid = oid;
+            this.confirmationRequired = confirmationRequired;
+        }
+    }
+
+    public static ParsedActivationCode parseActivationCode(String raw) {
+        if (raw == null) return new ParsedActivationCode(false, "", "", "", false);
+        String trimmed = raw.trim();
+        String[] parts = trimmed.split("\\$", -1);
+        if (parts.length < 3 || !"LPA:1".equalsIgnoreCase(parts[0].trim())) {
+            return new ParsedActivationCode(false, "", "", "", false);
+        }
+        String smdp = parts[1].trim();
+        String matchingId = parts.length > 2 ? parts[2].trim() : "";
+        String oid = parts.length > 3 ? parts[3].trim() : "";
+        String ccFlag = parts.length > 4 ? parts[4].trim() : "";
+        boolean ccRequired = "1".equals(ccFlag) || "true".equalsIgnoreCase(ccFlag);
+        return new ParsedActivationCode(!smdp.isEmpty(), smdp, matchingId, oid, ccRequired);
     }
 
     public static final class DownloadResult {
@@ -151,6 +220,12 @@ public final class LocalEsimController {
             String eid = inv.optString("eid");
             String defaultSmdp = inv.optString("default_smdp");
             long freeNvm = inv.optLong("free_nvm_bytes", 0L);
+            String aidHex = inv.optString("aid_hex");
+            String firmware = inv.optString("firmware");
+            String rootSmds = inv.optString("root_smds");
+            List<String> availableAids = readStringList(inv.optJSONArray("available_aids"));
+            List<String> certificates = readStringList(inv.optJSONArray("certificates"));
+            List<String> ciPkids = readStringList(inv.optJSONArray("ci_pkids"));
 
             List<EsimProfileItem> profiles = new ArrayList<>();
             JSONArray arr = inv.optJSONArray("profiles");
@@ -199,6 +274,12 @@ public final class LocalEsimController {
                 eid,
                 defaultSmdp,
                 freeNvm,
+                aidHex,
+                availableAids,
+                firmware,
+                rootSmds,
+                certificates,
+                ciPkids,
                 profiles,
                 mergeNotifications(eid),
                 notificationStore.listReceipts()
@@ -214,6 +295,34 @@ public final class LocalEsimController {
                 try {
                     parseOkJson(bridge.esimSetProfileState(handle, iccid, enabled),
                         enabled ? "Failed to enable eSIM profile" : "Failed to disable eSIM profile");
+                } finally {
+                    activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
+                }
+            }
+        }
+    }
+
+    public void setProfileNickname(String readerKey, String iccid, String nickname, String aidHex) throws Exception {
+        if (iccid == null || iccid.trim().isEmpty()) {
+            throw new IllegalArgumentException("ICCID is required");
+        }
+        String cleanNickname = nickname == null ? "" : nickname.trim();
+        if (cleanNickname.length() > 64) {
+            throw new IllegalArgumentException("Nickname must be 64 characters or fewer");
+        }
+        synchronized (operationLock) {
+            long handle = ensureRuntime(readerKey);
+            JSONObject req = new JSONObject();
+            req.put("iccid", iccid.trim());
+            req.put("nickname", cleanNickname);
+            if (aidHex != null && !aidHex.trim().isEmpty()) {
+                req.put("aid_hex", aidHex.trim());
+            }
+            try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-rename", 45000L)) {
+                activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
+                try {
+                    parseOkJson(bridge.esimSetNickname(handle, req.toString()),
+                        "Failed to rename eSIM profile");
                 } finally {
                     activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
                 }
@@ -281,7 +390,7 @@ public final class LocalEsimController {
             try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-download", 130000L)) {
                 activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                 try {
-                    JSONObject res = parseOkJson(bridge.esimDownloadProfile(handle, req.toString()), "Failed to download eSIM profile");
+                    JSONObject res = parseDownloadOkJson(bridge.esimDownloadProfile(handle, req.toString()), "Failed to download eSIM profile");
                     DownloadResult out = new DownloadResult(
                         res.optString("iccid"),
                         res.optString("service_provider_name"),
@@ -426,6 +535,33 @@ public final class LocalEsimController {
             runtimeHandle = h;
             return h;
         }
+    }
+
+    private static JSONObject parseDownloadOkJson(String raw, String fallbackError) throws Exception {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new EsimDownloadException(fallbackError, "", "");
+        }
+        JSONObject obj = new JSONObject(raw);
+        if (obj.has("ok") && !obj.optBoolean("ok", true)) {
+            String msg = obj.optString("error", fallbackError);
+            String code = obj.optString("error_code");
+            String details = obj.optString("details");
+            if (!code.isEmpty() || !details.isEmpty()) {
+                throw new EsimDownloadException(msg, code, details);
+            }
+            throw new IOException(msg);
+        }
+        return obj;
+    }
+
+    private static List<String> readStringList(JSONArray arr) {
+        if (arr == null) return Collections.emptyList();
+        List<String> out = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            String v = arr.optString(i);
+            if (v != null && !v.isEmpty()) out.add(v);
+        }
+        return out;
     }
 
     private static JSONObject parseOkJson(String raw, String fallbackError) throws Exception {

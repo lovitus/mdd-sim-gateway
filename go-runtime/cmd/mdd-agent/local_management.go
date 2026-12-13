@@ -9,13 +9,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/buildidentity"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 )
 
 const localManagementVersion = 1
@@ -49,6 +52,7 @@ func (view managedConnection) guiConfig() config {
 
 type localManagementState struct {
 	Version             int                         `json:"version"`
+	BuildVersion        string                      `json:"build_version,omitempty"`
 	Session             string                      `json:"session"`
 	Revision            string                      `json:"revision"`
 	Running             managedConnection           `json:"running"`
@@ -131,6 +135,7 @@ type localModemStatus struct {
 
 type localStatusResponse struct {
 	Version           int                   `json:"version"`
+	BuildVersion      string                `json:"build_version,omitempty"`
 	AgentState        string                `json:"agent_state"`
 	ConnectionState   string                `json:"connection_state"`
 	ProcessGeneration uint64                `json:"process_generation"`
@@ -138,6 +143,13 @@ type localStatusResponse struct {
 	Modems            []localModemStatus    `json:"modems"`
 	DataGuard         localDataGuardStatus  `json:"data_guard"`
 	PipeCapabilities  localPipeCapabilities `json:"pipe_capabilities"`
+}
+
+type localDiagnosticsResponse struct {
+	Version      int      `json:"version"`
+	BuildVersion string   `json:"build_version"`
+	Platform     string   `json:"platform"`
+	Logs         []string `json:"logs,omitempty"`
 }
 
 type localManagementOps struct {
@@ -241,7 +253,8 @@ func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.
 		}
 	}
 	state := localManagementState{
-		Version: localManagementVersion, Session: handler.session, Revision: edit.digest,
+		Version: localManagementVersion, BuildVersion: buildidentity.Read().DisplayVersion(),
+		Session: handler.session, Revision: edit.digest,
 		Running: publicConnection(handler.settings), Saved: publicConnection(edit.settings),
 		Loaded: publicConnection(handler.settings) == publicConnection(edit.settings) && handler.settings.Agent.ServerToken == edit.settings.Agent.ServerToken,
 	}
@@ -315,6 +328,17 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 			return
 		}
 		_ = json.NewEncoder(w).Encode(status)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/local/diagnostics":
+		if hasCaller && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
+			managementError(w, http.StatusForbidden, "management_authorization_changed")
+			return
+		}
+		diag := handler.buildLocalDiagnostics()
+		if handler.authorize() != nil {
+			managementError(w, http.StatusForbidden, "management_authorization_changed")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(diag)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/local/data-guard/reconcile":
 		if hasCaller && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
@@ -473,6 +497,7 @@ func redactRawModes(modes rawcapture.Snapshot) managedRawModes {
 func (handler *localManagementHandler) buildLocalStatus(ctx context.Context, caps localPipeCapabilities) localStatusResponse {
 	resp := localStatusResponse{
 		Version:          localManagementVersion,
+		BuildVersion:     buildidentity.Read().DisplayVersion(),
 		AgentState:       "unavailable",
 		ConnectionState:  "unknown",
 		Readers:          []localReaderStatus{},
@@ -589,6 +614,20 @@ func (handler *localManagementHandler) buildLocalStatus(ctx context.Context, cap
 	}
 	sort.Slice(resp.Modems, func(i, j int) bool { return resp.Modems[i].EquipmentID < resp.Modems[j].EquipmentID })
 	return resp
+}
+
+func (handler *localManagementHandler) buildLocalDiagnostics() localDiagnosticsResponse {
+	rawLines := redactedlog.Default().Lines(redactedlog.DefaultCapacity)
+	logs := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		logs = append(logs, redactedlog.RedactString(line))
+	}
+	return localDiagnosticsResponse{
+		Version:      localManagementVersion,
+		BuildVersion: buildidentity.Read().DisplayVersion(),
+		Platform:     runtime.GOOS,
+		Logs:         logs,
+	}
 }
 
 func buildLocalReaders(topology agentlink.TopologySnapshot) []localReaderStatus {

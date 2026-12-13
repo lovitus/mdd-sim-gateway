@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/adminauth"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 )
 
 func TestManagedConnectionTransaction(t *testing.T) {
@@ -215,5 +216,79 @@ func TestPINMutationOwnsFileBeforeReading(t *testing.T) {
 				t.Fatalf("PIN_READ_BEFORE_LOCK: got %v", err)
 			}
 		})
+	}
+}
+
+func TestLocalManagementBuildVersionAndDiagnostics(t *testing.T) {
+	settings := testConfig(t)
+	settings.configPath = filepath.Join(t.TempDir(), "agent.json")
+	if err := saveConfig(settings.configPath, settings); err != nil {
+		t.Fatal(err)
+	}
+	redactedlog.Default().Clear()
+	_, _ = redactedlog.Default().Write([]byte("diag test iccid=8944100000000001234 Bearer super_secret_token_9876 pin=2468\n"))
+
+	handler := &localManagementHandler{
+		settings:       settings,
+		session:        strings.Repeat("e", 32),
+		slots:          make(chan struct{}, 4),
+		authorize:      func() error { return nil },
+		enableLocalOps: true,
+	}
+
+	connReq := httptest.NewRequest(http.MethodGet, "/v1/connection", nil)
+	connRec := httptest.NewRecorder()
+	handler.ServeHTTP(connRec, connReq)
+	if connRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/connection status=%d body=%s", connRec.Code, connRec.Body.String())
+	}
+	var connMap map[string]any
+	if err := json.Unmarshal(connRec.Body.Bytes(), &connMap); err != nil {
+		t.Fatal(err)
+	}
+	if ver, _ := connMap["build_version"].(string); strings.TrimSpace(ver) == "" {
+		t.Fatalf("GET /v1/connection missing build_version: %s", connRec.Body.String())
+	}
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/v1/local/status", nil)
+	statusRec := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/local/status status=%d body=%s", statusRec.Code, statusRec.Body.String())
+	}
+	var statusMap map[string]any
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusMap); err != nil {
+		t.Fatal(err)
+	}
+	if ver, _ := statusMap["build_version"].(string); strings.TrimSpace(ver) == "" {
+		t.Fatalf("GET /v1/local/status missing build_version: %s", statusRec.Body.String())
+	}
+
+	// Unauthorized caller (neither ConnectionAuthority nor ElevatedAdmin) must be forbidden.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/v1/local/diagnostics", nil)
+	unauthReq = unauthReq.WithContext(withLocalManagementCaller(unauthReq.Context(), localManagementCaller{UserSID: "S-1-5-21-1-2-3-1001"}))
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized /v1/local/diagnostics status=%d, want 403", unauthRec.Code)
+	}
+
+	diagReq := httptest.NewRequest(http.MethodGet, "/v1/local/diagnostics", nil)
+	diagReq = diagReq.WithContext(withLocalManagementCaller(diagReq.Context(), localManagementCaller{
+		UserSID: "S-1-5-21-1-2-3-1001", ConnectionAuthority: true,
+	}))
+	diagRec := httptest.NewRecorder()
+	handler.ServeHTTP(diagRec, diagReq)
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/local/diagnostics status=%d body=%s", diagRec.Code, diagRec.Body.String())
+	}
+	body := diagRec.Body.String()
+	for _, secret := range []string{"894410000000000", "super_secret_token_", "2468", settings.Agent.ServerToken, settings.Control.Token} {
+		if secret != "" && strings.Contains(body, secret) {
+			t.Fatalf("/v1/local/diagnostics leaked %q in %s", secret, body)
+		}
+	}
+	if !strings.Contains(body, "****1234") || !strings.Contains(body, "****9876") {
+		t.Fatalf("/v1/local/diagnostics missing suffix-masked entries: %s", body)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,36 +27,39 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 )
 
 //go:embed assets/mdd-agent.svg
 var guiIcon []byte
 
 type guiController struct {
-	app            fyne.App
-	settings       config
-	configPath     string
-	window         fyne.Window
-	summary        *widget.Label
-	connection     *widget.Label
-	service        *widget.Label
-	details        *widget.Entry
-	ctx            context.Context
-	refresh        chan struct{}
-	lastRender     string
-	devices        *fyne.Container
-	rawModes       *fyne.Container
-	savedInfo      *widget.Label
-	savedStatus    *widget.Label
-	actionStatus   *widget.Label
-	diagnosticText string
-	actionButtons  []*widget.Button
-	actionBusy     bool
-	observed       *agentcontrol.Snapshot
-	owner          *guiRuntimeOwner
-	serviceClient  guiServiceClient
-	runningInfo    *widget.Label
-	desktopHooks   desktopViewHooks
+	app               fyne.App
+	settings          config
+	configPath        string
+	window            fyne.Window
+	summary           *widget.Label
+	connection        *widget.Label
+	service           *widget.Label
+	details           *widget.Entry
+	ctx               context.Context
+	refresh           chan struct{}
+	lastRender        string
+	devices           *fyne.Container
+	rawModes          *fyne.Container
+	savedInfo         *widget.Label
+	savedStatus       *widget.Label
+	actionStatus      *widget.Label
+	diagnosticText    string
+	actionButtons     []*widget.Button
+	actionBusy        bool
+	observed          *agentcontrol.Snapshot
+	owner             *guiRuntimeOwner
+	serviceClient     guiServiceClient
+	runningInfo       *widget.Label
+	desktopHooks      desktopViewHooks
+	buildVersion      string
+	versionSkewBanner *widget.Label
 }
 
 type guiServiceClient interface {
@@ -78,7 +83,38 @@ type guiHostResult struct {
 
 func defaultLaunchCommand() string { return "gui" }
 
+var installGUILogOnce sync.Once
+
+func installGUILogCapture() {
+	installGUILogOnce.Do(func() {
+		prev := log.Writer()
+		if prev == nil {
+			prev = os.Stderr
+		}
+		log.SetOutput(io.MultiWriter(prev, redactedlog.Default()))
+	})
+}
+
 func runGUI(settings config, configPath string) error {
+	installGUILogCapture()
+	lockScope, _ := explicitOrEnvironmentPath(configPath)
+	if lockScope == "" {
+		if resolved, err := resolveConfigPath("", nil); err == nil && resolved != "" {
+			lockScope = resolved
+		}
+	}
+	instanceLock, lockErr := acquireGUIInstanceLock(lockScope)
+	if lockErr != nil {
+		if errors.Is(lockErr, errGUIAlreadyRunning) {
+			showGUIAlreadyRunningNotice("MDD Agent GUI 已在运行中，请检查系统托盘或已打开窗口。")
+			return nil
+		}
+		log.Printf("mdd-agent gui instance lock skipped: %v", lockErr)
+	}
+	if instanceLock != nil {
+		defer instanceLock.Close()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

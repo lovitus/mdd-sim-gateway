@@ -184,3 +184,103 @@ func TestExchangeRejectsMalformedRequestBeforeDial(t *testing.T) {
 		t.Fatal("malformed request reached network")
 	}
 }
+
+func TestExchangeIKEPacketsSendsAndReassemblesSKFFragments(t *testing.T) {
+	transport, conn := boundTestTransport(t, 2*time.Second)
+	finishTestInit(t, transport, conn)
+
+	encKey := bytes.Repeat([]byte{0x11}, 16)
+	integKey := bytes.Repeat([]byte{0x22}, 20)
+	keys := ikev2.IKEKeys{
+		Profile: ikev2.KeyMaterialProfile{
+			EncryptionID:            ikev2.ENCR_AES_CBC,
+			EncryptionKeyLength:     16,
+			EncryptionBlockSize:     16,
+			IntegrityID:             ikev2.INTEG_HMAC_SHA1_96,
+			IntegrityKeyLength:      20,
+			IntegrityChecksumLength: 12,
+			PRF:                     5,
+		},
+		SKAi: integKey,
+		SKAr: integKey,
+		SKEi: encKey,
+		SKEr: encKey,
+	}
+	init := ikev2.InitResult{
+		InitiatorSPI:           0x0102030405060708,
+		ResponderSPI:           0x1112131415161718,
+		Keys:                   keys,
+		FragmentationSupported: true,
+	}
+
+	reqDone := make(chan struct{})
+	var infoRes ikev2.InformationalResult
+	var infoErr error
+	go func() {
+		defer close(reqDone)
+		infoRes, infoErr = ikev2.RunInformationalExchange(t.Context(), ikev2.InformationalConfig{
+			Transport: ikev2.RetransmitTransport{Transport: transport, AttemptTimeout: time.Second},
+			Init:      init,
+			Keys:      keys,
+			MessageID: 5,
+			Payloads:  []ikev2.Payload{ikev2.NotifyWithZeroSPI(ikev2.NotifyNATDetectionSourceIP, bytes.Repeat([]byte{0x44}, 1500))},
+		})
+	}()
+
+	// Collect all outbound SKF fragments sent over outerudp.Transport and verify 4-byte non-ESP marker + reassembly.
+	reassembler := ikev2.NewFragmentReassembler(ikev2.MaxIKEFragments, ikev2.DefaultReassemblyTTL)
+	fragCount := 0
+	for {
+		dgram := receiveDatagram(t, conn.outbound)
+		if !hasNonESPMarker(dgram) {
+			t.Fatalf("missing 4-byte non-ESP marker on outbound IKE SKF fragment")
+		}
+		fragCount++
+		reassembled, complete, err := reassembler.AddFragment(dgram[4:], keys, true)
+		if err != nil {
+			t.Fatalf("outbound fragment AddFragment failed: %v", err)
+		}
+		if complete {
+			if len(reassembled.Inner) != 1 || fragCount < 2 {
+				t.Fatalf("expected >=2 outbound fragments, got %d", fragCount)
+			}
+			break
+		}
+	}
+
+	// Send stale MsgID packet + out-of-order responder SKF fragments back over outerudp.
+	staleHdr := ikev2.Header{
+		InitiatorSPI: init.InitiatorSPI,
+		ResponderSPI: init.ResponderSPI,
+		ExchangeType: ikev2.ExchangeINFORMATIONAL,
+		Flags:        ikev2.FlagResponse,
+		MessageID:    4,
+	}
+	_, staleRaw, _ := ikev2.ProtectMessage(staleHdr, keys, false, nil, nil)
+	conn.inbound <- append([]byte{0, 0, 0, 0}, staleRaw...)
+
+	respHdr := ikev2.Header{
+		InitiatorSPI: init.InitiatorSPI,
+		ResponderSPI: init.ResponderSPI,
+		ExchangeType: ikev2.ExchangeINFORMATIONAL,
+		Flags:        ikev2.FlagResponse,
+		MessageID:    5,
+	}
+	respFrags, err := ikev2.ProtectMessageFragmented(respHdr, keys, false, []ikev2.Payload{
+		ikev2.NotifyWithZeroSPI(ikev2.NotifyNATDetectionDestinationIP, bytes.Repeat([]byte{0x66}, 1500)),
+	}, ikev2.DefaultIKEFragmentMTU)
+	if err != nil || len(respFrags) < 2 {
+		t.Fatalf("ProtectMessageFragmented resp len=%d err=%v", len(respFrags), err)
+	}
+	for i := len(respFrags) - 1; i >= 0; i-- {
+		conn.inbound <- append([]byte{0, 0, 0, 0}, respFrags[i]...)
+	}
+
+	<-reqDone
+	if infoErr != nil {
+		t.Fatalf("RunInformationalExchange over outerudp SKF failed: %v", infoErr)
+	}
+	if len(infoRes.Response.Notifies) != 1 || infoRes.NextMessageID != 6 {
+		t.Fatalf("unexpected infoRes: %+v", infoRes)
+	}
+}

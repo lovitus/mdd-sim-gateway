@@ -12,6 +12,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/diagnosticlog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systemstatus"
 )
 
 type supportAgent struct {
@@ -122,14 +123,39 @@ func (s *Server) supportBundle(response http.ResponseWriter, request *http.Reque
 	runtime.Public.TLSFingerprintSHA256 = ""
 	runtime.Public.Certificate = nil
 	runtime.Local = LocalRuntimeInfo{Scope: runtime.Local.Scope, Transport: runtime.Local.Transport}
+
+	egressStatus := any(map[string]any{"available": false})
+	if s.egressBundleSource != nil {
+		if status, egressErr := s.egressBundleSource(); egressErr == nil {
+			egressStatus = redactEgressBundleStatus(status)
+		} else {
+			egressStatus = map[string]any{"available": false, "code": "egress_status_unavailable"}
+		}
+	}
+	notificationsSummary := any(map[string]any{"available": false})
+	if s.notificationsSummary != nil {
+		if summary, notifErr := s.notificationsSummary(); notifErr == nil {
+			notificationsSummary = summary
+		} else {
+			notificationsSummary = map[string]any{"available": false, "code": "notifications_summary_unavailable"}
+		}
+	}
+	systemStatus := any(map[string]any{"available": false})
+	if s.systemStatusSource != nil {
+		systemStatus = redactSystemStatusForBundle(s.systemStatusSource(at))
+	}
+
 	var archive bytes.Buffer
 	writer := zip.NewWriter(&archive)
 	files := map[string]any{
-		"runtime.json":     runtime,
-		"diagnostics.json": diagnostic,
-		"devices.json":     deviceSummary,
-		"catalog.json":     catalogSummary,
-		"line-logs.json":   lineLogs,
+		"runtime.json":               runtime,
+		"diagnostics.json":           diagnostic,
+		"devices.json":               deviceSummary,
+		"catalog.json":               catalogSummary,
+		"line-logs.json":             lineLogs,
+		"egress-status.json":         egressStatus,
+		"notifications-summary.json": notificationsSummary,
+		"system-status.json":         systemStatus,
 	}
 	for name, value := range files {
 		entry, createErr := writer.Create(name)
@@ -185,4 +211,43 @@ func supportDiagnostics(at time.Time, lines []events.LineProjection, agents []ag
 	}
 	sort.Slice(agentSummary, func(i, j int) bool { return agentSummary[i].AgentID < agentSummary[j].AgentID })
 	return map[string]any{"schema_version": 1, "generated_at": at, "agents": agentSummary, "lines": lineFacts}
+}
+
+func redactEgressBundleStatus(status EgressBundleStatus) EgressBundleStatus {
+	status.Error = diagnosticlog.RedactString(status.Error)
+	for i := range status.Profiles {
+		status.Profiles[i].Name = diagnosticlog.RedactString(status.Profiles[i].Name)
+	}
+	for i := range status.Exits {
+		status.Exits[i].Node = diagnosticlog.RedactString(status.Exits[i].Node)
+		status.Exits[i].Error = diagnosticlog.RedactString(status.Exits[i].Error)
+	}
+	return status
+}
+
+func redactSystemStatusForBundle(snap systemstatus.Snapshot) systemstatus.Snapshot {
+	if snap.Network.Value != nil {
+		ifaces := make([]systemstatus.NetworkInterface, len(snap.Network.Value.Interfaces))
+		copy(ifaces, snap.Network.Value.Interfaces)
+		for i := range ifaces {
+			ifaces[i].Addresses = nil
+		}
+		netVal := *snap.Network.Value
+		netVal.Interfaces = ifaces
+		for i := range netVal.Errors {
+			netVal.Errors[i] = diagnosticlog.RedactString(netVal.Errors[i])
+		}
+		snap.Network.Value = &netVal
+	}
+	for i := range snap.Errors {
+		snap.Errors[i] = diagnosticlog.RedactString(snap.Errors[i])
+	}
+	if snap.Systemd.Value != nil {
+		sysVal := *snap.Systemd.Value
+		for i := range sysVal.Errors {
+			sysVal.Errors[i] = diagnosticlog.RedactString(sysVal.Errors[i])
+		}
+		snap.Systemd.Value = &sysVal
+	}
+	return snap
 }

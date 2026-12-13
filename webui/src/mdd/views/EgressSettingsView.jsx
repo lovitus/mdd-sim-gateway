@@ -107,6 +107,7 @@ export function EgressPage({ showToast }) {
   const [revealSensitive, setRevealSensitive] = useState(false)
   const [saving, setSaving] = useState(false)
   const [profileTests, setProfileTests] = useState({})
+  const [exitTests, setExitTests] = useState({})
   const profileTestBusy = useRef(new Set())
   const networkOperationBusy = useRef(false)
   const [remoteModems, setRemoteModems] = useState([])
@@ -171,14 +172,25 @@ export function EgressPage({ showToast }) {
       updates: current.updates?.proxy_profile_id === id
         ? { proxy_mode: 'auto', proxy_profile_id: '' } : current.updates }))
   }
-  const testProfile = async id => {
+  const testProfile = async (id, checkPublicIP = false) => {
     if (networkOperationBusy.current || profileTestBusy.current.has(id)) return
     networkOperationBusy.current = true; setSaving(true)
     profileTestBusy.current.add(id)
     setProfileTests(x => ({ ...x, [id]: { busy: true } }))
     try {
-      const result = await api.testProxyProfile(id, profiles[id])
-      setProfileTests(x => ({ ...x, [id]: { ok: true, latency: result.latency_ms, target: result.target } }))
+      const result = checkPublicIP
+        ? await api.testProxyProfile(id, profiles[id], true)
+        : await api.testProxyProfile(id, profiles[id])
+      setProfileTests(x => ({
+        ...x,
+        [id]: {
+          ok: true,
+          latency: result.latency_ms,
+          target: result.target,
+          publicIP: result.public_ip || null,
+          publicIPError: result.public_ip_error || '',
+        },
+      }))
       showToast(t(profiles[id].type === 'cellular_sim' ? 'Borrowed data UDP test passed ({latency} ms via {target})' : 'Node UDP test passed ({latency} ms via {target})', {
         latency: result.latency_ms, target: result.target || '—' }))
     } catch (error) {
@@ -210,13 +222,27 @@ export function EgressPage({ showToast }) {
       showToast(`${t(stage === 'save' ? 'Configuration save failed' : stage === 'apply' ? 'Configuration saved; application failed or is unconfirmed' : 'Configuration applied; status readback failed')}: ${detail}`)
     } finally {networkOperationBusy.current = false; setSaving(false)}
   }
-  const testAppliedExit = async country => {
+  const testAppliedExit = async (country, checkPublicIP = false) => {
     if (networkOperationBusy.current) return
     networkOperationBusy.current = true; setSaving(true)
+    setExitTests(x => ({ ...x, [country]: { busy: true } }))
     try {
-      const result = await api.testEgress(country)
+      const result = checkPublicIP ? await api.testEgress(country, true) : await api.testEgress(country)
+      setExitTests(x => ({
+        ...x,
+        [country]: {
+          ok: true,
+          latency: result.latency_ms,
+          target: result.target,
+          publicIP: result.public_ip || null,
+          publicIPError: result.public_ip_error || '',
+        },
+      }))
       showToast(t('Applied exit UDP DNS probe passed ({latency} ms via {target})', {latency:result.latency_ms,target:result.target || '—'}))
-    } catch (error) {showToast(error.message)}
+    } catch (error) {
+      setExitTests(x => ({ ...x, [country]: { ok: false, error: error.message } }))
+      showToast(error.message)
+    }
     finally {networkOperationBusy.current = false; setSaving(false)}
   }
   return <div className="u-page">
@@ -264,7 +290,7 @@ export function EgressPage({ showToast }) {
           {profile.type === 'cellular_sim' && <small>{t('The binding follows the ICCID when the SIM moves to another modem or agent.')}</small>}
         </div>
         {profile.type === 'socks5' && <div className="u-proxy-auth"><div><label>{t('Username')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profile.username || ''} onChange={e => patchProfile(id, { username: e.target.value })} /></div><div><label>{t('Password')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="new-password" value={profile.password || ''} onChange={e => patchProfile(id, { password: e.target.value })} /></div></div>}
-        <div className="u-proxy-actions">{['node', 'socks5', 'cellular_sim'].includes(profile.type) && <><button className="btn btn-ghost" disabled={profileTests[id]?.busy} onClick={() => testProfile(id)}>{t(profileTests[id]?.busy ? 'Testing…' : profile.type === 'cellular_sim' ? 'Test borrowed data' : 'Test node UDP')}</button>{profileTests[id]?.ok && <small className="u-test-ok">{t('Passed')} · {profileTests[id].latency} ms</small>}{profileTests[id] && !profileTests[id].busy && !profileTests[id].ok && <small className="u-test-error" title={profileTests[id].error}>{profileTests[id].error || t('Failed')}</small>}</>}<button className="btn btn-ghost u-proxy-remove" onClick={() => removeProfile(id)}>{t('Remove')}</button></div>
+        <div className="u-proxy-actions">{['node', 'socks5', 'cellular_sim'].includes(profile.type) && <><button className="btn btn-ghost" disabled={profileTests[id]?.busy} onClick={() => testProfile(id)}>{t(profileTests[id]?.busy ? 'Testing…' : profile.type === 'cellular_sim' ? 'Test borrowed data' : 'Test node UDP')}</button>{['node', 'socks5'].includes(profile.type) && <button className="btn btn-ghost" disabled={profileTests[id]?.busy} onClick={() => testProfile(id, true)}>{t('Check exit IP')}</button>}{profileTests[id]?.ok && <small className="u-test-ok">{t('Passed')} · {profileTests[id].latency} ms{profileTests[id].publicIP ? ` · ${profileTests[id].publicIP.ip}${profileTests[id].publicIP.country_code ? ` (${profileTests[id].publicIP.country_code})` : ''}` : ''}</small>}{profileTests[id]?.publicIPError && <small className="u-test-error">{profileTests[id].publicIPError}</small>}{profileTests[id] && !profileTests[id].busy && !profileTests[id].ok && <small className="u-test-error" title={profileTests[id].error}>{profileTests[id].error || t('Failed')}</small>}</>}<button className="btn btn-ghost u-proxy-remove" onClick={() => removeProfile(id)}>{t('Remove')}</button></div>
         {profile.type === 'cellular_sim' && profile.sim_iccid && <DonorBudget key={profile.sim_iccid} card={profile.sim_iccid} lineID={remoteModems.find(modem => modem.iccid === profile.sim_iccid)?.line_id} showToast={showToast}/>}
       </div>
     })}</div>}
@@ -347,7 +373,9 @@ export function EgressPage({ showToast }) {
                 : t('Preferred: a failing line moves to another node, and returns to this one the next time the exit has to change anyway.')}</p></>}</>
           : <div className="u-detail"><span>{t('Current node')}</span><b className="u-proxy-node-text"><ProxyNodeName text={st?.node || '—'} /></b></div>}
         {st?.error && <p className="u-error">{st.error}</p>}
-        <div className="u-inline"><button className="btn btn-ghost" onClick={() => testAppliedExit(country)}>{t('Test applied exit')}</button><button className="btn btn-ghost" onClick={() => removeExit(country)}>{t('Remove')}</button></div>
+        {exitTests[country]?.publicIP && <p className="u-note mono">{t('Exit public IP')}: {exitTests[country].publicIP.ip}{exitTests[country].publicIP.country_code ? ` (${exitTests[country].publicIP.country_code})` : ''}{exitTests[country].publicIP.city ? ` · ${exitTests[country].publicIP.city}` : ''}</p>}
+        {exitTests[country]?.publicIPError && <p className="u-error">{exitTests[country].publicIPError}</p>}
+        <div className="u-inline"><button className="btn btn-ghost" onClick={() => testAppliedExit(country)}>{t('Test applied exit')}</button><button className="btn btn-ghost" onClick={() => testAppliedExit(country, true)}>{t('Check exit IP')}</button><button className="btn btn-ghost" onClick={() => removeExit(country)}>{t('Remove')}</button></div>
       </div>
     })}</div>}
     <button className="btn btn-primary" disabled={saving} onClick={save}>{t('Save and apply')}</button>

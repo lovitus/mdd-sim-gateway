@@ -43,9 +43,12 @@ export const networkAPI = {
     }
     return result
   },
-  async testProxyProfile(profileID, profile) {
+  async testProxyProfile(profileID, profile, checkPublicIP = false) {
     if (!saved) throw new Error('egress_revision_missing')
-    const response = await go.testEgressProfile(profileID,saved.__revision,networkProfileWire(profile))
+    const wire = networkProfileWire(profile)
+    const response = checkPublicIP === true
+      ? await go.testEgressProfile(profileID, saved.__revision, wire, true)
+      : await go.testEgressProfile(profileID, saved.__revision, wire)
     return { ...response.result, ok:true, config_revision:response.config_revision }
   },
 }

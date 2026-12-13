@@ -24,7 +24,7 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
     public static final class Profile {
         public final String iccid;
         public String state;
-        public final String nickname;
+        public String nickname;
         public final String spn;
         public final String profileName;
 
@@ -112,6 +112,8 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
             "mcc", "234",
             "mnc", "15",
             "msisdn", "+447700900123",
+            "ef_spn", "Vodafone UK",
+            "ef_gid1", "00",
             "epdg_fqdn", "epdg.epc.mnc015.mcc234.pub.3gppnetwork.org"
         ).toString();
     }
@@ -135,6 +137,8 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
             "eid", DEFAULT_EID,
             "default_smdp", "smdp.carrier.test",
             "free_nvm_bytes", 131072,
+            "aid_hex", "A0000005591010FFFFFFFF8900000100",
+            "firmware", "4.3.0",
             "profiles", arr
         ).toString();
     }
@@ -154,6 +158,25 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
             target.state = enabled ? "enabled" : "disabled";
         }
         return "{\"ok\":true}";
+    }
+
+    @Override
+    public String esimSetNickname(long handle, String requestJson) {
+        try {
+            JSONObject req = new JSONObject(requestJson);
+            String iccid = req.optString("iccid", "");
+            String nickname = req.optString("nickname", "");
+            synchronized (profiles) {
+                Profile target = profiles.get(iccid);
+                if (target == null) {
+                    return Json.obj("ok", false, "error", "Profile not found").toString();
+                }
+                target.nickname = nickname;
+            }
+            return "{\"ok\":true}";
+        } catch (JSONException e) {
+            return Json.obj("ok", false, "error", e.getMessage()).toString();
+        }
     }
 
     @Override
@@ -223,6 +246,20 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
             "iccid", iccid,
             "service_provider_name", "Carrier Three",
             "profile_name", "Instant Plan"
+        ).toString();
+    }
+
+    @Override
+    public String vowifiResolveCarrierCompat(String configJson) {
+        return Json.obj(
+            "ok", true,
+            "profile_name", "UK Vodafone (234-15)",
+            "score", 10,
+            "ims_apn", "ims",
+            "pdn_family", "dual",
+            "sip_network", "tcp",
+            "codec", "AMR-WB",
+            "user_equals_phone", true
         ).toString();
     }
 

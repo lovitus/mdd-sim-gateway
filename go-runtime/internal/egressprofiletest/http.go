@@ -22,16 +22,19 @@ type Store interface {
 }
 
 type Prober func(context.Context, string, string, egressconfig.Profile) (egressexec.ProfileProbeResult, error)
+type OptionsProber func(context.Context, egressexec.ProfileProbeOptions) (egressexec.ProfileProbeResult, error)
 type CellularProber func(context.Context, string) (egressprobe.Result, error)
 
 type Handler struct {
-	store    Store
-	binary   string
-	root     string
-	probe    Prober
-	cellular CellularProber
-	mu       sync.Mutex
-	working  map[string]struct{}
+	store       Store
+	binary      string
+	xrayBinary  string
+	root        string
+	probe       Prober
+	probeWithIP OptionsProber
+	cellular    CellularProber
+	mu          sync.Mutex
+	working     map[string]struct{}
 }
 
 func NewHandler(store Store, binary, root string, cellular ...CellularProber) (*Handler, error) {
@@ -41,8 +44,14 @@ func NewHandler(store Store, binary, root string, cellular ...CellularProber) (*
 	if len(cellular) > 1 {
 		return nil, errors.New("multiple cellular profile probes")
 	}
-	handler := &Handler{store: store, binary: binary, root: root, probe: egressexec.ProbeProfile,
-		working: map[string]struct{}{}}
+	handler := &Handler{
+		store:       store,
+		binary:      binary,
+		root:        root,
+		probe:       egressexec.ProbeProfile,
+		probeWithIP: egressexec.ProbeProfileWithOptions,
+		working:     map[string]struct{}{},
+	}
 	if len(cellular) == 1 {
 		handler.cellular = cellular[0]
 	}
@@ -57,6 +66,7 @@ func NewHandlerWithXray(store Store, binary, xray, root string, cellular ...Cell
 	if err != nil {
 		return nil, err
 	}
+	handler.xrayBinary = xray
 	handler.probe = func(ctx context.Context, binary, root string, profile egressconfig.Profile) (egressexec.ProfileProbeResult, error) {
 		return egressexec.ProbeProfileWithXray(ctx, binary, xray, root, profile)
 	}
@@ -96,7 +106,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	}
 	profile, found := snapshot.Config.Profiles[profileID]
 	var input struct {
-		Profile *egressconfig.Profile `json:"profile,omitempty"`
+		Profile       *egressconfig.Profile `json:"profile,omitempty"`
+		CheckPublicIP bool                  `json:"check_public_ip,omitempty"`
 	}
 	if decodeErr := httpx.DecodeStrictJSON(response, request, 64<<10, &input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_egress_profile_test"})
@@ -110,6 +121,9 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		return
 	}
 	budget := 12 * time.Second
+	if input.CheckPublicIP {
+		budget = 18 * time.Second
+	}
 	if profile.Type == "cellular_sim" {
 		budget = time.Minute
 	}
@@ -122,7 +136,15 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 			var probe egressprobe.Result
 			probe, err = handler.cellular(ctx, profile.SIMICCID)
 			result = egressexec.ProfileProbeResult{Node: "cellular_sim", LatencyMS: probe.LatencyMS, Target: probe.Target, AttemptedTargets: probe.AttemptedTargets}
+			if err == nil && input.CheckPublicIP {
+				result.PublicIPError = "public IP probe is unsupported for cellular_sim profiles"
+			}
 		}
+	} else if input.CheckPublicIP && handler.probeWithIP != nil {
+		result, err = handler.probeWithIP(ctx, egressexec.ProfileProbeOptions{
+			Binary: handler.binary, XrayBinary: handler.xrayBinary, StateRoot: handler.root,
+			Profile: profile, CheckPublicIP: true,
+		})
 	} else {
 		result, err = handler.probe(ctx, handler.binary, handler.root, profile)
 	}

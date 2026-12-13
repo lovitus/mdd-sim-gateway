@@ -20,22 +20,29 @@ type windowsDesktopWorkspace struct {
 	comms    *desktopCommsEngine
 	localOps localOpsPipeClient
 
-	mu                 sync.Mutex
-	bgOnce             sync.Once
-	started            atomic.Bool
-	closed             atomic.Bool
-	bgCtx              context.Context
-	bgCancel           context.CancelFunc
-	bgWG               sync.WaitGroup
-	localStatus        *localStatusResponse
-	localStatusErr     string
-	lastAudioEnumAt    time.Time
-	selectedLineID     string
-	selectedCallMode   string
-	selectedSMSMode    string
-	selectedConvoKey   string
-	lastRenderedDigest string
-	lastDevicesDigest  string
+	mu                    sync.Mutex
+	bgOnce                sync.Once
+	started               atomic.Bool
+	closed                atomic.Bool
+	bgCtx                 context.Context
+	bgCancel              context.CancelFunc
+	bgWG                  sync.WaitGroup
+	localStatus           *localStatusResponse
+	localStatusErr        string
+	lastAudioEnumAt       time.Time
+	selectedLineID        string
+	selectedCallMode      string
+	selectedSMSMode       string
+	selectedConvoKey      string
+	composeNewSMS         bool
+	lastRenderedDigest    string
+	lastRecentCallsDigest string
+	lastDevicesDigest     string
+	prefsPath             string
+	audioPrefsLoaded      bool
+	refreshingAudio       atomic.Bool
+	suppressSelectRender  atomic.Bool
+	callTickerCancel      context.CancelFunc
 
 	// Header widgets
 	operatorChip   *widget.Label
@@ -55,24 +62,29 @@ type windowsDesktopWorkspace struct {
 	diagnosticsTab *container.TabItem
 
 	// Comms tab widgets
-	lineSelect        *widget.Select
-	callModeSelect    *widget.Select
-	playbackSelect    *widget.Select
-	captureSelect     *widget.Select
-	dialEntry         *widget.Entry
-	callBtn           *widget.Button
-	activeCallBox     *fyne.Container
-	activeCallLabel   *widget.Label
-	muteBtn           *widget.Button
-	hangupBtn         *widget.Button
-	callStatusLabel   *widget.Label
-	convoListBox      *fyne.Container
-	threadBox         *fyne.Container
-	smsTransportSel   *widget.Select
-	smsRecipientEntry *widget.Entry
-	smsBodyEntry      *widget.Entry
-	smsSendBtn        *widget.Button
-	smsStatusLabel    *widget.Label
+	lineSelect         *widget.Select
+	lineStatusBadge    *widget.Label
+	callModeSelect     *widget.Select
+	playbackSelect     *widget.Select
+	captureSelect      *widget.Select
+	probeAudioBtn      *widget.Button
+	dialEntry          *widget.Entry
+	callBtn            *widget.Button
+	dialReadinessHint  *widget.Label
+	activeCallBox      *fyne.Container
+	activeCallLabel    *widget.Label
+	muteBtn            *widget.Button
+	hangupBtn          *widget.Button
+	callStatusLabel    *widget.Label
+	recentCallsBox     *fyne.Container
+	convoListBox       *fyne.Container
+	threadBox          *fyne.Container
+	smsTransportSel    *widget.Select
+	smsRecipientEntry  *widget.Entry
+	smsBodyEntry       *widget.Entry
+	smsSendBtn         *widget.Button
+	smsUncertainBanner *widget.Label
+	smsStatusLabel     *widget.Label
 
 	// Devices & 4G tab widgets
 	localReadersBox *fyne.Container
@@ -276,9 +288,14 @@ func (ws *windowsDesktopWorkspace) onClosed() {
 	ws.mu.Lock()
 	ws.closed.Store(true)
 	ws.started.Store(false)
+	tickerCancel := ws.callTickerCancel
+	ws.callTickerCancel = nil
 	cancel := ws.bgCancel
 	comms := ws.comms
 	ws.mu.Unlock()
+	if tickerCancel != nil {
+		tickerCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -286,6 +303,68 @@ func (ws *windowsDesktopWorkspace) onClosed() {
 		comms.Close()
 	}
 	ws.bgWG.Wait()
+}
+
+func (ws *windowsDesktopWorkspace) getPrefsPath() string {
+	ws.mu.Lock()
+	p := ws.prefsPath
+	ws.mu.Unlock()
+	if p != "" {
+		return p
+	}
+	return defaultDesktopPrefsPath()
+}
+
+func (ws *windowsDesktopWorkspace) fetchServiceDiagnostics(ctx context.Context) ([]string, string, error) {
+	ops := ws.getLocalOps()
+	if ops == nil {
+		return nil, "", nil
+	}
+	diag, err := ops.Diagnostics(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	return diag.Logs, diag.BuildVersion, nil
+}
+
+func (ws *windowsDesktopWorkspace) syncCallTicker(active *activeCallSession) {
+	shouldRun := active != nil && active.Phase == "active" && !ws.closed.Load()
+	ws.mu.Lock()
+	running := ws.callTickerCancel != nil
+	if !shouldRun {
+		cancel := ws.callTickerCancel
+		ws.callTickerCancel = nil
+		ws.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	if running {
+		ws.mu.Unlock()
+		return
+	}
+	tCtx, tCancel := context.WithCancel(ws.baseCtx())
+	ws.callTickerCancel = tCancel
+	ws.mu.Unlock()
+
+	ws.launchBG(func(context.Context) {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-tCtx.Done():
+				return
+			case <-ticker.C:
+				doFyneUI(func() {
+					if ws.closed.Load() || tCtx.Err() != nil {
+						return
+					}
+					ws.updateActiveCallLabelFromEngine()
+				})
+			}
+		}
+	})
 }
 
 func (ws *windowsDesktopWorkspace) selectCommsTab() {
@@ -331,6 +410,9 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 	ls := ws.localStatus
 	lsErr := ws.localStatusErr
 	ws.mu.Unlock()
+	if ls != nil && ls.BuildVersion != "" && ws.ctrl != nil {
+		ws.ctrl.updateVersionSkewBanner(ls.BuildVersion)
+	}
 
 	if st.Authenticated {
 		ws.operatorChip.Importance = widget.SuccessImportance

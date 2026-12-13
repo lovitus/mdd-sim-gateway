@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/mobilevowifi"
@@ -17,6 +18,9 @@ type SIMIdentity struct {
 	MCC              string   `json:"mcc,omitempty"`
 	MNC              string   `json:"mnc,omitempty"`
 	MSISDN           string   `json:"msisdn,omitempty"`
+	SPN              string   `json:"ef_spn,omitempty"`
+	GID1             string   `json:"ef_gid1,omitempty"`
+	GID2             string   `json:"ef_gid2,omitempty"`
 	IMPI             string   `json:"impi,omitempty"`
 	IMPU             []string `json:"impu,omitempty"`
 	IMSDomain        string   `json:"ims_domain,omitempty"`
@@ -28,6 +32,7 @@ type SIMIdentity struct {
 	EPDGFQDN         string   `json:"epdg_fqdn,omitempty"`
 	PANI             string   `json:"pani,omitempty"`
 	AccessType       string   `json:"access_type,omitempty"`
+	CarrierProfile   string   `json:"carrier_profile,omitempty"`
 	PINRequired      bool     `json:"pin_required,omitempty"`
 	ErrorCode        string   `json:"error_code,omitempty"`
 }
@@ -86,6 +91,16 @@ func ReadSIMIdentity(transport ApduTransport) (SIMIdentity, error) {
 		out.MSISDN = msisdn
 	}
 
+	if spnRaw, err := readTransparentEFAutoLen(transport, 0x6F46); err == nil {
+		out.SPN = decodeEFSPN(spnRaw)
+	}
+	if gid1Raw, err := readTransparentEFAutoLen(transport, 0x6F3E); err == nil {
+		out.GID1 = decodeEFGIDHex(gid1Raw)
+	}
+	if gid2Raw, err := readTransparentEFAutoLen(transport, 0x6F3F); err == nil {
+		out.GID2 = decodeEFGIDHex(gid2Raw)
+	}
+
 	if ust, err := readTransparentEFAutoLen(transport, 0x6F38); err == nil {
 		out.USTEPDGSelection = serviceBitmapEnabled(ust, 87)
 		out.USTIMSConfig = serviceBitmapEnabled(ust, 95)
@@ -94,7 +109,23 @@ func ReadSIMIdentity(transport ApduTransport) (SIMIdentity, error) {
 	if epdg, err := mobilevowifi.DeriveEPDGFQDN(out.MCC, out.MNC); err == nil {
 		out.EPDGFQDN = epdg
 	}
-	out.PANI, out.AccessType = mobilevowifi.ApplyCarrierSIPDefaults(out.MCC, out.MNC, out.IMSI, out.ICCID)
+	compat := mobilevowifi.ResolveCarrierCompat(mobilevowifi.Config{
+		CardID: out.ICCID,
+		ICCID:  out.ICCID,
+		IMSI:   out.IMSI,
+		MCC:    out.MCC,
+		MNC:    out.MNC,
+		HPLMN:  out.MCC + out.MNC,
+		EFSPN:  out.SPN,
+		EFGID1: out.GID1,
+		EFGID2: out.GID2,
+	})
+	out.PANI = compat.AccessNetworkInfo
+	out.AccessType = compat.AccessType
+	out.CarrierProfile = compat.ProfileName
+	if out.PANI == "" && out.AccessType == "" {
+		out.PANI, out.AccessType = mobilevowifi.ApplyCarrierSIPDefaults(out.MCC, out.MNC, out.IMSI, out.ICCID)
+	}
 
 	// Best-effort ISIM inspection for EF_IST, EF_IMPI, EF_DOMAIN, EF_IMPU.
 	if err := selectSIMApplication(transport, "isim"); err == nil {
@@ -434,4 +465,85 @@ func decodeTONNPIBCD(field []byte) (string, error) {
 		return "+" + digits, nil
 	}
 	return digits, nil
+}
+
+func decodeEFGIDHex(raw []byte) string {
+	end := len(raw)
+	for end > 0 && raw[end-1] == 0xFF {
+		end--
+	}
+	if end == 0 {
+		return ""
+	}
+	return strings.ToUpper(hex.EncodeToString(raw[:end]))
+}
+
+// decodeEFSPN decodes EF_SPN (0x6F46) per 3GPP TS 31.102 §4.2.12 and TS 31.101 Annex A.
+func decodeEFSPN(raw []byte) string {
+	if len(raw) <= 1 {
+		return ""
+	}
+	data := raw[1:] // byte 0 is display condition
+	end := len(data)
+	for end > 0 && data[end-1] == 0xFF {
+		end--
+	}
+	if end == 0 {
+		return ""
+	}
+	payload := data[:end]
+	switch payload[0] {
+	case 0x80:
+		if len(payload) < 3 {
+			return ""
+		}
+		u16 := make([]uint16, 0, (len(payload)-1)/2)
+		for i := 1; i+1 < len(payload); i += 2 {
+			u16 = append(u16, uint16(payload[i])<<8|uint16(payload[i+1]))
+		}
+		return strings.TrimSpace(string(utf16.Decode(u16)))
+	case 0x81:
+		if len(payload) < 4 {
+			return ""
+		}
+		n := int(payload[1])
+		base := rune(payload[2]) << 7
+		var b strings.Builder
+		for i := 3; i < len(payload) && b.Len() < n; i++ {
+			ch := payload[i]
+			if ch&0x80 != 0 {
+				b.WriteRune(base + rune(ch&0x7F))
+			} else {
+				b.WriteByte(ch)
+			}
+		}
+		return strings.TrimSpace(b.String())
+	case 0x82:
+		if len(payload) < 5 {
+			return ""
+		}
+		n := int(payload[1])
+		base := rune(payload[2])<<8 | rune(payload[3])
+		var b strings.Builder
+		for i := 4; i < len(payload) && b.Len() < n; i++ {
+			ch := payload[i]
+			if ch&0x80 != 0 {
+				b.WriteRune(base + rune(ch&0x7F))
+			} else {
+				b.WriteByte(ch)
+			}
+		}
+		return strings.TrimSpace(b.String())
+	default:
+		var b strings.Builder
+		for _, ch := range payload {
+			if ch == 0xFF || ch == 0x00 {
+				continue
+			}
+			if ch >= 0x20 && ch <= 0x7E {
+				b.WriteByte(ch)
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
 }

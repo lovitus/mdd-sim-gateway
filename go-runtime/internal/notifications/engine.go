@@ -44,10 +44,10 @@ func NewEngine(config EngineConfig) (*Engine, error) {
 		config.Now = time.Now
 	}
 	ctx, cancel := context.WithCancel(config.Context)
-	wakes := map[string]chan struct{}{
-		ChannelWebhook:  make(chan struct{}, 1),
-		ChannelTelegram: make(chan struct{}, 1),
-		ChannelPushPlus: make(chan struct{}, 1),
+	channels := RegisteredChannels()
+	wakes := make(map[string]chan struct{}, len(channels))
+	for _, channel := range channels {
+		wakes[channel] = make(chan struct{}, 1)
 	}
 	return &Engine{store: config.Store, sender: config.Sender, verifier: config.Verifier,
 		now: config.Now, ctx: ctx, cancel: cancel, wakes: wakes,
@@ -77,7 +77,7 @@ func (engine *Engine) Start() error {
 		return nil
 	}
 	engine.started = true
-	for _, channel := range []string{ChannelWebhook, ChannelTelegram, ChannelPushPlus} {
+	for _, channel := range RegisteredChannels() {
 		engine.wait.Add(1)
 		go engine.runChannel(channel)
 	}

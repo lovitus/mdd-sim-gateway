@@ -25,9 +25,14 @@ type VoWiFiRegisterConfig struct {
 	LineID            string   `json:"line_id,omitempty"`
 	DeviceID          string   `json:"device_id,omitempty"`
 	CardID            string   `json:"card_id,omitempty"`
+	ICCID             string   `json:"iccid,omitempty"`
 	IMSI              string   `json:"imsi,omitempty"`
 	MCC               string   `json:"mcc,omitempty"`
 	MNC               string   `json:"mnc,omitempty"`
+	HPLMN             string   `json:"hplmn,omitempty"`
+	EFSPN             string   `json:"ef_spn,omitempty"`
+	EFGID1            string   `json:"ef_gid1,omitempty"`
+	EFGID2            string   `json:"ef_gid2,omitempty"`
 	IMEI              string   `json:"imei,omitempty"`
 	SMSC              string   `json:"smsc,omitempty"`
 	EPDGAddress       string   `json:"epdg_address,omitempty"`
@@ -43,6 +48,7 @@ type VoWiFiRegisterConfig struct {
 	AccessNetworkInfo string   `json:"access_network_info,omitempty"`
 	VisitedNetworkID  string   `json:"visited_network_id,omitempty"`
 	AccessType        string   `json:"access_type,omitempty"`
+	UserEqualsPhone   bool     `json:"user_equals_phone,omitempty"`
 	SIPNetwork        string   `json:"sip_network,omitempty"`
 	Codec             string   `json:"codec,omitempty"`
 	MediaBufferMS     int      `json:"media_buffer_ms,omitempty"`
@@ -163,6 +169,10 @@ func (r *Runtime) EsimSetProfileState(iccid string, enabled bool) error {
 	return SetEsimProfileState(r.lockedApdu(), iccid, enabled)
 }
 
+func (r *Runtime) EsimSetNickname(req SetNicknameRequest) error {
+	return SetEsimProfileNickname(r.lockedApdu(), req)
+}
+
 func (r *Runtime) EsimDeleteProfile(iccid string) (*EsimDeleteResult, error) {
 	return DeleteEsimProfile(r.lockedApdu(), iccid)
 }
@@ -197,7 +207,7 @@ func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status,
 	if len(cfg.DnsServers) > 0 {
 		r.UpdateDnsServers(cfg.DnsServers)
 	}
-	// If offline SIM identity was not pre-supplied, extract EF_IMSI, EF_AD, EF_MSISDN, EF_UST/EF_IST via APDU.
+	// If offline SIM identity was not pre-supplied, extract EF_IMSI, EF_AD, EF_MSISDN, EF_SPN, EF_GID1, EF_GID2, EF_UST/EF_IST via APDU.
 	if strings.TrimSpace(cfg.IMSI) == "" || strings.TrimSpace(cfg.MCC) == "" || strings.TrimSpace(cfg.MNC) == "" {
 		simID, err := r.ReadSIMIdentity()
 		if err != nil {
@@ -212,8 +222,23 @@ func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status,
 		if cfg.MNC == "" {
 			cfg.MNC = simID.MNC
 		}
+		if cfg.HPLMN == "" && simID.MCC != "" && simID.MNC != "" {
+			cfg.HPLMN = simID.MCC + simID.MNC
+		}
+		if cfg.ICCID == "" {
+			cfg.ICCID = simID.ICCID
+		}
 		if cfg.CardID == "" {
 			cfg.CardID = simID.ICCID
+		}
+		if cfg.EFSPN == "" {
+			cfg.EFSPN = simID.SPN
+		}
+		if cfg.EFGID1 == "" {
+			cfg.EFGID1 = simID.GID1
+		}
+		if cfg.EFGID2 == "" {
+			cfg.EFGID2 = simID.GID2
 		}
 		if cfg.EPDGAddress == "" {
 			cfg.EPDGAddress = simID.EPDGFQDN
@@ -235,39 +260,7 @@ func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status,
 		}
 	}
 
-	clientCfg := mobilevowifi.Config{
-		LineID:            cfg.LineID,
-		DeviceID:          cfg.DeviceID,
-		CardID:            cfg.CardID,
-		IMSI:              cfg.IMSI,
-		MCC:               cfg.MCC,
-		MNC:               cfg.MNC,
-		IMEI:              cfg.IMEI,
-		SMSC:              cfg.SMSC,
-		EPDGAddress:       cfg.EPDGAddress,
-		PCSCF:             cfg.PCSCF,
-		IMSAPN:            cfg.IMSAPN,
-		IDRMode:           cfg.IDRMode,
-		PDNFamily:         cfg.PDNFamily,
-		IMPI:              cfg.IMPI,
-		IMPU:              cfg.IMPU,
-		IMSDomain:         cfg.IMSDomain,
-		AKAAppPreference:  cfg.AKAAppPreference,
-		UserAgent:         cfg.UserAgent,
-		AccessNetworkInfo: cfg.AccessNetworkInfo,
-		VisitedNetworkID:  cfg.VisitedNetworkID,
-		AccessType:        cfg.AccessType,
-		SIPNetwork:        cfg.SIPNetwork,
-		Codec:             cfg.Codec,
-		MediaBufferMS:     cfg.MediaBufferMS,
-		SIMAuth:           newLocalSIMAKA(r.lockedApdu()),
-		ResolveContext:    r.dns.ResolveContext,
-		OnEvent: func(ev mobilevowifi.Event) {
-			raw, _ := json.Marshal(ev)
-			r.emitEvent(string(ev.Kind), string(raw))
-		},
-		Audio: r.audio,
-	}
+	clientCfg := toMobileConfig(cfg, r)
 
 	client, err := mobilevowifi.NewClient(clientCfg)
 	if err != nil {
@@ -392,4 +385,65 @@ func (r *Runtime) PushUplinkPCM(sampleRate int, pcm []byte) error {
 		return err
 	}
 	return client.PushUplinkPCM(sampleRate, pcm)
+}
+
+func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
+	hplmn := strings.TrimSpace(cfg.HPLMN)
+	if hplmn == "" && cfg.MCC != "" && cfg.MNC != "" {
+		hplmn = cfg.MCC + cfg.MNC
+	}
+	iccid := strings.TrimSpace(cfg.ICCID)
+	if iccid == "" {
+		iccid = strings.TrimSpace(cfg.CardID)
+	}
+	cardID := strings.TrimSpace(cfg.CardID)
+	if cardID == "" {
+		cardID = iccid
+	}
+	out := mobilevowifi.Config{
+		LineID:            cfg.LineID,
+		DeviceID:          cfg.DeviceID,
+		CardID:            cardID,
+		ICCID:             iccid,
+		IMSI:              cfg.IMSI,
+		MCC:               cfg.MCC,
+		MNC:               cfg.MNC,
+		HPLMN:             hplmn,
+		EFSPN:             cfg.EFSPN,
+		EFGID1:            cfg.EFGID1,
+		EFGID2:            cfg.EFGID2,
+		IMEI:              cfg.IMEI,
+		SMSC:              cfg.SMSC,
+		EPDGAddress:       cfg.EPDGAddress,
+		PCSCF:             cfg.PCSCF,
+		IMSAPN:            cfg.IMSAPN,
+		IDRMode:           cfg.IDRMode,
+		PDNFamily:         cfg.PDNFamily,
+		IMPI:              cfg.IMPI,
+		IMPU:              cfg.IMPU,
+		IMSDomain:         cfg.IMSDomain,
+		AKAAppPreference:  cfg.AKAAppPreference,
+		UserAgent:         cfg.UserAgent,
+		AccessNetworkInfo: cfg.AccessNetworkInfo,
+		VisitedNetworkID:  cfg.VisitedNetworkID,
+		AccessType:        cfg.AccessType,
+		UserEqualsPhone:   cfg.UserEqualsPhone,
+		SIPNetwork:        cfg.SIPNetwork,
+		Codec:             cfg.Codec,
+		MediaBufferMS:     cfg.MediaBufferMS,
+	}
+	if r != nil {
+		out.SIMAuth = newLocalSIMAKA(r.lockedApdu())
+		out.ResolveContext = r.dns.ResolveContext
+		out.OnEvent = func(ev mobilevowifi.Event) {
+			raw, _ := json.Marshal(ev)
+			r.emitEvent(string(ev.Kind), string(raw))
+		}
+		out.Audio = r.audio
+	}
+	return out
+}
+
+func ResolveVoWiFiCarrierCompat(cfg VoWiFiRegisterConfig) mobilevowifi.CarrierCompatResult {
+	return mobilevowifi.ResolveCarrierCompat(toMobileConfig(cfg, nil))
 }

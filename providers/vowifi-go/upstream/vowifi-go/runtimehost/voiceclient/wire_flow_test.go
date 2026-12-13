@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2022,4 +2025,308 @@ func reserveTestUDPPort(t *testing.T) int {
 		t.Fatalf("Close(reserve) error = %v", err)
 	}
 	return port
+}
+
+func TestWireSIPFlowMixedTransportPortUSAndEphemeralPortC(t *testing.T) {
+	tcpListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpListener.Close()
+
+	go func() {
+		conn, err := tcpListener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		raw, err := ReadSIPStreamMessage(reader)
+		if err != nil {
+			return
+		}
+		req, err := ParseSIPRequest(raw)
+		if err != nil {
+			return
+		}
+		wire, _ := BuildSIPResponseWire(req, 200, "OK", nil, nil)
+		_, _ = conn.Write(wire)
+	}()
+
+	portUS := reserveTestUDPPort(t)
+	received := make(chan string, 4)
+	flow := &WireSIPFlow{
+		Network:             "tcp4",
+		ServerAddr:          tcpListener.Addr().String(),
+		LocalAddr:           "127.0.0.1:0",
+		Timeout:             time.Second,
+		ListenContext:       func(ctx context.Context, network, addr string) (net.Listener, error) { return (&net.ListenConfig{}).Listen(ctx, network, addr) },
+		ListenPacketContext: func(ctx context.Context, network, addr string) (net.PacketConn, error) { return (&net.ListenConfig{}).ListenPacket(ctx, network, addr) },
+		IncomingHandler: SIPIncomingRequestHandlerFunc(func(_ context.Context, req SIPIncomingRequest) []SIPIncomingResponse {
+			callID := ""
+			if vals := req.Headers["Call-ID"]; len(vals) > 0 {
+				callID = vals[0]
+			}
+			received <- req.Method + ":" + callID
+			return []SIPIncomingResponse{{StatusCode: 200, Reason: "OK"}}
+		}),
+		SecurityInstaller: &resettableSecurityInstaller{},
+	}
+	defer flow.Close()
+
+	if err := flow.UseSecurityAssociation(context.Background(), IMSSecurityAssociationInstallRequest{
+		LocalEndpoint:  IMSSecurityAssociationEndpoint{Address: "127.0.0.1", Port: 0},
+		RemoteEndpoint: IMSSecurityAssociationEndpoint{Address: "127.0.0.1", Port: tcpListener.Addr().(*net.TCPAddr).Port},
+		ClientAgreement: SecurityAgreement{
+			PortServer: portUS,
+		},
+		Agreement: SecurityAgreement{
+			PortClient: 59999, // Ephemeral peer requests will NOT use 59999.
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if resp, err := flow.RoundTripRegister(context.Background(), RegisterMessage{
+		URI: "sip:ims.example",
+		Headers: map[string]string{
+			"To": "<sip:user@example>", "From": "<sip:user@example>;tag=t",
+			"Contact": "<sip:user@127.0.0.1>", "Call-ID": "mixed-reg", "CSeq": "1 REGISTER", "Max-Forwards": "70",
+		},
+	}); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("REGISTER err=%v status=%d", err, resp.StatusCode)
+	}
+
+	// 1. Send UDP MESSAGE from an ephemeral source port (!= 59999) to protected port-us.
+	udpSender, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: portUS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSender.Close()
+	udpWire := []byte("MESSAGE sip:user@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:41111;branch=z9hG4bK-udp\r\nFrom: <sip:peer@ims.example>;tag=p\r\nTo: <sip:user@ims.example>\r\nCall-ID: mt-sms-udp\r\nCSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n")
+	if _, err := udpSender.Write(udpWire); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	_ = udpSender.SetReadDeadline(time.Now().Add(time.Second))
+	n, err := udpSender.Read(buf)
+	if err != nil {
+		t.Fatalf("expected UDP 200 OK on port-us from ephemeral source port: %v", err)
+	}
+	resp, err := ParseSIPResponse(buf[:n])
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("unexpected UDP reply: %+v err=%v", resp, err)
+	}
+
+	// 2. Send TCP INVITE from an ephemeral source port (!= 59999) to protected port-us.
+	portAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(portUS))
+	tcpSender, err := net.DialTimeout("tcp4", portAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpSender.Close()
+	tcpWire := []byte("INVITE sip:user@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/TCP 127.0.0.1:42222;branch=z9hG4bK-tcp\r\nFrom: <sip:peer@ims.example>;tag=p\r\nTo: <sip:user@ims.example>\r\nCall-ID: mt-call-tcp\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n")
+	if _, err := tcpSender.Write(tcpWire); err != nil {
+		t.Fatal(err)
+	}
+	_ = tcpSender.SetReadDeadline(time.Now().Add(time.Second))
+	tcpRaw, err := ReadSIPStreamMessage(bufio.NewReader(tcpSender))
+	if err != nil {
+		t.Fatalf("expected TCP 200 OK on port-us from ephemeral source port: %v", err)
+	}
+	tcpResp, err := ParseSIPResponse(tcpRaw)
+	if err != nil || tcpResp.StatusCode != 200 {
+		t.Fatalf("unexpected TCP reply: %+v err=%v", tcpResp, err)
+	}
+
+	gotA := <-received
+	gotB := <-received
+	if (gotA != "MESSAGE:mt-sms-udp" && gotB != "MESSAGE:mt-sms-udp") ||
+		(gotA != "INVITE:mt-call-tcp" && gotB != "INVITE:mt-call-tcp") {
+		t.Fatalf("unexpected received requests: %q, %q", gotA, gotB)
+	}
+}
+
+func TestWireSIPFlowTCPTimeoutFallsBackToUDPWithoutMasking4xx5xx(t *testing.T) {
+	udpServer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpServer.Close()
+	port := udpServer.LocalAddr().(*net.UDPAddr).Port
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+
+	// TCP listener on the SAME IP:port that silently drops TCP writes without replying (forcing TCP timeout).
+	tcpSilent, err := net.Listen("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpSilent.Close()
+	go func() {
+		for {
+			c, err := tcpSilent.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	var udpRequests atomic.Int32
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, raddr, err := udpServer.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			udpRequests.Add(1)
+			req, err := ParseSIPRequest(buf[:n])
+			if err != nil {
+				continue
+			}
+			wire, _ := BuildSIPResponseWire(req, 200, "OK", nil, nil)
+			_, _ = udpServer.WriteTo(wire, raddr)
+		}
+	}()
+
+	flow := &WireSIPFlow{
+		Network:             "tcp4",
+		ServerAddr:          addr,
+		Timeout:             120 * time.Millisecond,
+		AllowTCPUDPFallback: true,
+	}
+	defer flow.Close()
+	resp, err := flow.RoundTripRegister(context.Background(), RegisterMessage{
+		URI: "sip:ims.example",
+		Headers: map[string]string{
+			"To": "<sip:user@example>", "From": "<sip:user@example>;tag=t",
+			"Contact": "<sip:user@127.0.0.1:5060>", "Call-ID": "tcp-timeout-fallback", "CSeq": "1 REGISTER", "Max-Forwards": "70",
+		},
+	})
+	if err != nil || resp.StatusCode != 200 || udpRequests.Load() == 0 {
+		t.Fatalf("TCP timeout fallback failed: resp=%+v err=%v udpRequests=%d", resp, err, udpRequests.Load())
+	}
+
+	// Verify explicit 403/503 SIP rejections on TCP NEVER fall back to UDP.
+	udpRejectTest, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpRejectTest.Close()
+	rejectAddr := udpRejectTest.LocalAddr().String()
+	tcpReject, err := net.Listen("tcp4", rejectAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpReject.Close()
+	go func() {
+		c, err := tcpReject.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		raw, err := ReadSIPStreamMessage(bufio.NewReader(c))
+		if err != nil {
+			return
+		}
+		req, _ := ParseSIPRequest(raw)
+		wire, _ := BuildSIPResponseWire(req, 403, "Forbidden", nil, nil)
+		_, _ = c.Write(wire)
+	}()
+	var udpTouched atomic.Bool
+	go func() {
+		buf := make([]byte, 2048)
+		_, _, err := udpRejectTest.ReadFrom(buf)
+		if err == nil {
+			udpTouched.Store(true)
+		}
+	}()
+
+	rejectFlow := &WireSIPFlow{
+		Network:             "tcp4",
+		ServerAddr:          rejectAddr,
+		Timeout:             250 * time.Millisecond,
+		AllowTCPUDPFallback: true,
+	}
+	defer rejectFlow.Close()
+	rejResp, err := rejectFlow.RoundTripRegister(context.Background(), RegisterMessage{
+		URI: "sip:ims.example",
+		Headers: map[string]string{
+			"To": "<sip:user@example>", "From": "<sip:user@example>;tag=t",
+			"Contact": "<sip:user@127.0.0.1:5060>", "Call-ID": "tcp-403-no-fallback", "CSeq": "1 REGISTER", "Max-Forwards": "70",
+		},
+	})
+	if err != nil || rejResp.StatusCode != 403 || udpTouched.Load() {
+		t.Fatalf("expected direct 403 without UDP fallback: resp=%+v err=%v udpTouched=%t", rejResp, err, udpTouched.Load())
+	}
+}
+
+func TestWireSIPFlowTCPDialTimeoutBeforeConnFallbackToUDPAndEmptyNetworkNormalization(t *testing.T) {
+	udpServer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpServer.Close()
+
+	var udpRequests atomic.Int32
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, raddr, err := udpServer.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			udpRequests.Add(1)
+			req, err := ParseSIPRequest(buf[:n])
+			if err != nil {
+				continue
+			}
+			wire, _ := BuildSIPResponseWire(req, 200, "OK", nil, nil)
+			_, _ = udpServer.WriteTo(wire, raddr)
+		}
+	}()
+
+	var sawTCPDial atomic.Bool
+	flow := &WireSIPFlow{
+		Network:             "tcp",
+		ServerAddr:          udpServer.LocalAddr().String(),
+		Timeout:             120 * time.Millisecond,
+		AllowTCPUDPFallback: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if strings.HasPrefix(network, "tcp") {
+				sawTCPDial.Store(true)
+				return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	defer flow.Close()
+	resp, err := flow.RoundTripRegister(context.Background(), RegisterMessage{
+		URI: "sip:ims.example",
+		Headers: map[string]string{
+			"To": "<sip:user@example>", "From": "<sip:user@example>;tag=t",
+			"Contact": "<sip:user@127.0.0.1:5060>", "Call-ID": "tcp-dial-timeout-fallback", "CSeq": "1 REGISTER", "Max-Forwards": "70",
+		},
+	})
+	if err != nil || resp.StatusCode != 200 || !sawTCPDial.Load() || udpRequests.Load() == 0 {
+		t.Fatalf("TCP dial timeout fallback failed: resp=%+v err=%v sawTCP=%t udpRequests=%d",
+			resp, err, sawTCPDial.Load(), udpRequests.Load())
+	}
+
+	// Verify empty Network/network normalizes to "tcp" -> "udp" on timeout.
+	emptyFlow := &WireSIPFlow{
+		Network:             "",
+		AllowTCPUDPFallback: true,
+	}
+	emptyFlow.mu.Lock()
+	ok := emptyFlow.trySwitchToUDPTimeoutFallbackLocked(&net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded})
+	fallback := emptyFlow.fallbackNetwork
+	emptyFlow.mu.Unlock()
+	if !ok || fallback != "udp" {
+		t.Fatalf("expected empty Network fallback to udp, got ok=%t fallback=%q", ok, fallback)
+	}
 }

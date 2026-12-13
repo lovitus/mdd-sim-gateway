@@ -468,7 +468,15 @@ public final class MessagesFragment extends Fragment {
         Context c = getContext();
         inboxItems.removeAllViews();
         String query = inboxSearch == null ? "" : inboxSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
-        int visible = 0;
+        final class ThreadEntry {
+            final long timestampMs;
+            final View view;
+            ThreadEntry(long timestampMs, View view) {
+                this.timestampMs = timestampMs;
+                this.view = view;
+            }
+        }
+        List<ThreadEntry> entries = new ArrayList<>();
 
         // 1. Local VoWiFi SMS threads
         LocalVowifiController lv = bridge.localVowifi();
@@ -481,13 +489,15 @@ public final class MessagesFragment extends Fragment {
             for (Map.Entry<String, List<LocalVowifiController.LocalSmsRecord>> entry : byPeer.entrySet()) {
                 String peer = entry.getKey();
                 List<LocalVowifiController.LocalSmsRecord> list = entry.getValue();
+                list.sort((a, b) -> Long.compare(b.observedAtMs, a.observedAtMs));
                 LocalVowifiController.LocalSmsRecord last = list.get(0);
                 if (!(peer + " " + last.body + " local vowifi").toLowerCase(Locale.ROOT).contains(query)) continue;
-                visible++;
-                inboxItems.addView(buildConversationCard(c, peer, last.body,
-                    DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(last.observedAtMs)),
-                    list.size(), getString(R.string.local_vowifi_sms_label),
-                    () -> openLocalThreadDialog(c, peer, list)));
+                entries.add(new ThreadEntry(
+                    last.observedAtMs,
+                    buildConversationCard(c, peer, last.body,
+                        DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(last.observedAtMs)),
+                        list.size(), getString(R.string.local_vowifi_sms_label),
+                        () -> openLocalThreadDialog(c, peer, list))));
             }
         }
 
@@ -502,7 +512,6 @@ public final class MessagesFragment extends Fragment {
             String body = last.optString("body");
             String card = line.optString("card_id");
             if (!(peer + " " + body + " " + UiLabels.line(c, line) + " " + card).toLowerCase(Locale.ROOT).contains(query)) continue;
-            visible++;
 
             String lineName = line.optString("name", line.optString("id"));
             if (lineName.isEmpty()) lineName = line.optString("id");
@@ -510,13 +519,23 @@ public final class MessagesFragment extends Fragment {
                 + " · " + UiLabels.transport(c, conv.optString("transport"));
             final String lineId = conv.optString("line_id");
             final String transport = conv.optString("transport");
-            inboxItems.addView(buildConversationCard(c, peer,
-                body.isEmpty() ? UiLabels.messageEvent(c, last) : body,
-                UiLabels.messageTime(c, last),
-                conv.optInt("count"),
-                chipStr,
-                () -> bridge.openConversationThreadDialog(lineId, transport, peer, peer)));
+            long ts = UiLabels.parseTimestampMs(last.optString("received_at",
+                last.optString("observed_at", last.optString("created_at"))));
+            entries.add(new ThreadEntry(
+                ts,
+                buildConversationCard(c, peer,
+                    body.isEmpty() ? UiLabels.messageEvent(c, last) : body,
+                    UiLabels.messageTime(c, last),
+                    conv.optInt("count"),
+                    chipStr,
+                    () -> bridge.openConversationThreadDialog(lineId, transport, peer, peer))));
         }
+
+        entries.sort((a, b) -> Long.compare(b.timestampMs, a.timestampMs));
+        for (ThreadEntry te : entries) {
+            inboxItems.addView(te.view);
+        }
+        int visible = entries.size();
 
         if (inboxStatus != null) {
             if (!bridge.isOnline() && visible == 0) {

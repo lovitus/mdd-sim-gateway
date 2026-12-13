@@ -284,6 +284,22 @@ func mdd_esim_set_profile_state(handle C.int64_t, iccid *C.char, enabled C.int) 
 	})
 }
 
+//export mdd_esim_set_nickname
+func mdd_esim_set_nickname(handle C.int64_t, reqJSON *C.char) *C.char {
+	return withAcquiredRuntime(int64(handle), func(rt *Runtime) *C.char {
+		var req SetNicknameRequest
+		if reqJSON != nil {
+			if err := json.Unmarshal([]byte(C.GoString(reqJSON)), &req); err != nil {
+				return jsonErr(err)
+			}
+		}
+		if err := rt.EsimSetNickname(req); err != nil {
+			return jsonErr(err)
+		}
+		return jsonOK(map[string]any{"ok": true})
+	})
+}
+
 //export mdd_esim_delete_profile
 func mdd_esim_delete_profile(handle C.int64_t, iccid *C.char) *C.char {
 	return withAcquiredRuntime(int64(handle), func(rt *Runtime) *C.char {
@@ -340,9 +356,44 @@ func mdd_esim_download_profile(handle C.int64_t, reqJSON *C.char) *C.char {
 		}
 		res, err := rt.EsimDownloadProfile(req)
 		if err != nil {
-			return jsonErr(err)
+			info := ClassifyDownloadError(err)
+			return jsonOK(map[string]any{
+				"ok":               false,
+				"error":            info.Message,
+				"error_code":       info.Code,
+				"details":          info.Details,
+				"bpp_command_id":   info.BPPCommandID,
+				"bpp_error_reason": info.BPPErrorReason,
+			})
 		}
 		return jsonOK(res)
+	})
+}
+
+//export mdd_vowifi_resolve_carrier_compat
+func mdd_vowifi_resolve_carrier_compat(cfgJSON *C.char) *C.char {
+	var cfg VoWiFiRegisterConfig
+	if cfgJSON != nil {
+		if raw := C.GoString(cfgJSON); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+				return jsonErr(err)
+			}
+		}
+	}
+	res := ResolveVoWiFiCarrierCompat(cfg)
+	return jsonOK(map[string]any{
+		"ok":                  true,
+		"profile_name":        res.ProfileName,
+		"score":               res.Score,
+		"access_network_info": res.AccessNetworkInfo,
+		"access_type":         res.AccessType,
+		"user_equals_phone":   res.UserEqualsPhone,
+		"ims_apn":             res.IMSAPN,
+		"pdn_family":          res.PDNFamily,
+		"sip_network":         res.SIPNetwork,
+		"codec":               res.Codec,
+		"user_agent":          res.UserAgent,
+		"visited_network_id":  res.VisitedNetworkID,
 	})
 }
 

@@ -23,4 +23,14 @@ public class UiFormatTest {
         assertEquals("",UiLabels.extractVerificationCode("SIM ICCID 8944110000000002420 provisioned"));
         assertEquals("",UiLabels.extractVerificationCode("Hello, let's meet tomorrow afternoon!"));
     }
+
+    @Test public void parseTimestampMsParsesIsoAndEpoch(){
+        long utc=UiLabels.parseTimestampMs("2026-12-13T10:15:30Z");
+        assertTrue(utc>1_700_000_000_000L);
+        long earlier=UiLabels.parseTimestampMs("2026-12-13T09:15:30Z");
+        assertEquals(3600_000L,utc-earlier);
+        assertEquals(1_765_620_930_000L,UiLabels.parseTimestampMs("1765620930"));
+        assertEquals(0L,UiLabels.parseTimestampMs("not-a-timestamp"));
+        assertEquals(0L,UiLabels.parseTimestampMs(null));
+    }
 }

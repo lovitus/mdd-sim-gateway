@@ -83,6 +83,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     private boolean selectionFromState, selectionInitialized;
 
     private Consumer<String> pendingQrCallback;
+    private String pendingAnswerLocalCallId = "";
 
     // Test overrides (when service is absent or overridden by instrumentation)
     private UsbPreferences testUsbPrefs;
@@ -109,6 +110,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             service.addListener(update);
             render();
             resumeSavedAvailability();
+            maybeExecutePendingAnswer();
             if (resumed) service.readerEnvironmentChanged();
         }
 
@@ -310,6 +312,14 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         if (event != null) {
             callSurface.setFocusIncoming(event);
             tab = TAB_CALLS;
+            android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+            if (nm != null) nm.cancel(event, 3);
+        }
+        if (intent.getBooleanExtra("answer_incoming", false)) {
+            String localCid = intent.getStringExtra("local_call_id");
+            if (localCid != null && !localCid.isEmpty()) {
+                pendingAnswerLocalCallId = localCid;
+            }
         }
         if (intent.getBooleanExtra("open_messages", false)) {
             tab = TAB_MESSAGES;
@@ -317,13 +327,28 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             composeDraftVersion++;
         }
         intent.removeExtra("incoming_event");
+        intent.removeExtra("answer_incoming");
+        intent.removeExtra("local_call_id");
         intent.removeExtra("open_messages");
+    }
+
+    private void maybeExecutePendingAnswer() {
+        String cid = pendingAnswerLocalCallId;
+        if (cid == null || cid.isEmpty()) return;
+        LocalVowifiController lv = localVowifi();
+        if (lv == null) return;
+        LocalVowifiController.State st = lv.state();
+        if (st.pendingIncoming != null && cid.equals(st.pendingIncoming.callId)) {
+            pendingAnswerLocalCallId = "";
+            answerLocalIncoming(lv, cid);
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         readNotification(intent);
+        maybeExecutePendingAnswer();
         render();
         if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction()) && service != null) {
             service.readerEnvironmentChanged();

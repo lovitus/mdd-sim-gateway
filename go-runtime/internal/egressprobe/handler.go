@@ -3,6 +3,7 @@ package egressprobe
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -15,11 +16,13 @@ import (
 const defaultTimeout = 8 * time.Second
 
 type probeFunc func(context.Context, string) (Result, error)
+type publicIPFunc func(context.Context, string) (PublicIPInfo, error)
 
 type Handler struct {
 	statusPath string
 	timeout    time.Duration
 	probe      probeFunc
+	publicIP   publicIPFunc
 }
 
 type ExitStatus struct {
@@ -44,7 +47,7 @@ func NewHandler(statusPath string, timeout time.Duration) (*Handler, error) {
 	if timeout < time.Second || timeout > 30*time.Second {
 		return nil, errors.New("egress probe timeout must be between 1 and 30 seconds")
 	}
-	return &Handler{statusPath: statusPath, timeout: timeout, probe: Probe}, nil
+	return &Handler{statusPath: statusPath, timeout: timeout, probe: Probe, publicIP: LookupPublicIP}, nil
 }
 
 func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
@@ -94,6 +97,13 @@ func (handler *Handler) test(response http.ResponseWriter, request *http.Request
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_egress_country"})
 		return
 	}
+	var input struct {
+		CheckPublicIP bool `json:"check_public_ip"`
+	}
+	if decodeErr := httpx.DecodeStrictJSON(response, request, 4<<10, &input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_egress_probe_request"})
+		return
+	}
 	snapshot, err := egressstatus.Load(handler.statusPath)
 	if err != nil {
 		writeJSON(response, http.StatusServiceUnavailable, map[string]string{
@@ -118,11 +128,20 @@ func (handler *Handler) test(response http.ResponseWriter, request *http.Request
 		})
 		return
 	}
-	writeJSON(response, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"ok": true, "schema_version": 1, "layer": "country_egress_udp",
 		"country": country, "latency_ms": result.LatencyMS, "target": result.Target,
 		"attempted_targets": result.AttemptedTargets,
-	})
+	}
+	if input.CheckPublicIP && handler.publicIP != nil {
+		info, ipErr := handler.publicIP(ctx, proxyURL)
+		if ipErr != nil {
+			payload["public_ip_error"] = ipErr.Error()
+		} else {
+			payload["public_ip"] = info
+		}
+	}
+	writeJSON(response, http.StatusOK, payload)
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {

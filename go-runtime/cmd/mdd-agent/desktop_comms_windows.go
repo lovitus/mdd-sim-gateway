@@ -83,6 +83,7 @@ type activeCallSession struct {
 	StartedAt       time.Time
 	AdmissionOK     bool
 	Media           *desktopmedia.Client
+	MediaStats      desktopmedia.AudioStats
 	LastMediaEvents []string
 }
 
@@ -117,6 +118,7 @@ type desktopCommsState struct {
 	Devices         []coreDeviceProjection
 	Messages        []providermessages.Record
 	Conversations   []smsConversation
+	PendingSMS      []smsJournalEntry
 	Calls           []callhistory.Record
 	LastSnapshotAt  time.Time
 	LastRefreshAt   time.Time
@@ -348,9 +350,31 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 	mediaEventCount := 0
 	if e.activeCall != nil {
 		cp := *e.activeCall
+		if e.activeCall.Media != nil {
+			cp.MediaStats = e.activeCall.Media.Stats()
+		}
 		cp.LastMediaEvents = append([]string(nil), e.activeCall.LastMediaEvents...)
 		callCopy = &cp
 		mediaEventCount = len(cp.LastMediaEvents)
+	}
+
+	pendingSMS := make([]smsJournalEntry, 0, len(e.smsJournal))
+	for _, entry := range e.smsJournal {
+		if entry == nil {
+			continue
+		}
+		if entry.State == "pending" || entry.State == "uncertain" || entry.State == "failed" {
+			pendingSMS = append(pendingSMS, *entry)
+		}
+	}
+	sort.Slice(pendingSMS, func(i, j int) bool {
+		if pendingSMS[i].State != pendingSMS[j].State {
+			return pendingSMS[i].State < pendingSMS[j].State
+		}
+		return pendingSMS[i].OperationID < pendingSMS[j].OperationID
+	})
+	if len(pendingSMS) > 50 {
+		pendingSMS = pendingSMS[:50]
 	}
 
 	return desktopCommsState{
@@ -367,6 +391,7 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		Devices:         append([]coreDeviceProjection(nil), e.devices...),
 		Messages:        append([]providermessages.Record(nil), e.messages...),
 		Conversations:   buildConversations(e.messages),
+		PendingSMS:      pendingSMS,
 		Calls:           append([]callhistory.Record(nil), e.calls...),
 		LastSnapshotAt:  e.lastSnapshotAt,
 		LastRefreshAt:   e.lastRefreshAt,

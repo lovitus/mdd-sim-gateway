@@ -129,10 +129,12 @@ type FullAuthConfig struct {
 	TSr                TrafficSelectors
 	Configuration      Configuration
 	Random             io.Reader
-	InitialIV          []byte
-	EAPIdentityIV      []byte
-	EAPReauthIV        []byte
-	InitialMessageID   uint32
+	InitialIV                  []byte
+	EAPIdentityIV              []byte
+	EAPReauthIV                []byte
+	InitialMessageID           uint32
+	DeviceIdentity             string
+	AllowDeferredResponderAUTH bool
 }
 
 type FullAuthResult struct {
@@ -155,6 +157,9 @@ type FullAuthResult struct {
 	NextMessageID            uint32
 	FinalResponseBytes       []byte
 	FinalResponseInner       []Payload
+	DeviceIdentityRequested  bool
+	DeviceIdentitySent       bool
+	ResponderAUTHVerified    bool
 }
 
 type EAPIdentityExchange struct {
@@ -203,16 +208,12 @@ func RunIKE_AUTH_EAPIdentity(ctx context.Context, cfg AuthConfig) (AuthResult, e
 	if err != nil {
 		return AuthResult{}, err
 	}
-	_, initialReqBytes, err := ProtectMessage(authHeader(cfg.Init, messageID, true), keys, true, initialInner, initialIV)
+	reqHeader := authHeader(cfg.Init, messageID, true)
+	initialReqBytes, initialRespBytes, initialResp, initialInnerResp, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, reqHeader, true, initialInner, initialIV, cfg.Init.FragmentationSupported)
 	if err != nil {
 		return AuthResult{}, err
 	}
-	initialRespBytes, err := cfg.Transport.ExchangeIKE(ctx, initialReqBytes)
-	if err != nil {
-		return AuthResult{}, err
-	}
-	initialResp, initialInnerResp, err := unprotectAuthResponse(initialRespBytes, cfg.Init, keys, messageID)
-	if err != nil {
+	if err := validateAuthResponse(initialResp, initialInnerResp, cfg.Init, messageID); err != nil {
 		return AuthResult{}, err
 	}
 	eapReq, eapReqRaw, hasEAP, err := firstEAPPacketWithRaw(initialInnerResp)
@@ -254,16 +255,11 @@ func RunIKE_AUTH_EAPIdentity(ctx context.Context, cfg AuthConfig) (AuthResult, e
 	if err != nil {
 		return AuthResult{}, err
 	}
-	_, identityReqBytes, err := ProtectMessage(authHeader(cfg.Init, messageID+1, true), keys, true, []Payload{EAPPayload(identityPacket)}, identityIV)
+	identityReqBytes, identityRespBytes, identityResp, identityInnerResp, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, authHeader(cfg.Init, messageID+1, true), true, []Payload{EAPPayload(identityPacket)}, identityIV, cfg.Init.FragmentationSupported)
 	if err != nil {
 		return AuthResult{}, err
 	}
-	identityRespBytes, err := cfg.Transport.ExchangeIKE(ctx, identityReqBytes)
-	if err != nil {
-		return AuthResult{}, err
-	}
-	_, identityInnerResp, err := unprotectAuthResponse(identityRespBytes, cfg.Init, keys, messageID+1)
-	if err != nil {
+	if err := validateAuthResponse(identityResp, identityInnerResp, cfg.Init, messageID+1); err != nil {
 		return AuthResult{}, err
 	}
 	out.IdentityRequestBytes = append([]byte(nil), identityReqBytes...)
@@ -317,12 +313,28 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 		FinalResponseBytes: append([]byte(nil), finalBytes...),
 		FinalResponseInner: clonePayloads(finalInner),
 	}
+	if hasNotify(auth.InitialResponseInner, NotifyDeviceIdentity) || hasNotify(auth.IdentityResponseInner, NotifyDeviceIdentity) {
+		out.DeviceIdentityRequested = true
+	}
+	initialResponderAUTH := hasPayload(auth.InitialResponseInner, PayloadAUTH) || hasPayload(auth.IdentityResponseInner, PayloadAUTH)
+	if initialResponderAUTH {
+		out.ResponderAUTHVerified = true
+	}
+	hasAuthenticatedResponder := func() bool {
+		if out.ResponderAUTHVerified {
+			return true
+		}
+		return len(out.AKAChallenges) > 0 && !out.SyncFailure && !out.AuthFailure && !out.EAPClientError
+	}
 	offeredChildSA := authOfferedChildSA(cfg.ChildSA, localChildSPI)
 	offeredTSi := trafficSelectorsOrIPv4Any(cfg.TSi)
 	offeredTSr := trafficSelectorsOrIPv4Any(cfg.TSr)
 	if child, ok, err := parseChildSAIfPresent(cfg.Init, finalInner, localChildSPI, out.NextMessageID, offeredChildSA, offeredTSi, offeredTSr); err != nil {
 		return FullAuthResult{}, err
 	} else if ok {
+		if !hasAuthenticatedResponder() {
+			return FullAuthResult{}, fmt.Errorf("%w: responder returned CHILD_SA without responder authentication", ErrInvalidAuthResponse)
+		}
 		out.ChildSA = &child
 		return out, nil
 	}
@@ -339,13 +351,33 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 			if child, ok, err := parseChildSAIfPresent(cfg.Init, out.FinalResponseInner, localChildSPI, out.NextMessageID, offeredChildSA, offeredTSi, offeredTSr); err != nil {
 				return FullAuthResult{}, err
 			} else if ok {
+				if !hasAuthenticatedResponder() {
+					return FullAuthResult{}, fmt.Errorf("%w: responder returned EAP-Success and CHILD_SA without responder authentication or EAP-AKA", ErrInvalidAuthResponse)
+				}
+				if verified, err := verifyPresentResponderAUTH(cfg, out.FinalResponseInner, out.EAPKeys, auth, out.AKAChallenges); err != nil {
+					return FullAuthResult{}, err
+				} else if verified {
+					out.ResponderAUTHVerified = true
+				}
 				out.ChildSA = &child
 				return out, nil
 			}
-			final, err := runFinalEAPAuth(ctx, cfg, out.EAPKeys, out.NextMessageID, responderIdentityFromAuth(auth))
+			var finalExtra []Payload
+			if out.DeviceIdentityRequested && !out.DeviceIdentitySent && strings.TrimSpace(cfg.DeviceIdentity) != "" {
+				if devNotify, devErr := DeviceIdentityNotify(strings.TrimSpace(cfg.DeviceIdentity)); devErr == nil {
+					finalExtra = append(finalExtra, devNotify)
+					out.DeviceIdentitySent = true
+				}
+			}
+			responderID := responderIdentityFromAuth(auth)
+			if cfg.AllowDeferredResponderAUTH {
+				responderID = responderIdentityFromPayloads(auth, out.AKAChallenges)
+			}
+			final, err := runFinalEAPAuthWithExtra(ctx, cfg, out.EAPKeys, out.NextMessageID, responderID, finalExtra)
 			if err != nil {
 				return out, fmt.Errorf("final IKE_AUTH exchange: %w", err)
 			}
+			out.ResponderAUTHVerified = true
 			out.NextMessageID = final.NextMessageID
 			out.FinalResponseBytes = append([]byte(nil), final.ResponseBytes...)
 			out.FinalResponseInner = clonePayloads(final.ResponseInner)
@@ -364,6 +396,14 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 		}
 		if next.Code != eapaka.CodeRequest {
 			return out, fmt.Errorf("%w: unexpected EAP code %d", ErrInvalidAuthResponse, next.Code)
+		}
+		var stepExtra []Payload
+		// Never disclose IMEI/IMEISV before authenticating the responder via initial AUTH or AKA mutual auth.
+		if out.DeviceIdentityRequested && !out.DeviceIdentitySent && (initialResponderAUTH || len(out.AKAChallenges) > 0) && strings.TrimSpace(cfg.DeviceIdentity) != "" {
+			if devNotify, devErr := DeviceIdentityNotify(strings.TrimSpace(cfg.DeviceIdentity)); devErr == nil {
+				stepExtra = append(stepExtra, devNotify)
+				out.DeviceIdentitySent = true
+			}
 		}
 		if next.Subtype == eapaka.SubtypeIdentity {
 			_, requestRaw, _, err := firstEAPPacketWithRaw(out.FinalResponseInner)
@@ -391,12 +431,18 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 			currentFullAuthIdentity = exchange.Identity
 			out.IdentityExchanges = append(out.IdentityExchanges, exchange)
 			identityTranscript = append(identityTranscript, exchange.Transcript...)
+			if hasNotify(exchange.ResponseInner, NotifyDeviceIdentity) {
+				out.DeviceIdentityRequested = true
+			}
 			out.NextMessageID = exchange.NextMessageID
 			out.FinalResponseBytes = append([]byte(nil), exchange.ResponseBytes...)
 			out.FinalResponseInner = clonePayloads(exchange.ResponseInner)
 			if child, ok, err := parseChildSAIfPresent(cfg.Init, out.FinalResponseInner, localChildSPI, out.NextMessageID, offeredChildSA, offeredTSi, offeredTSr); err != nil {
 				return FullAuthResult{}, err
 			} else if ok {
+				if !hasAuthenticatedResponder() {
+					return FullAuthResult{}, fmt.Errorf("%w: responder returned CHILD_SA after EAP identity without responder authentication", ErrInvalidAuthResponse)
+				}
 				out.ChildSA = &child
 				return out, nil
 			}
@@ -407,7 +453,7 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 		if next.Subtype == eapaka.SubtypeReauthentication && strings.TrimSpace(cfg.EAPReauthIdentity) != "" {
 			challengeIdentity = strings.TrimSpace(cfg.EAPReauthIdentity)
 		}
-		challenge, err := runIKE_AUTH_AKAChallenge(ctx, AKAChallengeConfig{
+		challenge, err := runIKE_AUTH_AKAChallengeWithExtra(ctx, AKAChallengeConfig{
 			Transport:          cfg.Transport,
 			Init:               cfg.Init,
 			Keys:               cfg.Keys,
@@ -424,9 +470,12 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 			EAPReauthIV:        cfg.EAPReauthIV,
 			EAPReauthCounter:   cfg.EAPReauthCounter,
 			EAPReauthCounterOK: cfg.EAPReauthCounterOK,
-		}, offeredChildSA, offeredTSi, offeredTSr)
+		}, offeredChildSA, offeredTSi, offeredTSr, stepExtra)
 		if err != nil {
 			return FullAuthResult{}, fmt.Errorf("EAP-AKA exchange: %w", err)
+		}
+		if hasNotify(challenge.FinalResponseInner, NotifyDeviceIdentity) {
+			out.DeviceIdentityRequested = true
 		}
 		out.AKAChallenges = append(out.AKAChallenges, challenge)
 		out.NextMessageID = challenge.NextMessageID
@@ -454,6 +503,14 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 			out.EAPKeys = challenge.EAPKeys
 		}
 		if challenge.ChildSA != nil {
+			if !hasAuthenticatedResponder() {
+				return FullAuthResult{}, fmt.Errorf("%w: responder returned CHILD_SA after failed EAP-AKA without responder authentication", ErrInvalidAuthResponse)
+			}
+			if verified, err := verifyPresentResponderAUTH(cfg, out.FinalResponseInner, out.EAPKeys, auth, out.AKAChallenges); err != nil {
+				return FullAuthResult{}, err
+			} else if verified {
+				out.ResponderAUTHVerified = true
+			}
 			child := *challenge.ChildSA
 			out.ChildSA = &child
 			if challenge.EAPNext != nil {
@@ -466,7 +523,49 @@ func RunIKE_AUTH_Full(ctx context.Context, cfg FullAuthConfig) (FullAuthResult, 
 	return out, fmt.Errorf("%w: too many IKE_AUTH EAP exchanges", ErrInvalidAuthResponse)
 }
 
+func verifyPresentResponderAUTH(cfg FullAuthConfig, inner []Payload, eapKeys eapaka.Keys, auth AuthResult, challenges []AKAChallengeResult) (bool, error) {
+	gotAUTH, hasAUTH, err := firstAuthentication(inner)
+	if err != nil {
+		return false, err
+	}
+	if !hasAUTH {
+		return false, nil
+	}
+	keys := cfg.Keys
+	if keys.Profile.RequiredLength() == 0 {
+		keys = cfg.Init.Keys
+	}
+	responderID := responderIdentityFromAuth(auth)
+	if cfg.AllowDeferredResponderAUTH || responderID.Type == 0 {
+		if cfg.AllowDeferredResponderAUTH {
+			responderID = responderIdentityFromPayloads(auth, challenges)
+		}
+	}
+	if responderID.Type == 0 {
+		return false, fmt.Errorf("%w: missing responder ID for responder AUTH", ErrInvalidAuthResponse)
+	}
+	if len(eapKeys.MSK) != eapaka.KeyLengthMSK {
+		return false, fmt.Errorf("%w: missing EAP MSK for responder AUTH", ErrInvalidAuthResponse)
+	}
+	responderSigned, err := ikeAuthSignedOctets(cfg.Init.ResponseBytes, cfg.Init.NonceI, responderID, keys.SKPr, keys.Profile.PRF)
+	if err != nil {
+		return false, err
+	}
+	wantAUTH, err := ikeAuthSharedSecretAUTH(keys.Profile.PRF, eapKeys.MSK, responderSigned)
+	if err != nil {
+		return false, err
+	}
+	if gotAUTH.Method != AuthMethodSharedKeyMIC || !hmac.Equal(gotAUTH.Data, wantAUTH) {
+		return false, fmt.Errorf("%w: responder AUTH verification failed", ErrInvalidAuthResponse)
+	}
+	return true, nil
+}
+
 func runFinalEAPAuth(ctx context.Context, cfg FullAuthConfig, eapKeys eapaka.Keys, messageID uint32, responderID Identity) (finalEAPAuthExchange, error) {
+	return runFinalEAPAuthWithExtra(ctx, cfg, eapKeys, messageID, responderID, nil)
+}
+
+func runFinalEAPAuthWithExtra(ctx context.Context, cfg FullAuthConfig, eapKeys eapaka.Keys, messageID uint32, responderID Identity, extra []Payload) (finalEAPAuthExchange, error) {
 	if cfg.Transport == nil {
 		return finalEAPAuthExchange{}, fmt.Errorf("%w: transport is nil", ErrInvalidAuthConfig)
 	}
@@ -475,6 +574,9 @@ func runFinalEAPAuth(ctx context.Context, cfg FullAuthConfig, eapKeys eapaka.Key
 	}
 	if len(eapKeys.MSK) != eapaka.KeyLengthMSK {
 		return finalEAPAuthExchange{}, fmt.Errorf("%w: EAP MSK length %d", ErrInvalidAuthConfig, len(eapKeys.MSK))
+	}
+	if responderID.Type == 0 && !cfg.AllowDeferredResponderAUTH {
+		return finalEAPAuthExchange{}, fmt.Errorf("%w: responder IDr/AUTH deferred while AllowDeferredResponderAUTH is false", ErrInvalidAuthResponse)
 	}
 	keys := cfg.Keys
 	if keys.Profile.RequiredLength() == 0 {
@@ -499,17 +601,16 @@ func runFinalEAPAuth(ctx context.Context, cfg FullAuthConfig, eapKeys eapaka.Key
 	if err != nil {
 		return finalEAPAuthExchange{}, err
 	}
-	_, reqBytes, err := ProtectMessage(authHeader(cfg.Init, messageID, true), keys, true, []Payload{authPayload}, iv)
+	reqPayloads := append([]Payload{authPayload}, extra...)
+	reqBytes, respBytes, respMsg, inner, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, authHeader(cfg.Init, messageID, true), true, reqPayloads, iv, cfg.Init.FragmentationSupported)
 	if err != nil {
 		return finalEAPAuthExchange{}, err
 	}
-	respBytes, err := cfg.Transport.ExchangeIKE(ctx, reqBytes)
-	if err != nil {
+	if err := validateAuthResponse(respMsg, inner, cfg.Init, messageID); err != nil {
 		return finalEAPAuthExchange{}, err
 	}
-	_, inner, err := unprotectAuthResponse(respBytes, cfg.Init, keys, messageID)
-	if err != nil {
-		return finalEAPAuthExchange{}, err
+	if responderID.Type == 0 && cfg.AllowDeferredResponderAUTH {
+		responderID = responderIdentityFromPayloadsList(inner)
 	}
 	if responderID.Type == 0 {
 		return finalEAPAuthExchange{}, fmt.Errorf("%w: missing responder ID for final AUTH", ErrInvalidAuthResponse)
@@ -582,7 +683,23 @@ func firstAuthentication(payloads []Payload) (Authentication, bool, error) {
 }
 
 func responderIdentityFromAuth(auth AuthResult) Identity {
-	for _, payloads := range [][]Payload{auth.InitialResponseInner, auth.IdentityResponseInner} {
+	return responderIdentityFromPayloadsList(auth.InitialResponseInner, auth.IdentityResponseInner)
+}
+
+func responderIdentityFromPayloads(auth AuthResult, challenges []AKAChallengeResult) Identity {
+	if id := responderIdentityFromAuth(auth); id.Type != 0 {
+		return id
+	}
+	for i := len(challenges) - 1; i >= 0; i-- {
+		if id := responderIdentityFromPayloadsList(challenges[i].FinalResponseInner, challenges[i].ResponseInner); id.Type != 0 {
+			return id
+		}
+	}
+	return Identity{}
+}
+
+func responderIdentityFromPayloadsList(groups ...[]Payload) Identity {
+	for _, payloads := range groups {
 		for _, payload := range payloads {
 			if payload.Type != PayloadIDr {
 				continue
@@ -596,15 +713,32 @@ func responderIdentityFromAuth(auth AuthResult) Identity {
 	return Identity{}
 }
 
+func hasNotify(payloads []Payload, notifyType uint16) bool {
+	for _, p := range payloads {
+		if p.Type != PayloadNotify {
+			continue
+		}
+		n, err := ParseNotify(p.Body)
+		if err == nil && n.NotifyType == notifyType {
+			return true
+		}
+	}
+	return false
+}
+
 func RunIKE_AUTH_AKAChallenge(ctx context.Context, cfg AKAChallengeConfig) (AKAChallengeResult, error) {
 	var offeredChildSA SecurityAssociation
 	if len(cfg.ChildSPI) > 0 {
 		offeredChildSA = DefaultESPProposal(cfg.ChildSPI)
 	}
-	return runIKE_AUTH_AKAChallenge(ctx, cfg, offeredChildSA, cfg.TSi, cfg.TSr)
+	return runIKE_AUTH_AKAChallengeWithExtra(ctx, cfg, offeredChildSA, cfg.TSi, cfg.TSr, nil)
 }
 
 func runIKE_AUTH_AKAChallenge(ctx context.Context, cfg AKAChallengeConfig, offeredChildSA SecurityAssociation, offeredTSi, offeredTSr TrafficSelectors) (AKAChallengeResult, error) {
+	return runIKE_AUTH_AKAChallengeWithExtra(ctx, cfg, offeredChildSA, offeredTSi, offeredTSr, nil)
+}
+
+func runIKE_AUTH_AKAChallengeWithExtra(ctx context.Context, cfg AKAChallengeConfig, offeredChildSA SecurityAssociation, offeredTSi, offeredTSr TrafficSelectors, extra []Payload) (AKAChallengeResult, error) {
 	if cfg.Transport == nil {
 		return AKAChallengeResult{}, fmt.Errorf("%w: transport is nil", ErrInvalidAuthConfig)
 	}
@@ -708,16 +842,12 @@ func runIKE_AUTH_AKAChallenge(ctx context.Context, cfg AKAChallengeConfig, offer
 	if err != nil {
 		return AKAChallengeResult{}, err
 	}
-	_, reqBytes, err := ProtectMessage(authHeader(cfg.Init, cfg.MessageID, true), keys, true, []Payload{EAPPayload(eapRaw)}, iv)
+	reqPayloads := append([]Payload{EAPPayload(eapRaw)}, extra...)
+	reqBytes, respBytes, respMsg, inner, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, authHeader(cfg.Init, cfg.MessageID, true), true, reqPayloads, iv, cfg.Init.FragmentationSupported)
 	if err != nil {
 		return AKAChallengeResult{}, err
 	}
-	respBytes, err := cfg.Transport.ExchangeIKE(ctx, reqBytes)
-	if err != nil {
-		return AKAChallengeResult{}, err
-	}
-	_, inner, err := unprotectAuthResponse(respBytes, cfg.Init, keys, cfg.MessageID)
-	if err != nil {
+	if err := validateAuthResponse(respMsg, inner, cfg.Init, cfg.MessageID); err != nil {
 		return AKAChallengeResult{}, err
 	}
 	controlKeys := eapKeys
@@ -828,16 +958,11 @@ func runAKAControlFollowups(ctx context.Context, cfg AKAChallengeConfig, keys IK
 		if err != nil {
 			return akaControlFollowups{}, err
 		}
-		_, reqBytes, err := ProtectMessage(authHeader(cfg.Init, out.NextMessageID, true), keys, true, []Payload{EAPPayload(raw)}, iv)
+		reqBytes, respBytes, respMsg, inner, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, authHeader(cfg.Init, out.NextMessageID, true), true, []Payload{EAPPayload(raw)}, iv, cfg.Init.FragmentationSupported)
 		if err != nil {
 			return akaControlFollowups{}, err
 		}
-		respBytes, err := cfg.Transport.ExchangeIKE(ctx, reqBytes)
-		if err != nil {
-			return akaControlFollowups{}, err
-		}
-		_, inner, err := unprotectAuthResponse(respBytes, cfg.Init, keys, out.NextMessageID)
-		if err != nil {
+		if err := validateAuthResponse(respMsg, inner, cfg.Init, out.NextMessageID); err != nil {
 			return akaControlFollowups{}, err
 		}
 		out.RequestBytes = append(out.RequestBytes, append([]byte(nil), reqBytes...))
@@ -971,16 +1096,11 @@ func runIKEAuthIdentityExchange(ctx context.Context, cfg identityExchangeConfig)
 	if err != nil {
 		return EAPIdentityExchange{}, err
 	}
-	_, reqBytes, err := ProtectMessage(authHeader(cfg.Init, cfg.MessageID, true), keys, true, []Payload{EAPPayload(raw)}, iv)
+	reqBytes, respBytes, respMsg, inner, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, authHeader(cfg.Init, cfg.MessageID, true), true, []Payload{EAPPayload(raw)}, iv, cfg.Init.FragmentationSupported)
 	if err != nil {
 		return EAPIdentityExchange{}, err
 	}
-	respBytes, err := cfg.Transport.ExchangeIKE(ctx, reqBytes)
-	if err != nil {
-		return EAPIdentityExchange{}, err
-	}
-	_, inner, err := unprotectAuthResponse(respBytes, cfg.Init, keys, cfg.MessageID)
-	if err != nil {
+	if err := validateAuthResponse(respMsg, inner, cfg.Init, cfg.MessageID); err != nil {
 		return EAPIdentityExchange{}, err
 	}
 	out := EAPIdentityExchange{
@@ -1091,18 +1211,25 @@ func authHeader(init InitResult, messageID uint32, fromInitiator bool) Header {
 	}
 }
 
+func validateAuthResponse(msg Message, inner []Payload, init InitResult, messageID uint32) error {
+	h := msg.Header
+	if h.InitiatorSPI != init.InitiatorSPI || h.ResponderSPI != init.ResponderSPI ||
+		h.ExchangeType != ExchangeIKE_AUTH || h.MessageID != messageID || h.Flags&FlagResponse == 0 {
+		return fmt.Errorf("%w: unexpected IKE_AUTH response header", ErrInvalidAuthResponse)
+	}
+	if err := FirstNotifyError(inner); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidAuthResponse, err)
+	}
+	return nil
+}
+
 func unprotectAuthResponse(raw []byte, init InitResult, keys IKEKeys, messageID uint32) (Message, []Payload, error) {
 	msg, inner, err := UnprotectMessage(raw, keys, false)
 	if err != nil {
 		return Message{}, nil, err
 	}
-	h := msg.Header
-	if h.InitiatorSPI != init.InitiatorSPI || h.ResponderSPI != init.ResponderSPI ||
-		h.ExchangeType != ExchangeIKE_AUTH || h.MessageID != messageID || h.Flags&FlagResponse == 0 {
-		return Message{}, nil, fmt.Errorf("%w: unexpected IKE_AUTH response header", ErrInvalidAuthResponse)
-	}
-	if err := FirstNotifyError(inner); err != nil {
-		return Message{}, nil, fmt.Errorf("%w: %w", ErrInvalidAuthResponse, err)
+	if err := validateAuthResponse(msg, inner, init, messageID); err != nil {
+		return Message{}, nil, err
 	}
 	return msg, inner, nil
 }

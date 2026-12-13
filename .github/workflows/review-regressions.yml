@@ -62,7 +62,7 @@ jobs:
           fi
           apt_net_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
           sudo -n timeout --signal=TERM --kill-after=15s 180s apt-get "${apt_net_opts[@]}" update -qq
-          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libasound2-dev libgl1-mesa-dev libopencore-amrnb-dev libpcsclite-dev pkg-config xorg-dev
+          sudo -n timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_net_opts[@]}" install -y -qq libasound2-dev libgl1-mesa-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libpcsclite-dev pkg-config xorg-dev
       - name: Verify modules
         run: |
           go -C go-runtime mod verify

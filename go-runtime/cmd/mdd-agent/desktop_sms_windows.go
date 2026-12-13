@@ -125,6 +125,7 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	if sendErr == nil {
 		e.triggerDeltaRefresh()
 	}
+	e.emitChange()
 	return sendErr
 }
 

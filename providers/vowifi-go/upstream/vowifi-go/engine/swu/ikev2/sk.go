@@ -131,7 +131,24 @@ func UnprotectMessage(raw []byte, keys IKEKeys, fromInitiator bool) (Message, []
 	if err != nil {
 		return Message{}, nil, err
 	}
-	if len(msg.Payloads) != 1 || msg.Payloads[0].Type != PayloadSK {
+	if len(msg.Payloads) != 1 {
+		return Message{}, nil, fmt.Errorf("%w: expected single SK payload", ErrInvalidSKPayload)
+	}
+	if msg.Payloads[0].Type == PayloadSKF {
+		nextPayload, frag, chunk, err := unprotectSingleSKFFragment(raw, msg, keys, fromInitiator)
+		if err != nil {
+			return Message{}, nil, err
+		}
+		if frag.TotalFragments != 1 || frag.FragmentNumber != 1 {
+			return Message{}, nil, fmt.Errorf("%w: %w", ErrInvalidSKPayload, ErrIncompleteEncryptedFragment)
+		}
+		inner, err := ParsePayloads(nextPayload, chunk)
+		if err != nil {
+			return Message{}, nil, err
+		}
+		return msg, inner, nil
+	}
+	if msg.Payloads[0].Type != PayloadSK {
 		return Message{}, nil, fmt.Errorf("%w: expected single SK payload", ErrInvalidSKPayload)
 	}
 	switch keys.Profile.EncryptionID {

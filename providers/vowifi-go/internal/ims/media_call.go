@@ -313,6 +313,10 @@ func acceptedMediaEndpoints(result voicehost.OutboundCallResult, codec media.Cod
 }
 
 func mediaDescriptionEndpoints(description voicehost.SDPMediaDescription, codec media.Codec, payload int) (string, string, error) {
+	return mediaDescriptionEndpointsWithFMTP(description, codec, payload, amrNBBandwidthEfficientFMTP)
+}
+
+func mediaDescriptionEndpointsWithFMTP(description voicehost.SDPMediaDescription, codec media.Codec, payload int, targetFMTP string) (string, string, error) {
 	if description.RTCPMux {
 		return "", "", fmt.Errorf("%w: RTCP mux is not supported", ErrMediaNegotiation)
 	}
@@ -329,8 +333,8 @@ func mediaDescriptionEndpoints(description voicehost.SDPMediaDescription, codec 
 	for _, candidate := range description.Codecs {
 		if candidate.Payload == want.Payload && strings.EqualFold(candidate.EncodingName, want.EncodingName) &&
 			(candidate.ClockRate == 0 || candidate.ClockRate == want.ClockRate) {
-			if codec == media.CodecAMR {
-				compatibility := voicehost.ClassifySDPAMRFMTPCompatibility(candidate.FMTP, amrNBBandwidthEfficientFMTP)
+			if codec == media.CodecAMR || codec == media.CodecAMRWB {
+				compatibility := voicehost.ClassifySDPAMRFMTPCompatibility(candidate.FMTP, targetFMTP)
 				if !compatibility.Compatible {
 					continue
 				}
@@ -378,6 +382,8 @@ func sdpCodec(codec media.Codec) voicehost.SDPCodec {
 		// RFC 4867 defaults to bandwidth-efficient mode when octet-align is
 		// absent. This matches the proven legacy Asterisk wire contract.
 		return voicehost.NewSDPAMRCodec(int(media.CodecAMR.PayloadType()), "")
+	case media.CodecAMRWB:
+		return voicehost.NewSDPAMRWBCodec(int(media.CodecAMRWB.PayloadType()), "")
 	default:
 		return voicehost.NewSDPPCMUCodec()
 	}

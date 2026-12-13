@@ -5,7 +5,7 @@ import android.system.OsConstants;
 import java.io.IOException;
 
 /** Two resets per episode; a lifecycle event can rearm after the shared cooldown. */
-final class UsbRecovery {
+public final class UsbRecovery {
     private int failures;
     private int attempts;
     private long retryAt;
@@ -61,10 +61,10 @@ final class UsbRecovery {
         }
     }
 
-    static final class Failure extends IOException {
-        final int code;
-        final String stage;
-        Failure(String stage, int code) {
+    public static final class Failure extends IOException {
+        public final int code;
+        public final String stage;
+        public Failure(String stage, int code) {
             super("USB recovery failed at " + stage + " (" + code + ")");
             this.stage = stage;
             this.code = code;

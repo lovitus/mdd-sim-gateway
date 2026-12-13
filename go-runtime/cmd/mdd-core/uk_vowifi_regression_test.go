@@ -60,6 +60,7 @@ func TestUKVoWiFiRegressionRenderSynthesizesCarrierSIPDefaults(t *testing.T) {
 			IMS: linecatalog.IMSConfig{
 				AccessNetworkInfo: `IEEE-802.11; i-wlan-node-id="021122334455";country=GB`,
 				AccessType:        "custom-wlan",
+				Codec:             "AMR-WB",
 			},
 		},
 		{
@@ -132,6 +133,9 @@ func TestUKVoWiFiRegressionRenderSynthesizesCarrierSIPDefaults(t *testing.T) {
 	}
 	if byLine["line-uk-o2"].IMS.AccessNetworkInfo == byLine["line-uk-ee"].IMS.AccessNetworkInfo {
 		t.Fatal("distinct SIM CardIDs produced identical Wi-Fi node IDs")
+	}
+	if byLine["line-uk-override"].IMS.Codec != "AMR-WB" {
+		t.Fatalf("rendered provider config did not propagate IMS.Codec: got %q, want %q", byLine["line-uk-override"].IMS.Codec, "AMR-WB")
 	}
 
 	after, err := catalog.Snapshot()

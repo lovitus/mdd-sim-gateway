@@ -17,6 +17,7 @@ import (
 	"github.com/kardianos/service"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawusb"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/windowsdataguard"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -55,13 +56,15 @@ func (program *windowsServiceProgram) Start(current service.Service) error {
 	}
 	logger, loggerErr := current.Logger(nil)
 	if loggerErr != nil {
+		log.SetOutput(io.MultiWriter(os.Stderr, redactedlog.Default()))
 		log.Printf("mdd-agent service logger: %v", loggerErr)
 	} else if logger != nil {
 		// A Windows service has no inherited console. Route the existing bounded
-		// Agent diagnostics into the service logger so recoverable hardware and
-		// transport failures are not silently discarded while the SCM process
-		// itself remains healthy.
-		log.SetOutput(windowsServiceLogWriter{logger: logger})
+		// Agent diagnostics into both the service logger and the bounded in-memory
+		// redacted log ring so operators can export diagnostics safely.
+		log.SetOutput(io.MultiWriter(windowsServiceLogWriter{logger: logger}, redactedlog.Default()))
+	} else {
+		log.SetOutput(io.MultiWriter(os.Stderr, redactedlog.Default()))
 	}
 	ready := make(chan struct{})
 	host, err := newManagedHost(func(ctx context.Context) error {

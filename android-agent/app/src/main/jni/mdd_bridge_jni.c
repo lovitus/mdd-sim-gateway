@@ -561,6 +561,15 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimSetProfileState(J
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimSetNickname(JNIEnv *env, jclass clazz, jlong handle, jstring reqJson) {
+    (void)clazz;
+    const char *c_req = reqJson != NULL ? (*env)->GetStringUTFChars(env, reqJson, NULL) : "{}";
+    char *res = mdd_esim_set_nickname((int64_t)handle, (char *)c_req);
+    if (reqJson != NULL) (*env)->ReleaseStringUTFChars(env, reqJson, c_req);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeEsimDeleteProfile(JNIEnv *env, jclass clazz, jlong handle, jstring iccid) {
     (void)clazz;
     const char *c_iccid = iccid != NULL ? (*env)->GetStringUTFChars(env, iccid, NULL) : "";
@@ -612,6 +621,15 @@ JNIEXPORT jstring JNICALL
 Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiUnregister(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
     return take_go_string(env, mdd_vowifi_unregister((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiResolveCarrierCompat(JNIEnv *env, jclass clazz, jstring cfgJson) {
+    (void)clazz;
+    const char *c_cfg = cfgJson != NULL ? (*env)->GetStringUTFChars(env, cfgJson, NULL) : "{}";
+    char *res = mdd_vowifi_resolve_carrier_compat((char *)c_cfg);
+    if (cfgJson != NULL) (*env)->ReleaseStringUTFChars(env, cfgJson, c_cfg);
+    return take_go_string(env, res);
 }
 
 JNIEXPORT jstring JNICALL

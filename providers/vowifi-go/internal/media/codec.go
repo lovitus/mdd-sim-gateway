@@ -21,14 +21,31 @@ type frameCodec interface {
 	Close()
 }
 
-func openFrameCodec(codec Codec, amr AMRNBConfig) (frameCodec, error) {
+func openFrameCodec(codec Codec, amr AMRNBConfig, amrwb AMRWBConfig) (frameCodec, error) {
 	switch codec {
 	case CodecPCMU, CodecPCMA:
 		return g711FrameCodec{codec: codec}, nil
 	case CodecAMR:
 		return openAMRNBCodec(amr)
+	case CodecAMRWB:
+		return openAMRWBCodec(amrwb)
 	default:
 		return nil, fmt.Errorf("%w: unsupported codec %q", ErrInvalidConfig, codec)
+	}
+}
+
+// CodecSupported reports whether the native/Go codec backend for codec is compiled
+// and available on the current target platform.
+func CodecSupported(codec Codec) bool {
+	switch codec {
+	case CodecPCMU, CodecPCMA:
+		return true
+	case CodecAMR:
+		return amrNBSupported
+	case CodecAMRWB:
+		return amrWBSupported
+	default:
+		return false
 	}
 }
 

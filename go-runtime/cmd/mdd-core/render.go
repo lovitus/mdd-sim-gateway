@@ -198,7 +198,7 @@ func providerConfigForLine(settings config, line linecatalog.Line, coreAddress, 
 	}
 	result.IMS.UserEqualsPhone = line.IMS.UserEqualsPhone
 	result.IMS.AKAAppPreference = line.IMS.AKAAppPreference
-	result.IMS.Network, result.IMS.Server, result.IMS.Expires = line.IMS.Network, line.IMS.Server, line.IMS.Expires
+	result.IMS.Network, result.IMS.Codec, result.IMS.Server, result.IMS.Expires = line.IMS.Network, line.IMS.Codec, line.IMS.Server, line.IMS.Expires
 	return result
 }
 

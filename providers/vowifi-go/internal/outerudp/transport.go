@@ -20,6 +20,7 @@ import (
 
 	"github.com/boa-z/vowifi-go/engine/swu"
 	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/carriercompat"
 	"github.com/txthinking/socks5"
 )
 
@@ -46,11 +47,13 @@ type Config struct {
 	QueueCapacity   int
 	CandidateOffset uint64
 	DialContext     DialContextFunc
+	DialDNSContext  DialContextFunc
 	ResolveContext  ResolveContextFunc
 }
 
 type Transport struct {
-	config Config
+	config         Config
+	customResolver bool
 
 	mu       sync.Mutex
 	remote   string
@@ -94,6 +97,7 @@ func New(config Config) (*Transport, error) {
 	if config.DialContext == nil {
 		config.DialContext = dialContext
 	}
+	customResolver := config.ResolveContext != nil
 	if config.ResolveContext == nil {
 		if config.ProxyURL == "" {
 			config.ResolveContext = net.DefaultResolver.LookupNetIP
@@ -102,7 +106,8 @@ func New(config Config) (*Transport, error) {
 		}
 	}
 	return &Transport{
-		config: config, done: make(chan struct{}), exchange: make(chan struct{}, 1),
+		config: config, customResolver: customResolver,
+		done: make(chan struct{}), exchange: make(chan struct{}, 1),
 		ike: make(chan []byte, config.QueueCapacity), esp: make(chan []byte, config.QueueCapacity),
 		peerIKE: make(chan []byte, config.QueueCapacity),
 	}, nil
@@ -131,9 +136,34 @@ func (transport *Transport) Bind(remote string, timeout time.Duration) error {
 }
 
 func (transport *Transport) ExchangeIKE(ctx context.Context, request []byte) ([]byte, error) {
-	header, err := ikev2.ParseHeader(request)
-	if err != nil || header.Version>>4 != 2 || header.Length != uint32(len(request)) || header.Flags&ikev2.FlagResponse != 0 {
-		return nil, errors.New("invalid IKE request header")
+	var out []byte
+	err := transport.ExchangeIKEPackets(ctx, [][]byte{request}, func(packet []byte) (bool, error) {
+		out = append([]byte(nil), packet...)
+		return true, nil
+	})
+	return out, err
+}
+
+func (transport *Transport) ExchangeIKEPackets(ctx context.Context, requests [][]byte, accept func(packet []byte) (done bool, err error)) error {
+	if len(requests) == 0 {
+		return errors.New("empty IKE request packet slice")
+	}
+	if accept == nil {
+		return errors.New("missing IKE response acceptor")
+	}
+	var header ikev2.Header
+	for i, request := range requests {
+		parsed, err := ikev2.ParseHeader(request)
+		if err != nil || parsed.Version>>4 != 2 || parsed.Length != uint32(len(request)) || parsed.Flags&ikev2.FlagResponse != 0 {
+			return errors.New("invalid IKE request header")
+		}
+		if i == 0 {
+			header = parsed
+		} else if parsed.InitiatorSPI != header.InitiatorSPI || parsed.ResponderSPI != header.ResponderSPI ||
+			parsed.ExchangeType != header.ExchangeType || parsed.MessageID != header.MessageID ||
+			(parsed.Flags&ikev2.FlagInitiator) != (header.Flags&ikev2.FlagInitiator) {
+			return errors.New("inconsistent IKE fragment request headers")
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -147,9 +177,9 @@ func (transport *Transport) ExchangeIKE(ctx context.Context, request []byte) ([]
 	case transport.exchange <- struct{}{}:
 		defer func() { <-transport.exchange }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	case <-transport.done:
-		return nil, transport.err()
+		return transport.err()
 	}
 	for {
 		select {
@@ -163,28 +193,52 @@ func (transport *Transport) ExchangeIKE(ctx context.Context, request []byte) ([]
 	connected := transport.conn != nil
 	transport.mu.Unlock()
 	if !connected {
-		return transport.exchangeInitial(ctx, request)
+		if len(requests) != 1 {
+			return errors.New("multi-fragment IKE request requires established UDP socket")
+		}
+		response, err := transport.exchangeInitial(ctx, requests[0])
+		if err != nil {
+			return err
+		}
+		done, err := accept(response)
+		if err != nil {
+			return err
+		}
+		if !done {
+			return ikev2.ErrIncompleteEncryptedFragment
+		}
+		return nil
 	}
-	wire := make([]byte, len(request)+4)
-	copy(wire[4:], request)
-	if err := transport.write(ctx, wire); err != nil {
-		return nil, err
+	for _, request := range requests {
+		wire := make([]byte, len(request)+4)
+		copy(wire[4:], request)
+		if err := transport.write(ctx, wire); err != nil {
+			return err
+		}
 	}
 	transport.recordIKERequest()
 	for {
 		select {
 		case response := <-transport.ike:
 			transport.recordIKEResult(nil)
-			if matchesIKEExchange(header, response) {
-				return response, nil
+			if !matchesIKEExchange(header, response) {
+				continue
+			}
+			done, err := accept(response)
+			if err != nil {
+				transport.recordIKEResult(err)
+				return err
+			}
+			if done {
+				return nil
 			}
 		case <-ctx.Done():
 			transport.recordIKEResult(ctx.Err())
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-transport.done:
 			err := transport.err()
 			transport.recordIKEResult(err)
-			return nil, err
+			return err
 		}
 	}
 }
@@ -542,7 +596,7 @@ func (transport *Transport) candidates(ctx context.Context) ([]string, time.Dura
 	if address, err := netip.ParseAddr(host); err == nil {
 		return []string{net.JoinHostPort(address.String(), port)}, timeout, nil
 	}
-	addresses, err := transport.config.ResolveContext(ctx, "ip", host)
+	addresses, err := transport.resolveEPDGHost(ctx, host)
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve ePDG hostname through selected transport: %w", err)
 	}
@@ -558,6 +612,53 @@ func (transport *Transport) candidates(ctx context.Context) ([]string, time.Dura
 		result = append(append([]string(nil), result[offset:]...), result[:offset]...)
 	}
 	return result, timeout, nil
+}
+
+func (transport *Transport) resolveEPDGHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	normalized := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	hostsToTry := []string{normalized}
+	if alt := alternate3GPPHostname(normalized); alt != "" && alt != normalized {
+		hostsToTry = append(hostsToTry, alt)
+	}
+	var primaryErr error
+	for _, target := range hostsToTry {
+		addrs, err := transport.config.ResolveContext(ctx, "ip", target)
+		if err == nil {
+			if usable := usableAddresses(addrs); len(usable) > 0 {
+				return usable, nil
+			}
+		} else if primaryErr == nil {
+			primaryErr = err
+		}
+	}
+	if errors.Is(primaryErr, ErrProxyDNSUnavailable) {
+		return nil, primaryErr
+	}
+	subnet := carriercompat.EPDGDNSClientSubnet(normalized)
+	if subnet != "" && (transport.config.ProxyURL != "" || transport.config.DialDNSContext != nil || !transport.customResolver) {
+		dialDNS := transport.dnsDialer()
+		for _, target := range hostsToTry {
+			if addrs, ecsErr := lookupECSOverTCP(ctx, transport.config.ProxyURL, dialDNS, target, subnet); ecsErr == nil && len(addrs) > 0 {
+				return addrs, nil
+			}
+		}
+	}
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return nil, errors.New("ePDG hostname resolved without usable addresses")
+}
+
+func (transport *Transport) dnsDialer() DialContextFunc {
+	if transport.config.DialDNSContext != nil {
+		return transport.config.DialDNSContext
+	}
+	if transport.config.ProxyURL != "" {
+		return dialSOCKS5TCPContext
+	}
+	return func(ctx context.Context, _, remote string, timeout time.Duration) (net.Conn, error) {
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", remote)
+	}
 }
 
 var ErrProxyDNSUnavailable = errors.New("selected proxy could not connect to DNS servers")

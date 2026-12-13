@@ -368,7 +368,7 @@ func (settings config) upstream() service.UpstreamConfig {
 		SIPTimeout:   durationMS(settings.IMS.TimeoutMS, 15*time.Second),
 		CloseTimeout: durationMS(settings.Network.CloseTimeoutMS, 5*time.Second),
 		MTU:          settings.Network.MTU, SIPNetwork: settings.IMS.Network, SIPServer: settings.IMS.Server,
-		SIPExpires: settings.IMS.Expires,
+		SIPExpires: settings.IMS.Expires, Codec: settings.IMS.Codec,
 	}
 }
 

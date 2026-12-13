@@ -117,6 +117,8 @@ type NetworkInterface struct {
 	IOCode         string   `json:"io_code,omitempty"`
 	BytesSent      uint64   `json:"bytes_sent"`
 	BytesRecv      uint64   `json:"bytes_recv"`
+	RxBytesPerSec  float64  `json:"rx_bps"`
+	TxBytesPerSec  float64  `json:"tx_bps"`
 	PacketsSent    uint64   `json:"packets_sent"`
 	PacketsRecv    uint64   `json:"packets_recv"`
 	ErrorsIn       uint64   `json:"errors_in"`

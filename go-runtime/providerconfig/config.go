@@ -71,6 +71,7 @@ type Config struct {
 		UserEqualsPhone   bool   `json:"user_equals_phone,omitempty"`
 		AKAAppPreference  string `json:"aka_app_preference"`
 		Network           string `json:"network"`
+		Codec             string `json:"codec,omitempty"`
 		Server            string `json:"server"`
 		TimeoutMS         int    `json:"timeout_ms"`
 		Expires           int    `json:"expires"`
@@ -153,6 +154,11 @@ func (settings Config) Validate() error {
 		if len(value) > 1024 || strings.ContainsAny(value, "\r\n") {
 			return errors.New("IMS SIP presentation contains an invalid header value")
 		}
+	}
+	switch strings.ToUpper(strings.TrimSpace(settings.IMS.Codec)) {
+	case "", "AMR", "AMR-WB", "AMRWB", "PCMU", "PCMA":
+	default:
+		return errors.New("IMS voice codec must be AMR, AMR-WB, PCMU, or PCMA")
 	}
 	return nil
 }

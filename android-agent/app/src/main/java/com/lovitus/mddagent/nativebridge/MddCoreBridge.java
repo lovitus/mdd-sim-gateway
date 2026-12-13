@@ -133,6 +133,11 @@ public final class MddCoreBridge {
         return nativeEsimSetProfileState(handle, iccid, enabled);
     }
 
+    public static String esimSetNickname(long handle, String requestJson) {
+        ensureLoaded();
+        return nativeEsimSetNickname(handle, requestJson);
+    }
+
     public static String esimDeleteProfile(long handle, String iccid) {
         ensureLoaded();
         return nativeEsimDeleteProfile(handle, iccid);
@@ -161,6 +166,11 @@ public final class MddCoreBridge {
     public static String vowifiRegister(long handle, String configJson) {
         ensureLoaded();
         return nativeVowifiRegister(handle, configJson);
+    }
+
+    public static String vowifiResolveCarrierCompat(String configJson) {
+        ensureLoaded();
+        return nativeVowifiResolveCarrierCompat(configJson);
     }
 
     public static String vowifiUnregister(long handle) {
@@ -214,12 +224,14 @@ public final class MddCoreBridge {
     private static native String nativeSimReadIdentity(long handle);
     private static native String nativeEsimListProfiles(long handle);
     private static native String nativeEsimSetProfileState(long handle, String iccid, boolean enabled);
+    private static native String nativeEsimSetNickname(long handle, String requestJson);
     private static native String nativeEsimDeleteProfile(long handle, String iccid);
     private static native String nativeEsimListNotifications(long handle);
     private static native String nativeEsimReplayNotification(long handle, String requestJson);
     private static native String nativeEsimRemoveNotification(long handle, long sequenceNumber);
     private static native String nativeEsimDownloadProfile(long handle, String requestJson);
     private static native String nativeVowifiRegister(long handle, String configJson);
+    private static native String nativeVowifiResolveCarrierCompat(String configJson);
     private static native String nativeVowifiUnregister(long handle);
     private static native String nativeVowifiStatus(long handle);
     private static native String nativeVowifiDial(long handle, String callId, String callee);

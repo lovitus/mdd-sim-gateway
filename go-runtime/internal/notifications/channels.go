@@ -3,9 +3,11 @@ package notifications
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,11 +18,15 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressconfig"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressstatus"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/netguard"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/updatenetwork"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -28,6 +34,7 @@ const (
 	deliveryTimeout    = 8 * time.Second
 	maximumReplyBytes  = 32 << 10
 	maximumTelegramLen = 4096
+	maximumFeishuBytes = 20 << 10
 )
 
 var notificationPlaceholder = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}`)
@@ -45,28 +52,169 @@ type Sender interface {
 }
 
 type HTTPSender struct {
-	EgressStatusPath string
+	EgressStatusPath  string
+	EgressRouteSource func() (egressconfig.Snapshot, egressstatus.Snapshot, string, error)
+	transportFactory  func(proxyURL, tlsCertSHA256, serverName string, publicOnly bool) (*http.Transport, error)
+	now               func() time.Time
+}
+
+type channelSpec struct {
+	id           string
+	enabled      func(Config, Event) bool
+	configuredAt func(*Config) *time.Time
+	equalConfig  func(Config, Config) bool
+	send         func(context.Context, HTTPSender, Delivery, Event, Config) Outcome
+}
+
+var channelOrder = []string{
+	ChannelWebhook,
+	ChannelTelegram,
+	ChannelPushPlus,
+	ChannelFeishu,
+	ChannelWeCom,
+	ChannelBark,
+}
+
+var channelRegistry = map[string]channelSpec{
+	ChannelWebhook: {
+		id: ChannelWebhook,
+		enabled: func(cfg Config, event Event) bool {
+			return cfg.Webhook.Enabled && (event.Type == EventTest || cfg.Webhook.Events.Enabled(event.Type))
+		},
+		configuredAt: func(cfg *Config) *time.Time { return &cfg.Webhook.ConfiguredAt },
+		equalConfig: func(left, right Config) bool {
+			left.Webhook.ConfiguredAt, right.Webhook.ConfiguredAt = time.Time{}, time.Time{}
+			return bytes.Equal(mustJSON(left.Webhook), mustJSON(right.Webhook))
+		},
+		send: func(ctx context.Context, sender HTTPSender, delivery Delivery, event Event, config Config) Outcome {
+			return sender.sendWebhookWithConfig(ctx, delivery, event, config)
+		},
+	},
+	ChannelTelegram: {
+		id: ChannelTelegram,
+		enabled: func(cfg Config, event Event) bool {
+			return cfg.Telegram.Enabled && (event.Type == EventTest || cfg.Telegram.Events.Enabled(event.Type))
+		},
+		configuredAt: func(cfg *Config) *time.Time { return &cfg.Telegram.ConfiguredAt },
+		equalConfig: func(left, right Config) bool {
+			left.Telegram.ConfiguredAt, right.Telegram.ConfiguredAt = time.Time{}, time.Time{}
+			return bytes.Equal(mustJSON(left.Telegram), mustJSON(right.Telegram))
+		},
+		send: func(ctx context.Context, sender HTTPSender, delivery Delivery, event Event, config Config) Outcome {
+			return sender.sendTelegram(ctx, delivery, event, config)
+		},
+	},
+	ChannelPushPlus: {
+		id: ChannelPushPlus,
+		enabled: func(cfg Config, event Event) bool {
+			return cfg.PushPlus.Enabled && (event.Type == EventTest || cfg.PushPlus.Events.Enabled(event.Type))
+		},
+		configuredAt: func(cfg *Config) *time.Time { return &cfg.PushPlus.ConfiguredAt },
+		equalConfig: func(left, right Config) bool {
+			left.PushPlus.ConfiguredAt, right.PushPlus.ConfiguredAt = time.Time{}, time.Time{}
+			return bytes.Equal(mustJSON(left.PushPlus), mustJSON(right.PushPlus))
+		},
+		send: func(ctx context.Context, sender HTTPSender, delivery Delivery, event Event, config Config) Outcome {
+			return sender.sendPushPlus(ctx, delivery, event, config)
+		},
+	},
+	ChannelFeishu: {
+		id: ChannelFeishu,
+		enabled: func(cfg Config, event Event) bool {
+			if !cfg.Feishu.Enabled {
+				return false
+			}
+			if event.Type == EventTest {
+				return true
+			}
+			return cfg.Feishu.Events.Enabled(event.Type) && feishuMatchesLine(cfg.Feishu.LineIDs, event.LineID)
+		},
+		configuredAt: func(cfg *Config) *time.Time { return &cfg.Feishu.ConfiguredAt },
+		equalConfig: func(left, right Config) bool {
+			left.Feishu.ConfiguredAt, right.Feishu.ConfiguredAt = time.Time{}, time.Time{}
+			return bytes.Equal(mustJSON(left.Feishu), mustJSON(right.Feishu))
+		},
+		send: func(ctx context.Context, sender HTTPSender, delivery Delivery, event Event, config Config) Outcome {
+			return sender.sendFeishu(ctx, delivery, event, config)
+		},
+	},
+	ChannelWeCom: {
+		id: ChannelWeCom,
+		enabled: func(cfg Config, event Event) bool {
+			return cfg.WeCom.Enabled && (event.Type == EventTest || cfg.WeCom.Events.Enabled(event.Type))
+		},
+		configuredAt: func(cfg *Config) *time.Time { return &cfg.WeCom.ConfiguredAt },
+		equalConfig: func(left, right Config) bool {
+			left.WeCom.ConfiguredAt, right.WeCom.ConfiguredAt = time.Time{}, time.Time{}
+			return bytes.Equal(mustJSON(left.WeCom), mustJSON(right.WeCom))
+		},
+		send: func(ctx context.Context, sender HTTPSender, delivery Delivery, event Event, config Config) Outcome {
+			return sender.sendWeCom(ctx, delivery, event, config)
+		},
+	},
+	ChannelBark: {
+		id: ChannelBark,
+		enabled: func(cfg Config, event Event) bool {
+			return cfg.Bark.Enabled && (event.Type == EventTest || cfg.Bark.Events.Enabled(event.Type))
+		},
+		configuredAt: func(cfg *Config) *time.Time { return &cfg.Bark.ConfiguredAt },
+		equalConfig: func(left, right Config) bool {
+			left.Bark.ConfiguredAt, right.Bark.ConfiguredAt = time.Time{}, time.Time{}
+			return bytes.Equal(mustJSON(left.Bark), mustJSON(right.Bark))
+		},
+		send: func(ctx context.Context, sender HTTPSender, delivery Delivery, event Event, config Config) Outcome {
+			return sender.sendBark(ctx, delivery, event, config)
+		},
+	},
+}
+
+func RegisteredChannels() []string {
+	return append([]string(nil), channelOrder...)
+}
+
+func IsRegisteredChannel(channel string) bool {
+	_, ok := channelRegistry[channel]
+	return ok
+}
+
+func feishuMatchesLine(filter []string, lineID string) bool {
+	if len(filter) == 0 || strings.TrimSpace(lineID) == "" {
+		return true
+	}
+	for _, allowed := range filter {
+		if allowed == lineID {
+			return true
+		}
+	}
+	return false
+}
+
+func (sender HTTPSender) currentTime() time.Time {
+	if sender.now != nil {
+		return sender.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (sender HTTPSender) Send(ctx context.Context, delivery Delivery, event Event, config Config) Outcome {
-	switch delivery.Channel {
-	case ChannelWebhook:
-		return sender.sendWebhook(ctx, delivery, event, config.Webhook)
-	case ChannelTelegram:
-		return sender.sendTelegram(ctx, delivery, event, config.Telegram)
-	case ChannelPushPlus:
-		return sender.sendPushPlus(ctx, delivery, event, config.PushPlus)
-	default:
+	spec, ok := channelRegistry[delivery.Channel]
+	if !ok {
 		return Outcome{State: DeliveryFailed, Code: "notification_channel_invalid"}
 	}
+	return spec.send(ctx, sender, delivery, event, config)
 }
 
 func (sender HTTPSender) sendWebhook(ctx context.Context, delivery Delivery, event Event, config WebhookConfig) Outcome {
-	request, err := buildWebhookRequest(ctx, delivery, event, config)
+	return sender.sendWebhookWithConfig(ctx, delivery, event, Config{Webhook: config})
+}
+
+func (sender HTTPSender) sendWebhookWithConfig(ctx context.Context, delivery Delivery, event Event, fullConfig Config) Outcome {
+	config := fullConfig.Webhook
+	request, err := buildWebhookRequestWithConfig(ctx, delivery, event, fullConfig)
 	if err != nil {
 		return Outcome{State: DeliveryFailed, Code: "webhook_request_invalid"}
 	}
-	return executeHTTP(request, "", config.TLSCertSHA256, func(status int, _ []byte) Outcome {
+	return sender.executeHTTP(request, "", config.TLSCertSHA256, false, func(status int, _ []byte) Outcome {
 		if status >= 200 && status < 300 {
 			return Outcome{State: DeliveryDelivered, Code: "notification_delivered", HTTPStatus: status, Wrote: true}
 		}
@@ -76,7 +224,49 @@ func (sender HTTPSender) sendWebhook(ctx context.Context, delivery Delivery, eve
 	})
 }
 
-func (sender HTTPSender) sendTelegram(ctx context.Context, delivery Delivery, event Event, config TelegramConfig) Outcome {
+func (sender HTTPSender) sendTelegram(ctx context.Context, delivery Delivery, event Event, fullConfig Config) Outcome {
+	config := fullConfig.Telegram
+	body, err := json.Marshal(map[string]any{
+		"chat_id": config.ChatID, "text": truncateRunes(telegramTextWithConfig(event, fullConfig), maximumTelegramLen), "disable_web_page_preview": true,
+	})
+	if err != nil || len(body) > 16<<10 {
+		return Outcome{State: DeliveryFailed, Code: "telegram_payload_invalid"}
+	}
+	endpoint := "https://api.telegram.org/bot" + url.PathEscape(config.BotToken) + "/sendMessage"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "telegram_request_invalid"}
+	}
+	request.GetBody = nil
+	request.Header.Set("Content-Type", "application/json")
+	attachDeliveryHeaders(request, delivery, event)
+
+	if config.ProxyMode == "library" {
+		if sender.EgressRouteSource == nil {
+			return Outcome{State: DeliveryFailed, Code: "telegram_library_egress_unavailable", Retryable: true}
+		}
+		exitsCfg, actualStatus, expectedGen, routeErr := sender.EgressRouteSource()
+		if routeErr != nil {
+			return Outcome{State: DeliveryFailed, Code: "telegram_library_egress_unavailable", Retryable: true}
+		}
+		routes, candErr := updatenetwork.Candidates(updatenetwork.Selection{Mode: "library", ProfileID: config.ProxyProfileID}, exitsCfg, actualStatus, expectedGen)
+		if candErr != nil || len(routes) == 0 {
+			return Outcome{State: DeliveryFailed, Code: "telegram_library_egress_unavailable", Retryable: true}
+		}
+		client, clientErr := routes[0].Client(deliveryTimeout)
+		if clientErr != nil {
+			return Outcome{State: DeliveryFailed, Code: "telegram_library_egress_unavailable", Retryable: true}
+		}
+		transport, ok := client.Transport.(*http.Transport)
+		if !ok {
+			return Outcome{State: DeliveryFailed, Code: "notification_transport_invalid"}
+		}
+		transport.DisableKeepAlives = true
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		return executeHTTPWithTransport(request, transport, classifyTelegramResponse)
+	}
+
 	proxyURL := ""
 	switch config.ProxyMode {
 	case "direct":
@@ -94,25 +284,14 @@ func (sender HTTPSender) sendTelegram(ctx context.Context, delivery Delivery, ev
 	default:
 		return Outcome{State: DeliveryFailed, Code: "telegram_proxy_invalid"}
 	}
-	body, err := json.Marshal(map[string]any{
-		"chat_id": config.ChatID, "text": truncateRunes(telegramText(event), maximumTelegramLen), "disable_web_page_preview": true,
-	})
-	if err != nil || len(body) > 16<<10 {
-		return Outcome{State: DeliveryFailed, Code: "telegram_payload_invalid"}
-	}
-	endpoint := "https://api.telegram.org/bot" + url.PathEscape(config.BotToken) + "/sendMessage"
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return Outcome{State: DeliveryFailed, Code: "telegram_request_invalid"}
-	}
-	request.GetBody = nil
-	request.Header.Set("Content-Type", "application/json")
-	return executeHTTP(request, proxyURL, "", classifyTelegramResponse)
+	return sender.executeHTTP(request, proxyURL, "", false, classifyTelegramResponse)
 }
 
-func (sender HTTPSender) sendPushPlus(ctx context.Context, delivery Delivery, event Event, config PushPlusConfig) Outcome {
+func (sender HTTPSender) sendPushPlus(ctx context.Context, delivery Delivery, event Event, fullConfig Config) Outcome {
+	config := fullConfig.PushPlus
+	title, content := RenderEventMessage(event, fullConfig)
 	body, err := json.Marshal(map[string]any{
-		"token": config.Token, "title": event.Title, "content": notificationContent(event),
+		"token": config.Token, "title": title, "content": content,
 		"topic": config.Topic, "template": config.Template, "channel": config.Channel,
 	})
 	if err != nil || len(body) > 40<<10 {
@@ -124,7 +303,177 @@ func (sender HTTPSender) sendPushPlus(ctx context.Context, delivery Delivery, ev
 	}
 	request.GetBody = nil
 	request.Header.Set("Content-Type", "application/json")
-	return executeHTTP(request, "", "", classifyPushPlusResponse)
+	attachDeliveryHeaders(request, delivery, event)
+	return sender.executeHTTP(request, "", "", false, classifyPushPlusResponse)
+}
+
+func feishuSignature(timestamp int64, secret string) string {
+	key := strconv.FormatInt(timestamp, 10) + "\n" + secret
+	mac := hmac.New(sha256.New, []byte(key))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (sender HTTPSender) sendFeishu(ctx context.Context, delivery Delivery, event Event, fullConfig Config) Outcome {
+	config := fullConfig.Feishu
+	parsed, err := validateFeishuURL(config.URL)
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "feishu_url_invalid"}
+	}
+	title, content := RenderEventMessage(event, fullConfig)
+	text := joinTitleAndContent(title, content)
+	payload := map[string]any{
+		"msg_type": "text",
+		"content":  map[string]string{"text": text},
+	}
+	if secret := strings.TrimSpace(config.Secret); secret != "" {
+		ts := sender.currentTime().Unix()
+		payload["timestamp"] = strconv.FormatInt(ts, 10)
+		payload["sign"] = feishuSignature(ts, secret)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil || len(body) > maximumFeishuBytes {
+		return Outcome{State: DeliveryFailed, Code: "feishu_payload_invalid"}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(body))
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "feishu_request_invalid"}
+	}
+	request.GetBody = nil
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	attachDeliveryHeaders(request, delivery, event)
+	return sender.executeHTTP(request, "", "", true, classifyFeishuResponse)
+}
+
+func (sender HTTPSender) sendWeCom(ctx context.Context, delivery Delivery, event Event, fullConfig Config) Outcome {
+	config := fullConfig.WeCom
+	parsed, err := validateWeComURL(config.URL)
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "wecom_url_invalid"}
+	}
+	title, content := RenderEventMessage(event, fullConfig)
+	text := joinTitleAndContent(title, content)
+	body, err := json.Marshal(map[string]any{
+		"msgtype": "text",
+		"text":    map[string]string{"content": text},
+	})
+	if err != nil || len(body) > 16<<10 {
+		return Outcome{State: DeliveryFailed, Code: "wecom_payload_invalid"}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(body))
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "wecom_request_invalid"}
+	}
+	request.GetBody = nil
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	attachDeliveryHeaders(request, delivery, event)
+	return sender.executeHTTP(request, "", "", true, classifyWeComResponse)
+}
+
+func (sender HTTPSender) sendBark(ctx context.Context, delivery Delivery, event Event, fullConfig Config) Outcome {
+	config := fullConfig.Bark
+	parsed, err := validateBarkURL(config.URL)
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "bark_url_invalid"}
+	}
+	title, content := RenderEventMessage(event, fullConfig)
+	if strings.TrimSpace(title) == "" {
+		title = "MDD"
+	}
+	payload := map[string]any{
+		"title": title,
+		"body":  content,
+	}
+	if strings.TrimSpace(config.Group) != "" {
+		payload["group"] = strings.TrimSpace(config.Group)
+	}
+	if strings.TrimSpace(config.Icon) != "" {
+		payload["icon"] = strings.TrimSpace(config.Icon)
+	}
+	if strings.TrimSpace(config.Level) != "" {
+		payload["level"] = strings.TrimSpace(config.Level)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil || len(body) > 16<<10 {
+		return Outcome{State: DeliveryFailed, Code: "bark_payload_invalid"}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(body))
+	if err != nil {
+		return Outcome{State: DeliveryFailed, Code: "bark_request_invalid"}
+	}
+	request.GetBody = nil
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	attachDeliveryHeaders(request, delivery, event)
+	return sender.executeHTTP(request, "", "", true, classifyBarkResponse)
+}
+
+func attachDeliveryHeaders(request *http.Request, delivery Delivery, event Event) {
+	if delivery.DeliveryID != "" {
+		request.Header.Set("Idempotency-Key", delivery.DeliveryID)
+		request.Header.Set("X-MDD-Delivery-ID", delivery.DeliveryID)
+	}
+	if event.EventID != "" {
+		request.Header.Set("X-MDD-Event-ID", event.EventID)
+	}
+}
+
+func classifyFeishuResponse(status int, response []byte) Outcome {
+	var result struct {
+		Code       json.RawMessage `json:"code"`
+		StatusCode json.RawMessage `json:"StatusCode"`
+		Status     string          `json:"status"`
+	}
+	validJSON := json.Unmarshal(response, &result) == nil
+	if validJSON {
+		if code, explicit := explicitAPICode(result.Code); explicit {
+			if status >= 200 && status < 300 && code == "0" {
+				return Outcome{State: DeliveryDelivered, Code: "notification_delivered", HTTPStatus: status, Wrote: true}
+			}
+			return Outcome{State: DeliveryFailed, Code: "feishu_rejected", HTTPStatus: status, Wrote: true}
+		}
+		if code, explicit := explicitAPICode(result.StatusCode); explicit {
+			if status >= 200 && status < 300 && code == "0" {
+				return Outcome{State: DeliveryDelivered, Code: "notification_delivered", HTTPStatus: status, Wrote: true}
+			}
+			return Outcome{State: DeliveryFailed, Code: "feishu_rejected", HTTPStatus: status, Wrote: true}
+		}
+		if lowered := strings.ToLower(strings.TrimSpace(result.Status)); lowered != "" {
+			if status >= 200 && status < 300 && (lowered == "ok" || lowered == "success") {
+				return Outcome{State: DeliveryDelivered, Code: "notification_delivered", HTTPStatus: status, Wrote: true}
+			}
+			return Outcome{State: DeliveryFailed, Code: "feishu_rejected", HTTPStatus: status, Wrote: true}
+		}
+	}
+	return Outcome{State: DeliveryUncertain, Code: "feishu_result_uncertain", HTTPStatus: status, Wrote: true}
+}
+
+func classifyWeComResponse(status int, response []byte) Outcome {
+	var result struct {
+		ErrCode json.RawMessage `json:"errcode"`
+	}
+	validJSON := json.Unmarshal(response, &result) == nil
+	code, explicit := explicitAPICode(result.ErrCode)
+	if status >= 200 && status < 300 && validJSON && explicit && code == "0" {
+		return Outcome{State: DeliveryDelivered, Code: "notification_delivered", HTTPStatus: status, Wrote: true}
+	}
+	if validJSON && explicit && code != "0" {
+		return Outcome{State: DeliveryFailed, Code: "wecom_rejected", HTTPStatus: status, Wrote: true}
+	}
+	return Outcome{State: DeliveryUncertain, Code: "wecom_result_uncertain", HTTPStatus: status, Wrote: true}
+}
+
+func classifyBarkResponse(status int, response []byte) Outcome {
+	var result struct {
+		Code json.RawMessage `json:"code"`
+	}
+	validJSON := json.Unmarshal(response, &result) == nil
+	code, explicit := explicitAPICode(result.Code)
+	if status >= 200 && status < 300 && validJSON && explicit && code == "200" {
+		return Outcome{State: DeliveryDelivered, Code: "notification_delivered", HTTPStatus: status, Wrote: true}
+	}
+	if validJSON && explicit && code != "200" {
+		return Outcome{State: DeliveryFailed, Code: "bark_rejected", HTTPStatus: status, Wrote: true}
+	}
+	return Outcome{State: DeliveryUncertain, Code: "bark_result_uncertain", HTTPStatus: status, Wrote: true}
 }
 
 func classifyTelegramResponse(status int, response []byte) Outcome {
@@ -171,12 +520,22 @@ func explicitAPICode(raw json.RawMessage) (string, bool) {
 	return "", false
 }
 
-func executeHTTP(request *http.Request, proxyURL, tlsCertSHA256 string,
+func (sender HTTPSender) executeHTTP(request *http.Request, proxyURL, tlsCertSHA256 string, publicOnly bool,
 	classify func(int, []byte) Outcome) Outcome {
-	transport, err := notificationTransport(proxyURL, tlsCertSHA256, request.URL.Hostname())
+	var transport *http.Transport
+	var err error
+	if sender.transportFactory != nil {
+		transport, err = sender.transportFactory(proxyURL, tlsCertSHA256, request.URL.Hostname(), publicOnly)
+	} else {
+		transport, err = notificationTransportWithGuard(proxyURL, tlsCertSHA256, request.URL.Hostname(), publicOnly)
+	}
 	if err != nil {
 		return Outcome{State: DeliveryFailed, Code: "notification_transport_invalid"}
 	}
+	return executeHTTPWithTransport(request, transport, classify)
+}
+
+func executeHTTPWithTransport(request *http.Request, transport *http.Transport, classify func(int, []byte) Outcome) Outcome {
 	defer transport.CloseIdleConnections()
 	var gotConnection, wroteHeaders, wroteRequest atomic.Bool
 	trace := &httptrace.ClientTrace{
@@ -212,9 +571,17 @@ func executeHTTP(request *http.Request, proxyURL, tlsCertSHA256 string,
 }
 
 func notificationTransport(proxyURL, tlsCertSHA256, serverName string) (*http.Transport, error) {
+	return notificationTransportWithGuard(proxyURL, tlsCertSHA256, serverName, false)
+}
+
+func notificationTransportWithGuard(proxyURL, tlsCertSHA256, serverName string, publicOnly bool) (*http.Transport, error) {
+	dialContext := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: -1}).DialContext
+	if publicOnly {
+		dialContext = netguard.PublicDialer(5*time.Second, nil)
+	}
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: -1}).DialContext,
+		DialContext:           dialContext,
 		ForceAttemptHTTP2:     false,
 		DisableKeepAlives:     true,
 		MaxIdleConns:          0,
@@ -278,7 +645,12 @@ func notificationTransport(proxyURL, tlsCertSHA256, serverName string) (*http.Tr
 }
 
 func buildWebhookRequest(ctx context.Context, delivery Delivery, event Event, config WebhookConfig) (*http.Request, error) {
-	fields := notificationFields(delivery, event)
+	return buildWebhookRequestWithConfig(ctx, delivery, event, Config{Webhook: config})
+}
+
+func buildWebhookRequestWithConfig(ctx context.Context, delivery Delivery, event Event, fullConfig Config) (*http.Request, error) {
+	config := fullConfig.Webhook
+	fields := notificationFieldsWithConfig(delivery, event, fullConfig)
 	renderedURL := renderPlaceholders(config.URL, fields)
 	configuredURL, configuredErr := url.Parse(config.URL)
 	parsed, err := url.Parse(renderedURL)
@@ -355,12 +727,52 @@ func buildWebhookRequest(ctx context.Context, delivery Delivery, event Event, co
 }
 
 func notificationFields(delivery Delivery, event Event) map[string]string {
+	occurred := event.OccurredAt.UTC().Format(time.RFC3339Nano)
 	return map[string]string{
-		"delivery_id": delivery.DeliveryID, "event_id": event.EventID, "event": event.Type,
+		"delivery_id": delivery.DeliveryID, "event_id": event.EventID, "event": event.Type, "event_type": event.Type,
 		"line_id": event.LineID, "instance": event.LineID, "line_name": event.LineName, "sim_name": event.LineName,
-		"card_id": event.CardID, "iccid": event.CardID, "msisdn": event.MSISDN, "transport": event.Transport,
-		"title": event.Title, "text": event.Text, "content": notificationContent(event), "from": event.Peer,
-		"occurred_at": event.OccurredAt.UTC().Format(time.RFC3339Nano),
+		"card_id": event.CardID, "iccid": event.CardID, "msisdn": event.MSISDN, "recipient": event.MSISDN, "transport": event.Transport,
+		"title": event.Title, "text": event.Text, "content": notificationContent(event), "from": event.Peer, "peer": event.Peer, "sender": event.Peer,
+		"occurred_at": occurred, "time": occurred,
+	}
+}
+
+func notificationFieldsWithConfig(delivery Delivery, event Event, fullConfig Config) map[string]string {
+	title, content := RenderEventMessage(event, fullConfig)
+	fields := notificationFields(delivery, event)
+	fields["title"] = title
+	fields["content"] = content
+	return fields
+}
+
+func RenderEventMessage(event Event, fullConfig Config) (string, string) {
+	defaultTitle := event.Title
+	defaultContent := notificationContent(event)
+	tmpl := fullConfig.Templates.ForEvent(event.Type)
+	if tmpl == nil {
+		return defaultTitle, defaultContent
+	}
+	fields := notificationFields(Delivery{}, event)
+	title, content := defaultTitle, defaultContent
+	if strings.TrimSpace(tmpl.Title) != "" {
+		title = renderPlaceholders(tmpl.Title, fields)
+	}
+	if strings.TrimSpace(tmpl.Content) != "" {
+		content = renderPlaceholders(tmpl.Content, fields)
+	}
+	return title, content
+}
+
+func joinTitleAndContent(title, content string) string {
+	title = strings.TrimSpace(title)
+	content = strings.TrimSpace(content)
+	switch {
+	case title == "":
+		return content
+	case content == "":
+		return title
+	default:
+		return title + "\n\n" + content
 	}
 }
 
@@ -447,17 +859,25 @@ func encodeWebhookPayload(value any, mode string) ([]byte, string, error) {
 }
 
 func telegramText(event Event) string {
+	return telegramTextWithConfig(event, Config{})
+}
+
+func telegramTextWithConfig(event Event, fullConfig Config) string {
+	title, content := RenderEventMessage(event, fullConfig)
+	if tmpl := fullConfig.Templates.ForEvent(event.Type); tmpl != nil && (strings.TrimSpace(tmpl.Title) != "" || strings.TrimSpace(tmpl.Content) != "") {
+		return strings.TrimSpace(joinTitleAndContent(title, content))
+	}
 	switch event.Type {
 	case EventIncomingSMS:
-		return strings.TrimSpace("📩 " + event.Title + "\n" + notificationContent(event))
+		return strings.TrimSpace("📩 " + title + "\n" + content)
 	case EventIncomingCall:
-		return strings.TrimSpace("📞 " + event.Title + "\n" + notificationContent(event))
+		return strings.TrimSpace("📞 " + title + "\n" + content)
 	case EventHostAlert:
-		return strings.TrimSpace("⚠️ MDD 主机告警\n" + event.Title + "\n" + event.Text)
+		return strings.TrimSpace("⚠️ MDD 主机告警\n" + title + "\n" + event.Text)
 	case EventActivationReminder:
-		return strings.TrimSpace("⏰ SIM 即将到期\n" + event.Title + "\n" + event.Text)
+		return strings.TrimSpace("⏰ SIM 即将到期\n" + title + "\n" + event.Text)
 	default:
-		return strings.TrimSpace(event.Title + "\n" + event.Text)
+		return strings.TrimSpace(title + "\n" + event.Text)
 	}
 }
 

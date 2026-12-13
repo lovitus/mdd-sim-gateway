@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,33 +37,36 @@ type IncomingCarrierTerminator interface {
 }
 
 type pendingIncomingCall struct {
-	info       IncomingCallInfo
-	codec      media.Codec
-	negotiated voicehost.SDPCodec
-	dtmf       voicehost.SDPCodec
-	dtmfEvents uint16
-	offer      string
-	remoteRTP  string
-	remoteRTCP string
-	decision   chan voiceclient.SIPResponse
-	answering  bool
+	info           IncomingCallInfo
+	codec          media.Codec
+	negotiated     voicehost.SDPCodec
+	dtmf           voicehost.SDPCodec
+	dtmfEvents     uint16
+	offer          string
+	remoteRTP      string
+	remoteRTCP     string
+	sessionExpires string
+	supportedTimer bool
+	decision       chan voiceclient.SIPResponse
+	answering      bool
 }
 
 // IncomingCallController translates the upstream inbound B2BUA's local-client
 // side into typed browser decisions and the existing userspace PCM bridge. It
 // owns no listener, registration recovery, process lifecycle, or browser state.
 type IncomingCallController struct {
-	mu         sync.Mutex
-	stack      *usernet.Stack
-	localIP    string
-	contactURI string
-	localTag   string
-	now        func() time.Time
-	terminator IncomingCarrierTerminator
-	available  func() bool
-	pending    *pendingIncomingCall
-	active     *InboundMediaCall
-	closed     bool
+	mu             sync.Mutex
+	stack          *usernet.Stack
+	localIP        string
+	contactURI     string
+	localTag       string
+	now            func() time.Time
+	terminator     IncomingCarrierTerminator
+	available      func() bool
+	preferredCodec media.Codec
+	pending        *pendingIncomingCall
+	active         *InboundMediaCall
+	closed         bool
 }
 
 func NewIncomingCallController(stack *usernet.Stack, localIP, contactURI, localTag string) (*IncomingCallController, error) {
@@ -96,6 +100,15 @@ func (controller *IncomingCallController) SetAvailability(available func() bool)
 	}
 	controller.mu.Lock()
 	controller.available = available
+	controller.mu.Unlock()
+}
+
+func (controller *IncomingCallController) SetPreferredCodec(codec media.Codec) {
+	if controller == nil {
+		return
+	}
+	controller.mu.Lock()
+	controller.preferredCodec = codec
 	controller.mu.Unlock()
 }
 
@@ -134,6 +147,7 @@ func (controller *IncomingCallController) RoundTripInvite(ctx context.Context, r
 		return sipResponse(491, "Request Pending"), nil
 	}
 	available := controller.available
+	preferredCodec := controller.preferredCodec
 	if controller.pending != nil || controller.active != nil {
 		controller.mu.Unlock()
 		return sipResponse(486, "Busy Here"), nil
@@ -142,7 +156,7 @@ func (controller *IncomingCallController) RoundTripInvite(ctx context.Context, r
 	if available == nil || !available() {
 		return sipResponse(486, "Busy Here"), nil
 	}
-	codec, negotiated, remoteRTP, remoteRTCP, err := inboundOfferEndpoints(request.Body)
+	codec, negotiated, remoteRTP, remoteRTCP, err := inboundOfferEndpointsWithPreference(request.Body, preferredCodec)
 	if err != nil {
 		return sipResponse(488, "Not Acceptable Here"), nil
 	}
@@ -150,6 +164,7 @@ func (controller *IncomingCallController) RoundTripInvite(ctx context.Context, r
 	if err != nil {
 		return sipResponse(488, "Not Acceptable Here"), nil
 	}
+	sessionExpires, supportedTimer := negotiateSessionTimerHeaders(request.Headers)
 	pending := &pendingIncomingCall{
 		info: IncomingCallInfo{
 			CallID: callID, Caller: requestHeaderURI(request.Headers, "From"),
@@ -157,6 +172,7 @@ func (controller *IncomingCallController) RoundTripInvite(ctx context.Context, r
 		},
 		codec: codec, negotiated: negotiated, remoteRTP: remoteRTP, remoteRTCP: remoteRTCP,
 		dtmf: dtmf, dtmfEvents: events, offer: string(request.Body),
+		sessionExpires: sessionExpires, supportedTimer: supportedTimer,
 		decision: make(chan voiceclient.SIPResponse, 1),
 	}
 	controller.mu.Lock()
@@ -213,7 +229,7 @@ func (controller *IncomingCallController) RoundTripRequest(ctx context.Context, 
 			return sipResponse(481, "Call/Transaction Does Not Exist"), nil
 		}
 		if len(request.Body) == 0 {
-			return sipResponse(200, "OK"), nil
+			return call.answerEmptyUpdate(request), nil
 		}
 		return call.answerReinvite(request)
 	case "PRACK", "INFO", "MESSAGE", "OPTIONS":
@@ -258,9 +274,17 @@ func (controller *IncomingCallController) Answer(ctx context.Context, callID str
 
 	payload := uint8(pending.negotiated.Payload)
 	var amr media.AMRNBConfig
+	var amrwb media.AMRWBConfig
 	if pending.codec == media.CodecAMR {
 		var err error
 		_, amr, err = inboundAMRFormat(pending.negotiated.FMTP)
+		if err != nil {
+			controller.releaseAnswer(pending)
+			return nil, err
+		}
+	} else if pending.codec == media.CodecAMRWB {
+		var err error
+		_, amrwb, err = inboundAMRWBFormat(pending.negotiated.FMTP)
 		if err != nil {
 			controller.releaseAnswer(pending)
 			return nil, err
@@ -269,7 +293,7 @@ func (controller *IncomingCallController) Answer(ctx context.Context, callID str
 	bridge, err := media.Open(context.Background(), stack, media.Config{
 		LocalRTP: net.JoinHostPort(localIP, "0"), LocalRTCP: net.JoinHostPort(localIP, "0"),
 		RemoteRTP: pending.remoteRTP, RemoteRTCP: pending.remoteRTCP,
-		Codec: pending.codec, PayloadType: &payload, AMRNB: amr, BufferMS: bufferMS,
+		Codec: pending.codec, PayloadType: &payload, AMRNB: amr, AMRWB: amrwb, BufferMS: bufferMS,
 	})
 	if err != nil {
 		controller.releaseAnswer(pending)
@@ -285,12 +309,14 @@ func (controller *IncomingCallController) Answer(ctx context.Context, callID str
 	call.negotiated = pending.negotiated
 	call.dtmf, call.dtmfEvents = pending.dtmf, pending.dtmfEvents
 	call.remoteRTP, call.remoteRTCP, call.direction = pending.remoteRTP, pending.remoteRTCP, "sendrecv"
+	call.sessionExpires, call.supportedTimer = pending.sessionExpires, pending.supportedTimer
 	call.sessionID, call.sessionVersion = uint64(controller.now().UnixNano()), 1
 	response := sipResponse(200, "OK")
 	response.Headers = map[string][]string{
 		"To":      {withHeaderTag("<"+pending.info.Callee+">", controller.localTag)},
 		"Contact": {"<" + controller.contactURI + ">"},
 	}
+	applySessionTimerResponseHeaders(response.Headers, call.sessionExpires, call.supportedTimer)
 	response.Body = call.mediaAnswer(localSDP, call.dtmfEvents, call.sessionVersion)
 	call.lastOffer, call.lastAnswer = pending.offer, append([]byte(nil), response.Body...)
 
@@ -404,6 +430,8 @@ type InboundMediaCall struct {
 	sessionID, sessionVersion uint64
 	lastOffer                 string
 	lastAnswer                []byte
+	sessionExpires            string
+	supportedTimer            bool
 	bridge                    *media.Bridge
 	terminator                IncomingCarrierTerminator
 	onEnded                   func(*InboundMediaCall)
@@ -507,14 +535,48 @@ func (call *InboundMediaCall) RemoteEnded() <-chan struct{} {
 	return call.remoteDone
 }
 
+func (call *InboundMediaCall) answerEmptyUpdate(request voiceclient.SIPRequestMessage) voiceclient.SIPResponse {
+	call.mu.Lock()
+	defer call.mu.Unlock()
+	if call.ended || call.remoteEnded {
+		return sipResponse(481, "Call Does Not Exist")
+	}
+	se, supported := negotiateSessionTimerHeaders(request.Headers)
+	if se != "" {
+		call.sessionExpires = se
+	}
+	if supported {
+		call.supportedTimer = true
+	}
+	response := sipResponse(200, "OK")
+	if call.supportedTimer || call.sessionExpires != "" {
+		response.Headers = make(map[string][]string, 2)
+		applySessionTimerResponseHeaders(response.Headers, call.sessionExpires, call.supportedTimer)
+	}
+	return response
+}
+
 func (call *InboundMediaCall) answerReinvite(request voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
 	call.mu.Lock()
 	defer call.mu.Unlock()
 	if call.ended || call.remoteEnded {
 		return sipResponse(481, "Call Does Not Exist"), nil
 	}
+	if se, supported := negotiateSessionTimerHeaders(request.Headers); se != "" || supported {
+		if se != "" {
+			call.sessionExpires = se
+		}
+		if supported {
+			call.supportedTimer = true
+		}
+	}
 	if len(request.Body) == 0 {
-		return sipResponse(200, "OK"), nil
+		response := sipResponse(200, "OK")
+		if call.supportedTimer || call.sessionExpires != "" {
+			response.Headers = make(map[string][]string, 2)
+			applySessionTimerResponseHeaders(response.Headers, call.sessionExpires, call.supportedTimer)
+		}
+		return response, nil
 	}
 	if string(request.Body) == call.lastOffer {
 		response := sipResponse(200, "OK")
@@ -603,12 +665,28 @@ func (call *InboundMediaCall) publishError(err error) {
 }
 
 func inboundOfferEndpoints(body []byte) (media.Codec, voicehost.SDPCodec, string, string, error) {
-	for _, codec := range []media.Codec{media.CodecAMR, media.CodecPCMU, media.CodecPCMA} {
+	return inboundOfferEndpointsWithPreference(body, "")
+}
+
+func inboundOfferEndpointsWithPreference(body []byte, preferred media.Codec) (media.Codec, voicehost.SDPCodec, string, string, error) {
+	candidates := make([]media.Codec, 0, 5)
+	if preferred != "" {
+		candidates = append(candidates, preferred)
+	}
+	for _, c := range []media.Codec{media.CodecAMR, media.CodecAMRWB, media.CodecPCMU, media.CodecPCMA} {
+		if c != preferred {
+			candidates = append(candidates, c)
+		}
+	}
+	for _, codec := range candidates {
+		if !media.CodecSupported(codec) {
+			continue
+		}
 		if selected, rtp, rtcp, _, err := inboundOfferEndpointsForCodec(body, codec, nil); err == nil {
 			return codec, selected, rtp, rtcp, nil
 		}
 	}
-	return "", voicehost.SDPCodec{}, "", "", fmt.Errorf("%w: offer has no supported AMR, PCMU, or PCMA media", ErrMediaNegotiation)
+	return "", voicehost.SDPCodec{}, "", "", fmt.Errorf("%w: offer has no supported AMR, AMR-WB, PCMU, or PCMA media", ErrMediaNegotiation)
 }
 
 func inboundOfferEndpointsForCodec(body []byte, codec media.Codec, established *voicehost.SDPCodec) (voicehost.SDPCodec, string, string, string, error) {
@@ -631,14 +709,20 @@ func inboundOfferEndpointsForCodec(body []byte, codec media.Codec, established *
 		// Direction is enforced by the existing Bridge, not endpoint validation.
 		description.Info.Direction = "sendrecv"
 	}
-	want := sdpCodec(codec)
+	baseWant := sdpCodec(codec)
 	for _, offered := range description.Codecs {
+		want := baseWant
+		targetFMTP := amrNBBandwidthEfficientFMTP
+		if codec == media.CodecAMRWB && voicehost.ParseSDPFmtpParameters(offered.FMTP)["octet-align"] == "1" {
+			want.FMTP = "octet-align=1"
+			targetFMTP = "octet-align=1"
+		}
 		selected := voicehost.SelectSDPAnswerCodecs([]voicehost.SDPCodec{offered}, []voicehost.SDPCodec{want})
 		if len(selected) == 0 {
 			continue
 		}
 		chosen := selected[0]
-		if chosen.ClockRate != media.SampleRate || chosen.Channels > 1 ||
+		if chosen.ClockRate != codec.ClockRate() || chosen.Channels > 1 ||
 			(chosen.Payload != int(codec.PayloadType()) && (chosen.Payload < 96 || chosen.Payload > 127)) {
 			continue
 		}
@@ -647,11 +731,16 @@ func inboundOfferEndpointsForCodec(body []byte, codec media.Codec, established *
 			if err != nil {
 				continue
 			}
+		} else if codec == media.CodecAMRWB {
+			chosen.FMTP, _, err = inboundAMRWBFormat(chosen.FMTP)
+			if err != nil {
+				continue
+			}
 		}
 		if established != nil && (chosen.Payload != established.Payload || chosen.FMTP != established.FMTP) {
 			continue
 		}
-		rtp, rtcp, err := mediaDescriptionEndpoints(description, codec, chosen.Payload)
+		rtp, rtcp, err := mediaDescriptionEndpointsWithFMTP(description, codec, chosen.Payload, targetFMTP)
 		if err == nil {
 			return chosen, rtp, rtcp, direction, nil
 		}
@@ -661,6 +750,71 @@ func inboundOfferEndpointsForCodec(body []byte, codec media.Codec, established *
 
 func sipResponse(status int, reason string) voiceclient.SIPResponse {
 	return voiceclient.SIPResponse{StatusCode: status, Reason: reason}
+}
+
+func negotiateSessionTimerHeaders(headers map[string]string) (string, bool) {
+	supportedHeader := strings.ToLower(requestHeader(headers, "Supported"))
+	requireHeader := strings.ToLower(requestHeader(headers, "Require"))
+	supportedTimer := hasOptionTag(supportedHeader, "timer") || hasOptionTag(requireHeader, "timer")
+	seRaw := requestHeader(headers, "Session-Expires")
+	if seRaw == "" {
+		return "", supportedTimer
+	}
+	supportedTimer = true
+	parts := strings.Split(seRaw, ";")
+	seconds, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || seconds <= 0 {
+		return "", supportedTimer
+	}
+	minSE := 0
+	if minRaw := requestHeader(headers, "Min-SE"); minRaw != "" {
+		minParts := strings.Split(minRaw, ";")
+		if parsedMin, minErr := strconv.Atoi(strings.TrimSpace(minParts[0])); minErr == nil && parsedMin > 0 {
+			minSE = parsedMin
+		}
+	}
+	if seconds < minSE {
+		seconds = minSE
+	}
+	if seconds < 90 {
+		seconds = 90
+	}
+	refresher := ""
+	for _, param := range parts[1:] {
+		k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "refresher") {
+			val := strings.ToLower(strings.TrimSpace(v))
+			if val == "uac" || val == "uas" {
+				refresher = val
+				break
+			}
+		}
+	}
+	if refresher == "" {
+		refresher = "uas"
+	}
+	return fmt.Sprintf("%d;refresher=%s", seconds, refresher), true
+}
+
+func applySessionTimerResponseHeaders(headers map[string][]string, sessionExpires string, supportedTimer bool) {
+	if headers == nil {
+		return
+	}
+	if supportedTimer || sessionExpires != "" {
+		headers["Supported"] = []string{"timer"}
+	}
+	if sessionExpires != "" {
+		headers["Session-Expires"] = []string{sessionExpires}
+	}
+}
+
+func hasOptionTag(header, tag string) bool {
+	for _, item := range strings.Split(header, ",") {
+		if strings.TrimSpace(item) == tag {
+			return true
+		}
+	}
+	return false
 }
 
 func requestHeader(headers map[string]string, name string) string {

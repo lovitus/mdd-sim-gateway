@@ -179,4 +179,16 @@ public final class UiLabels {
         }
         return context.getString(label)+" · "+(code.isEmpty()?layer:code);
     }
+    public static long parseTimestampMs(String raw){
+        if(raw==null)return 0L;
+        String s=raw.trim();
+        if(s.isEmpty())return 0L;
+        try{return java.time.Instant.parse(s).toEpochMilli();}catch(Exception ignored){}
+        try{return java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli();}catch(Exception ignored){}
+        try{
+            long n=Long.parseLong(s);
+            return n<10_000_000_000L?n*1000L:n;
+        }catch(NumberFormatException ignored){}
+        return 0L;
+    }
 }

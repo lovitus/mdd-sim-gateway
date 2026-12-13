@@ -21,6 +21,8 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/notifications"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systemstatus"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
 
@@ -92,24 +94,28 @@ type MediaDeps struct {
 
 // SystemDeps groups host status, preferences, backup, update, and notification dependencies.
 type SystemDeps struct {
-	runtimeInfo       *RuntimeInfo
-	systemStatus      http.Handler
-	preferences       http.Handler
-	webSettings       http.Handler
-	hostModemSettings http.Handler
-	systemBackup      http.Handler
-	systemMaintenance http.Handler
-	systemUpdate      http.Handler
-	notifications     http.Handler
+	runtimeInfo          *RuntimeInfo
+	systemStatus         http.Handler
+	systemStatusSource   func(time.Time) systemstatus.Snapshot
+	preferences          http.Handler
+	webSettings          http.Handler
+	hostModemSettings    http.Handler
+	systemBackup         http.Handler
+	systemMaintenance    http.Handler
+	systemUpdate         http.Handler
+	notifications        http.Handler
+	notificationsSummary func() (notifications.StoreSummary, error)
+	readinessChecks      []ReadinessCheck
 }
 
 // EgressDeps groups country-exit config, apply, probe, and recovery dependencies.
 type EgressDeps struct {
-	exitRecovery      http.Handler
-	egressProbe       http.Handler
-	egressProfileTest http.Handler
-	egressConfig      http.Handler
-	egressApply       http.Handler
+	exitRecovery       http.Handler
+	egressProbe        http.Handler
+	egressProfileTest  http.Handler
+	egressConfig       http.Handler
+	egressApply        http.Handler
+	egressBundleSource func() (EgressBundleStatus, error)
 }
 
 type Server struct {
@@ -120,6 +126,10 @@ type Server struct {
 	SystemDeps
 	EgressDeps
 
+	startedAt             time.Time
+	shuttingDown          atomic.Bool
+	browserWSClients      atomic.Int64
+	mobileWSClients       atomic.Int64
 	mobileMu              sync.Mutex
 	mobileAt              time.Time
 	mobileCached          mobileData
@@ -547,7 +557,7 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 	if now == nil {
 		now = time.Now
 	}
-	server := &Server{LineDeps: LineDeps{replay: replay}, now: now, mux: http.NewServeMux(), browserEvery: defaultBrowserEvery,
+	server := &Server{LineDeps: LineDeps{replay: replay}, startedAt: now().UTC(), now: now, mux: http.NewServeMux(), browserEvery: defaultBrowserEvery,
 		policyCache: make(map[string]policyCacheEntry)}
 	server.wake = newWSSWakeHub(server)
 	for _, option := range options {
@@ -556,6 +566,9 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 		}
 	}
 	server.mux.HandleFunc("GET /healthz", server.health)
+	server.mux.HandleFunc("GET /readyz", server.readyz)
+	server.mux.Handle("GET /metrics", server.protect(http.HandlerFunc(server.metrics)))
+	server.mux.Handle("GET /v1/openapi.json", server.protect(http.HandlerFunc(server.openAPI)))
 	server.mux.Handle("GET /v1/lines", server.protect(http.HandlerFunc(server.lines)))
 	if server.audit != nil {
 		server.mux.Handle("GET /v1/system/audit", server.protect(http.HandlerFunc(server.auditHistory)))
@@ -804,6 +817,8 @@ func (s *Server) browserState(response http.ResponseWriter, request *http.Reques
 		return
 	}
 	defer socket.CloseNow()
+	s.browserWSClients.Add(1)
+	defer s.browserWSClients.Add(-1)
 	readContext := socket.CloseRead(request.Context())
 	wakeCh, unsubscribe := s.subscribeWSS()
 	defer unsubscribe()

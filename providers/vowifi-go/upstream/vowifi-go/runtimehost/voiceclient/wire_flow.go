@@ -53,6 +53,8 @@ type WireSIPFlow struct {
 	DialContext           DialContextFunc
 	DialContextLocal      DialContextLocalFunc
 	ListenContext         func(context.Context, string, string) (net.Listener, error)
+	ListenPacketContext   func(context.Context, string, string) (net.PacketConn, error)
+	AllowTCPUDPFallback   bool
 	SecurityInstaller     SecurityPlanRequestInstaller
 	IncomingHandler       SIPIncomingRequestHandler
 
@@ -62,13 +64,16 @@ type WireSIPFlow struct {
 	connContext        context.Context
 	connCancel         context.CancelFunc
 	reader             *bufio.Reader
-	network            string
+	network              string
+	lastAttemptedNetwork string
+	fallbackNetwork      string
 	target             string
 	targets            []string
 	targetIndex        int
 	security           *wireSIPSecurityBase
 	closed             bool
 	incomingListener   net.Listener
+	incomingUDP        net.PacketConn
 	incomingConns      map[net.Conn]struct{}
 	incomingAddress    string
 	incomingRemotePort string
@@ -211,10 +216,14 @@ func (f *WireSIPFlow) WriteRequest(ctx context.Context, msg SIPRequestMessage) e
 			return false
 		}
 		attempts++
-		if attempts >= f.targetCountLocked() {
-			return false
+		if attempts < f.targetCountLocked() {
+			return f.advanceTargetLocked()
 		}
-		return f.advanceTargetLocked()
+		if f.trySwitchToUDPTimeoutFallbackLocked(err) {
+			attempts = 0
+			return true
+		}
+		return false
 	}
 	for {
 		conn, network, timeout, err := f.ensureConnLocked(ctx, msg)
@@ -318,6 +327,7 @@ func (f *WireSIPFlow) Reset() error {
 	err := f.closeConnLocked()
 	f.targets = nil
 	f.targetIndex = 0
+	f.fallbackNetwork = ""
 	return err
 }
 
@@ -331,6 +341,7 @@ func (f *WireSIPFlow) ResetToNextTarget() (bool, error) {
 		return false, ErrSIPFlowClosed
 	}
 	err := f.closeConnLocked()
+	f.fallbackNetwork = ""
 	if resetErr := f.resetSecurityAssociationLocked(); resetErr != nil {
 		return false, errors.Join(err, resetErr)
 	}
@@ -398,8 +409,10 @@ func (f *WireSIPFlow) UseSecurityAssociation(ctx context.Context, req IMSSecurit
 		f.targets = []string{remoteAddr}
 		f.targetIndex = 0
 	}
-	if req.ClientAgreement.PortServer > 0 && req.Agreement.PortClient > 0 {
+	if req.ClientAgreement.PortServer > 0 {
 		f.incomingAddress = net.JoinHostPort(req.LocalEndpoint.Address, strconv.Itoa(req.ClientAgreement.PortServer))
+	}
+	if req.Agreement.PortClient > 0 {
 		f.incomingRemotePort = strconv.Itoa(req.Agreement.PortClient)
 	}
 	return f.closeConnLocked()
@@ -466,10 +479,14 @@ func (f *WireSIPFlow) roundTrip(ctx context.Context, msg SIPRequestMessage, onPr
 			return false
 		}
 		attempts++
-		if attempts >= f.targetCountLocked() {
-			return false
+		if attempts < f.targetCountLocked() {
+			return f.advanceTargetLocked()
 		}
-		return f.advanceTargetLocked()
+		if f.trySwitchToUDPTimeoutFallbackLocked(err) {
+			attempts = 0
+			return true
+		}
+		return false
 	}
 	shouldRetryResponse := func(resp SIPResponse) bool {
 		if ctx.Err() != nil || retryStatus == nil || !retryStatus(resp.StatusCode) {
@@ -991,10 +1008,11 @@ func (f *WireSIPFlow) ensureConnLocked(ctx context.Context, msg SIPRequestMessag
 	if f.closed {
 		return nil, "", 0, ErrSIPFlowClosed
 	}
-	network := sipNetworkForRequest(f.Network, msg.URI)
-	if strings.TrimSpace(f.Network) == "" && f.conn != nil && strings.TrimSpace(f.network) != "" {
+	network := sipNetworkForRequest(f.activeNetwork(), msg.URI)
+	if strings.TrimSpace(f.activeNetwork()) == "" && f.conn != nil && strings.TrimSpace(f.network) != "" {
 		network = f.network
 	}
+	f.lastAttemptedNetwork = network
 	timeout := f.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -1084,10 +1102,52 @@ func (f *WireSIPFlow) targetCountLocked() int {
 	return len(f.targets)
 }
 
+func (f *WireSIPFlow) activeNetwork() string {
+	if f.fallbackNetwork != "" {
+		return f.fallbackNetwork
+	}
+	return f.Network
+}
+
+func (f *WireSIPFlow) trySwitchToUDPTimeoutFallbackLocked(err error) bool {
+	if !f.AllowTCPUDPFallback || f.fallbackNetwork != "" || !isSIPTimeout(err) {
+		return false
+	}
+	current := f.network
+	if current == "" {
+		current = f.lastAttemptedNetwork
+	}
+	if current == "" {
+		current = strings.ToLower(strings.TrimSpace(f.Network))
+	}
+	if strings.TrimSpace(current) == "" {
+		current = "tcp"
+	}
+	var udpNet string
+	switch strings.ToLower(strings.TrimSpace(current)) {
+	case "tcp":
+		udpNet = "udp"
+	case "tcp4":
+		udpNet = "udp4"
+	case "tcp6":
+		udpNet = "udp6"
+	default:
+		return false
+	}
+	_ = f.closeConnLocked()
+	f.fallbackNetwork = udpNet
+	f.targetIndex = 0
+	return true
+}
+
 func (f *WireSIPFlow) closeConnLocked() error {
 	if f.incomingListener != nil {
 		_ = f.incomingListener.Close()
 		f.incomingListener = nil
+	}
+	if f.incomingUDP != nil {
+		_ = f.incomingUDP.Close()
+		f.incomingUDP = nil
 	}
 	for conn := range f.incomingConns {
 		_ = conn.Close()

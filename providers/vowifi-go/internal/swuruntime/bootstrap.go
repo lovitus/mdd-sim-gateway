@@ -18,6 +18,7 @@ import (
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/ims"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/imsinbound"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/outerudp"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/provider"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swupeer"
@@ -43,6 +44,7 @@ type SessionConfig struct {
 	MTU                       int
 	SIPNetwork, SIPServer     string
 	SIPExpires                int
+	Codec                     media.Codec
 	UserAgent                 string
 	AccessNetworkInfo         string
 	VisitedNetworkID          string
@@ -120,9 +122,11 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 		ChildSARekeyDHGroup:   ikev2.DHGroup2048BitMODP,
 		ResponderID:           ikev2.Identity{Type: ikev2.IDFQDN, Data: []byte(responderID)},
 		InitialContact:        true,
-		EAPOnlyAuth:           true,
-		ForceUDPEncapsulation: cfg.ProxyURL != "",
-		SA:                    SWUIKEProposalForDH(ikev2.DHGroup2048BitMODP),
+		EAPOnlyAuth:                true,
+		ForceUDPEncapsulation:      cfg.ProxyURL != "",
+		AllowDeferredResponderAUTH: true,
+		DeviceIdentity:             FirstNonEmpty(cfg.Profile.IMEISV, cfg.Profile.IMEI),
+		SA:                         SWUIKEProposalForDH(ikev2.DHGroup2048BitMODP),
 		InitRunner:            RunSWUIKEInit,
 		AuthRunner: func(authCtx context.Context, authCfg ikev2.FullAuthConfig) (ikev2.FullAuthResult, error) {
 			// Retransmit an already encrypted request, never redo its SIM AKA work.
@@ -210,13 +214,15 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 		_ = CloseBounded(cfg.CloseTimeout, stack.Close)
 		return fail("messaging", "inbound_handler_failed", err)
 	}
+	allowTCPUDPFallback := strings.TrimSpace(cfg.SIPNetwork) == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.SIPNetwork)), "tcp")
 	registrar, err := ims.NewRegistrar(stack, runtimehost.WireIMSRegistrar{
 		Network: cfg.SIPNetwork, ServerAddr: cfg.SIPServer, ContactHost: localIP.String(),
 		ContactPort: 5060, Timeout: cfg.SIPTimeout, Expires: cfg.SIPExpires, IncomingHandler: inbound,
 		UserAgent: cfg.UserAgent, AccessNetworkInfo: cfg.AccessNetworkInfo,
 		VisitedNetworkID: cfg.VisitedNetworkID, AccessType: cfg.AccessType,
 		UserEqualsPhone: cfg.UserEqualsPhone, DisableDerivedVisitedNetworkID: true,
-		ContactUser: ContactUser(cfg.LineID, cfg.DeviceID, cfg.TraceID), SMSEnabled: true,
+		AllowTCPUDPFallback: allowTCPUDPFallback,
+		ContactUser:         ContactUser(cfg.LineID, cfg.DeviceID, cfg.TraceID), SMSEnabled: true,
 	})
 	if err != nil {
 		if inbound != nil {
@@ -263,6 +269,9 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 		LocalIP: localIP.String(), PDNFamily: cfg.EffectiveFamily, ResponderID: responderID, EPDGAddr: prepared.EPDGAddr,
 	}
 	if inbound != nil {
+		if cfg.Codec != "" {
+			inbound.SetPreferredCodec(cfg.Codec)
+		}
 		if cfg.SetupInbound != nil {
 			cfg.SetupInbound(res)
 		}

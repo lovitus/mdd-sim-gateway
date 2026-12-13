@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/carriercompat"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swuruntime"
 )
 
@@ -79,9 +81,10 @@ type Event struct {
 	Body       string    `json:"body,omitempty"`
 	SIPCode    int       `json:"sip_code,omitempty"`
 	RPCause    int       `json:"rp_cause,omitempty"`
-	LocalIP    string    `json:"local_ip,omitempty"`
-	PDNFamily  string    `json:"pdn_family,omitempty"`
-	ObservedAt time.Time `json:"observed_at"`
+	LocalIP        string    `json:"local_ip,omitempty"`
+	PDNFamily      string    `json:"pdn_family,omitempty"`
+	AssociatedURIs []string  `json:"associated_uris,omitempty"`
+	ObservedAt     time.Time `json:"observed_at"`
 }
 
 type Config struct {
@@ -92,6 +95,11 @@ type Config struct {
 	IMSI              string
 	MCC               string
 	MNC               string
+	EFSPN             string
+	EFGID1            string
+	EFGID2            string
+	HPLMN             string
+	ICCID             string
 	IMEI              string
 	SMSC              string
 	EPDGAddress       string
@@ -118,7 +126,7 @@ type Config struct {
 	SIPTimeout        time.Duration
 	CloseTimeout      time.Duration
 	MediaBufferMS     int
-	Codec             string // "AMR" (default), "PCMU", "PCMA"
+	Codec             string // "AMR" (default), "AMR-WB", "PCMU", "PCMA"
 
 	SIMAuth        SIMAKAAuthenticator
 	ResolveContext ResolveContextFunc
@@ -164,8 +172,108 @@ type Status struct {
 	LocalIP               string         `json:"local_ip,omitempty"`
 	PDNFamily             string         `json:"pdn_family,omitempty"`
 	EPDGAddress           string         `json:"epdg_address,omitempty"`
+	AssociatedURIs        []string       `json:"associated_uris,omitempty"`
 	Rekey                 *RekeyStatus   `json:"rekey,omitempty"`
 	Health                *RuntimeHealth `json:"health,omitempty"`
+}
+
+// CarrierCompatResult captures specificity-scored carrier profile defaults for
+// the subscriber identity.
+type CarrierCompatResult struct {
+	ProfileName       string
+	Score             int
+	AccessNetworkInfo string
+	AccessType        string
+	UserEqualsPhone   bool
+	IMSAPN            string
+	PDNFamily         string
+	SIPNetwork        string
+	Codec             string
+	UserAgent         string
+	VisitedNetworkID  string
+}
+
+// ResolveCarrierCompat evaluates the embedded carrier compatibility database
+// against SIM EF attributes (HPLMN, GID1, GID2, IMSI, ICCID, SPN) and PR #59
+// GB/FR SIP defaults without mutating cfg.
+func ResolveCarrierCompat(cfg Config) CarrierCompatResult {
+	mcc := strings.TrimSpace(cfg.MCC)
+	mnc := strings.TrimSpace(cfg.MNC)
+	if (mcc == "" || mnc == "") && strings.TrimSpace(cfg.HPLMN) != "" {
+		normalized := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(cfg.HPLMN), "-", ""), "/", "")
+		if (len(normalized) == 5 || len(normalized) == 6) && swuruntime.ExactDigits(normalized, 5, 6) {
+			if mcc == "" {
+				mcc = normalized[:3]
+			}
+			if mnc == "" {
+				mnc = normalized[3:]
+			}
+		}
+	}
+	profile := swuruntime.ResolveCarrierProfile(carriercompat.SIMIdentity{
+		HomeMCC: mcc,
+		HomeMNC: mnc,
+		IMSI:    strings.TrimSpace(cfg.IMSI),
+		ICCID:   strings.TrimSpace(cfg.ICCID),
+		SPN:     strings.TrimSpace(cfg.EFSPN),
+		GID1:    strings.TrimSpace(cfg.EFGID1),
+		GID2:    strings.TrimSpace(cfg.EFGID2),
+		CardID:  strings.TrimSpace(cfg.CardID),
+	})
+	codec := ""
+	for _, c := range profile.VoiceCodecs {
+		if parsed, err := swuruntime.ParseCodec(c); err == nil {
+			codec = parsed
+			break
+		}
+	}
+	return CarrierCompatResult{
+		ProfileName:       profile.ID,
+		Score:             profile.Score,
+		AccessNetworkInfo: profile.AccessNetworkInfo,
+		AccessType:        profile.AccessType,
+		UserEqualsPhone:   profile.UserEqualsPhone,
+		IMSAPN:            profile.IMSAPN,
+		PDNFamily:         profile.PDNFamily,
+		SIPNetwork:        profile.SIPNetwork,
+		Codec:             codec,
+		UserAgent:         profile.UserAgent,
+		VisitedNetworkID:  profile.VisitedNetworkID,
+	}
+}
+
+// ApplyCarrierCompat populates unset Config fields from ResolveCarrierCompat
+// while preserving every explicit user override.
+func ApplyCarrierCompat(cfg Config) Config {
+	compat := ResolveCarrierCompat(cfg)
+	if strings.TrimSpace(cfg.AccessNetworkInfo) == "" && compat.AccessNetworkInfo != "" {
+		cfg.AccessNetworkInfo = compat.AccessNetworkInfo
+	}
+	if strings.TrimSpace(cfg.AccessType) == "" && compat.AccessType != "" {
+		cfg.AccessType = compat.AccessType
+	}
+	if strings.TrimSpace(cfg.IMSAPN) == "" && compat.IMSAPN != "" {
+		cfg.IMSAPN = compat.IMSAPN
+	}
+	if strings.TrimSpace(cfg.PDNFamily) == "" && compat.PDNFamily != "" {
+		cfg.PDNFamily = compat.PDNFamily
+	}
+	if strings.TrimSpace(cfg.SIPNetwork) == "" && compat.SIPNetwork != "" {
+		cfg.SIPNetwork = compat.SIPNetwork
+	}
+	if strings.TrimSpace(cfg.Codec) == "" && compat.Codec != "" {
+		cfg.Codec = compat.Codec
+	}
+	if strings.TrimSpace(cfg.UserAgent) == "" && compat.UserAgent != "" {
+		cfg.UserAgent = compat.UserAgent
+	}
+	if strings.TrimSpace(cfg.VisitedNetworkID) == "" && compat.VisitedNetworkID != "" {
+		cfg.VisitedNetworkID = compat.VisitedNetworkID
+	}
+	if !cfg.UserEqualsPhone && compat.UserEqualsPhone {
+		cfg.UserEqualsPhone = true
+	}
+	return cfg
 }
 
 // DeriveEPDGFQDN returns the standard 3GPP ePDG FQDN for the given MCC/MNC.

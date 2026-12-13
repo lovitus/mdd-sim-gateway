@@ -2231,3 +2231,136 @@ func gotTypes(payloads []Payload) []byte {
 	}
 	return out
 }
+
+func TestRunIKEAuthFullMidEAPDeviceIdentityAndDeferredResponderAUTH(t *testing.T) {
+	init := fakeInitResult(t)
+	init.RequestBytes = []byte("exact-ike-sa-init-request")
+	init.ResponseBytes = []byte("exact-ike-sa-init-response")
+	identity := "0234100000000001@nai.epc.mnc010.mcc234.3gppnetwork.org"
+	initiatorID := Identity{Type: IDRFC822Addr, Data: []byte(identity)}
+	responderID := Identity{Type: IDFQDN, Data: []byte("ims")}
+	remoteSPI := []byte{0xaa, 0xbb, 0xcc, 0xdd}
+	aka := simAKAResult()
+	provider := akaProviderStub{result: aka}
+	challenge := signedAKAChallenge(t, identity, aka)
+	eapKeys, err := eapaka.DeriveKeys(identity, aka)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exchanges := 0
+	var sawDeviceIdentityPayload bool
+	transport := InitTransportFunc(func(_ context.Context, request []byte) ([]byte, error) {
+		msg, inner, err := UnprotectMessage(request, init.Keys, true)
+		if err != nil {
+			return nil, err
+		}
+		switch exchanges {
+		case 0:
+			// Initial response omits PayloadIDr and PayloadAUTH (O2 DE deferred responder AUTH)
+			// and asks for DEVICE_IDENTITY mid-EAP.
+			devReq := NotifyWithZeroSPI(NotifyDeviceIdentity, []byte{0, 1, 1})
+			rawChallenge, _ := challenge.MarshalBinary()
+			exchanges++
+			_, rawResp, err := ProtectMessage(authHeader(init, msg.Header.MessageID, false), init.Keys, false,
+				[]Payload{devReq, EAPPayload(rawChallenge)}, nil)
+			return rawResp, err
+		case 1:
+			// Initiator MUST NOT send DEVICE_IDENTITY before responder is authenticated by AKA.
+			if hasNotify(inner, NotifyDeviceIdentity) {
+				t.Fatal("DEVICE_IDENTITY leaked before AKA responder authentication")
+			}
+			idrPayload, _ := IdentityPayload(PayloadIDr, responderID)
+			pkt := parseTestEAP(t, inner[0].Body)
+			success, _ := (eapaka.Packet{Code: eapaka.CodeSuccess, Identifier: pkt.Identifier}).MarshalBinary()
+			exchanges++
+			_, rawResp, err := ProtectMessage(authHeader(init, msg.Header.MessageID, false), init.Keys, false,
+				[]Payload{idrPayload, EAPPayload(success)}, nil)
+			return rawResp, err
+		case 2:
+			// In final AUTH after AKA authenticated responder, initiator MUST attach DEVICE_IDENTITY.
+			for _, p := range inner {
+				if p.Type == PayloadNotify {
+					if n, err := ParseNotify(p.Body); err == nil && n.NotifyType == NotifyDeviceIdentity {
+						sawDeviceIdentityPayload = true
+					}
+				}
+			}
+			responderSigned, _ := ikeAuthSignedOctets(init.ResponseBytes, init.NonceI, responderID, init.Keys.SKPr, init.Keys.Profile.PRF)
+			responderAUTH, _ := ikeAuthSharedSecretAUTH(init.Keys.Profile.PRF, eapKeys.MSK, responderSigned)
+			authPayload, _ := AuthenticationPayload(Authentication{Method: AuthMethodSharedKeyMIC, Data: responderAUTH})
+			childPayloads, _ := finalAuthChildPayloads(remoteSPI)
+			exchanges++
+			_, rawResp, err := ProtectMessage(authHeader(init, msg.Header.MessageID, false), init.Keys, false,
+				append([]Payload{authPayload}, childPayloads...), nil)
+			return rawResp, err
+		default:
+			return nil, errors.New("unexpected exchange")
+		}
+	})
+
+	res, err := RunIKE_AUTH_Full(context.Background(), FullAuthConfig{
+		Transport:                  transport,
+		Init:                       init,
+		SIM:                        provider,
+		InitiatorID:                initiatorID,
+		EAPIdentity:                identity,
+		DeviceIdentity:             "123456789012345",
+		AllowDeferredResponderAUTH: true,
+	})
+	if err != nil {
+		t.Fatalf("RunIKE_AUTH_Full error=%v", err)
+	}
+	if !res.DeviceIdentityRequested || !res.DeviceIdentitySent || !sawDeviceIdentityPayload || !res.ResponderAUTHVerified {
+		t.Fatalf("unexpected state: req=%t sent=%t wire=%t authVerified=%t",
+			res.DeviceIdentityRequested, res.DeviceIdentitySent, sawDeviceIdentityPayload, res.ResponderAUTHVerified)
+	}
+}
+
+func TestRunIKEAuthFullRejectsDeferredResponderAUTHWhenDisallowed(t *testing.T) {
+	init := fakeInitResult(t)
+	init.RequestBytes = []byte("exact-ike-sa-init-request")
+	init.ResponseBytes = []byte("exact-ike-sa-init-response")
+	identity := "0234100000000001@nai.epc.mnc010.mcc234.3gppnetwork.org"
+	initiatorID := Identity{Type: IDRFC822Addr, Data: []byte(identity)}
+	responderID := Identity{Type: IDFQDN, Data: []byte("ims")}
+	aka := simAKAResult()
+	provider := akaProviderStub{result: aka}
+	exchanges := 0
+	transport := InitTransportFunc(func(ctx context.Context, request []byte) ([]byte, error) {
+		msg, inner, err := UnprotectMessage(request, init.Keys, true)
+		if err != nil {
+			return nil, err
+		}
+		switch exchanges {
+		case 0:
+			// Initial response omits both IDr and AUTH, deferring them until later.
+			challenge := signedAKAChallenge(t, identity, aka)
+			rawChallenge, _ := challenge.MarshalBinary()
+			exchanges++
+			_, rawResp, err := ProtectMessage(authHeader(init, msg.Header.MessageID, false), init.Keys, false, []Payload{EAPPayload(rawChallenge)}, nil)
+			return rawResp, err
+		case 1:
+			idrPayload, _ := IdentityPayload(PayloadIDr, responderID)
+			pkt := parseTestEAP(t, inner[0].Body)
+			success, _ := (eapaka.Packet{Code: eapaka.CodeSuccess, Identifier: pkt.Identifier}).MarshalBinary()
+			exchanges++
+			_, rawResp, err := ProtectMessage(authHeader(init, msg.Header.MessageID, false), init.Keys, false, []Payload{idrPayload, EAPPayload(success)}, nil)
+			return rawResp, err
+		default:
+			return nil, errors.New("unexpected exchange when deferred responder AUTH is disallowed")
+		}
+	})
+
+	_, err := RunIKE_AUTH_Full(context.Background(), FullAuthConfig{
+		Transport:                  transport,
+		Init:                       init,
+		SIM:                        provider,
+		InitiatorID:                initiatorID,
+		EAPIdentity:                identity,
+		AllowDeferredResponderAUTH: false,
+	})
+	if !errors.Is(err, ErrInvalidAuthResponse) {
+		t.Fatalf("RunIKE_AUTH_Full(!AllowDeferredResponderAUTH) error = %v, want %v", err, ErrInvalidAuthResponse)
+	}
+}

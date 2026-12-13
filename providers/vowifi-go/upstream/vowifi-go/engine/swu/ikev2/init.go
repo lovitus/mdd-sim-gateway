@@ -28,6 +28,14 @@ type InitTransport interface {
 	ExchangeIKE(context.Context, []byte) ([]byte, error)
 }
 
+// PacketExchangeTransport extends InitTransport with multi-packet exchange
+// support so initiators can transmit and reassemble RFC 7383 PayloadSKF IKEv2
+// fragments over a single exchange.
+type PacketExchangeTransport interface {
+	InitTransport
+	ExchangeIKEPackets(ctx context.Context, requests [][]byte, accept func(packet []byte) (done bool, err error)) error
+}
+
 type UDPTransport struct {
 	RemoteAddr      string
 	LocalAddr       string
@@ -37,86 +45,113 @@ type UDPTransport struct {
 }
 
 func (t UDPTransport) ExchangeIKE(ctx context.Context, request []byte) ([]byte, error) {
+	var out []byte
+	err := t.ExchangeIKEPackets(ctx, [][]byte{request}, func(packet []byte) (bool, error) {
+		out = append([]byte(nil), packet...)
+		return true, nil
+	})
+	return out, err
+}
+
+func (t UDPTransport) ExchangeIKEPackets(ctx context.Context, requests [][]byte, accept func(packet []byte) (done bool, err error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if len(requests) == 0 {
+		return fmt.Errorf("%w: empty IKE request packet slice", ErrInvalidEncryptedFragment)
+	}
+	if accept == nil {
+		return errors.New("missing IKE response acceptor")
+	}
 	remote := strings.TrimSpace(t.RemoteAddr)
 	if remote == "" {
-		return nil, fmt.Errorf("%w: remote address is empty", ErrInvalidInitConfig)
+		return fmt.Errorf("%w: remote address is empty", ErrInvalidInitConfig)
 	}
 	dialer := net.Dialer{}
 	if strings.TrimSpace(t.LocalAddr) != "" {
 		addr, err := net.ResolveUDPAddr("udp", t.LocalAddr)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		dialer.LocalAddr = addr
 	}
 	conn, err := dialer.DialContext(ctx, "udp", remote)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer conn.Close()
 	if timeout := t.Timeout; timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
-	wire := request
-	if t.UseNonESPMarker {
-		wire = append([]byte{0, 0, 0, 0}, request...)
-	}
-	if _, err := conn.Write(wire); err != nil {
-		return nil, err
+	for _, request := range requests {
+		wire := request
+		if t.UseNonESPMarker {
+			wire = append([]byte{0, 0, 0, 0}, request...)
+		}
+		if _, err := conn.Write(wire); err != nil {
+			return err
+		}
 	}
 	size := t.ReadBufferSize
 	if size <= 0 {
 		size = 64 * 1024
 	}
 	buf := make([]byte, size)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return nil, err
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return err
+		}
+		resp := append([]byte(nil), buf[:n]...)
+		if len(resp) >= 4 && resp[0] == 0 && resp[1] == 0 && resp[2] == 0 && resp[3] == 0 {
+			resp = resp[4:]
+		}
+		done, err := accept(resp)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
 	}
-	resp := append([]byte(nil), buf[:n]...)
-	if len(resp) >= 4 && resp[0] == 0 && resp[1] == 0 && resp[2] == 0 && resp[3] == 0 {
-		resp = resp[4:]
-	}
-	return resp, nil
 }
 
 type InitConfig struct {
-	Transport             InitTransport
-	Random                io.Reader
-	SA                    SecurityAssociation
-	ForceUDPEncapsulation bool
-	InitiatorSPI          uint64
-	NonceI                []byte
-	X25519PrivateKey      []byte
-	LocalIP               net.IP
-	LocalPort             uint16
-	RemoteIP              net.IP
-	RemotePort            uint16
-	KeyMaterialLength     int
+	Transport              InitTransport
+	Random                 io.Reader
+	SA                     SecurityAssociation
+	ForceUDPEncapsulation  bool
+	AdvertiseFragmentation bool
+	InitiatorSPI           uint64
+	NonceI                 []byte
+	X25519PrivateKey       []byte
+	LocalIP                net.IP
+	LocalPort              uint16
+	RemoteIP               net.IP
+	RemotePort             uint16
+	KeyMaterialLength      int
 }
 
 type InitResult struct {
-	RequestBytes    []byte
-	ResponseBytes   []byte
-	Request         Message
-	Response        Message
-	SelectedSA      SecurityAssociation
-	InitiatorSPI    uint64
-	ResponderSPI    uint64
-	NonceI          []byte
-	NonceR          []byte
-	PublicKeyI      []byte
-	PublicKeyR      []byte
-	SharedSecret    []byte
-	PRF             crypto.Hash
-	SKEYSEED        []byte
-	KeyMaterial     []byte
-	Keys            IKEKeys
-	MOBIKESupported bool
-	NATDetected     bool
+	RequestBytes           []byte
+	ResponseBytes          []byte
+	Request                Message
+	Response               Message
+	SelectedSA             SecurityAssociation
+	InitiatorSPI           uint64
+	ResponderSPI           uint64
+	NonceI                 []byte
+	NonceR                 []byte
+	PublicKeyI             []byte
+	PublicKeyR             []byte
+	SharedSecret           []byte
+	PRF                    crypto.Hash
+	SKEYSEED               []byte
+	KeyMaterial            []byte
+	Keys                   IKEKeys
+	MOBIKESupported        bool
+	FragmentationSupported bool
+	NATDetected            bool
 }
 
 func RunIKE_SA_INIT(ctx context.Context, cfg InitConfig) (InitResult, error) {
@@ -165,6 +200,9 @@ func RunIKE_SA_INIT(ctx context.Context, cfg InitConfig) (InitResult, error) {
 	}
 	payloads = append(payloads, initNATPayloads(cfg, spiI, 0)...)
 	payloads = append(payloads, MOBIKESupportedNotify())
+	if cfg.AdvertiseFragmentation {
+		payloads = append(payloads, IKEv2FragmentationSupportedNotify())
+	}
 	req, reqBytes, resp, respBytes, err := runIKESAInitRequest(ctx, cfg.Transport, spiI, payloads)
 	if err != nil {
 		return InitResult{}, err
@@ -220,9 +258,10 @@ func RunIKE_SA_INIT(ctx context.Context, cfg InitConfig) (InitResult, error) {
 		PRF:             prfHash,
 		SKEYSEED:        skeyseed,
 		KeyMaterial:     keyMaterial,
-		Keys:            keys,
-		MOBIKESupported: parsed.mobikeSupported,
-		NATDetected:     detectNAT(parsed.notifies, spiI, resp.Header.ResponderSPI, cfg),
+		Keys:                   keys,
+		MOBIKESupported:        parsed.mobikeSupported,
+		FragmentationSupported: parsed.fragmentationSupported,
+		NATDetected:            detectNAT(parsed.notifies, spiI, resp.Header.ResponderSPI, cfg),
 	}, nil
 }
 
@@ -307,8 +346,9 @@ type parsedInitResponse struct {
 	sa              SecurityAssociation
 	keyExchange     KeyExchange
 	nonceR          []byte
-	notifies        []Notify
-	mobikeSupported bool
+	notifies               []Notify
+	mobikeSupported        bool
+	fragmentationSupported bool
 }
 
 func parseInitResponse(resp Message, spiI uint64, dhGroup uint16) (parsedInitResponse, error) {
@@ -351,8 +391,11 @@ func parseInitResponse(resp Message, spiI uint64, dhGroup uint16) (parsedInitRes
 				return parsedInitResponse{}, err
 			}
 			out.notifies = append(out.notifies, n)
-			if n.NotifyType == NotifyMOBIKESupported {
+			switch n.NotifyType {
+			case NotifyMOBIKESupported:
 				out.mobikeSupported = true
+			case NotifyIKEv2FragmentationSupported:
+				out.fragmentationSupported = true
 			}
 		}
 	}

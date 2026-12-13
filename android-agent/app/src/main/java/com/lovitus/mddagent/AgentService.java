@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** One process owner for foreground availability, reader I/O and the current call. */
 public final class AgentService extends Service {
     public static final String START="com.lovitus.mddagent.START", RESTORE="com.lovitus.mddagent.RESTORE", PAUSE="com.lovitus.mddagent.PAUSE";
+    public static final String ACTION_HANGUP="com.lovitus.mddagent.HANGUP", ACTION_TOGGLE_MUTE="com.lovitus.mddagent.TOGGLE_MUTE", ACTION_DECLINE_INCOMING="com.lovitus.mddagent.DECLINE_INCOMING", ACTION_COPY_OTP="com.lovitus.mddagent.COPY_OTP";
+    static volatile AgentService activeInstance;
     public final class LocalBinder extends Binder {AgentService service(){return AgentService.this;}}
     final ScheduledExecutorService loop=Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService readerIO=Executors.newSingleThreadExecutor();
@@ -30,6 +32,8 @@ public final class AgentService extends Service {
     private int activityConnection=-1,activityNotice=-1;
     private String activityCallPhase="";
     private final LinkedHashSet<String> announced=new LinkedHashSet<>();
+    private final LinkedHashSet<String> seenLocalSmsIds=new LinkedHashSet<>();
+    private String lastLocalIncomingNotifTag="";
     private static final class ReaderScan {final ReaderHub hub;final Link link;final long epoch;ReaderScan(ReaderHub hub,Link link,long epoch){this.hub=hub;this.link=link;this.epoch=epoch;}}
     private final java.util.concurrent.atomic.AtomicReference<ReaderScan> scanOwner=new java.util.concurrent.atomic.AtomicReference<>();
     private final AtomicBoolean readerRecoveryEvent=new AtomicBoolean();
@@ -100,7 +104,7 @@ public final class AgentService extends Service {
         if(!PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED.equals(i.getAction())||!getSystemService(PowerManager.class).isDeviceIdleMode())readerEnvironmentChanged();
     }};
     public IBinder onBind(Intent intent){return new LocalBinder();}
-    @Override public void onCreate(){super.onCreate();store=new ConfigStore(this);config=new JSONObject();usbAccess=ReaderUsbAccess.android(this);
+    @Override public void onCreate(){super.onCreate();activeInstance=this;store=new ConfigStore(this);config=new JSONObject();usbAccess=ReaderUsbAccess.android(this);
         initLocalAndArbiterServices();
         ConfigStore.intent(()->{try{JSONObject saved=store.load();main.post(()->{if(destroyed||configurationEpoch!=0)return;config=saved;sharing=saved.optBoolean("share");readerStatus=UiText.of(sharing?R.string.sharing_paused:R.string.sharing_off);changed();});}catch(Exception failure){main.post(()->{if(destroyed||configurationEpoch!=0)return;notice=UiText.of(R.string.settings_unavailable);changed();});}});
         NotificationManager n=getSystemService(NotificationManager.class);
@@ -120,8 +124,34 @@ public final class AgentService extends Service {
     }
     @Override public int onStartCommand(Intent intent,int flags,int id){
         if(storageResetting)return START_NOT_STICKY;
-        if(intent!=null&&PAUSE.equals(intent.getAction())){pause();return START_NOT_STICKY;}
-        if(intent==null||START.equals(intent.getAction())||RESTORE.equals(intent.getAction())){
+        String action=intent==null?null:intent.getAction();
+        if(PAUSE.equals(action)){pause();return START_NOT_STICKY;}
+        if(ACTION_HANGUP.equals(action)){
+            if(call!=null){call.hangup();}
+            else if(localVowifi!=null&&localVowifi.hasActiveCall()){
+                final LocalVowifiController lv=localVowifi;
+                io.execute(()->{try{lv.hangup();}catch(Exception ignored){}});
+            }
+            changed();
+            return available?START_STICKY:START_NOT_STICKY;
+        }
+        if(ACTION_TOGGLE_MUTE.equals(action)){
+            if(call!=null&&call.audio!=null){call.audio.mute();}
+            else if(localVowifi!=null){localVowifi.toggleMute();}
+            changed();
+            return available?START_STICKY:START_NOT_STICKY;
+        }
+        if(ACTION_DECLINE_INCOMING.equals(action)){
+            handleDeclineAction(
+                intent.getStringExtra("notif_tag"),
+                intent.getStringExtra("local_call_id"),
+                intent.getStringExtra("remote_line_json"),
+                intent.getStringExtra("remote_mode"),
+                intent.getStringExtra("remote_incoming_json")
+            );
+            return available?START_STICKY:START_NOT_STICKY;
+        }
+        if(intent==null||START.equals(action)||RESTORE.equals(action)){
             try{
                 if(call!=null&&call.busy())return START_STICKY;
                 invalidateCall();
@@ -309,14 +339,47 @@ public final class AgentService extends Service {
         arbiter.addListener(snap->main.post(this::changed));
         localEsim=new LocalEsimController(this,arbiter,coreBridge,notificationStore);
         localVowifi=new LocalVowifiController(this,arbiter,coreBridge,true);
+        seedLocalSmsIds(localVowifi.state().smsMessages);
         localVowifi.setExternalCallBusyCheck(()->this.call!=null);
         localVowifi.addListener(st->main.post(()->handleLocalVowifiState(st)));
+    }
+
+    private void seedLocalSmsIds(List<LocalVowifiController.LocalSmsRecord> list){
+        if(list==null)return;
+        synchronized(seenLocalSmsIds){
+            for(LocalVowifiController.LocalSmsRecord r:list){
+                if(r!=null&&r.messageId!=null&&!r.messageId.isEmpty()){
+                    seenLocalSmsIds.add(r.messageId);
+                }
+            }
+            while(seenLocalSmsIds.size()>512)seenLocalSmsIds.remove(seenLocalSmsIds.iterator().next());
+        }
     }
 
     void handleLocalVowifiState(LocalVowifiController.State st){
         if(destroyed||st==null)return;
         if(st.pendingIncoming!=null){
-            announce("local_call:"+st.pendingIncoming.callId,true,true);
+            String tag="local_call:"+st.pendingIncoming.callId;
+            lastLocalIncomingNotifTag=tag;
+            announceLocalIncomingCall(tag,st.pendingIncoming.callId,st.pendingIncoming.caller);
+        }else if(!lastLocalIncomingNotifTag.isEmpty()){
+            NotificationManager nm=getSystemService(NotificationManager.class);
+            if(nm!=null)nm.cancel(lastLocalIncomingNotifTag,3);
+            lastLocalIncomingNotifTag="";
+        }
+        if(st.smsMessages!=null){
+            for(int i=st.smsMessages.size()-1;i>=0;i--){
+                LocalVowifiController.LocalSmsRecord r=st.smsMessages.get(i);
+                if(r==null||r.messageId==null||r.messageId.isEmpty())continue;
+                boolean fresh;
+                synchronized(seenLocalSmsIds){
+                    fresh=seenLocalSmsIds.add(r.messageId);
+                    while(seenLocalSmsIds.size()>512)seenLocalSmsIds.remove(seenLocalSmsIds.iterator().next());
+                }
+                if(fresh&&"received".equals(r.kind)){
+                    announceSms("local_sms:"+r.messageId,r.peer,getString(R.string.local_vowifi_label),r.body);
+                }
+            }
         }
         if(st.activeCall!=null||call!=null){
             if(!promote(true)&&st.activeCall!=null&&call==null){
@@ -347,8 +410,9 @@ public final class AgentService extends Service {
         if(customEsim!=null)this.localEsim=customEsim;
         if(customVowifi!=null){
             this.localVowifi=customVowifi;
+            seedLocalSmsIds(customVowifi.state().smsMessages);
             this.localVowifi.setExternalCallBusyCheck(()->this.call!=null);
-            this.localVowifi.addListener(st->main.post(this::changed));
+            this.localVowifi.addListener(st->main.post(()->handleLocalVowifiState(st)));
         }
         changed();
     }
@@ -682,9 +746,59 @@ public final class AgentService extends Service {
         if(resource==R.string.message_sync_gap)return R.string.activity_sms_sync_gap;
         return 0;
     }
-    void changed(){captureActivity();main.post(()->{if(destroyed)return;for(Runnable l:listeners)l.run();if(foreground&&(Build.VERSION.SDK_INT<33||checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED))getSystemService(NotificationManager.class).notify(1,notification());});}
+    void changed(){
+        captureActivity();
+        AgentTileService.requestRefresh(this);
+        main.post(()->{
+            if(destroyed)return;
+            for(Runnable l:listeners)l.run();
+            if(foreground&&(Build.VERSION.SDK_INT<33||checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED)){
+                NotificationManager nm=getSystemService(NotificationManager.class);
+                if(nm!=null)nm.notify(1,notification());
+            }
+        });
+    }
+    boolean isCallBusyForTile(){return call!=null||(localVowifi!=null&&localVowifi.hasActiveCall());}
+    boolean isEuiccBusyForTile(){return arbiter!=null&&arbiter.hasAnyEuiccWriteBarrier();}
+    boolean isBusyForTileToggle(){return isCallBusyForTile()||isEuiccBusyForTile();}
+    LocalEsimNotificationStore notificationStore(){return notificationStore;}
     private PendingIntent openIntent(int id){return PendingIntent.getActivity(this,id,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
-    private Notification notification(){return new Notification.Builder(this,"availability").setSmallIcon(com.lovitus.mddagent.R.drawable.ic_agent).setContentTitle(getString(R.string.app_name)).setContentText(call!=null?call.state.render(this):connection.render(this)+(sharing?" · "+getString(usbAccess!=null&&usbAccess.waiting()?R.string.reader_usb_wait_permission:R.string.readers_shared_suffix):"")).setContentIntent(openIntent(1)).setOngoing(true).setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE).addAction(new Notification.Action.Builder(null,getString(R.string.pause),PendingIntent.getService(this,1,new Intent(this,AgentService.class).setAction(PAUSE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE)).build()).build();}
+    private Notification notification(){
+        RemoteCall c=call;
+        LocalVowifiController.State lvState=localVowifi==null?null:localVowifi.state();
+        LocalVowifiController.ActiveCall localActive=lvState==null?null:lvState.activeCall;
+        boolean hasCall=c!=null||localActive!=null;
+        Notification publicNote=new Notification.Builder(this,"availability")
+            .setSmallIcon(com.lovitus.mddagent.R.drawable.ic_agent)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(getString(hasCall?R.string.ongoing_call_privacy:R.string.service_running_privacy))
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .build();
+        Notification.Builder b=new Notification.Builder(this,"availability")
+            .setSmallIcon(com.lovitus.mddagent.R.drawable.ic_agent)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentIntent(openIntent(1))
+            .setOngoing(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNote);
+        if(hasCall){
+            String summary=c!=null?c.state.render(this):(getString(R.string.local_vowifi_label)+" · "+(localActive.peer.isEmpty()?getString(R.string.unknown):localActive.peer));
+            boolean muted=c!=null?(c.audio!=null&&c.audio.muted):lvState.audioMuted;
+            PendingIntent hangupPi=PendingIntent.getService(this,10,new Intent(this,AgentService.class).setAction(ACTION_HANGUP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent mutePi=PendingIntent.getService(this,11,new Intent(this,AgentService.class).setAction(ACTION_TOGGLE_MUTE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+            b.setContentText(summary)
+                .setCategory(Notification.CATEGORY_CALL)
+                .addAction(new Notification.Action.Builder(null,getString(R.string.hangup),hangupPi).build())
+                .addAction(new Notification.Action.Builder(null,getString(muted?R.string.unmute:R.string.mute),mutePi).build());
+        }else{
+            String idleSummary=connection.render(this)+(sharing?" · "+getString(usbAccess!=null&&usbAccess.waiting()?R.string.reader_usb_wait_permission:R.string.readers_shared_suffix):"");
+            PendingIntent pausePi=PendingIntent.getService(this,1,new Intent(this,AgentService.class).setAction(PAUSE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+            b.setContentText(idleSummary)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .addAction(new Notification.Action.Builder(null,getString(R.string.pause),pausePi).build());
+        }
+        return b.build();
+    }
     interface ForegroundHost{
         boolean hasRecordAudioPermission();
         boolean hasPostNotificationsPermission();
@@ -859,24 +973,53 @@ public final class AgentService extends Service {
         for(int i=0;i<lines.length();i++){
             JSONObject line=lines.optJSONObject(i);if(line==null)continue;
             JSONObject event=Json.object(line,"incoming");
-            announce("call:"+event.optString("call_id"),!event.optString("call_id").isEmpty(),true);
+            String callId=event.optString("call_id");
+            if(!callId.isEmpty()){
+                String caller=event.optString("caller",event.optString("from",""));
+                announceRemoteIncomingCall("call:"+callId,caller,line,"vowifi",event);
+            }
         }
         JSONArray cellular=Json.array(snapshot,"cellular_calls");
         for(int i=0;i<cellular.length();i++){
             JSONObject event=cellular.optJSONObject(i);if(event==null)continue;
-            announce("cell:"+event.optString("incoming_event_id"),event.optBoolean("actionable"),true);
+            if(!event.optBoolean("actionable"))continue;
+            String evId=event.optString("incoming_event_id");
+            if(!evId.isEmpty()){
+                String caller=event.optString("caller",event.optString("from",""));
+                JSONObject matchedLine=findLineByCardOrId(lines,event.optString("card_id"),event.optString("line_id"));
+                announceRemoteIncomingCall("cell:"+evId,caller,matchedLine,"cellular",event);
+            }
         }
         JSONArray messages=Json.array(snapshot,"messages");
+        List<JSONObject> pendingSms=new ArrayList<>();
         synchronized(announced){
             for(int i=messages.length()-1;i>=0;i--){
                 JSONObject message=messages.optJSONObject(i);if(message==null)continue;
                 String id=message.optString("event_id",message.optString("id"));if(id.isEmpty())continue;
-                if(!seenMessages)announced.add("sms:"+id);
-                else announce("sms:"+id,"received".equals(message.optString("kind")),false);
+                if(!seenMessages){
+                    announced.add("sms:"+id);
+                }else if("received".equals(message.optString("kind"))&&announced.add("sms:"+id)){
+                    pendingSms.add(message);
+                }
             }
             seenMessages=true;
             while(announced.size()>512)announced.remove(announced.iterator().next());
         }
+        for(JSONObject m:pendingSms){
+            String id=m.optString("event_id",m.optString("id"));
+            String sender=m.optString("peer",m.optString("from",""));
+            String body=m.optString("body","");
+            announceSms("sms:"+id,sender,"",body);
+        }
+    }
+    private JSONObject findLineByCardOrId(JSONArray lines,String cardId,String lineId){
+        for(int i=0;i<lines.length();i++){
+            JSONObject l=lines.optJSONObject(i);if(l==null)continue;
+            if((!cardId.isEmpty()&&cardId.equals(l.optString("card_id")))||(!lineId.isEmpty()&&lineId.equals(l.optString("id")))){
+                return l;
+            }
+        }
+        return Json.obj("id",lineId,"card_id",cardId);
     }
     void syncMessages(){requestMessageSync(true);}
     private void requestMessageSync(boolean manual){
@@ -892,19 +1035,185 @@ public final class AgentService extends Service {
     private void requireMessageOwner(JSONObject current,GatewayApi owner){
         if(destroyed||!available||api!=owner||owner.token.isEmpty()||!owner.token.equals(current.optString("token")))throw new IllegalStateException("Account changed");
     }
-    private PendingIntent eventIntent(String id,boolean call){
-        Intent intent=new Intent(this,MainActivity.class).setAction(getPackageName()+".OPEN."+Json.sha(id.getBytes(java.nio.charset.StandardCharsets.UTF_8))).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        if(call)intent.putExtra("incoming_event",id);else intent.putExtra("open_messages",true);
-        return PendingIntent.getActivity(this,2,intent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+    static final class IncomingCallActionSpec{
+        final String id;
+        final String openAction;
+        final int openRequestCode;
+        final boolean openAutoAnswer=false;
+        final String answerAction;
+        final int answerRequestCode;
+        final boolean answerAutoAnswer=true;
+        final String localCallId;
+        final String declineAction=ACTION_DECLINE_INCOMING;
+        final int declineRequestCode;
+        final Class<?> declineReceiver=NotificationActionReceiver.class;
+        final String remoteLineJson;
+        final String remoteMode;
+        final String remoteIncomingJson;
+        final boolean setsFullScreenIntent=true;
+
+        private IncomingCallActionSpec(String pkg,String id,String localCallId,
+                                       String remoteLineJson,String remoteMode,String remoteIncomingJson){
+            this.id=id;
+            String sha=Json.sha(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            this.openAction=pkg+".OPEN."+sha;
+            this.openRequestCode=("open:"+id).hashCode();
+            this.answerAction=pkg+".ANSWER."+sha;
+            this.answerRequestCode=("ans:"+id).hashCode();
+            this.localCallId=localCallId==null?"":localCallId;
+            this.declineRequestCode=("dec:"+id).hashCode();
+            this.remoteLineJson=remoteLineJson==null?"":remoteLineJson;
+            this.remoteMode=remoteMode==null?"":remoteMode;
+            this.remoteIncomingJson=remoteIncomingJson==null?"":remoteIncomingJson;
+        }
+
+        static IncomingCallActionSpec forLocal(String pkg,String id,String localCallId){
+            return new IncomingCallActionSpec(pkg,id,localCallId,"","","");
+        }
+
+        static IncomingCallActionSpec forRemote(String pkg,String id,JSONObject line,String mode,JSONObject event){
+            return new IncomingCallActionSpec(
+                pkg,
+                id,
+                "",
+                line==null?"{}":line.toString(),
+                mode==null?"vowifi":mode,
+                event==null?"{}":event.toString()
+            );
+        }
     }
-    private void announce(String id,boolean actionable,boolean isCall){
+
+    void handleDeclineAction(String tag,String localCid,String lineJson,String mode,String incJson){
+        if(tag!=null&&!tag.isEmpty()){
+            try{
+                NotificationManager nm=getSystemService(NotificationManager.class);
+                if(nm!=null)nm.cancel(tag,3);
+            }catch(RuntimeException ignored){}
+        }
+        if(localCid!=null&&!localCid.isEmpty()&&localVowifi!=null){
+            final LocalVowifiController lv=localVowifi;
+            io.execute(()->{try{lv.reject(localCid);}catch(Exception ignored){}});
+        }else if(lineJson!=null&&!lineJson.isEmpty()&&mode!=null&&incJson!=null){
+            try{reject(new JSONObject(lineJson),mode,new JSONObject(incJson),this::changed);}catch(JSONException ignored){}
+        }
+    }
+
+    private PendingIntent eventIntent(String id,boolean call,boolean autoAnswer,String localCallId){
+        String sha=Json.sha(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String action=getPackageName()+(call&&autoAnswer?".ANSWER.":".OPEN.")+sha;
+        int reqCode=((call?(autoAnswer?"ans:":"open:"):"msg:")+id).hashCode();
+        Intent intent=new Intent(this,MainActivity.class).setAction(action).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if(call){
+            intent.putExtra("incoming_event",id);
+            if(autoAnswer){
+                intent.putExtra("answer_incoming",true);
+                if(localCallId!=null&&!localCallId.isEmpty()){
+                    intent.putExtra("local_call_id",localCallId);
+                }
+            }
+        }else{
+            intent.putExtra("open_messages",true);
+        }
+        return PendingIntent.getActivity(this,reqCode,intent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+    }
+    private void announceLocalIncomingCall(String id,String localCallId,String caller){
         if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;
-        synchronized(announced){if(!actionable||!announced.add(id))return;}
-        Notification n=new Notification.Builder(this,"incoming").setSmallIcon(R.drawable.ic_agent)
-            .setContentTitle(getString(isCall?R.string.incoming_call:R.string.incoming_sms)).setContentText(getString(R.string.tap_open))
-            .setContentIntent(eventIntent(id,isCall)).setAutoCancel(true).setOnlyAlertOnce(true).setTimeoutAfter(isCall?60000:600000)
-            .setCategory(isCall?Notification.CATEGORY_CALL:Notification.CATEGORY_MESSAGE).setVisibility(Notification.VISIBILITY_PRIVATE).build();
-        getSystemService(NotificationManager.class).notify(id,3,n);
+        synchronized(announced){if(!announced.add(id))return;}
+        IncomingCallActionSpec spec=IncomingCallActionSpec.forLocal(getPackageName(),id,localCallId);
+        Intent declineIntent=new Intent(this,spec.declineReceiver)
+            .setAction(spec.declineAction)
+            .putExtra("notif_tag",spec.id)
+            .putExtra("local_call_id",spec.localCallId);
+        PendingIntent declinePi=PendingIntent.getBroadcast(this,spec.declineRequestCode,declineIntent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent openIncomingPi=eventIntent(id,true,false,localCallId);
+        PendingIntent answerPi=eventIntent(id,true,true,localCallId);
+        Notification n=buildIncomingCallNotification(this,caller,openIncomingPi,answerPi,declinePi);
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        if(nm!=null)nm.notify(id,3,n);
+    }
+    private void announceRemoteIncomingCall(String id,String caller,JSONObject line,String mode,JSONObject event){
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;
+        synchronized(announced){if(!announced.add(id))return;}
+        IncomingCallActionSpec spec=IncomingCallActionSpec.forRemote(getPackageName(),id,line,mode,event);
+        Intent declineIntent=new Intent(this,spec.declineReceiver)
+            .setAction(spec.declineAction)
+            .putExtra("notif_tag",spec.id)
+            .putExtra("remote_line_json",spec.remoteLineJson)
+            .putExtra("remote_mode",spec.remoteMode)
+            .putExtra("remote_incoming_json",spec.remoteIncomingJson);
+        PendingIntent declinePi=PendingIntent.getBroadcast(this,spec.declineRequestCode,declineIntent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent openIncomingPi=eventIntent(id,true,false,null);
+        PendingIntent answerPi=eventIntent(id,true,true,null);
+        Notification n=buildIncomingCallNotification(this,caller,openIncomingPi,answerPi,declinePi);
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        if(nm!=null)nm.notify(id,3,n);
+    }
+    static Notification buildIncomingCallNotification(Context context,String caller,
+                                                    PendingIntent openIncomingPi,
+                                                    PendingIntent answerPi,
+                                                    PendingIntent declinePi){
+        String displayCaller=(caller==null||caller.trim().isEmpty())?context.getString(R.string.unknown):caller.trim();
+        Notification publicNote=new Notification.Builder(context,"incoming")
+            .setSmallIcon(R.drawable.ic_agent)
+            .setContentTitle(context.getString(R.string.incoming_call))
+            .setContentText(context.getString(R.string.incoming_call_privacy))
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .build();
+        Notification.Builder b=new Notification.Builder(context,"incoming")
+            .setSmallIcon(R.drawable.ic_agent)
+            .setContentTitle(context.getString(R.string.incoming_call))
+            .setContentText(displayCaller)
+            .setContentIntent(openIncomingPi)
+            .setFullScreenIntent(openIncomingPi,true)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setTimeoutAfter(60000)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNote);
+        if(Build.VERSION.SDK_INT>=31){
+            Person person=new Person.Builder().setName(displayCaller).setImportant(true).build();
+            b.setStyle(Notification.CallStyle.forIncomingCall(person,declinePi,answerPi));
+        }else{
+            b.addAction(new Notification.Action.Builder(null,context.getString(R.string.decline),declinePi).build());
+            b.addAction(new Notification.Action.Builder(null,context.getString(R.string.answer),answerPi).build());
+        }
+        return b.build();
+    }
+    private void announceSms(String id,String sender,String lineLabel,String body){
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;
+        String cleanSender=(sender==null||sender.trim().isEmpty())?getString(R.string.incoming_sms):sender.trim();
+        String title=(lineLabel==null||lineLabel.isEmpty())?cleanSender:(cleanSender+" · "+lineLabel);
+        String preview=body==null?"":body.trim();
+        if(preview.length()>160)preview=preview.substring(0,157)+"…";
+        if(preview.isEmpty())preview=getString(R.string.tap_open);
+        Notification publicNote=new Notification.Builder(this,"incoming")
+            .setSmallIcon(R.drawable.ic_agent)
+            .setContentTitle(getString(R.string.incoming_sms))
+            .setContentText(getString(R.string.incoming_sms_privacy))
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .build();
+        Notification.Builder b=new Notification.Builder(this,"incoming")
+            .setSmallIcon(R.drawable.ic_agent)
+            .setContentTitle(title)
+            .setContentText(preview)
+            .setContentIntent(eventIntent(id,false,false,null))
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setTimeoutAfter(600000)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNote);
+        String otp=UiLabels.extractVerificationCode(body==null?"":body);
+        if(!otp.isEmpty()){
+            Intent copyIntent=new Intent(this,NotificationActionReceiver.class)
+                .setAction(ACTION_COPY_OTP)
+                .putExtra("otp",otp);
+            PendingIntent copyPi=PendingIntent.getBroadcast(this,("otp:"+id).hashCode(),copyIntent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder(null,getString(R.string.copy_otp_action,otp),copyPi).build());
+        }
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        if(nm!=null)nm.notify(id,3,b.build());
     }
     private void networkChanged(){
         if(localEsim!=null)localEsim.updateDnsServers();
@@ -936,6 +1245,7 @@ public final class AgentService extends Service {
             catch(Exception e){main.post(()->{if(destroyed||configurationEpoch!=expected)return;intentSaving=false;notice=UiText.of(R.string.signout_failed);changed();});}});
     }
     @Override public void onDestroy(){
+        if(activeInstance==this)activeInstance=null;
         destroyed=true;readerRecoveryEvent.set(false);invalidateCall();closeLinks();
         if(usbAccess!=null)usbAccess.cancel();
         if(call!=null)releaseWake(call);if(api!=null)api.close();

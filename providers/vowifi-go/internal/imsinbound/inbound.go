@@ -20,6 +20,7 @@ import (
 	"github.com/boa-z/vowifi-go/runtimehost/voiceclient"
 	"github.com/boa-z/vowifi-go/runtimehost/voicehost"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/ims"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 )
 
@@ -95,6 +96,7 @@ type Handler struct {
 	Server               *voicehost.IMSInboundWireServer
 	calls                *ims.IncomingCallController
 	callAvailability     func() bool
+	preferredCodec       media.Codec
 	cancel               context.CancelFunc
 	done                 chan struct{}
 	mu                   sync.Mutex
@@ -168,8 +170,24 @@ func (inbound *Handler) ConfigureVoice(stack *usernet.Stack, localIP, contactURI
 	if inbound.callAvailability != nil {
 		controller.SetAvailability(inbound.callAvailability)
 	}
+	if inbound.preferredCodec != "" {
+		controller.SetPreferredCodec(inbound.preferredCodec)
+	}
 	inbound.calls = controller
 	return nil
+}
+
+func (inbound *Handler) SetPreferredCodec(codec media.Codec) {
+	if inbound == nil {
+		return
+	}
+	inbound.mu.Lock()
+	inbound.preferredCodec = codec
+	calls := inbound.calls
+	inbound.mu.Unlock()
+	if calls != nil {
+		calls.SetPreferredCodec(codec)
+	}
 }
 
 func (inbound *Handler) SetCallAvailability(available func() bool) {

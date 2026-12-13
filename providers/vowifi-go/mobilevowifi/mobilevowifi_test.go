@@ -718,3 +718,81 @@ func buildTestPCSCFChangeRequest(t *testing.T, init ikev2.InitResult, ipv4 []byt
 	_, raw, err := ikev2.BuildInformationalRequestFrom(init, init.Keys, 0, false, []ikev2.Payload{cp}, nil)
 	return raw, err
 }
+
+func TestCarrierCompatEFSpecificityAndOverrides(t *testing.T) {
+	base := ResolveCarrierCompat(Config{
+		IMSI: "310410000000001",
+		MCC:  "310",
+		MNC:  "410",
+	})
+	mvno := ResolveCarrierCompat(Config{
+		IMSI:   "310410000000001",
+		HPLMN:  "310-410",
+		EFGID1: "2A",
+	})
+	if mvno.Score <= base.Score {
+		t.Fatalf("expected EFGID1 compat score (%d, %s) > base score (%d, %s)", mvno.Score, mvno.ProfileName, base.Score, base.ProfileName)
+	}
+
+	applied := ApplyCarrierCompat(Config{
+		IMSI:              "234150000000001",
+		MCC:               "234",
+		MNC:               "15",
+		CardID:            "card-gb-override",
+		AccessNetworkInfo: "IEEE-802.11; custom-pani",
+		AccessType:        "custom-access",
+		Codec:             "AMR-WB",
+		UserAgent:         "CustomUA/1.0",
+		SIMAuth:           fakeSIMAuth{},
+	})
+	if applied.AccessNetworkInfo != "IEEE-802.11; custom-pani" {
+		t.Fatalf("explicit AccessNetworkInfo overwritten: %q", applied.AccessNetworkInfo)
+	}
+	if applied.AccessType != "custom-access" {
+		t.Fatalf("explicit AccessType overwritten: %q", applied.AccessType)
+	}
+	if applied.Codec != "AMR-WB" {
+		t.Fatalf("explicit Codec overwritten: %q", applied.Codec)
+	}
+	if applied.UserAgent != "CustomUA/1.0" {
+		t.Fatalf("explicit UserAgent overwritten: %q", applied.UserAgent)
+	}
+}
+
+func TestStatusSurfacesAssociatedURIs(t *testing.T) {
+	client, err := NewClient(Config{
+		IMSI:    "234100000000001",
+		MCC:     "234",
+		MNC:     "10",
+		Codec:   "AMR-WB",
+		SIMAuth: fakeSIMAuth{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &mobileRuntime{
+		localIP:     "10.0.0.2",
+		pdnFamily:   "v4",
+		epdgAddress: "epdg.example.org",
+	}
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+		Registered: true,
+		Profile:    voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"},
+		Binding: voiceclient.RegistrationBinding{
+			PublicIdentity: "sip:user@ims.example",
+			ContactURI:     "sip:user@10.0.0.2:5060",
+			AssociatedURIs: []string{"sip:+447700900123@ims.example", "tel:+447700900123"},
+		},
+		VoiceTransport: failingDialTransport{},
+	})
+	client.mu.Lock()
+	client.state = "running"
+	client.code = "ready"
+	client.runtime = rt
+	client.mu.Unlock()
+
+	status := client.Status()
+	if len(status.AssociatedURIs) != 2 || status.AssociatedURIs[0] != "sip:+447700900123@ims.example" || status.AssociatedURIs[1] != "tel:+447700900123" {
+		t.Fatalf("unexpected status.AssociatedURIs: %#v", status.AssociatedURIs)
+	}
+}

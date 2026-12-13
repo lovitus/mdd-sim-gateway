@@ -391,6 +391,14 @@ Acceptance scope / remaining action: Local Go -race tests (internal/core, intern
 
 Resolution (implementation_evidence): Implementation and automated verification are complete across Core, Desktop Agents, and Android (local Go -race/native/policy checks, hosted android-agent.yml run 48532115243 with API 28/35 47/47 + 14 Light/Dark PNGs and UI/UX audit PASS 4.50/5.00, and hosted go-runtime.yml run 48534748220 all 11 jobs green). Physical USB OTG reader, live carrier VoWiFi/eSIM hardware, paid call/SMS live acceptance, and production rollout remain separate.
 
+### BATCH4_CROSSREF_PARITY
+
+**State: completed; release relevance: current.** Cross-reference feature & UX parity batch across VoWiFi provider (RFC 7383 IKEv2 PayloadSKF fragmentation/reassembly, mid-EAP DEVICE_IDENTITY, deferred responder AUTH guard, mixed TCP/UDP port-us + ephemeral port-c + timeout TCP->UDP fallback, 2-digit MNC & SOCKS5-isolated EDNS0 ECS GeoDNS, inbound Session-Expires, symmetric RTP NAT, AMR-WB/16000, specificity-scored carriercompat preserving PR #59 GB/FR parity, P-Associated-URI), Android client (EUICCInfo2, icon-skipping ProfileInfoListRequest, multi-vendor ISD-R AID probing, CancelSession, ClassifyDownloadError, SetNickname, LPA $ preview, receipts UI, CallStyle/Hangup/Mute/OTP-copy notifications, guarded Quick Settings TileService, EncryptedJsonStore local history continuity, EF_SPN/GID1/GID2, segmented selectors, USB device_shape & OMAPI hints, CardTransport BLE seam), Desktop (Windows readiness badges, 1s duration ticker, 15 recent calls fill, + 新短信 reset, smsJournal uncertain warnings, 500ms audio probe, desktop-prefs.json, redactedlog + .zip diagnostics bundle preserving macOS 3-tab scope, single-instance lock, version-skew banner), and Core/WebUI/Linux (Feishu/WeCom/Bark notification channels, templates, Telegram library proxy mode, /readyz, PII-free /metrics, /v1/openapi.json, support bundle enrichment, systemstatus rx/tx bps, manual egress IP/country probe, Logs.jsx filters, Linux WWAN non-termios seam).
+
+Acceptance scope / remaining action: Automated Go -race/!cgo/vet suites, WebUI adapter & source-graph suites, Android native-core & NDK 3-ABI checks, and repository-check.mjs / tools/*.test.mjs pass locally; Linux static CGO/WWAN, Windows GUI runtime, and Android Gradle/R8/API 28-35 instrumentation verification execute on GitHub Hosted CI. Physical hardware, live carrier VoWiFi/eSIM, and paid call/SMS acceptance remain separately gated.
+
+Resolution (implementation_evidence): Batch 4 cross-reference parity implemented across VoWiFi, Android, Desktop, Core, WebUI, and Linux WWAN with local unit/integration/-race checks and GitHub Hosted CI verification; physical SIM/eUICC/OTG and paid call/SMS acceptance remain deferred.
+
 ## Preserved historical evidence
 
 ### H-LINUX-BEARER

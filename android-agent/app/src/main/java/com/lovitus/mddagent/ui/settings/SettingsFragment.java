@@ -8,8 +8,11 @@ import android.text.InputType;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -195,28 +198,153 @@ public final class SettingsFragment extends Fragment {
             LinearLayout lvCard = ThemeTokens.surfaceCard(c);
             lvCard.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_settings_section));
 
+            TextView presetLbl = ThemeTokens.text(c, getString(R.string.local_vowifi_preset_label), 12f);
+            presetLbl.setTextColor(ThemeTokens.textSecondary(c));
+            lvCard.addView(presetLbl);
+
+            String[] presetIds = {"auto", "3gpp", "uk_234", "fr_free", "de_o2", "us_att"};
+            String[] presetLabels = {
+                "Auto (SIM EF)",
+                "Standard 3GPP",
+                "UK Carriers (234/235)",
+                "FR Free Mobile (208-15)",
+                "DE O2 (262-07)",
+                "US AT&T / Cricket (310-410)"
+            };
+            Spinner presetSpinner = new Spinner(c);
+            ArrayAdapter<String> presetAdapter = new ArrayAdapter<>(c, android.R.layout.simple_spinner_item, presetLabels);
+            presetAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            presetSpinner.setAdapter(presetAdapter);
+            int initialPresetIdx = 0;
+            for (int i = 0; i < presetIds.length; i++) {
+                if (presetIds[i].equals(ov.presetId)) {
+                    initialPresetIdx = i;
+                    break;
+                }
+            }
+            presetSpinner.setSelection(initialPresetIdx, false);
+            LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(-1, -2);
+            splp.bottomMargin = ThemeTokens.dp(c, 8);
+            lvCard.addView(presetSpinner, splp);
+
             EditText epdgIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_epdg, InputType.TYPE_CLASS_TEXT, true, ov.epdgAddress);
             EditText pcscfIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_pcscf, InputType.TYPE_CLASS_TEXT, true, ov.pcscf);
             EditText apnIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_apn, InputType.TYPE_CLASS_TEXT, true, ov.imsApn);
             EditText paniIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_pani, InputType.TYPE_CLASS_TEXT, true, ov.pani);
-            EditText codecIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_codec, InputType.TYPE_CLASS_TEXT, true, ov.codec);
+            EditText uaIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_ua_hint, InputType.TYPE_CLASS_TEXT, true, ov.userAgent);
+
+            SegmentedSelector codecGroup = buildSegmentedSelector(
+                c, lvCard, R.string.local_vowifi_codec_label,
+                new String[]{"AMR-WB", "AMR", "PCMU", "PCMA"},
+                new String[]{"AMR-WB", "AMR", "PCMU", "PCMA"},
+                ov.codec
+            );
+            SegmentedSelector pdnGroup = buildSegmentedSelector(
+                c, lvCard, R.string.local_vowifi_pdn_label,
+                new String[]{"Auto", "IPv4", "IPv6", "Dual"},
+                new String[]{"auto", "v4", "v6", "dual"},
+                ov.pdnFamily
+            );
+            SegmentedSelector sipGroup = buildSegmentedSelector(
+                c, lvCard, R.string.local_vowifi_sip_label,
+                new String[]{"TCP", "UDP"},
+                new String[]{"tcp", "udp"},
+                ov.sipNetwork
+            );
+            SegmentedSelector idrGroup = buildSegmentedSelector(
+                c, lvCard, R.string.local_vowifi_idr_label,
+                new String[]{"Auto", "APN", "FQDN"},
+                new String[]{"", "apn", "fqdn"},
+                ov.idrMode
+            );
+
+            MaterialSwitch userEqPhone = new MaterialSwitch(c);
+            userEqPhone.setText(R.string.local_vowifi_user_phone);
+            userEqPhone.setChecked(ov.userEqualsPhone);
+            lvCard.addView(userEqPhone);
 
             MaterialSwitch autoReg = new MaterialSwitch(c);
             autoReg.setText(R.string.local_vowifi_auto_reg);
             autoReg.setChecked(ov.autoRegisterOnLocal);
             lvCard.addView(autoReg);
 
+            final int[] lastPresetIdx = {initialPresetIdx};
+            presetSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override
+                public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                    if (pos == lastPresetIdx[0]) return;
+                    lastPresetIdx[0] = pos;
+                    String pid = presetIds[pos];
+                    JSONObject q = new JSONObject();
+                    try {
+                        LocalVowifiController.SimIdentity sim = lv.state().simIdentity;
+                        if ("auto".equals(pid)) {
+                            if (!sim.imsi.isEmpty()) q.put("imsi", sim.imsi);
+                            if (!sim.mcc.isEmpty()) q.put("mcc", sim.mcc);
+                            if (!sim.mnc.isEmpty()) q.put("mnc", sim.mnc);
+                            if (!sim.efSpn.isEmpty()) q.put("ef_spn", sim.efSpn);
+                            if (!sim.efGid1.isEmpty()) q.put("ef_gid1", sim.efGid1);
+                            if (!sim.efGid2.isEmpty()) q.put("ef_gid2", sim.efGid2);
+                        } else if ("uk_234".equals(pid)) {
+                            q.put("mcc", "234"); q.put("mnc", "15"); q.put("ef_spn", "Vodafone UK");
+                        } else if ("fr_free".equals(pid)) {
+                            q.put("mcc", "208"); q.put("mnc", "15"); q.put("ef_spn", "Free");
+                        } else if ("de_o2".equals(pid)) {
+                            q.put("mcc", "262"); q.put("mnc", "07"); q.put("ef_spn", "o2 - de");
+                        } else if ("us_att".equals(pid)) {
+                            q.put("mcc", "310"); q.put("mnc", "410"); q.put("ef_spn", "Cricket"); q.put("ef_gid1", "2A");
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    bridge.ioExecutor().execute(() -> {
+                        String raw = lv.resolveCarrierCompatJson(q);
+                        android.app.Activity act = getActivity();
+                        if (act == null) return;
+                        act.runOnUiThread(() -> {
+                            if (!isAdded()) return;
+                            try {
+                                JSONObject res = new JSONObject(raw);
+                                if (!res.optBoolean("ok", false)) return;
+                                String recCodec = res.optString("codec");
+                                if (!recCodec.isEmpty()) codecGroup.selectValue(recCodec);
+                                String recPdn = res.optString("pdn_family");
+                                if (!recPdn.isEmpty()) pdnGroup.selectValue(recPdn);
+                                String recSip = res.optString("sip_network");
+                                if (!recSip.isEmpty()) sipGroup.selectValue(recSip);
+                                if (res.has("user_equals_phone")) userEqPhone.setChecked(res.optBoolean("user_equals_phone", false));
+                                // Explicit user text overrides always win if already entered.
+                                if (apnIn.getText().toString().trim().isEmpty() && !res.optString("ims_apn").isEmpty()) {
+                                    apnIn.setText(res.optString("ims_apn"));
+                                }
+                                if (paniIn.getText().toString().trim().isEmpty() && !res.optString("access_network_info").isEmpty()) {
+                                    paniIn.setText(res.optString("access_network_info"));
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        });
+                    });
+                }
+                @Override public void onNothingSelected(AdapterView<?> parent) {}
+            });
+
             MaterialButton saveOv = ThemeTokens.tonalButton(c, getString(R.string.save_settings), 0);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
             slp.topMargin = ThemeTokens.dp(c, 8);
             saveOv.setOnClickListener(v -> {
+                int selIdx = Math.max(0, Math.min(presetIds.length - 1, presetSpinner.getSelectedItemPosition()));
                 final LocalVowifiController.Overrides nextOv = new LocalVowifiController.Overrides(
                     epdgIn.getText().toString(),
                     pcscfIn.getText().toString(),
                     apnIn.getText().toString(),
                     paniIn.getText().toString(),
-                    codecIn.getText().toString(),
-                    autoReg.isChecked()
+                    codecGroup.selectedValue(),
+                    autoReg.isChecked(),
+                    idrGroup.selectedValue(),
+                    pdnGroup.selectedValue(),
+                    sipGroup.selectedValue(),
+                    uaIn.getText().toString(),
+                    userEqPhone.isChecked(),
+                    presetIds[selIdx]
                 );
                 bridge.ioExecutor().execute(() -> {
                     lv.saveOverrides(nextOv);
@@ -285,6 +413,76 @@ public final class SettingsFragment extends Fragment {
         acctCard.addView(helpBtn, hlp);
 
         content.addView(acctCard);
+    }
+
+    private static final class SegmentedSelector {
+        final MaterialButtonToggleGroup group;
+        final int[] ids;
+        final String[] values;
+
+        SegmentedSelector(MaterialButtonToggleGroup group, int[] ids, String[] values) {
+            this.group = group;
+            this.ids = ids;
+            this.values = values;
+        }
+
+        String selectedValue() {
+            int checked = group.getCheckedButtonId();
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == checked) return values[i];
+            }
+            return values[0];
+        }
+
+        void selectValue(String target) {
+            if (target == null) return;
+            for (int i = 0; i < values.length; i++) {
+                if (values[i].equalsIgnoreCase(target.trim())) {
+                    group.check(ids[i]);
+                    return;
+                }
+            }
+        }
+    }
+
+    private SegmentedSelector buildSegmentedSelector(Context c, LinearLayout parent, int labelRes,
+                                                     String[] labels, String[] values, String currentValue) {
+        TextView lbl = ThemeTokens.text(c, getString(labelRes), 12f);
+        lbl.setTextColor(ThemeTokens.textSecondary(c));
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-1, -2);
+        llp.topMargin = ThemeTokens.dp(c, 6);
+        parent.addView(lbl, llp);
+
+        MaterialButtonToggleGroup group = new MaterialButtonToggleGroup(c);
+        group.setSingleSelection(true);
+        group.setSelectionRequired(true);
+        int[] ids = new int[labels.length];
+        int checkedIdx = 0;
+        for (int i = 0; i < labels.length; i++) {
+            MaterialButton b = ThemeTokens.outlinedButton(c, labels[i]);
+            b.setId(View.generateViewId());
+            ids[i] = b.getId();
+            b.setCheckable(true);
+            b.setMinHeight(ThemeTokens.dp(c, 44));
+            b.setMinimumHeight(ThemeTokens.dp(c, 44));
+            b.setPadding(ThemeTokens.dp(c, 6), 0, ThemeTokens.dp(c, 6), 0);
+            b.setBackgroundTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{ThemeTokens.tonalTealBg(c), ThemeTokens.bgCard(c)}));
+            b.setTextColor(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{ThemeTokens.tonalTealText(c), ThemeTokens.textSecondary(c)}));
+            group.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
+            if (values[i].equalsIgnoreCase(currentValue == null ? "" : currentValue.trim())) {
+                checkedIdx = i;
+            }
+        }
+        group.check(ids[checkedIdx]);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(-1, -2);
+        glp.topMargin = ThemeTokens.dp(c, 4);
+        glp.bottomMargin = ThemeTokens.dp(c, 4);
+        parent.addView(group, glp);
+        return new SegmentedSelector(group, ids, values);
     }
 
     private static String versionLabel(Context c) {

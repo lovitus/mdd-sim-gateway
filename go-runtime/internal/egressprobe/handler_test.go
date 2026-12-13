@@ -71,6 +71,60 @@ func TestHandlerPreservesProbeFailureLayer(t *testing.T) {
 	}
 }
 
+func TestHandlerManualPublicIPProbeRequiresExplicitBodyFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proxy-status.json")
+	if err := os.WriteFile(path, []byte(`{"exits":{"gb":{"ready":true,"host_proxy_host":"127.0.0.1","proxy_port":22157}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewHandler(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.probe = func(context.Context, string) (Result, error) {
+		return Result{LatencyMS: 9, Target: "1.1.1.1"}, nil
+	}
+	publicIPCalls := 0
+	handler.publicIP = func(_ context.Context, proxyURL string) (PublicIPInfo, error) {
+		publicIPCalls++
+		if proxyURL != "socks5://127.0.0.1:22157" {
+			t.Fatalf("unexpected proxyURL %q", proxyURL)
+		}
+		return PublicIPInfo{IP: "203.0.113.9", CountryCode: "GB", City: "London"}, nil
+	}
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/egress/exits/{country}/test", handler)
+
+	plain := httptest.NewRecorder()
+	mux.ServeHTTP(plain, httptest.NewRequest(http.MethodPost, "/v1/egress/exits/gb/test", nil))
+	if plain.Code != http.StatusOK {
+		t.Fatalf("plain status=%d body=%s", plain.Code, plain.Body.String())
+	}
+	if publicIPCalls != 0 || strings.Contains(plain.Body.String(), `"public_ip"`) {
+		t.Fatalf("unexpected public_ip without explicit flag (calls=%d): %s", publicIPCalls, plain.Body.String())
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/egress/exits/gb/test", strings.NewReader(`{"check_public_ip":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	withIP := httptest.NewRecorder()
+	mux.ServeHTTP(withIP, req)
+	if withIP.Code != http.StatusOK {
+		t.Fatalf("withIP status=%d body=%s", withIP.Code, withIP.Body.String())
+	}
+	var payload struct {
+		OK       bool `json:"ok"`
+		PublicIP *struct {
+			IP          string `json:"ip"`
+			CountryCode string `json:"country_code"`
+		} `json:"public_ip"`
+	}
+	if err := json.Unmarshal(withIP.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.PublicIP == nil || payload.PublicIP.IP == "" {
+		t.Fatalf("expected public_ip in response, got %s", withIP.Body.String())
+	}
+}
+
 func stringsContainsAll(value string, needles ...string) bool {
 	for _, needle := range needles {
 		if !strings.Contains(value, needle) {

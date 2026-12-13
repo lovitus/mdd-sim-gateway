@@ -167,3 +167,64 @@ func TestResponderDeviceIdentityAndCutover(t *testing.T) {
 	}
 	peer.ClearPrevious()
 }
+
+func TestResponderReassemblesFragmentedSKFInformationalAndRejectsReplay(t *testing.T) {
+	peer, init := testPeerFixture(t, nil)
+	var pcscfs []string
+	peer.SetUpdatePCSCF(func(addrs []string) { pcscfs = append([]string(nil), addrs...) })
+	// Large CONFIGURATION payload + padding notify > 600B so SKF produces >= 2 fragments.
+	cp, err := ikev2.ConfigurationPayload(ikev2.Configuration{
+		Type: ikev2.CFGRequest,
+		Attributes: []ikev2.ConfigurationAttribute{
+			{Type: ikev2.ConfigPCSCFIPv4Address, Value: []byte{10, 20, 30, 40}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	padNotify := ikev2.NotifyWithZeroSPI(50000, bytes.Repeat([]byte{0xab}, 700))
+	hdr := ikev2.Header{
+		InitiatorSPI: init.InitiatorSPI,
+		ResponderSPI: init.ResponderSPI,
+		ExchangeType: ikev2.ExchangeINFORMATIONAL,
+		MessageID:    1,
+	}
+	frags, err := ikev2.ProtectMessageFragmented(hdr, init.Keys, false, []ikev2.Payload{cp, padNotify}, 512)
+	if err != nil || len(frags) < 2 {
+		t.Fatalf("expected >=2 SKF fragments, got %d err=%v", len(frags), err)
+	}
+	// Out-of-order delivery: last fragment first, wait for completion on fragment 1.
+	for i := len(frags) - 1; i >= 1; i-- {
+		reply, err := peer.Handle(frags[i])
+		if err != nil || reply.Packet != nil {
+			t.Fatalf("intermediate fragment %d returned reply=%+v err=%v", i, reply, err)
+		}
+	}
+	finalReply, err := peer.Handle(frags[0])
+	if err != nil || len(finalReply.Packet) == 0 {
+		t.Fatalf("final fragment failed: err=%v len=%d", err, len(finalReply.Packet))
+	}
+	if finalReply.AfterSend != nil {
+		finalReply.AfterSend()
+	}
+	if len(pcscfs) != 1 || pcscfs[0] != "10.20.30.40" {
+		t.Fatalf("unexpected updated P-CSCFs: %v", pcscfs)
+	}
+
+	// Conflicting fragmented MessageID 1 replay MUST be rejected.
+	altFrags, err := ikev2.ProtectMessageFragmented(hdr, init.Keys, false, []ikev2.Payload{
+		ikev2.NotifyWithZeroSPI(50000, bytes.Repeat([]byte{0xcd}, 700)),
+	}, 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replayErr error
+	for _, f := range altFrags {
+		if _, err := peer.Handle(f); err != nil {
+			replayErr = err
+		}
+	}
+	if replayErr == nil {
+		t.Fatal("conflicting SKF replay on same MessageID was accepted")
+	}
+}

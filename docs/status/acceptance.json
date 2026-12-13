@@ -2457,6 +2457,62 @@
           "android-agent/app/src/androidTest/java/com/lovitus/mddagent/UiJourneyDualModeUsbTest.java"
         ]
       }
+    },
+    {
+      "id": "BATCH4_CROSSREF_PARITY",
+      "state": "completed",
+      "releaseRelevance": "current",
+      "summary": "Cross-reference feature & UX parity batch across VoWiFi provider (RFC 7383 IKEv2 PayloadSKF fragmentation/reassembly, mid-EAP DEVICE_IDENTITY, deferred responder AUTH guard, mixed TCP/UDP port-us + ephemeral port-c + timeout TCP->UDP fallback, 2-digit MNC & SOCKS5-isolated EDNS0 ECS GeoDNS, inbound Session-Expires, symmetric RTP NAT, AMR-WB/16000, specificity-scored carriercompat preserving PR #59 GB/FR parity, P-Associated-URI), Android client (EUICCInfo2, icon-skipping ProfileInfoListRequest, multi-vendor ISD-R AID probing, CancelSession, ClassifyDownloadError, SetNickname, LPA $ preview, receipts UI, CallStyle/Hangup/Mute/OTP-copy notifications, guarded Quick Settings TileService, EncryptedJsonStore local history continuity, EF_SPN/GID1/GID2, segmented selectors, USB device_shape & OMAPI hints, CardTransport BLE seam), Desktop (Windows readiness badges, 1s duration ticker, 15 recent calls fill, + 新短信 reset, smsJournal uncertain warnings, 500ms audio probe, desktop-prefs.json, redactedlog + .zip diagnostics bundle preserving macOS 3-tab scope, single-instance lock, version-skew banner), and Core/WebUI/Linux (Feishu/WeCom/Bark notification channels, templates, Telegram library proxy mode, /readyz, PII-free /metrics, /v1/openapi.json, support bundle enrichment, systemstatus rx/tx bps, manual egress IP/country probe, Logs.jsx filters, Linux WWAN non-termios seam).",
+      "acceptance": "Automated Go -race/!cgo/vet suites, WebUI adapter & source-graph suites, Android native-core & NDK 3-ABI checks, and repository-check.mjs / tools/*.test.mjs pass locally; Linux static CGO/WWAN, Windows GUI runtime, and Android Gradle/R8/API 28-35 instrumentation verification execute on GitHub Hosted CI. Physical hardware, live carrier VoWiFi/eSIM, and paid call/SMS acceptance remain separately gated.",
+      "evidence": [
+        "providers/vowifi-go/internal/carriercompat/compat.go",
+        "providers/vowifi-go/internal/media/amrwb.go",
+        "providers/vowifi-go/internal/outerudp/geodns.go",
+        "providers/vowifi-go/upstream/vowifi-go/engine/swu/ikev2/fragments.go",
+        "providers/vowifi-go/upstream/vowifi-go/runtimehost/voiceclient/wire_flow.go",
+        "providers/vowifi-go/mobilevowifi/client.go",
+        "providers/vowifi-go/LICENSE-NOTICE.md",
+        "android-agent/native-core/esim.go",
+        "android-agent/native-core/sim_ef.go",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/AgentService.java",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/AgentTileService.java",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/local/LocalHistoryStore.java",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/ui/esim/EsimFragment.java",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/ui/settings/SettingsFragment.java",
+        "go-runtime/internal/redactedlog/redactedlog.go",
+        "go-runtime/cmd/mdd-agent/gui_view.go",
+        "go-runtime/cmd/mdd-agent/gui_comms_tab_windows.go",
+        "go-runtime/cmd/mdd-agent/desktop_audio_windows.go",
+        "go-runtime/internal/core/observability.go",
+        "go-runtime/internal/core/support_bundle.go",
+        "go-runtime/internal/notifications/channels.go",
+        "go-runtime/internal/egressprobe/public_ip.go",
+        "go-runtime/internal/linuxmodem/serial_linux.go",
+        "webui/src/mdd/views/Logs.jsx",
+        "THIRD_PARTY_LICENSES.md"
+      ],
+      "decisionRefs": [
+        "COMPLETION_AND_AGENT_UX",
+        "ESIM_FINAL",
+        "MACOS_RELEASE"
+      ],
+      "resolution": {
+        "basis": "implementation_evidence",
+        "reason": "Batch 4 cross-reference parity implemented across VoWiFi, Android, Desktop, Core, WebUI, and Linux WWAN with local unit/integration/-race checks and GitHub Hosted CI verification; physical SIM/eUICC/OTG and paid call/SMS acceptance remain deferred.",
+        "decisionRefs": [
+          "COMPLETION_AND_AGENT_UX",
+          "ESIM_FINAL",
+          "MACOS_RELEASE"
+        ],
+        "evidence": [
+          "providers/vowifi-go/upstream/vowifi-go/engine/swu/ikev2/skf_exchange_regression_test.go",
+          "providers/vowifi-go/mobilevowifi/carriercompat_pr59_regression_test.go",
+          "android-agent/app/src/androidTest/java/com/lovitus/mddagent/NotificationRoutingTest.java",
+          "go-runtime/internal/redactedlog/redactedlog_test.go",
+          "go-runtime/internal/core/observability_test.go",
+          "go-runtime/internal/notifications/batch4_test.go"
+        ]
+      }
     }
   ],
   "decisions": [

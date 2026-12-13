@@ -71,9 +71,12 @@ type IKEPacketTunnelManagerConfig struct {
 	ReauthenticationLifetime time.Duration
 	InitiatorID              ikev2.Identity
 	ResponderID              ikev2.Identity
-	InitialContact           bool
-	EAPOnlyAuth              bool
-	ForceUDPEncapsulation    bool
+	InitialContact             bool
+	EAPOnlyAuth                bool
+	ForceUDPEncapsulation      bool
+	DisableFragmentation       bool
+	AllowDeferredResponderAUTH bool
+	DeviceIdentity             string
 	IKETransportFactory      IKETransportFactory
 	ESPTransportFactory      IKEESPTransportFactory
 	InitRunner               IKEInitRunner
@@ -172,14 +175,15 @@ func (m *IKEPacketTunnelManager) EstablishTunnel(ctx context.Context, cfg Tunnel
 		initRunner = ikev2.RunIKE_SA_INIT
 	}
 	init, err := initRunner(ctx, ikev2.InitConfig{
-		Transport:             transport,
-		Random:                random,
-		SA:                    m.Config.SA,
-		ForceUDPEncapsulation: m.Config.ForceUDPEncapsulation,
-		LocalIP:               transportCfg.LocalIP,
-		LocalPort:             transportCfg.LocalPort,
-		RemoteIP:              transportCfg.RemoteIP,
-		RemotePort:            transportCfg.RemotePort,
+		Transport:              transport,
+		Random:                 random,
+		SA:                     m.Config.SA,
+		ForceUDPEncapsulation:  m.Config.ForceUDPEncapsulation,
+		AdvertiseFragmentation: !m.Config.DisableFragmentation,
+		LocalIP:                transportCfg.LocalIP,
+		LocalPort:              transportCfg.LocalPort,
+		RemoteIP:               transportCfg.RemoteIP,
+		RemotePort:             transportCfg.RemotePort,
 	})
 	if err != nil {
 		return nil, err
@@ -189,27 +193,33 @@ func (m *IKEPacketTunnelManager) EstablishTunnel(ctx context.Context, cfg Tunnel
 		authRunner = ikev2.RunIKE_AUTH_Full
 	}
 	reauth := m.Config.Reauthentication.authStateAt(reauthenticationNow(cfg.StartedAt), operatorRealm)
+	deviceIdentity := strings.TrimSpace(m.Config.DeviceIdentity)
+	if deviceIdentity == "" {
+		deviceIdentity = strings.TrimSpace(cfg.IMEI)
+	}
 	auth, err := authRunner(ctx, ikev2.FullAuthConfig{
-		Transport:          transport,
-		Init:               init,
-		Keys:               init.Keys,
-		SIM:                provider,
-		EAPKeys:            reauth.Keys,
-		InitiatorID:        initiatorID,
-		ResponderID:        m.Config.ResponderID,
-		InitialContact:     m.Config.InitialContact,
-		EAPOnlyAuth:        m.Config.EAPOnlyAuth,
-		EAPIdentity:        identity,
-		EAPPseudonym:       reauth.NextPseudonym,
-		EAPReauthIdentity:  reauth.Identity,
-		EAPReauthCounter:   reauth.Counter,
-		EAPReauthCounterOK: reauth.CounterOK,
-		ChildSA:            m.Config.ChildSA,
-		ChildSPI:           childSPI,
-		TSi:                m.Config.TSi,
-		TSr:                m.Config.TSr,
-		Configuration:      m.Config.Configuration,
-		Random:             random,
+		Transport:                  transport,
+		Init:                       init,
+		Keys:                       init.Keys,
+		SIM:                        provider,
+		EAPKeys:                    reauth.Keys,
+		InitiatorID:                initiatorID,
+		ResponderID:                m.Config.ResponderID,
+		InitialContact:             m.Config.InitialContact,
+		EAPOnlyAuth:                m.Config.EAPOnlyAuth,
+		EAPIdentity:                identity,
+		EAPPseudonym:               reauth.NextPseudonym,
+		EAPReauthIdentity:          reauth.Identity,
+		EAPReauthCounter:           reauth.Counter,
+		EAPReauthCounterOK:         reauth.CounterOK,
+		ChildSA:                    m.Config.ChildSA,
+		ChildSPI:                   childSPI,
+		TSi:                        m.Config.TSi,
+		TSr:                        m.Config.TSr,
+		Configuration:              m.Config.Configuration,
+		Random:                     random,
+		DeviceIdentity:             deviceIdentity,
+		AllowDeferredResponderAUTH: m.Config.AllowDeferredResponderAUTH,
 	})
 	if err != nil {
 		return nil, errors.Join(err, cleanupFailedAuthenticatedIKE(transport, init, auth, err, m.Config.Random))

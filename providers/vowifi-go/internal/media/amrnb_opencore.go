@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//go:build !android
+//go:build cgo && !android
 
 package media
 
@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 )
+
+const amrNBSupported = true
 
 type amrNBCodec struct {
 	encoder       unsafe.Pointer

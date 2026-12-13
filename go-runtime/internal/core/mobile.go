@@ -188,6 +188,8 @@ func (s *Server) mobileState(response http.ResponseWriter, request *http.Request
 		return
 	}
 	defer socket.CloseNow()
+	s.mobileWSClients.Add(1)
+	defer s.mobileWSClients.Add(-1)
 	ctx := socket.CloseRead(request.Context())
 	wakeCh, unsubscribe := s.subscribeWSS()
 	defer unsubscribe()

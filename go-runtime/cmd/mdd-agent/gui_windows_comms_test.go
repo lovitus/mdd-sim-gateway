@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -130,6 +131,17 @@ func (p *testLocalPipeStub) LocalStatus(context.Context) (localStatusResponse, e
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.status, nil
+}
+
+func (p *testLocalPipeStub) Diagnostics(context.Context) (localDiagnosticsResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return localDiagnosticsResponse{
+		Version:      localManagementVersion,
+		BuildVersion: p.status.BuildVersion,
+		Platform:     "windows",
+		Logs:         []string{"service ready iccid=****0001"},
+	}, nil
 }
 
 func (p *testLocalPipeStub) RescanReaders(context.Context) ([]localReaderStatus, error) {
@@ -754,12 +766,19 @@ func TestGuiWindowsCommsDialReconcileTargetAndIdempotentSMS(t *testing.T) {
 	}
 	_ = ws.comms.Hangup(t.Context())
 
-	// Idempotent SMS retry must reuse exact operation_id.
+	// Idempotent SMS retry must reuse exact operation_id and surface uncertain state.
 	if err := ws.comms.SendSMS(t.Context(), "line-1", "auto", "+447700900555", "Hello"); err == nil {
 		t.Fatal("first SMS attempt should return timeout")
 	}
+	snapAfterTimeout := ws.comms.Snapshot()
+	if len(snapAfterTimeout.PendingSMS) != 1 || snapAfterTimeout.PendingSMS[0].State != "uncertain" {
+		t.Fatalf("expected 1 uncertain PendingSMS after timeout, got %+v", snapAfterTimeout.PendingSMS)
+	}
 	if err := ws.comms.SendSMS(t.Context(), "line-1", "auto", "+447700900555", "Hello"); err != nil {
 		t.Fatalf("second SMS attempt failed: %v", err)
+	}
+	if gotPending := ws.comms.Snapshot().PendingSMS; len(gotPending) != 0 {
+		t.Fatalf("expected PendingSMS to clear after retry succeeded, got %+v", gotPending)
 	}
 	smsMu.Lock()
 	defer smsMu.Unlock()
@@ -1862,5 +1881,282 @@ func TestGuiWindowsCommsBrowserHeartbeatPreservesSlicesAndRefreshesLastSnapshotA
 	if len(got.Lines) != 1 || len(got.Devices) != 1 || len(got.Messages) != 1 || len(got.IncomingCalls) != 1 {
 		t.Fatalf("heartbeat wiped cached slices: lines=%d devices=%d messages=%d incoming=%d",
 			len(got.Lines), len(got.Devices), len(got.Messages), len(got.IncomingCalls))
+	}
+}
+
+func TestGuiWindowsCommsReadinessGatingActiveTickerAndRecentCalls(t *testing.T) {
+	var outboundCallRequests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "authenticated": true, "token": "tok-ui", "csrf": "csrf-ui"})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/calls/start"):
+			outboundCallRequests.Add(1)
+			http.Error(w, "unexpected auto-dial", http.StatusBadRequest)
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			<-r.Context().Done()
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	_, ws, _, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	calls := make([]callhistory.Record, 18)
+	baseTime := time.Now().Add(-time.Hour).UTC()
+	for i := range calls {
+		calls[i] = callhistory.Record{
+			ID:        fmt.Sprintf("rec-%02d", i),
+			CallID:    fmt.Sprintf("call-%02d", i),
+			LineID:    "line-1",
+			Transport: "vowifi",
+			Direction: "out",
+			Peer:      fmt.Sprintf("+4477009000%02d", i),
+			Status:    "ended",
+			StartedAt: baseTime.Add(time.Duration(i) * time.Minute),
+		}
+	}
+
+	ws.comms.mu.Lock()
+	ws.comms.authenticated = true
+	ws.comms.catalog = linecatalog.Snapshot{
+		Lines: []linecatalog.Line{{ID: "line-1", Name: "UK Line", CardID: "8944100000000000001", Enabled: true}},
+	}
+	ws.comms.lineProjections = []browserLineProjection{{
+		LineID: "line-1",
+		Operations: map[string]state.Readiness{
+			"vowifi_call":   {Ready: false},
+			"cellular_call": {Ready: true},
+		},
+	}}
+	ws.comms.calls = calls
+	ws.comms.mu.Unlock()
+
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+	})
+	if !ws.callBtn.Disabled() {
+		t.Fatal("callBtn should be disabled when selected VoWiFi line lacks VoWiFiReady")
+	}
+	if ws.dialReadinessHint.Hidden || !strings.Contains(ws.lineStatusBadge.Text, "VoWiFi 未就绪") {
+		t.Fatalf("unexpected readiness UI: badge=%q hintHidden=%t hint=%q", ws.lineStatusBadge.Text, ws.dialReadinessHint.Hidden, ws.dialReadinessHint.Text)
+	}
+
+	// Switch to Cellular (4G) where CellularCall=true -> callBtn must enable.
+	doFyneUIAndWait(func() {
+		ws.callModeSelect.SetSelected("Cellular (4G)")
+	})
+	if ws.callBtn.Disabled() || !ws.dialReadinessHint.Hidden {
+		t.Fatalf("callBtn should enable when CellularCall=true (disabled=%t hintHidden=%t)", ws.callBtn.Disabled(), ws.dialReadinessHint.Hidden)
+	}
+
+	// Recent calls must cap at 15 and clicking fills dialEntry ONLY without dialing.
+	if len(ws.recentCallsBox.Objects) != 15 {
+		t.Fatalf("recentCallsBox count = %d, want 15", len(ws.recentCallsBox.Objects))
+	}
+	firstCallBtn, ok := ws.recentCallsBox.Objects[0].(*widget.Button)
+	if !ok {
+		t.Fatalf("expected *widget.Button in recentCallsBox, got %T", ws.recentCallsBox.Objects[0])
+	}
+	doFyneUIAndWait(func() {
+		test.Tap(firstCallBtn)
+	})
+	if ws.dialEntry.Text != "+447700900000" {
+		t.Fatalf("dialEntry.Text = %q, want +447700900000", ws.dialEntry.Text)
+	}
+	if outboundCallRequests.Load() != 0 {
+		t.Fatalf("clicking recent call triggered %d auto-dials", outboundCallRequests.Load())
+	}
+
+	// Active call duration ticker formatting + media counters.
+	ws.comms.mu.Lock()
+	ws.comms.activeCall = &activeCallSession{
+		Mode:      "vowifi",
+		LineID:    "line-1",
+		Peer:      "+447700900999",
+		Phase:     "active",
+		StartedAt: time.Now().Add(-65 * time.Second),
+		Message:   "通话中",
+	}
+	ws.comms.mu.Unlock()
+	var activeCallText string
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+		activeCallText = ws.activeCallLabel.Text
+	})
+	if !strings.Contains(activeCallText, "01:05") && !strings.Contains(activeCallText, "01:06") {
+		t.Fatalf("activeCallLabel missing MM:SS duration: %q", activeCallText)
+	}
+	if !strings.Contains(activeCallText, "TX 0 / RX 0 帧") {
+		t.Fatalf("activeCallLabel missing audio frame counters: %q", activeCallText)
+	}
+	ws.comms.mu.Lock()
+	ws.comms.activeCall = nil
+	ws.comms.mu.Unlock()
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+	})
+}
+
+func TestGuiWindowsCommsAudioProbeAndDesktopPrefs(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer srv.Close()
+
+	factory := &testHeadlessAudioFactory{
+		playback: []AudioEndpoint{
+			{Kind: "playback", ID: "spk-1", Name: "Speaker One", IsDefault: true},
+			{Kind: "playback", ID: "spk-2", Name: "USB Headset"},
+		},
+		capture: []AudioEndpoint{
+			{Kind: "capture", ID: "mic-1", Name: "Mic One", IsDefault: true},
+			{Kind: "capture", ID: "mic-2", Name: "USB Mic"},
+		},
+	}
+
+	res, err := ProbeAudioEndpoints(t.Context(), factory, "spk-1", "mic-1", 120*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ProbeAudioEndpoints failed: %v", err)
+	}
+	if res.CaptureFrames == 0 || res.CapturePeak == 0 || res.Silent {
+		t.Fatalf("unexpected probe result: %+v", res)
+	}
+
+	prefsPath := filepath.Join(t.TempDir(), "MDD", "desktop-prefs.json")
+	_, ws, _, cleanup := newTestWindowsWorkspace(t, srv, factory, &testLocalPipeStub{})
+	defer cleanup()
+	ws.mu.Lock()
+	ws.prefsPath = prefsPath
+	ws.mu.Unlock()
+
+	ws.refreshAudioEndpoints()
+	doFyneUIAndWait(func() {})
+
+	// Select non-default endpoints -> must persist to desktop-prefs.json.
+	doFyneUIAndWait(func() {
+		ws.playbackSelect.SetSelected("USB Headset")
+		ws.captureSelect.SetSelected("USB Mic")
+	})
+	loaded, err := loadDesktopAudioPrefs(prefsPath)
+	if err != nil {
+		t.Fatalf("loadDesktopAudioPrefs failed: %v", err)
+	}
+	if loaded.PlaybackID != "spk-2" || loaded.CaptureID != "mic-2" {
+		t.Fatalf("saved prefs mismatch: %+v", loaded)
+	}
+	if info, statErr := os.Stat(prefsPath); statErr != nil || !info.Mode().IsRegular() {
+		t.Fatalf("desktop-prefs.json stat invalid: info=%v err=%v", info, statErr)
+	}
+
+	// Simulate restart with missing saved mic ("mic-2" unplugged) -> speaker restores, mic falls back to default.
+	factory.capture = factory.capture[:1]
+	ws.mu.Lock()
+	ws.audioPrefsLoaded = false
+	ws.lastAudioEnumAt = time.Time{}
+	ws.mu.Unlock()
+	ws.refreshAudioEndpoints()
+	doFyneUIAndWait(func() {})
+
+	if ws.playbackSelect.Selected != "USB Headset" || ws.captureSelect.Selected != "默认麦克风" {
+		t.Fatalf("restored audio selection mismatch: playback=%q capture=%q", ws.playbackSelect.Selected, ws.captureSelect.Selected)
+	}
+}
+
+func TestGuiWindowsCommsSMSNewComposeResetAndUncertainWarning(t *testing.T) {
+	var smsAttempts atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/lines/line-1/vowifi/messages/send":
+			smsAttempts.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	ws.comms.mu.Lock()
+	ws.comms.authenticated = true
+	ws.comms.catalog = linecatalog.Snapshot{
+		Lines: []linecatalog.Line{{ID: "line-1", Name: "UK Line", CardID: "8944100000000000001", Enabled: true}},
+	}
+	ws.comms.messages = []providermessages.Record{{
+		Event: providermessages.Event{
+			EventID:    "m-1",
+			LineID:     "line-1",
+			Kind:       providermessages.KindSubmitted,
+			Recipient:  "+447700900777",
+			Body:       "First SMS",
+			State:      "delivered",
+			ObservedAt: time.Now().UTC(),
+		},
+		Transport: "vowifi",
+	}}
+	ws.comms.smsJournal["k-uncertain"] = &smsJournalEntry{
+		Key:         "k-uncertain",
+		LineID:      "line-1",
+		Transport:   "vowifi",
+		Recipient:   "+447700900777",
+		Body:        "Retryable SMS",
+		OperationID: "op-unc-1",
+		MessageID:   "msg-unc-1",
+		State:       "uncertain",
+		Error:       "gateway timeout",
+	}
+	ws.comms.mu.Unlock()
+
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+		ws.smsRecipientEntry.SetText("+447700900777")
+		ws.smsBodyEntry.SetText("Retryable SMS")
+	})
+
+	if ws.smsUncertainBanner.Hidden || !strings.Contains(ws.smsUncertainBanner.Text, "+447700900777") {
+		t.Fatalf("smsUncertainBanner not shown for uncertain recipient: hidden=%t text=%q", ws.smsUncertainBanner.Hidden, ws.smsUncertainBanner.Text)
+	}
+
+	// Tapping sendSMS while an uncertain entry matches must open confirmation dialog instead of firing immediately.
+	doFyneUIAndWait(func() {
+		test.Tap(ws.smsSendBtn)
+	})
+	if smsAttempts.Load() != 0 {
+		t.Fatalf("sendSMS bypassed uncertain confirmation guard: attempts=%d", smsAttempts.Load())
+	}
+	var overlayCount int
+	doFyneUIAndWait(func() {
+		overlayCount = len(window.Canvas().Overlays().List())
+	})
+	if overlayCount == 0 {
+		t.Fatal("expected confirmation dialog overlay for uncertain SMS resend")
+	}
+
+	// Dismiss overlay and test + 新短信 reset.
+	doFyneUIAndWait(func() {
+		for _, ov := range window.Canvas().Overlays().List() {
+			ov.Hide()
+		}
+		ws.resetSMSCompose()
+	})
+	if ws.smsRecipientEntry.Text != "" || ws.smsBodyEntry.Text != "" || !ws.smsUncertainBanner.Hidden {
+		t.Fatalf("+ 新短信 did not reset compose state: to=%q body=%q bannerHidden=%t",
+			ws.smsRecipientEntry.Text, ws.smsBodyEntry.Text, ws.smsUncertainBanner.Hidden)
+	}
+	ws.mu.Lock()
+	composing := ws.composeNewSMS
+	selectedKey := ws.selectedConvoKey
+	ws.mu.Unlock()
+	if !composing || selectedKey != "" {
+		t.Fatalf("resetSMSCompose left selectedConvoKey=%q composing=%t", selectedKey, composing)
 	}
 }

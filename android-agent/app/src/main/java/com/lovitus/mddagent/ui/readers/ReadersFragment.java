@@ -296,6 +296,11 @@ public final class ReadersFragment extends Fragment {
                 errTv.setTextColor(ThemeTokens.error(c));
                 card.addView(errTv);
             }
+            if ((snap != null && "device_shape".equals(snap.resetStage)) || isCompositeUsbDevice(dev)) {
+                TextView shapeTv = ThemeTokens.text(c, getString(R.string.usb_device_shape_hint), 12f);
+                shapeTv.setTextColor(ThemeTokens.textSecondary(c));
+                card.addView(shapeTv);
+            }
 
             if (!hasPerm && dev != null) {
                 MaterialButton permBtn = ThemeTokens.primaryButton(c, getString(R.string.usb_grant_permission), R.drawable.ic_mdd_usb);
@@ -408,28 +413,42 @@ public final class ReadersFragment extends Fragment {
         }
     }
 
+    private static boolean isCompositeUsbDevice(UsbDevice dev) {
+        if (dev == null) return false;
+        try {
+            if (dev.getConfigurationCount() != 1) return true;
+            android.hardware.usb.UsbConfiguration cfg = dev.getConfiguration(0);
+            if (cfg.getInterfaceCount() != 1) return true;
+            return cfg.getInterface(0).getInterfaceClass() != 11;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     private void renderOmapiCards(Context c, JSONObject readersJson) {
         omapiCardsBox.removeAllViews();
         JSONArray rows = readersJson == null ? null : readersJson.optJSONArray("readers");
-        if (rows == null) return;
         int omapiCount = 0;
         LinearLayout section = ThemeTokens.slateCard(c);
         section.addView(ThemeTokens.sectionTitle(c, R.string.usb_omapi_section));
-        for (int i = 0; i < rows.length(); i++) {
-            JSONObject r = rows.optJSONObject(i);
-            if (r == null) continue;
-            String name = r.optString("reader_name");
-            if (!name.startsWith("OMAPI-")) continue;
-            omapiCount++;
-            String cardId = r.optString("card_id");
-            JSONObject sim = r.optJSONObject("sim");
-            String st = sim == null ? "unavailable" : sim.optString("identity_state");
-            TextView tv = ThemeTokens.text(c, name + " · " + UiLabels.middleIccid(cardId) + " · " + st, 13f);
-            section.addView(tv);
+        if (rows != null) {
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject r = rows.optJSONObject(i);
+                if (r == null) continue;
+                String name = r.optString("reader_name");
+                if (!name.startsWith("OMAPI-")) continue;
+                omapiCount++;
+                String cardId = r.optString("card_id");
+                JSONObject sim = r.optJSONObject("sim");
+                String st = sim == null ? "unavailable" : sim.optString("identity_state");
+                TextView tv = ThemeTokens.text(c, name + " · " + UiLabels.middleIccid(cardId) + " · " + st, 13f);
+                section.addView(tv);
+            }
         }
-        if (omapiCount > 0) {
-            omapiCardsBox.addView(section);
-        }
+        TextView hintTv = ThemeTokens.text(c, getString(R.string.usb_omapi_hint), 12f);
+        hintTv.setTextColor(ThemeTokens.textSecondary(c));
+        section.addView(hintTv);
+        omapiCardsBox.addView(section);
     }
 
     private void bindReaderStateBadge(StatusBadgeView badge, UsbReaderArbiter.ReaderSnapshot snap, boolean hasPerm, boolean autoConnect) {
@@ -498,6 +517,7 @@ public final class ReadersFragment extends Fragment {
             sb.append(s.readerKey).append(':').append(s.state).append(':').append(s.attached)
                 .append(':').append(s.hasPermission).append(':').append(s.barrierActive)
                 .append(':').append(s.activeApduClass).append(':').append(s.atrHex)
+                .append(':').append(s.transportType).append(':').append(s.resetStage)
                 .append(':').append(s.lastError).append(';');
         }
         if (omapi != null) sb.append(omapi.toString());

@@ -10,8 +10,12 @@ import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.PowerManager;
+import com.lovitus.mddagent.local.LocalEsimNotificationStore;
+import com.lovitus.mddagent.local.LocalVowifiController;
+import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import org.json.JSONObject;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /** One allowlisted snapshot for both the local dialog and explicit sharing. */
@@ -45,7 +49,40 @@ final class AgentDiagnostics {
         String phase=service==null?"unknown":call==null?"none":call.phase;
         switch(phase){case "none":case "PREPARING":case "START_MAY_HAVE_RUN":case "ACTIVE":case "ENDING":case "TERMINAL":break;default:phase="unknown";}
         result.put("local_call_phase",R.string.diagnostics_call,phase);
+        populateControllerFacts(
+            result,
+            service==null?null:service.arbiter(),
+            service==null?null:service.localVowifi(),
+            service==null?null:service.notificationStore()
+        );
         return result;
+    }
+    static void populateControllerFacts(AgentDiagnostics result,UsbReaderArbiter arbiter,
+                                        LocalVowifiController lv,LocalEsimNotificationStore esimStore){
+        int localReaders=0,remoteReaders=0,errorReaders=0;
+        if(arbiter!=null){
+            for(UsbReaderArbiter.ReaderSnapshot snap:arbiter.snapshots()){
+                if(snap.state==UsbReaderArbiter.ReaderState.LOCAL_OWNED)localReaders++;
+                else if(snap.state==UsbReaderArbiter.ReaderState.REMOTE_SHARED)remoteReaders++;
+                else if(snap.state==UsbReaderArbiter.ReaderState.ERROR_RECOVERY)errorReaders++;
+            }
+        }
+        result.put("arbiter_readers",R.string.diagnostics_arbiter_summary,
+            String.format(Locale.ROOT,"%d / %d / %d",localReaders,remoteReaders,errorReaders));
+        String lvSummary="stopped";
+        int localCalls=0,localSms=0;
+        if(lv!=null){
+            LocalVowifiController.State st=lv.state();
+            lvSummary=st.registrationState.name().toLowerCase(Locale.ROOT);
+            if(!st.failedLayer.isEmpty())lvSummary+=" ("+st.failedLayer+")";
+            localCalls=st.callHistory.size();
+            localSms=st.smsMessages.size();
+        }
+        result.put("local_vowifi_state",R.string.diagnostics_local_vowifi,lvSummary);
+        int retainedEsim=esimStore==null?0:esimStore.listNotifications("").size();
+        result.put("retained_esim_notifications",R.string.diagnostics_retained_esim,retainedEsim);
+        result.put("local_history_counts",R.string.diagnostics_local_history,
+            String.format(Locale.ROOT,"%d / %d",localCalls,localSms));
     }
     static String version(Context context){
         try{PackageInfo info=context.getPackageManager().getPackageInfo(context.getPackageName(),0);return context.getString(R.string.version_label,info.versionName,info.getLongVersionCode());}

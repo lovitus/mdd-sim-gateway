@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -163,5 +164,18 @@ func TestSecurityInstallerAcceptsPeerInitiatedTCP(t *testing.T) {
 	got := make([]byte, 6)
 	if n, err := accepted.Read(got); err != nil || n != 6 || string(got) != "INVITE" {
 		t.Fatalf("protected request=%q err=%v", got, err)
+	}
+}
+
+func TestRegistrarRejectsCustomListenPacketContext(t *testing.T) {
+	client, _ := openStackPair(t)
+	_, err := NewRegistrar(client, runtimehost.WireIMSRegistrar{
+		Network: "tcp4", ContactHost: "10.0.0.1",
+		ListenPacketContext: func(context.Context, string, string) (net.PacketConn, error) {
+			return nil, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected NewRegistrar to reject custom ListenPacketContext")
 	}
 }

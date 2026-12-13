@@ -39,12 +39,13 @@ func NewRegistrar(stack *usernet.Stack, base runtimehost.WireIMSRegistrar) (*Reg
 		base.SMSTransport != nil || base.SMSFactory != nil ||
 		base.USSDTransport != nil || base.USSDFactory != nil ||
 		base.SecurityPlanInstaller != nil || base.SecurityAssociationInstaller != nil ||
-		base.DialContextLocal != nil || base.ListenContext != nil {
+		base.DialContextLocal != nil || base.ListenContext != nil || base.ListenPacketContext != nil {
 		return nil, ErrUntrustedNetworking
 	}
 	base.DialContext = stack.DialContext
 	base.DialContextLocal = stack.DialContextLocal
 	base.ListenContext = stack.Listen
+	base.ListenPacketContext = stack.ListenPacket
 	contactPort := base.ContactPort
 	if contactPort <= 0 {
 		contactPort = 5060

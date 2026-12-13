@@ -72,6 +72,7 @@ type Responder struct {
 	last              uint32
 	seen              bool
 	recoveryPending   bool
+	reassembler       *ikev2.FragmentReassembler
 }
 
 func New(cfg Config) *Responder {
@@ -82,6 +83,7 @@ func New(cfg Config) *Responder {
 		onAuthenticated: cfg.OnAuthenticated,
 		onAbort:         cfg.OnAbort,
 		cache:           make(map[uint32]cacheEntry),
+		reassembler:     ikev2.NewFragmentReassembler(ikev2.MaxIKEFragments, ikev2.DefaultReassemblyTTL),
 	}
 }
 
@@ -162,15 +164,40 @@ func (peer *Responder) Handle(raw []byte) (outerudp.PeerReply, error) {
 		header.Flags&(ikev2.FlagInitiator|ikev2.FlagResponse) != 0 {
 		return outerudp.PeerReply{}, errors.New("peer IKE identity mismatch")
 	}
-	digest := sha256.Sum256(raw)
+	var digest [32]byte
+	var inner []ikev2.Payload
+	if header.NextPayload == ikev2.PayloadSKF {
+		if peer.reassembler == nil {
+			peer.reassembler = ikev2.NewFragmentReassembler(ikev2.MaxIKEFragments, ikev2.DefaultReassemblyTTL)
+		}
+		reassembled, complete, fragErr := peer.reassembler.AddFragment(raw, peer.init.Keys, false)
+		if fragErr != nil {
+			if errors.Is(fragErr, ikev2.ErrDuplicateEncryptedFragment) || errors.Is(fragErr, ikev2.ErrEncryptedFragmentIntegrity) {
+				return outerudp.PeerReply{}, nil
+			}
+			return outerudp.PeerReply{}, errors.New("peer IKE authentication failed")
+		}
+		if !complete {
+			return outerudp.PeerReply{}, nil
+		}
+		digest = reassembled.Digest
+		inner = reassembled.Inner
+	} else {
+		digest = sha256.Sum256(raw)
+	}
 	if prior, ok := peer.cache[header.MessageID]; ok {
 		if prior.fingerprint != digest {
 			return outerudp.PeerReply{}, errors.New("peer IKE message ID reused")
 		}
 		reply := clonePeerReply(prior.reply)
 		if peer.retired {
-			_, inner, unprotectErr := ikev2.UnprotectMessage(raw, peer.init.Keys, false)
-			if unprotectErr != nil || header.ExchangeType != ikev2.ExchangeINFORMATIONAL {
+			if inner == nil {
+				_, inner, err = ikev2.UnprotectMessage(raw, peer.init.Keys, false)
+				if err != nil {
+					return outerudp.PeerReply{}, errors.New("retired IKE request is not teardown")
+				}
+			}
+			if header.ExchangeType != ikev2.ExchangeINFORMATIONAL {
 				return outerudp.PeerReply{}, errors.New("retired IKE request is not teardown")
 			}
 			for _, p := range inner {
@@ -186,9 +213,11 @@ func (peer *Responder) Handle(raw []byte) (outerudp.PeerReply, error) {
 	if peer.seen && header.MessageID <= peer.last {
 		return outerudp.PeerReply{}, errors.New("stale peer IKE request")
 	}
-	_, inner, err := ikev2.UnprotectMessage(raw, peer.init.Keys, false)
-	if err != nil {
-		return outerudp.PeerReply{}, errors.New("peer IKE authentication failed")
+	if inner == nil {
+		_, inner, err = ikev2.UnprotectMessage(raw, peer.init.Keys, false)
+		if err != nil {
+			return outerudp.PeerReply{}, errors.New("peer IKE authentication failed")
+		}
 	}
 	var payloads []ikev2.Payload
 	var abort error
@@ -266,15 +295,16 @@ func (peer *Responder) InstallIKE(previous, next ikev2.InitResult) error {
 		return errors.New("previous IKE retirement still pending")
 	}
 	peer.previous = &Responder{
-		init:    peer.init,
-		profile: peer.profile,
-		child:   peer.child,
-		cache:   peer.cache,
-		order:   peer.order,
-		last:    peer.last,
-		seen:    peer.seen,
-		retired: true,
-		onAbort: peer.onAbort,
+		init:        peer.init,
+		profile:     peer.profile,
+		child:       peer.child,
+		cache:       peer.cache,
+		order:       peer.order,
+		last:        peer.last,
+		seen:        peer.seen,
+		retired:     true,
+		onAbort:     peer.onAbort,
+		reassembler: peer.reassembler,
 	}
 	peer.previousUntil = time.Time{}
 	peer.init = next
@@ -282,6 +312,7 @@ func (peer *Responder) InstallIKE(previous, next ikev2.InitResult) error {
 	peer.order = nil
 	peer.last = 0
 	peer.seen = false
+	peer.reassembler = ikev2.NewFragmentReassembler(ikev2.MaxIKEFragments, ikev2.DefaultReassemblyTTL)
 	return nil
 }
 

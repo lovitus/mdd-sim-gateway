@@ -58,6 +58,7 @@ type IMSConfig struct {
 	UserEqualsPhone   bool   `json:"user_equals_phone,omitempty"`
 	AKAAppPreference  string `json:"aka_app_preference,omitempty"`
 	Network           string `json:"network,omitempty"`
+	Codec             string `json:"codec,omitempty"`
 	Server            string `json:"server,omitempty"`
 	Expires           int    `json:"expires,omitempty"`
 }
@@ -123,6 +124,7 @@ func (line *Line) normalizeAndValidate() error {
 	line.IMS.AccessType = strings.TrimSpace(line.IMS.AccessType)
 	line.IMS.AKAAppPreference = strings.ToLower(strings.TrimSpace(line.IMS.AKAAppPreference))
 	line.IMS.Network = strings.ToLower(strings.TrimSpace(line.IMS.Network))
+	line.IMS.Codec = normalizeVoiceCodec(line.IMS.Codec)
 	line.IMS.Server = strings.TrimSpace(line.IMS.Server)
 	line.Network.PCSCF = cleanList(line.Network.PCSCF)
 	line.Network.ActiveAPN = strings.TrimSpace(line.Network.ActiveAPN)
@@ -194,8 +196,9 @@ func (line *Line) normalizeAndValidate() error {
 	}
 	if (line.IMS.AKAAppPreference != "" && line.IMS.AKAAppPreference != "usim" && line.IMS.AKAAppPreference != "isim") ||
 		(line.IMS.Network != "" && line.IMS.Network != "udp" && line.IMS.Network != "tcp") ||
+		(line.IMS.Codec != "" && line.IMS.Codec != "AMR" && line.IMS.Codec != "AMR-WB" && line.IMS.Codec != "PCMU" && line.IMS.Codec != "PCMA") ||
 		line.IMS.Expires < 0 || line.IMS.Expires > 86400 {
-		return errors.New("line IMS application, network, or expiry is invalid")
+		return errors.New("line IMS application, network, codec, or expiry is invalid")
 	}
 	if (line.IMS.IMPI != "" || line.IMS.IMPU != "" || line.IMS.Domain != "") &&
 		(line.IMS.IMPI == "" || line.IMS.IMPU == "" || line.IMS.Domain == "") {
@@ -218,6 +221,14 @@ func validAPNAuth(value string) bool {
 
 func validAPNText(value string, maximum int) bool {
 	return len(value) <= maximum && !containsControl(value)
+}
+
+func normalizeVoiceCodec(value string) string {
+	upper := strings.ToUpper(strings.TrimSpace(value))
+	if upper == "AMRWB" {
+		return "AMR-WB"
+	}
+	return upper
 }
 
 func normalizeCountry(value string) (string, bool) {

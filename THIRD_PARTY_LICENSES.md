@@ -89,7 +89,9 @@ SOFTWARE.
 ## Independently licensed paths and release obligations
 
 `providers/vowifi-go/**` remains `AGPL-3.0-only`; `go-runtime/third_party/euicc-go/**` retains `MIT` terms;
-font, data and native/driver components retain their original notices. Provider releases must continue to include
+font, data and native/driver components retain their original notices (including `Apache-2.0`
+`libopencore-amrnb-dev`, `libopencore-amrwb-dev`, and `libvo-amrwbenc-dev` statically linked into Linux
+`mdd-vowifi` binaries). Provider releases must continue to include
 the exact corresponding-source archive and `providers/vowifi-go/LICENSE-NOTICE.md` and support applicable network
 source-offer obligations. Nothing in this cleanup changes those duties.
 

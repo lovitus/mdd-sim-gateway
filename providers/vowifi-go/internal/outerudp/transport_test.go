@@ -999,6 +999,169 @@ func startSOCKS5UDPServer(t *testing.T) (string, <-chan observedSOCKSDatagram, <
 	return tcpListener.Addr().String(), observed, tcpClosed, shutdown
 }
 
+func TestAlternate3GPPHostnameTwoDigitFallback(t *testing.T) {
+	if got := alternate3GPPHostname("epdg.epc.mnc010.mcc234.pub.3gppnetwork.org"); got != "epdg.epc.mnc10.mcc234.pub.3gppnetwork.org" {
+		t.Fatalf("unexpected 2-digit MNC fallback: %q", got)
+	}
+	if got := alternate3GPPHostname("epdg.epc.mnc10.mcc234.pub.3gppnetwork.org"); got != "epdg.epc.mnc010.mcc234.pub.3gppnetwork.org" {
+		t.Fatalf("unexpected 3-digit MNC reverse fallback: %q", got)
+	}
+	var queried []string
+	tr, err := New(Config{
+		ResolveContext: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			queried = append(queried, host)
+			if host == "epdg.epc.mnc10.mcc234.pub.3gppnetwork.org" {
+				return []netip.Addr{netip.MustParseAddr("193.113.200.10")}, nil
+			}
+			return nil, errors.New("nxdomain")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tr.Close(context.Background()) }()
+	if err := tr.Bind("epdg.epc.mnc010.mcc234.pub.3gppnetwork.org:500", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := tr.candidates(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "193.113.200.10:500" {
+		t.Fatalf("candidates = %v, want [193.113.200.10:500]", got)
+	}
+	if len(queried) != 2 || queried[0] != "epdg.epc.mnc010.mcc234.pub.3gppnetwork.org" || queried[1] != "epdg.epc.mnc10.mcc234.pub.3gppnetwork.org" {
+		t.Fatalf("unexpected lookup sequence: %v", queried)
+	}
+}
+
+func TestProxyIsolatedEDNS0ECSGeoDNSFallback(t *testing.T) {
+	ecsServerAddr, observedECS, shutdownDNS := startTCPDNSWithECSInspectionServer(t, netip.MustParseAddr("193.113.201.44"))
+	defer shutdownDNS()
+
+	var dialedProxy []string
+	var dialedRemote []string
+	tr, err := New(Config{
+		ProxyURL: "socks5://127.0.0.1:1080",
+		ResolveContext: func(context.Context, string, string) ([]netip.Addr, error) {
+			return nil, errors.New("standard DNS returned NXDOMAIN")
+		},
+		DialDNSContext: func(ctx context.Context, proxyURL, remote string, timeout time.Duration) (net.Conn, error) {
+			dialedProxy = append(dialedProxy, proxyURL)
+			dialedRemote = append(dialedRemote, remote)
+			return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", ecsServerAddr)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tr.Close(context.Background()) }()
+	if err := tr.Bind("epdg.epc.mnc015.mcc234.pub.3gppnetwork.org:4500", 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := tr.candidates(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "193.113.201.44:4500" {
+		t.Fatalf("candidates = %v, want [193.113.201.44:4500]", got)
+	}
+	if len(dialedProxy) == 0 || dialedProxy[0] != "socks5://127.0.0.1:1080" {
+		t.Fatalf("expected ECS DNS query routed through SOCKS5 proxy, got %v / %v", dialedProxy, dialedRemote)
+	}
+	select {
+	case opt := <-observedECS:
+		// GB MCC 234 -> 212.183.0.0/16 => family=1 (00 01), src=16 (10), scope=0 (00), addr=212,183 (d4 b7).
+		wantOpt := []byte{0x00, 0x01, 16, 0, 212, 183}
+		if !bytes.Equal(opt, wantOpt) {
+			t.Fatalf("ECS option = %x, want %x", opt, wantOpt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ECS Option 8 payload")
+	}
+}
+
+func startTCPDNSWithECSInspectionServer(t *testing.T, answerIP netip.Addr) (string, <-chan []byte, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecsCh := make(chan []byte, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var lenBuf [2]byte
+				if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+					return
+				}
+				wire := make([]byte, int(binary.BigEndian.Uint16(lenBuf[:])))
+				if _, err := io.ReadFull(c, wire); err != nil {
+					return
+				}
+				var parser dnsmessage.Parser
+				hdr, err := parser.Start(wire)
+				if err != nil {
+					return
+				}
+				q, err := parser.Question()
+				if err != nil {
+					return
+				}
+				_ = parser.SkipAllQuestions()
+				_ = parser.SkipAllAnswers()
+				_ = parser.SkipAllAuthorities()
+				for {
+					ah, err := parser.AdditionalHeader()
+					if errors.Is(err, dnsmessage.ErrSectionDone) || err != nil {
+						break
+					}
+					if ah.Type == dnsmessage.TypeOPT {
+						opt, err := parser.OPTResource()
+						if err == nil {
+							for _, o := range opt.Options {
+								if o.Code == edns0OptionClientSubnet {
+									select {
+									case ecsCh <- append([]byte(nil), o.Data...):
+									default:
+									}
+								}
+							}
+						}
+					} else {
+						_ = parser.SkipAdditional()
+					}
+				}
+				builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID: hdr.ID, Response: true, RecursionDesired: hdr.RecursionDesired, RecursionAvailable: true,
+				})
+				_ = builder.StartQuestions()
+				_ = builder.Question(q)
+				_ = builder.StartAnswers()
+				if q.Type == dnsmessage.TypeA && answerIP.Is4() {
+					_ = builder.AResource(dnsmessage.ResourceHeader{
+						Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60,
+					}, dnsmessage.AResource{A: answerIP.As4()})
+				}
+				resp, _ := builder.Finish()
+				binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
+				_, _ = c.Write(append(lenBuf[:], resp...))
+			}(conn)
+		}
+	}()
+	return listener.Addr().String(), ecsCh, func() {
+		_ = listener.Close()
+		<-done
+	}
+}
+
 func receiveSOCKSDatagram(t *testing.T, channel <-chan observedSOCKSDatagram) observedSOCKSDatagram {
 	t.Helper()
 	select {

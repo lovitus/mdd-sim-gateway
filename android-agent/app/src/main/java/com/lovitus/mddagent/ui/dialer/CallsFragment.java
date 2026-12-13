@@ -48,7 +48,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.text.DateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 /** Unified Softphone supporting Remote VoWiFi/Cellular and Offline Local VoWiFi. */
@@ -687,27 +689,41 @@ public final class CallsFragment extends Fragment {
     private void renderUnifiedHistory(Context c, LocalVowifiController.State lvState) {
         if (recentCallsBox == null || recentCallsStatus == null) return;
         recentCallsBox.removeAllViews();
-        int count = 0;
-
-        if (lvState != null) {
-            for (LocalVowifiController.LocalCallRecord rec : lvState.callHistory) {
-                if (count >= 4) break;
-                recentCallsBox.addView(buildHistoryRow(c, rec.peer, rec.direction, rec.status,
-                    DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(rec.startedAtMs)),
-                    getString(R.string.local_tag) + " · VoWiFi"));
-                count++;
+        final class UnifiedCallEntry {
+            final long timestampMs;
+            final View view;
+            UnifiedCallEntry(long timestampMs, View view) {
+                this.timestampMs = timestampMs;
+                this.view = view;
             }
         }
-        for (int i = 0; i < cachedRemoteCalls.length() && count < 8; i++) {
+        List<UnifiedCallEntry> entries = new ArrayList<>();
+        if (lvState != null) {
+            for (LocalVowifiController.LocalCallRecord rec : lvState.callHistory) {
+                entries.add(new UnifiedCallEntry(
+                    rec.startedAtMs,
+                    buildHistoryRow(c, rec.peer, rec.direction, rec.status,
+                        DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(rec.startedAtMs)),
+                        getString(R.string.local_tag) + " · VoWiFi")));
+            }
+        }
+        for (int i = 0; i < cachedRemoteCalls.length(); i++) {
             JSONObject call = cachedRemoteCalls.optJSONObject(i);
             if (call == null) continue;
-            recentCallsBox.addView(buildHistoryRow(c,
-                call.optString("peer"),
-                call.optString("direction"),
-                call.optString("status"),
-                call.optString("started_at"),
-                getString(R.string.remote_tag) + " · " + UiLabels.transport(c, call.optString("transport"))));
-            count++;
+            String startedAt = call.optString("started_at");
+            entries.add(new UnifiedCallEntry(
+                UiLabels.parseTimestampMs(startedAt),
+                buildHistoryRow(c,
+                    call.optString("peer"),
+                    call.optString("direction"),
+                    call.optString("status"),
+                    startedAt,
+                    getString(R.string.remote_tag) + " · " + UiLabels.transport(c, call.optString("transport")))));
+        }
+        entries.sort((a, b) -> Long.compare(b.timestampMs, a.timestampMs));
+        int count = Math.min(8, entries.size());
+        for (int i = 0; i < count; i++) {
+            recentCallsBox.addView(entries.get(i).view);
         }
 
         if (count == 0) {

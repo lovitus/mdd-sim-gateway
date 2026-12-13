@@ -16,10 +16,20 @@ import (
 )
 
 type ProfileProbeResult struct {
-	Node             string   `json:"node"`
-	LatencyMS        int      `json:"latency_ms"`
-	Target           string   `json:"target"`
-	AttemptedTargets []string `json:"attempted_targets"`
+	Node             string                    `json:"node"`
+	LatencyMS        int                       `json:"latency_ms"`
+	Target           string                    `json:"target"`
+	AttemptedTargets []string                  `json:"attempted_targets"`
+	PublicIP         *egressprobe.PublicIPInfo `json:"public_ip,omitempty"`
+	PublicIPError    string                    `json:"public_ip_error,omitempty"`
+}
+
+type ProfileProbeOptions struct {
+	Binary        string
+	XrayBinary    string
+	StateRoot     string
+	Profile       egressconfig.Profile
+	CheckPublicIP bool
 }
 
 // ProbeProfile starts one isolated loopback-only sing-box child for a saved
@@ -31,7 +41,18 @@ func ProbeProfile(ctx context.Context, binary, stateRoot string, profile egressc
 }
 
 func ProbeProfileWithXray(ctx context.Context, binary, xrayBinary, stateRoot string, profile egressconfig.Profile) (ProfileProbeResult, error) {
-	return probeProfile(ctx, binary, xrayBinary, stateRoot, profile, systemProcessController{}, xrayProcessController{}, egressprobe.Probe)
+	return ProbeProfileWithOptions(ctx, ProfileProbeOptions{
+		Binary: binary, XrayBinary: xrayBinary, StateRoot: stateRoot, Profile: profile,
+	})
+}
+
+func ProbeProfileWithOptions(ctx context.Context, options ProfileProbeOptions) (ProfileProbeResult, error) {
+	var publicIPProbe func(context.Context, string) (egressprobe.PublicIPInfo, error)
+	if options.CheckPublicIP {
+		publicIPProbe = egressprobe.LookupPublicIP
+	}
+	return probeProfile(ctx, options.Binary, options.XrayBinary, options.StateRoot, options.Profile,
+		systemProcessController{}, xrayProcessController{}, egressprobe.Probe, publicIPProbe)
 }
 
 func ProbeProfileWithSettings(ctx context.Context, settings Settings, stateRoot string, profile egressconfig.Profile) (ProfileProbeResult, error) {
@@ -39,7 +60,8 @@ func ProbeProfileWithSettings(ctx context.Context, settings Settings, stateRoot 
 }
 
 func probeProfile(ctx context.Context, binary, xrayBinary, stateRoot string, profile egressconfig.Profile,
-	controller, xray processController, probe func(context.Context, string) (egressprobe.Result, error)) (result ProfileProbeResult, resultErr error) {
+	controller, xray processController, probe func(context.Context, string) (egressprobe.Result, error),
+	publicIPProbe ...func(context.Context, string) (egressprobe.PublicIPInfo, error)) (result ProfileProbeResult, resultErr error) {
 	xrayBinary = strings.TrimSpace(xrayBinary)
 	if xrayBinary == "" && filepath.IsAbs(binary) {
 		xrayBinary = filepath.Join(filepath.Dir(binary), "xray")
@@ -127,12 +149,24 @@ func probeProfile(ctx context.Context, binary, xrayBinary, stateRoot string, pro
 	if err := controller.WaitReady(ctx, []int{port}, child, 5*time.Second); err != nil {
 		return result, err
 	}
-	observation, err := probe(ctx, fmt.Sprintf("socks5://127.0.0.1:%d", port))
+	socksURL := fmt.Sprintf("socks5://127.0.0.1:%d", port)
+	observation, err := probe(ctx, socksURL)
 	if err != nil {
 		return result, err
 	}
-	return ProfileProbeResult{Node: node, LatencyMS: observation.LatencyMS, Target: observation.Target,
-		AttemptedTargets: append([]string(nil), observation.AttemptedTargets...)}, nil
+	res := ProfileProbeResult{
+		Node: node, LatencyMS: observation.LatencyMS, Target: observation.Target,
+		AttemptedTargets: append([]string(nil), observation.AttemptedTargets...),
+	}
+	if len(publicIPProbe) > 0 && publicIPProbe[0] != nil {
+		info, ipErr := publicIPProbe[0](ctx, socksURL)
+		if ipErr != nil {
+			res.PublicIPError = ipErr.Error()
+		} else {
+			res.PublicIP = &info
+		}
+	}
+	return res, nil
 }
 
 func availableLoopbackPort() (int, error) {

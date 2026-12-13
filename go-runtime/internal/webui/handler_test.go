@@ -108,6 +108,7 @@ func TestEmbeddedReactRejectsReservedAndUnknownAssetRoutes(t *testing.T) {
 	defer server.Close()
 	for _, route := range []string{
 		"/api", "/api/unknown", "/v1", "/v1/unknown", "/ws", "/healthz/extra",
+		"/readyz", "/readyz/extra", "/metrics", "/metrics/extra",
 		"/assets/missing.js", "/assets/missing", "/unknown.json", "/licenses/missing.txt",
 	} {
 		response, err := http.Get(server.URL + route)

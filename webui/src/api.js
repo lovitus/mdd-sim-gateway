@@ -532,8 +532,12 @@ Object.assign(api, {
   egressConfig: goEgressConfig,
   saveEgressConfig: saveGoEgressConfig,
   applyEgress: applyGoEgress,
-	testEgressProfile: (profileID, revision, profile) => j('POST', `/v1/egress/profiles/${encodeURIComponent(profileID)}/test`, profile ? {profile} : {},
-		{ 'If-Match': `"${Number(revision)}"` }, 90000),
+	testEgressProfile: (profileID, revision, profile, checkPublicIP = false) => {
+		const payload = profile ? { profile } : {}
+		if (checkPublicIP === true) payload.check_public_ip = true
+		return j('POST', `/v1/egress/profiles/${encodeURIComponent(profileID)}/test`, payload,
+			{ 'If-Match': `"${Number(revision)}"` }, 90000)
+	},
   cellularSims: goCellularSIMs,
   donorBudget: lineID => j('GET', `/v1/lines/${encodeURIComponent(lineID)}/cellular/data/budget`),
   saveDonorBudget: (lineID, budget) => j('PUT', `/v1/lines/${encodeURIComponent(lineID)}/cellular/data/budget`, budget),
@@ -710,7 +714,7 @@ Object.assign(api, {
   }, {}, 140000),
   rawModemBinding: lineID => j('GET', `/v1/lines/${encodeURIComponent(lineID)}/raw-modem`),
   saveRawModemBinding: (lineID, body) => j('PUT', `/v1/lines/${encodeURIComponent(lineID)}/raw-modem`, body),
-  testEgress: country => j('POST', `/v1/egress/exits/${encodeURIComponent(String(country).toLowerCase())}/test`, {}),
+  testEgress: (country, checkPublicIP = false) => j('POST', `/v1/egress/exits/${encodeURIComponent(String(country).toLowerCase())}/test`, checkPublicIP === true ? { check_public_ip: true } : {}),
   systemRuntime: () => j('GET', '/v1/system/runtime'),
   adminAudit: () => j('GET', '/v1/system/audit'),
   systemStatus: async () => {

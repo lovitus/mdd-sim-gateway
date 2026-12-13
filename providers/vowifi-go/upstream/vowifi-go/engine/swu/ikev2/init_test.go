@@ -772,3 +772,59 @@ func initNATNotify(t *testing.T, notifyType uint16, spiI, spiR uint64, ip net.IP
 	}
 	return notify
 }
+
+func TestRunIKESAInitNegotiatesFragmentationSupport(t *testing.T) {
+	responder := newInitDHOrFatal(t, DHGroup2048BitMODP)
+	var sawFragNotify bool
+	transport := InitTransportFunc(func(_ context.Context, reqBytes []byte) ([]byte, error) {
+		req, err := ParseMessage(reqBytes)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range req.Payloads {
+			if p.Type == PayloadNotify {
+				if n, err := ParseNotify(p.Body); err == nil && n.NotifyType == NotifyIKEv2FragmentationSupported {
+					sawFragNotify = true
+				}
+			}
+		}
+		resp := Message{
+			Header: Header{
+				InitiatorSPI: req.Header.InitiatorSPI,
+				ResponderSPI: 0x9988776655443322,
+				ExchangeType: ExchangeIKE_SA_INIT,
+				Flags:        FlagResponse,
+			},
+			Payloads: []Payload{
+				req.Payloads[0],
+				KeyExchangePayload(DHGroup2048BitMODP, responder.public),
+				NoncePayload(bytes.Repeat([]byte{0x55}, 32)),
+				MOBIKESupportedNotify(),
+				IKEv2FragmentationSupportedNotify(),
+			},
+		}
+		return resp.MarshalBinary()
+	})
+	res, err := RunIKE_SA_INIT(context.Background(), InitConfig{
+		Transport:              transport,
+		SA:                     DefaultIKEProposalForDH(DHGroup2048BitMODP),
+		AdvertiseFragmentation: true,
+		InitiatorSPI:           0x1122334455667788,
+		NonceI:                 bytes.Repeat([]byte{0x11}, 32),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawFragNotify || !res.FragmentationSupported {
+		t.Fatalf("sawFragNotify=%t FragmentationSupported=%t, want both true", sawFragNotify, res.FragmentationSupported)
+	}
+}
+
+func newInitDHOrFatal(t *testing.T, group uint16) initDH {
+	t.Helper()
+	dh, err := newInitDH(group, nil, bytes.NewReader(bytes.Repeat([]byte{0x33}, modp2048Size*2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dh
+}

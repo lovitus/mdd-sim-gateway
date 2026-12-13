@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -402,5 +403,95 @@ func receiveNonSilentRTP(t *testing.T, connection net.PacketConn) (rtp.Packet, n
 		if nonSilent {
 			return packet, source
 		}
+	}
+}
+
+func TestInboundAMRWBSDPAndOctetAlignNegotiation(t *testing.T) {
+	offer := []byte("v=0\r\n" +
+		"o=- 1 1 IN IP4 10.0.0.2\r\n" +
+		"s=-\r\n" +
+		"c=IN IP4 10.0.0.2\r\n" +
+		"t=0 0\r\n" +
+		"m=audio 5000 RTP/AVP 99 96 0\r\n" +
+		"a=rtpmap:99 AMR-WB/16000\r\n" +
+		"a=fmtp:99 octet-align=1;mode-set=0,2,8\r\n" +
+		"a=rtpmap:96 AMR/8000\r\n" +
+		"a=rtpmap:0 PCMU/8000\r\n")
+	chosen, rtp, rtcp, _, err := inboundOfferEndpointsForCodec(offer, media.CodecAMRWB, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chosen.Payload != 99 || chosen.ClockRate != 16000 {
+		t.Fatalf("unexpected negotiated AMR-WB codec: chosen=%+v", chosen)
+	}
+	if rtp != "10.0.0.2:5000" || rtcp != "10.0.0.2:5001" {
+		t.Fatalf("unexpected endpoints: %s / %s", rtp, rtcp)
+	}
+	fmtp, wbCfg, err := inboundAMRWBFormat(chosen.FMTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wbCfg.OctetAlign || wbCfg.ModeSet != (1<<0|1<<2|1<<8) || !strings.Contains(fmtp, "octet-align=1") {
+		t.Fatalf("unexpected inboundAMRWBFormat: fmtp=%q cfg=%+v", fmtp, wbCfg)
+	}
+}
+
+func TestInboundInviteAndEmptyUpdateEchoSessionTimerHeaders(t *testing.T) {
+	clientStack, _ := openStackPair(t)
+	terminator := &incomingTerminator{result: voicehost.DialogInfoResult{
+		Accepted: true, StatusCode: 200, Reason: "OK",
+	}}
+	controller := newTestIncomingController(t, clientStack, terminator)
+	req := incomingInvite("incoming-timer", 5000, 5001)
+	req.Headers["Supported"] = "100rel, timer"
+	req.Headers["Session-Expires"] = "1800;refresher=uac"
+	req.Headers["Min-SE"] = "90"
+
+	provisional := make(chan voiceclient.SIPResponse, 1)
+	final := make(chan incomingInviteResult, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		resp, inviteErr := controller.RoundTripInvite(ctx, req, func(_ context.Context, _ voiceclient.SIPRequestMessage, r voiceclient.SIPResponse) error {
+			provisional <- r
+			return nil
+		})
+		final <- incomingInviteResult{response: resp, err: inviteErr}
+	}()
+
+	_ = receiveResponse(t, provisional)
+	call, err := controller.Answer(ctx, "incoming-timer", 400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = call.End(context.Background()) })
+
+	res := receiveInviteResult(t, final)
+	if res.err != nil || res.response.StatusCode != 200 {
+		t.Fatalf("INVITE result err=%v status=%d", res.err, res.response.StatusCode)
+	}
+	if got := strings.Join(res.response.Headers["Supported"], ","); !strings.Contains(got, "timer") {
+		t.Fatalf("INVITE 200 OK missing Supported: timer, got %#v", res.response.Headers)
+	}
+	if got := strings.Join(res.response.Headers["Session-Expires"], ","); got != "1800;refresher=uac" {
+		t.Fatalf("INVITE 200 OK Session-Expires = %q, want 1800;refresher=uac", got)
+	}
+
+	updateResp, err := controller.RoundTripRequest(ctx, voiceclient.SIPRequestMessage{
+		Method: "UPDATE",
+		Headers: map[string]string{
+			"Call-ID":         "incoming-timer",
+			"Supported":       "timer",
+			"Session-Expires": "600",
+		},
+	})
+	if err != nil || updateResp.StatusCode != 200 {
+		t.Fatalf("UPDATE response err=%v status=%d", err, updateResp.StatusCode)
+	}
+	if got := strings.Join(updateResp.Headers["Supported"], ","); !strings.Contains(got, "timer") {
+		t.Fatalf("UPDATE 200 OK missing Supported: timer, got %#v", updateResp.Headers)
+	}
+	if got := strings.Join(updateResp.Headers["Session-Expires"], ","); got != "600;refresher=uas" {
+		t.Fatalf("UPDATE 200 OK Session-Expires = %q, want 600;refresher=uas", got)
 	}
 }

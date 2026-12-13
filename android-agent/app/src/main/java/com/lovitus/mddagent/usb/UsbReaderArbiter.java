@@ -54,12 +54,17 @@ public final class UsbReaderArbiter {
         long getInsertionGeneration();
         boolean isClosed();
         void status() throws Exception;
+        default String transportType() { return "usb"; }
         @Override
         void close();
     }
 
     public interface UsbTransportFactory {
         CardTransport open(String readerKey, boolean reset) throws Exception;
+    }
+
+    /** Seam for pluggable card transports (USB CCID, OMAPI, future BLE CCID). */
+    public interface CardTransportFactory extends UsbTransportFactory {
     }
 
     public interface CoreBridgeClient {
@@ -70,11 +75,13 @@ public final class UsbReaderArbiter {
         String simReadIdentity(long handle);
         String esimListProfiles(long handle);
         String esimSetProfileState(long handle, String iccid, boolean enabled);
+        default String esimSetNickname(long handle, String requestJson) { return "{\"ok\":true}"; }
         String esimDeleteProfile(long handle, String iccid);
         String esimListNotifications(long handle);
         String esimReplayNotification(long handle, String requestJson);
         String esimRemoveNotification(long handle, long sequenceNumber);
         String esimDownloadProfile(long handle, String requestJson);
+        default String vowifiResolveCarrierCompat(String configJson) { return "{\"ok\":false}"; }
         String vowifiRegister(long handle, String configJson);
         String vowifiUnregister(long handle);
         String vowifiStatus(long handle);
@@ -104,6 +111,8 @@ public final class UsbReaderArbiter {
         @Override
         public String esimSetProfileState(long handle, String iccid, boolean enabled) { return MddCoreBridge.esimSetProfileState(handle, iccid, enabled); }
         @Override
+        public String esimSetNickname(long handle, String requestJson) { return MddCoreBridge.esimSetNickname(handle, requestJson); }
+        @Override
         public String esimDeleteProfile(long handle, String iccid) { return MddCoreBridge.esimDeleteProfile(handle, iccid); }
         @Override
         public String esimListNotifications(long handle) { return MddCoreBridge.esimListNotifications(handle); }
@@ -113,6 +122,8 @@ public final class UsbReaderArbiter {
         public String esimRemoveNotification(long handle, long sequenceNumber) { return MddCoreBridge.esimRemoveNotification(handle, sequenceNumber); }
         @Override
         public String esimDownloadProfile(long handle, String requestJson) { return MddCoreBridge.esimDownloadProfile(handle, requestJson); }
+        @Override
+        public String vowifiResolveCarrierCompat(String configJson) { return MddCoreBridge.vowifiResolveCarrierCompat(configJson); }
         @Override
         public String vowifiRegister(long handle, String configJson) { return MddCoreBridge.vowifiRegister(handle, configJson); }
         @Override
@@ -173,6 +184,8 @@ public final class UsbReaderArbiter {
         public final String atrHex;
         public final String lastError;
         public final int queueDepth;
+        public final String transportType;
+        public final String resetStage;
 
         ReaderSnapshot(ReaderEntry e) {
             this.readerKey = e.readerKey;
@@ -187,6 +200,21 @@ public final class UsbReaderArbiter {
             this.atrHex = e.atrHex;
             this.lastError = e.lastError;
             this.queueDepth = e.queue.size();
+            String t = e.card != null ? e.card.transportType() : e.lastTransportType;
+            this.transportType = (t == null || t.isEmpty()) ? "usb" : t;
+            this.resetStage = extractResetStage(e.lastFailure);
+        }
+
+        private static String extractResetStage(Exception failure) {
+            Throwable cur = failure;
+            while (cur != null) {
+                if (cur instanceof com.lovitus.mddagent.UsbRecovery.Failure) {
+                    String s = ((com.lovitus.mddagent.UsbRecovery.Failure) cur).stage;
+                    return s == null ? "" : s;
+                }
+                cur = cur.getCause();
+            }
+            return "";
         }
     }
 
@@ -303,6 +331,7 @@ public final class UsbReaderArbiter {
         boolean acquiringInFlight;
         CardTransport card;
         String atrHex = "";
+        String lastTransportType = "usb";
         String lastError = "";
         Exception lastFailure;
         ActiveLease activeLease;
@@ -387,6 +416,22 @@ public final class UsbReaderArbiter {
             }
         }
         return Collections.unmodifiableList(out);
+    }
+
+    public boolean hasAnyEuiccWriteBarrier() {
+        List<ReaderEntry> copy;
+        synchronized (readers) {
+            copy = new ArrayList<>(readers.values());
+        }
+        for (ReaderEntry e : copy) {
+            synchronized (e.lock) {
+                if (e.activeBarrier != null
+                        || (e.activeLease != null && e.activeLease.apduClass == ApduClass.EUICC_WRITE)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -917,6 +962,8 @@ public final class UsbReaderArbiter {
                     e.card = opened;
                     opened = null;
                     e.atrHex = atrHex;
+                    String tt = e.card.transportType();
+                    e.lastTransportType = (tt == null || tt.isEmpty()) ? "usb" : tt;
                     e.ownerMode = targetMode;
                     e.state = modeToState(targetMode);
                     e.acquiringInFlight = false;

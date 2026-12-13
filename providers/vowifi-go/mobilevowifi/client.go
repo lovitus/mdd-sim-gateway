@@ -110,6 +110,7 @@ type mobileRuntime struct {
 
 // NewClient validates Config and constructs an idle local VoWiFi client.
 func NewClient(cfg Config) (*Client, error) {
+	cfg = ApplyCarrierCompat(cfg)
 	cfg.LineID = firstNonEmpty(cfg.LineID, "local-vowifi")
 	cfg.DeviceID = firstNonEmpty(cfg.DeviceID, "android-local")
 	cfg.TraceID = firstNonEmpty(cfg.TraceID, "android-trace")
@@ -168,13 +169,6 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	if cfg.PDNFamily != "auto" && cfg.PDNFamily != "v4" && cfg.PDNFamily != "v6" && cfg.PDNFamily != "dual" {
 		return nil, fmt.Errorf("%w: PDN family must be auto, v4, v6, or dual", ErrInvalidConfig)
-	}
-	pani, accessType := ApplyCarrierSIPDefaults(cfg.MCC, cfg.MNC, cfg.IMSI, cfg.CardID)
-	if strings.TrimSpace(cfg.AccessNetworkInfo) == "" && pani != "" {
-		cfg.AccessNetworkInfo = pani
-	}
-	if strings.TrimSpace(cfg.AccessType) == "" && accessType != "" {
-		cfg.AccessType = accessType
 	}
 	return &Client{
 		cfg:             cfg,
@@ -311,6 +305,7 @@ func (c *Client) Status() Status {
 		status.LocalIP = c.runtime.localIP
 		status.PDNFamily = c.runtime.pdnFamily
 		status.EPDGAddress = c.runtime.epdgAddress
+		status.AssociatedURIs = swuruntime.CleanStrings(reg.Binding.AssociatedURIs)
 		status.Rekey = convertRekeyStatus(swuruntime.ComputeRekeyStatus(c.runtime.packetSession))
 		status.Health = convertRuntimeHealth(swuruntime.ComputeRuntimeHealth(c.runtime.packetSession, reg, rebindPending))
 		if rebindPending {
@@ -452,6 +447,7 @@ func (c *Client) Register(ctx context.Context) error {
 		IKETimeout: cfg.IKETimeout, SIPTimeout: cfg.SIPTimeout, CloseTimeout: cfg.CloseTimeout,
 		RekeyMinutes: cfg.RekeyMinutes, IKERekeyMinutes: cfg.IKERekeyMinutes, MTU: cfg.MTU,
 		SIPNetwork: cfg.SIPNetwork, SIPServer: cfg.SIPServer, SIPExpires: cfg.SIPExpires,
+		Codec: media.Codec(cfg.Codec),
 		UserAgent: cfg.UserAgent, AccessNetworkInfo: cfg.AccessNetworkInfo,
 		VisitedNetworkID: cfg.VisitedNetworkID, AccessType: cfg.AccessType, UserEqualsPhone: cfg.UserEqualsPhone,
 		UpdatePCSCF: func(addresses []string) { c.observePeerPCSCF(peerEpoch, addresses) },
@@ -497,12 +493,14 @@ func (c *Client) Register(ctx context.Context) error {
 	established = true
 	go c.observeStack(rt)
 
+	reg, _ := rt.core.RegistrationSnapshot()
 	c.emitEvent(Event{
-		Kind:      EventRegistrationState,
-		State:     "registered",
-		Code:      "ready",
-		LocalIP:   rt.localIP,
-		PDNFamily: rt.pdnFamily,
+		Kind:           EventRegistrationState,
+		State:          "registered",
+		Code:           "ready",
+		LocalIP:        rt.localIP,
+		PDNFamily:      rt.pdnFamily,
+		AssociatedURIs: swuruntime.CleanStrings(reg.Binding.AssociatedURIs),
 	})
 	return nil
 }

@@ -55,15 +55,15 @@ func RunInformationalExchange(ctx context.Context, cfg InformationalConfig) (Inf
 		return InformationalResult{}, err
 	}
 	requestFromInitiator := !cfg.FromResponder
-	_, reqBytes, err := BuildInformationalRequestFrom(cfg.Init, keys, cfg.MessageID, requestFromInitiator, cfg.Payloads, iv)
+	reqHeader := informationalHeader(cfg.Init, cfg.MessageID, requestFromInitiator, false)
+	reqBytes, respBytes, respMsg, inner, err := exchangeProtectedMessage(ctx, cfg.Transport, keys, reqHeader, requestFromInitiator, cfg.Payloads, iv, cfg.Init.FragmentationSupported)
 	if err != nil {
 		return InformationalResult{}, err
 	}
-	respBytes, err := cfg.Transport.ExchangeIKE(ctx, reqBytes)
-	if err != nil {
+	if err := validateInformationalHeader(respMsg.Header, cfg.Init, cfg.MessageID, !requestFromInitiator, true); err != nil {
 		return InformationalResult{}, err
 	}
-	_, response, err := ParseInformationalResponseContentFrom(respBytes, cfg.Init, keys, cfg.MessageID, !requestFromInitiator)
+	response, err := ParseInformationalContent(inner)
 	if err != nil {
 		return InformationalResult{}, err
 	}

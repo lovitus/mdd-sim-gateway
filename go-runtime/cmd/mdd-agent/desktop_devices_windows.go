@@ -24,6 +24,7 @@ import (
 // Pipe (\\.\pipe\MDD.Agent.Management.v1) or standalone loopback control API.
 type localOpsPipeClient interface {
 	LocalStatus(ctx context.Context) (localStatusResponse, error)
+	Diagnostics(ctx context.Context) (localDiagnosticsResponse, error)
 	RescanReaders(ctx context.Context) ([]localReaderStatus, error)
 	ReconcileDataGuard(ctx context.Context) (localDataGuardStatus, error)
 	ReleaseRawMode(ctx context.Context, equipmentID, iccid string) error
@@ -69,6 +70,12 @@ func (c *windowsLocalOpsPipeClient) LocalStatus(ctx context.Context) (localStatu
 	return out, err
 }
 
+func (c *windowsLocalOpsPipeClient) Diagnostics(ctx context.Context) (localDiagnosticsResponse, error) {
+	var out localDiagnosticsResponse
+	err := c.doPipeRequest(ctx, http.MethodGet, "/v1/local/diagnostics", nil, &out)
+	return out, err
+}
+
 func (c *windowsLocalOpsPipeClient) RescanReaders(ctx context.Context) ([]localReaderStatus, error) {
 	var out struct {
 		OK      bool                `json:"ok"`
@@ -108,6 +115,11 @@ func (c *standaloneLocalOpsClient) LocalStatus(ctx context.Context) (localStatus
 		ConnectionAuthority: true,
 		HardwareControl:     windows.GetCurrentProcessToken().IsElevated(),
 	}), nil
+}
+
+func (c *standaloneLocalOpsClient) Diagnostics(context.Context) (localDiagnosticsResponse, error) {
+	handler := &localManagementHandler{settings: c.settings}
+	return handler.buildLocalDiagnostics(), nil
 }
 
 func (c *standaloneLocalOpsClient) RescanReaders(ctx context.Context) ([]localReaderStatus, error) {

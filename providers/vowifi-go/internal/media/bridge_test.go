@@ -443,3 +443,73 @@ func openMediaStackPair(t *testing.T) (*usernet.Stack, *usernet.Stack) {
 	})
 	return left, right
 }
+
+func TestBridgeSymmetricRTPNATPortLearningAndThirdPartyRejection(t *testing.T) {
+	clientStack, peerStack := openMediaStackPair(t)
+	natRTP, err := peerStack.ListenPacket(context.Background(), "udp4", "10.0.0.2:6500")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer natRTP.Close()
+
+	// Negotiate peer RTP on port 5000, while NAT actually transmits from 10.0.0.2:6500.
+	bridge, err := Open(context.Background(), clientStack, Config{
+		LocalRTP: "10.0.0.1:4300", LocalRTCP: "10.0.0.1:4301",
+		RemoteRTP: "10.0.0.2:5000", RemoteRTCP: "10.0.0.2:5001",
+		Codec: CodecPCMU, BufferMS: 1000, SSRC: 0x10203040,
+		InitialSequence: 10, InitialTimestamp: 1600, RTCPInterval: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bridge.Close(context.Background()) })
+
+	// 1. Third-party IP packet MUST be rejected even with valid RTP header.
+	pkt := rtp.Packet{
+		Header: rtp.Header{
+			Version: 2, PayloadType: CodecPCMU.PayloadType(), SequenceNumber: 1,
+			Timestamp: 160, SSRC: 0x99887766,
+		},
+		Payload: g711.EncodeUlaw(nonSilentPCM(7000)),
+	}
+	wire, err := pkt.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.receivePacket(wire, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 99), Port: 6500})
+	if stats := bridge.Stats(); stats.RTPPacketsRejected != 1 {
+		t.Fatalf("expected 1 rejected third-party packet, got %d", stats.RTPPacketsRejected)
+	}
+
+	// 2. Same peer IP from NAT-mapped port 6500 MUST be accepted and learned as rtpPeer.
+	localAddr, err := net.ResolveUDPAddr("udp4", "10.0.0.1:4300")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := natRTP.WriteTo(wire, localAddr); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-bridge.PCM():
+		if len(frame.Data) != PCMFrameBytes || !hasSignal(frame.Data) {
+			t.Fatalf("unexpected NAT frame len=%d", len(frame.Data))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for symmetric NAT RTP frame")
+	}
+
+	// Verify outbound audio now targets NAT-learned port 6500.
+	if accepted, err := bridge.WritePCM(nonSilentPCM(9000), time.Now()); err != nil || !accepted {
+		t.Fatalf("WritePCM = %v, %v", accepted, err)
+	}
+	_ = natRTP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := natRTP.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("expected outbound RTP routed to learned NAT port 6500: %v", err)
+	}
+	var out rtp.Packet
+	if err := out.Unmarshal(buf[:n]); err != nil || out.SSRC != 0x10203040 {
+		t.Fatalf("unexpected NAT outbound RTP: err=%v ssrc=%x", err, out.SSRC)
+	}
+}

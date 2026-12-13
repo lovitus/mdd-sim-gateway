@@ -45,6 +45,8 @@ const (
 	NotifyCookie2                    uint16 = 16401
 	NotifyNoNATsAllowed              uint16 = 16402
 	NotifyEAPOnlyAuthentication      uint16 = 16417
+	NotifyIKEv2FragmentationSupported uint16 = 16430
+	NotifyDeviceIdentity             uint16 = 41101
 )
 
 const (
@@ -565,6 +567,46 @@ func NATDetectionNotify(notifyType uint16, spiI, spiR uint64, ip net.IP, port ui
 func MOBIKESupportedNotify() Payload {
 	body, _ := (Notify{NotifyType: NotifyMOBIKESupported}).MarshalBinary()
 	return Payload{Type: PayloadNotify, Body: body}
+}
+
+func IKEv2FragmentationSupportedNotify() Payload {
+	body, _ := (Notify{NotifyType: NotifyIKEv2FragmentationSupported}).MarshalBinary()
+	return Payload{Type: PayloadNotify, Body: body}
+}
+
+// DeviceIdentityNotify builds a 3GPP TS 24.302 Figure 8.2.9.2 DEVICE_IDENTITY
+// notify containing a 15-digit IMEI or 16-digit IMEISV in BCD nibble order.
+func DeviceIdentityNotify(digits string) (Payload, error) {
+	if (len(digits) != 15 && len(digits) != 16) || !allASCIIDigits(digits) {
+		return Payload{}, errors.New("ikev2: device identity must contain 15 or 16 decimal digits")
+	}
+	kind := byte(1) // IMEI
+	padded := digits + "F"
+	if len(digits) == 16 {
+		kind = 2 // IMEISV
+		padded = digits
+	}
+	data := make([]byte, 11)
+	binary.BigEndian.PutUint16(data[:2], 9)
+	data[2] = kind
+	for i := 0; i < 8; i++ {
+		low := padded[i*2] - '0'
+		high := padded[i*2+1] - '0'
+		if padded[i*2+1] == 'F' {
+			high = 0x0f
+		}
+		data[3+i] = low | (high << 4)
+	}
+	return NotifyWithZeroSPI(NotifyDeviceIdentity, data), nil
+}
+
+func allASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func UpdateSAAddressesNotify() Payload {

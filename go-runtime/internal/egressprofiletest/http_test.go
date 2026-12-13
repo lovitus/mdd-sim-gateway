@@ -84,3 +84,68 @@ func TestHandlerTestsExactSavedProfileWithoutApplying(t *testing.T) {
 		t.Fatal("profile test mutated desired revision")
 	}
 }
+
+func TestCellularProfileProbeAcceptsCheckPublicIPFlagAndReturnsResult(t *testing.T) {
+	store := testStore{snapshot: egressconfig.Snapshot{Revision: 7, Config: egressconfig.Config{Profiles: map[string]egressconfig.Profile{
+		"data": {Type: "cellular_sim", SIMICCID: "8985200000000000001"},
+	}}}}
+	handler, err := NewHandler(store, "/usr/bin/sing-box", t.TempDir(), func(_ context.Context, card string) (egressprobe.Result, error) {
+		return egressprobe.Result{LatencyMS: 14, Target: "1.1.1.1"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/egress/profiles/data/test", strings.NewReader(`{"check_public_ip":true}`))
+	request.SetPathValue("profileID", "data")
+	request.Header.Set("If-Match", `"7"`)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Result struct {
+			Node         string `json:"node"`
+			LatencyMS    int    `json:"latency_ms"`
+			PublicIPError string `json:"public_ip_error,omitempty"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	// Note: cellular_sim does not expose a local SOCKS5 relay for public_ip, so either public_ip or public_ip_error / result check confirms check_public_ip was accepted cleanly.
+	if payload.Result.PublicIPError == "" {
+		t.Fatalf("expected explicit check_public_ip handling on cellular_sim, got %s", response.Body.String())
+	}
+}
+
+func TestNodeProfileProbeForwardsCheckPublicIPFlag(t *testing.T) {
+	store := testStore{snapshot: egressconfig.Snapshot{Revision: 7, Config: egressconfig.Config{Profiles: map[string]egressconfig.Profile{
+		"node-a": {Name: "Node A", Type: "node", Value: "ss://fixture"},
+	}}}}
+	handler, err := NewHandlerWithXray(store, "/usr/bin/sing-box", "/usr/bin/xray", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotOpts egressexec.ProfileProbeOptions
+	handler.probeWithIP = func(_ context.Context, opts egressexec.ProfileProbeOptions) (egressexec.ProfileProbeResult, error) {
+		gotOpts = opts
+		return egressexec.ProfileProbeResult{
+			Node:      opts.Profile.Name,
+			LatencyMS: 18,
+			Target:    "1.1.1.1",
+			PublicIP:  &egressprobe.PublicIPInfo{IP: "203.0.113.5", CountryCode: "US"},
+		}, nil
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/egress/profiles/node-a/test", strings.NewReader(`{"check_public_ip":true}`))
+	request.SetPathValue("profileID", "node-a")
+	request.Header.Set("If-Match", `"7"`)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !gotOpts.CheckPublicIP || gotOpts.XrayBinary != "/usr/bin/xray" {
+		t.Fatalf("status=%d opts=%+v body=%s", response.Code, gotOpts, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `"203.0.113.5"`) {
+		t.Fatalf("missing public_ip in body: %s", response.Body.String())
+	}
+}

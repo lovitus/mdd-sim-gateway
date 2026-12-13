@@ -190,6 +190,24 @@ func TestAMRMediaContractUsesDynamicBandwidthEfficientPayload(t *testing.T) {
 	}
 }
 
+func TestAMRWBMediaContractUses16kHzDynamicPayload(t *testing.T) {
+	codec := sdpCodec(media.CodecAMRWB)
+	if codec.Payload != 97 || codec.EncodingName != voicehost.SDPCodecAMRWB || codec.ClockRate != 16000 || codec.FMTP != "" {
+		t.Fatalf("AMR-WB SDP codec=%+v", codec)
+	}
+	answer := voicehost.OutboundCallResult{RawSDP: []byte(
+		"v=0\r\nc=IN IP4 203.0.113.10\r\nm=audio 49170 RTP/AVP 97\r\n" +
+			"a=rtpmap:97 AMR-WB/16000\r\na=rtcp:49171 IN IP4 203.0.113.10\r\n",
+	)}
+	if _, _, err := acceptedMediaEndpoints(answer, media.CodecAMRWB); err != nil {
+		t.Fatalf("bandwidth-efficient AMR-WB answer rejected: %v", err)
+	}
+	answer.RawSDP = append(answer.RawSDP, []byte("a=fmtp:97 octet-align=1\r\n")...)
+	if _, _, err := acceptedMediaEndpoints(answer, media.CodecAMRWB); !errors.Is(err, ErrMediaNegotiation) {
+		t.Fatalf("octet-aligned AMR-WB answer error=%v, want ErrMediaNegotiation", err)
+	}
+}
+
 func allZero(value []byte) bool {
 	for _, item := range value {
 		if item != 0 {

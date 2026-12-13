@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/mobilevowifi"
 )
 
 type mockSIMCard struct {
@@ -243,5 +245,71 @@ func TestReadSIMIdentityShortIMSIAndSixByteFCP(t *testing.T) {
 	id, err := ReadSIMIdentity(shortCard)
 	if err == nil || id.ErrorCode != "reader_sim_imsi_invalid" {
 		t.Fatalf("expected reader_sim_imsi_invalid for short IMSI, got id=%+v err=%v", id, err)
+	}
+}
+
+func TestReadSIMIdentityExtractsSPNGID1GID2AndCarrierCompat(t *testing.T) {
+	imsiBytes, err := simauth.EncodeUSIMIMSI("310410000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spnRaw := append([]byte{0x01}, []byte("Cricket")...)
+	for len(spnRaw) < 17 {
+		spnRaw = append(spnRaw, 0xFF)
+	}
+	card := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":   {0x98, 0x10, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F},
+			"usim:6F07": imsiBytes,
+			"usim:6FAD": {0x00, 0x00, 0x00, 0x03},
+			"usim:6F46": spnRaw,
+			"usim:6F3E": {0x2A, 0xFF, 0xFF, 0xFF},
+			"usim:6F3F": {0x53, 0x01, 0xFF, 0xFF},
+		},
+	}
+
+	id, err := ReadSIMIdentity(card)
+	if err != nil {
+		t.Fatalf("ReadSIMIdentity error: %v", err)
+	}
+	raw, _ := json.Marshal(id)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	if m["ef_spn"] != "Cricket" {
+		t.Fatalf("ef_spn = %v, want Cricket (json=%s)", m["ef_spn"], string(raw))
+	}
+	if m["ef_gid1"] != "2A" {
+		t.Fatalf("ef_gid1 = %v, want 2A (json=%s)", m["ef_gid1"], string(raw))
+	}
+	if m["ef_gid2"] != "5301" {
+		t.Fatalf("ef_gid2 = %v, want 5301 (json=%s)", m["ef_gid2"], string(raw))
+	}
+}
+
+func TestResolveVoWiFiCarrierCompatAndRegisterOverridePrecedence(t *testing.T) {
+	cfg := VoWiFiRegisterConfig{
+		IMSI:            "310410000000001",
+		MCC:             "310",
+		MNC:             "410",
+		EFSPN:           "Cricket",
+		EFGID1:          "2A",
+		EFGID2:          "5301",
+		Codec:           "AMR-WB",
+		EPDGAddress:     "epdg.custom.example",
+		PDNFamily:       "dual",
+		SIPNetwork:      "tcp",
+		UserEqualsPhone: true,
+	}
+	res := ResolveVoWiFiCarrierCompat(cfg)
+	if res.ProfileName == "" || res.Score <= 0 {
+		t.Fatalf("expected ResolveVoWiFiCarrierCompat to match Cricket/AT&T MVNO, got %+v", res)
+	}
+	mc := toMobileConfig(cfg, nil)
+	if mc.HPLMN != "310410" || mc.EFSPN != "Cricket" || mc.EFGID1 != "2A" || mc.EFGID2 != "5301" {
+		t.Fatalf("unexpected toMobileConfig EF mapping: %+v", mc)
+	}
+	applied := mobilevowifi.ApplyCarrierCompat(mc)
+	if applied.EPDGAddress != "epdg.custom.example" || applied.Codec != "AMR-WB" || applied.PDNFamily != "dual" || applied.SIPNetwork != "tcp" || !applied.UserEqualsPhone {
+		t.Fatalf("explicit overrides must win in ApplyCarrierCompat, got %+v", applied)
 	}
 }
