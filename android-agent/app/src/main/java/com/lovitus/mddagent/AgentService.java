@@ -309,21 +309,32 @@ public final class AgentService extends Service {
         arbiter.addListener(snap->main.post(this::changed));
         localEsim=new LocalEsimController(this,arbiter,coreBridge,notificationStore);
         localVowifi=new LocalVowifiController(this,arbiter,coreBridge,true);
-        localVowifi.addListener(st->main.post(()->{
-            if(destroyed)return;
-            if(st.pendingIncoming!=null){
-                announce("local_call:"+st.pendingIncoming.callId,true,true);
+        localVowifi.setExternalCallBusyCheck(()->this.call!=null);
+        localVowifi.addListener(st->main.post(()->handleLocalVowifiState(st)));
+    }
+
+    void handleLocalVowifiState(LocalVowifiController.State st){
+        if(destroyed||st==null)return;
+        if(st.pendingIncoming!=null){
+            announce("local_call:"+st.pendingIncoming.callId,true,true);
+        }
+        if(st.activeCall!=null||call!=null){
+            if(!promote(true)&&st.activeCall!=null&&call==null){
+                io.execute(()->{
+                    try{
+                        LocalVowifiController lv=localVowifi;
+                        if(lv!=null)lv.hangup();
+                    }catch(Exception ignored){
+                    }
+                });
             }
-            if(st.activeCall!=null||call!=null){
-                promote(true);
-            }else if(available){
-                promote(false);
-            }else if(foreground){
-                stopForeground(STOP_FOREGROUND_REMOVE);
-                foreground=false;
-            }
-            changed();
-        }));
+        }else if(available){
+            promote(false);
+        }else if(foreground){
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            foreground=false;
+        }
+        changed();
     }
 
     public void setTestServices(UsbPreferences prefs,UsbReaderArbiter customArbiter,
@@ -336,6 +347,7 @@ public final class AgentService extends Service {
         if(customEsim!=null)this.localEsim=customEsim;
         if(customVowifi!=null){
             this.localVowifi=customVowifi;
+            this.localVowifi.setExternalCallBusyCheck(()->this.call!=null);
             this.localVowifi.addListener(st->main.post(this::changed));
         }
         changed();
@@ -468,6 +480,11 @@ public final class AgentService extends Service {
                     UsbReaderArbiter current=arbiter;
                     if(current==null)throw new java.io.IOException("USB arbiter unavailable");
                     return current.acquireApduLease(readerKey,owner,UsbReaderArbiter.ApduClass.VOWIFI_AUTH,UsbReaderArbiter.OwnerMode.REMOTE_SHARED,timeoutMs);
+                }
+                @Override public UsbReaderArbiter.CardTransport resetRemoteTransport(String readerKey)throws Exception{
+                    UsbReaderArbiter current=arbiter;
+                    if(current==null)throw new java.io.IOException("USB arbiter unavailable");
+                    return current.resetRemoteTransport(readerKey);
                 }
             });
         }
@@ -668,11 +685,54 @@ public final class AgentService extends Service {
     void changed(){captureActivity();main.post(()->{if(destroyed)return;for(Runnable l:listeners)l.run();if(foreground&&(Build.VERSION.SDK_INT<33||checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED))getSystemService(NotificationManager.class).notify(1,notification());});}
     private PendingIntent openIntent(int id){return PendingIntent.getActivity(this,id,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
     private Notification notification(){return new Notification.Builder(this,"availability").setSmallIcon(com.lovitus.mddagent.R.drawable.ic_agent).setContentTitle(getString(R.string.app_name)).setContentText(call!=null?call.state.render(this):connection.render(this)+(sharing?" · "+getString(usbAccess!=null&&usbAccess.waiting()?R.string.reader_usb_wait_permission:R.string.readers_shared_suffix):"")).setContentIntent(openIntent(1)).setOngoing(true).setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE).addAction(new Notification.Action.Builder(null,getString(R.string.pause),PendingIntent.getService(this,1,new Intent(this,AgentService.class).setAction(PAUSE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE)).build()).build();}
-    private void promote(boolean microphone){boolean micGranted=microphone&&checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED;int type=0;if(Build.VERSION.SDK_INT>=34)type=ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|(sharing?ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE:0);if(micGranted&&Build.VERSION.SDK_INT>=30)type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-        if(Build.VERSION.SDK_INT>=29)startForeground(1,notification(),type);else startForeground(1,notification());foreground=true;}
-    void begin(CallPlan plan)throws Exception{if(!online()||api==null)throw new IllegalStateException(getString(R.string.connect_first));if(call!=null)throw new IllegalStateException(getString(R.string.account_busy));
+    interface ForegroundHost{
+        boolean hasRecordAudioPermission();
+        boolean hasPostNotificationsPermission();
+        Notification buildAvailabilityNotification();
+        void startAvailabilityForeground(int id,Notification note,int type);
+        void notifyAvailability(int id,Notification note);
+    }
+    private volatile ForegroundHost foregroundHost=new ForegroundHost(){
+        @Override public boolean hasRecordAudioPermission(){return checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED;}
+        @Override public boolean hasPostNotificationsPermission(){return Build.VERSION.SDK_INT<33||checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED;}
+        @Override public Notification buildAvailabilityNotification(){return notification();}
+        @Override public void startAvailabilityForeground(int id,Notification note,int type){if(Build.VERSION.SDK_INT>=29)startForeground(id,note,type);else startForeground(id,note);}
+        @Override public void notifyAvailability(int id,Notification note){if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;NotificationManager nm=getSystemService(NotificationManager.class);if(nm!=null)nm.notify(id,note);}
+    };
+    void setForegroundHostForTest(ForegroundHost host){if(host!=null)this.foregroundHost=host;}
+    boolean isForeground(){return foreground;}
+    private static boolean isForegroundStartDenied(RuntimeException ex){
+        if(ex instanceof SecurityException)return true;
+        if(Build.VERSION.SDK_INT>=31&&ex instanceof ForegroundServiceStartNotAllowedException)return true;
+        return "android.app.ForegroundServiceStartNotAllowedException".equals(ex.getClass().getName());
+    }
+    boolean promote(boolean microphone){
+        ForegroundHost host=foregroundHost;
+        boolean micGranted=microphone&&host.hasRecordAudioPermission();
+        int type=0;
+        if(Build.VERSION.SDK_INT>=34)type=ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|(sharing?ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE:0);
+        if(micGranted&&Build.VERSION.SDK_INT>=30)type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        Notification note=host.buildAvailabilityNotification();
+        try{
+            host.startAvailabilityForeground(1,note,type);
+            foreground=true;
+            return !microphone||micGranted;
+        }catch(RuntimeException denied){
+            if(!isForegroundStartDenied(denied))throw denied;
+            if(microphone){
+                promote(false);
+                return false;
+            }
+            if(foreground&&host.hasPostNotificationsPermission()){
+                try{host.notifyAvailability(1,note);}catch(RuntimeException ignored){}
+            }
+            return false;
+        }
+    }
+    void begin(CallPlan plan)throws Exception{if(!online()||api==null)throw new IllegalStateException(getString(R.string.connect_first));if(call!=null||(localVowifi!=null&&localVowifi.hasActiveCall()))throw new IllegalStateException(getString(R.string.account_busy));
         // The IO owner performs authoritative exact-line validation, including paged lines.
-        promote(true);RemoteCall next=new RemoteCall(this,api,plan,io);call=next;notice=UiText.EMPTY;
+        if(!promote(true))throw new IllegalStateException(getString(R.string.microphone_permission_needed));
+        RemoteCall next=new RemoteCall(this,api,plan,io);call=next;notice=UiText.EMPTY;
         try{next.wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"mdd:active-call");next.wake.acquire(2*60*60*1000L);next.start();}
         catch(RuntimeException failure){next.invalidate();releaseWake(next);if(call==next)call=null;if(!destroyed&&available)promote(false);changed();throw failure;}
         changed();}

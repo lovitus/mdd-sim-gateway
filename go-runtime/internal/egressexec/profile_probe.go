@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressconfig"
@@ -26,16 +27,24 @@ type ProfileProbeResult struct {
 // exits, and removes the child and private config before returning. It never
 // publishes desired state or signals the production egress process.
 func ProbeProfile(ctx context.Context, binary, stateRoot string, profile egressconfig.Profile) (ProfileProbeResult, error) {
-	return ProbeProfileWithXray(ctx, binary, filepath.Join(filepath.Dir(binary), "xray"), stateRoot, profile)
+	return ProbeProfileWithXray(ctx, binary, "", stateRoot, profile)
 }
 
 func ProbeProfileWithXray(ctx context.Context, binary, xrayBinary, stateRoot string, profile egressconfig.Profile) (ProfileProbeResult, error) {
 	return probeProfile(ctx, binary, xrayBinary, stateRoot, profile, systemProcessController{}, xrayProcessController{}, egressprobe.Probe)
 }
 
+func ProbeProfileWithSettings(ctx context.Context, settings Settings, stateRoot string, profile egressconfig.Profile) (ProfileProbeResult, error) {
+	return ProbeProfileWithXray(ctx, settings.SingBoxPath, settings.XrayPath, stateRoot, profile)
+}
+
 func probeProfile(ctx context.Context, binary, xrayBinary, stateRoot string, profile egressconfig.Profile,
 	controller, xray processController, probe func(context.Context, string) (egressprobe.Result, error)) (result ProfileProbeResult, resultErr error) {
-	if ctx == nil || !filepath.IsAbs(binary) || !filepath.IsAbs(xrayBinary) || !filepath.IsAbs(stateRoot) ||
+	xrayBinary = strings.TrimSpace(xrayBinary)
+	if xrayBinary == "" && filepath.IsAbs(binary) {
+		xrayBinary = filepath.Join(filepath.Dir(binary), "xray")
+	}
+	if ctx == nil || !filepath.IsAbs(binary) || !filepath.IsAbs(xrayBinary) || filepath.Clean(xrayBinary) == string(filepath.Separator) || !filepath.IsAbs(stateRoot) ||
 		(profile.Type != "node" && profile.Type != "socks5") {
 		return result, errors.New("egress profile is not independently testable")
 	}

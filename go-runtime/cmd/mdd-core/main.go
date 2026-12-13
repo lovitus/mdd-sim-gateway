@@ -786,7 +786,7 @@ func run(ctx context.Context, settings config) error {
 	lineDeletionAPI, err := linedeletion.NewHandler(linedeletion.Config{
 		Catalog: catalog, Guard: lifecycleGuard, Notifications: notificationStore,
 		Events: eventLinePurger, Allowance: allowanceStore, Messages: messages,
-		SMSOperations: cellularSMSOperations, Calls: calls,
+		SMSOperations: cellularSMSOperations, Calls: calls, MediaAuth: providers,
 	})
 	if err != nil {
 		return err
@@ -1055,6 +1055,7 @@ func run(ctx context.Context, settings config) error {
 		core.WithEgressProfileTest(egressProfileTestAPI),
 		core.WithEgressConfig(egressConfigAPI, egressApplyAPI),
 	)
+	calls.SetOnChange(publicHandler.NotifyStateChanged)
 	localMux := http.NewServeMux()
 	updateMaintenanceIPC, err := provideradmin.Authenticate(updateMaintenance, settings.Local.Token)
 	if err != nil {

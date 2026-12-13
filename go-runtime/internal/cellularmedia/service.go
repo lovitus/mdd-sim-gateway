@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -86,6 +87,27 @@ type Service struct {
 	sessions map[string]*session
 	claims   map[string]*incomingClaim
 	wait     sync.WaitGroup
+	onChange atomic.Pointer[func()]
+}
+
+func (service *Service) SetOnChange(fn func()) {
+	if service == nil {
+		return
+	}
+	if fn == nil {
+		service.onChange.Store(nil)
+		return
+	}
+	service.onChange.Store(&fn)
+}
+
+func (service *Service) notifyChanged() {
+	if service == nil {
+		return
+	}
+	if fn := service.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 type session struct {
@@ -416,29 +438,35 @@ func (service *Service) claimIncoming(subject, lineID, operationID, action, even
 	nativeIndex int, occurrence uint64,
 ) (callhistory.CellularCallSource, *incomingClaim, *session, error) {
 	service.mu.Lock()
-	defer service.mu.Unlock()
 	if prior := service.claims[eventID]; prior != nil {
 		if prior.operationID != operationID || prior.action != action || prior.subject != subject ||
 			prior.lineID != lineID || prior.cardID != cardID || prior.sessionGeneration != sessionGeneration ||
 			prior.nativeCallIndex != nativeIndex || prior.occurrence != occurrence {
+			service.mu.Unlock()
 			return callhistory.CellularCallSource{}, nil, nil, errIncomingClaimed
 		}
 		source, found, err := service.config.Incoming.CellularCall(eventID)
 		if err != nil || !found {
+			service.mu.Unlock()
 			return callhistory.CellularCallSource{}, nil, nil, errIncomingStale
 		}
 		if prior.sessionID == "" && prior.action == "answer" && prior.state == "claiming" {
+			service.mu.Unlock()
 			return callhistory.CellularCallSource{}, nil, nil, errIncomingClaimed
 		}
 		copy := *prior
-		return source, &copy, service.sessions[prior.sessionID], nil
+		sess := service.sessions[prior.sessionID]
+		service.mu.Unlock()
+		return source, &copy, sess, nil
 	}
 	source, err := service.liveIncoming(lineID, eventID)
 	if err != nil {
+		service.mu.Unlock()
 		return callhistory.CellularCallSource{}, nil, nil, err
 	}
 	if source.CardID != cardID || source.SIMSessionGeneration != sessionGeneration ||
 		source.NativeCallIndex != nativeIndex || source.Occurrence != occurrence {
+		service.mu.Unlock()
 		return callhistory.CellularCallSource{}, nil, nil, errIncomingStale
 	}
 	now := service.config.Now().UTC()
@@ -448,32 +476,51 @@ func (service *Service) claimIncoming(subject, lineID, operationID, action, even
 		createdAt: now, expiresAt: now.Add(prepareTTL)}
 	service.claims[eventID] = claim
 	copy := *claim
+	service.mu.Unlock()
+	service.notifyChanged()
 	return source, &copy, nil, nil
 }
 
 func (service *Service) bindClaimSession(eventID, operationID, sessionID string) {
+	changed := false
 	service.mu.Lock()
-	if claim := service.claims[eventID]; claim != nil && claim.operationID == operationID {
+	if claim := service.claims[eventID]; claim != nil && claim.operationID == operationID && claim.sessionID != sessionID {
 		claim.sessionID = sessionID
+		changed = true
 	}
 	service.mu.Unlock()
+	if changed {
+		service.notifyChanged()
+	}
 }
 
 func (service *Service) releaseClaim(eventID, operationID string) {
+	changed := false
 	service.mu.Lock()
 	if claim := service.claims[eventID]; claim != nil && claim.operationID == operationID {
 		delete(service.claims, eventID)
+		changed = true
 	}
 	service.mu.Unlock()
+	if changed {
+		service.notifyChanged()
+	}
 }
 
 func (service *Service) finishClaim(eventID, operationID, state, code string) {
+	changed := false
 	service.mu.Lock()
 	if claim := service.claims[eventID]; claim != nil && claim.operationID == operationID {
+		if claim.state != state || claim.resultCode != code {
+			changed = true
+		}
 		claim.state, claim.resultCode = state, code
 		claim.expiresAt = service.config.Now().UTC().Add(prepareTTL)
 	}
 	service.mu.Unlock()
+	if changed {
+		service.notifyChanged()
+	}
 }
 
 func (service *Service) liveIncoming(lineID, eventID string) (callhistory.CellularCallSource, error) {
@@ -639,6 +686,7 @@ func (service *Service) sweep(now time.Time) {
 		}
 		current.mu.Unlock()
 	}
+	claimsChanged := false
 	service.mu.Lock()
 	for eventID, claim := range service.claims {
 		if claim.expiresAt.After(now) {
@@ -646,14 +694,19 @@ func (service *Service) sweep(now time.Time) {
 		}
 		if claim.state != "uncertain" && claim.state != "active" {
 			delete(service.claims, eventID)
+			claimsChanged = true
 			continue
 		}
 		source, found, err := service.config.Incoming.CellularCall(eventID)
 		if err == nil && (!found || source.State == "idle") {
 			delete(service.claims, eventID)
+			claimsChanged = true
 		}
 	}
 	service.mu.Unlock()
+	if claimsChanged {
+		service.notifyChanged()
+	}
 }
 
 var (

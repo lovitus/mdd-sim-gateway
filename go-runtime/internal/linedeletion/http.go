@@ -36,6 +36,7 @@ type Config struct {
 	Messages      messageFinalizer
 	SMSOperations operationFinalizer
 	Calls         historyFinalizer
+	MediaAuth     interface{ ForgetLine(string) }
 	Now           func() time.Time
 }
 
@@ -175,6 +176,9 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		if err != nil {
 			handler.writeStoreError(response, err, receipt.CatalogRevision)
 			return
+		}
+		if handler.config.MediaAuth != nil {
+			handler.config.MediaAuth.ForgetLine(lineID)
 		}
 	}
 	handler.writeSuccess(response, receipt)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentmodem"
@@ -39,6 +40,8 @@ type Manager struct {
 	operationMu sync.Mutex
 	mu          sync.Mutex
 	attempts    map[string]hangupAttempt
+	wake        chan struct{}
+	active      atomic.Bool
 }
 
 type hangupAttempt struct {
@@ -50,7 +53,10 @@ func NewManager(store *Store, operator agentmodem.Operator) (*Manager, error) {
 	if store == nil || operator == nil {
 		return nil, errors.New("invalid paid-call manager configuration")
 	}
-	return &Manager{store: store, operator: operator, now: time.Now, attempts: map[string]hangupAttempt{}}, nil
+	return &Manager{
+		store: store, operator: operator, now: time.Now,
+		attempts: map[string]hangupAttempt{}, wake: make(chan struct{}, 1),
+	}, nil
 }
 
 func (manager *Manager) BindIncomingCallVerifier(verifier agentmodem.IncomingCallVerifier) error {
@@ -84,6 +90,9 @@ func (manager *Manager) Operate(ctx context.Context, operation agentmodem.Operat
 			if errors.Is(err, ErrLeaseMismatch) {
 				return agentmodem.OperationResult{}, err
 			}
+			if err == nil {
+				manager.nudgeWatchdog()
+			}
 		}
 		return result, err
 	case agentmodem.OperationCallRenew:
@@ -94,6 +103,7 @@ func (manager *Manager) Operate(ctx context.Context, operation agentmodem.Operat
 			return agentmodem.OperationResult{}, err
 		}
 		manager.resetAttempts(record.EquipmentID)
+		manager.wakeWatchdog()
 		return agentmodem.OperationResult{LeaseID: record.LeaseID, LeaseUntil: record.ExpiresAt}, nil
 	case agentmodem.OperationCallDTMF:
 		if _, err := manager.store.Require(operation.AttachmentID, operation.EquipmentID,
@@ -180,6 +190,7 @@ func (manager *Manager) beginCall(ctx context.Context, operation agentmodem.Oper
 	if err != nil {
 		return agentmodem.OperationResult{}, err
 	}
+	manager.wakeWatchdog()
 	if !created {
 		preflight.LeaseID, preflight.LeaseUntil = record.LeaseID, record.ExpiresAt
 		return preflight, nil
@@ -244,20 +255,51 @@ func (manager *Manager) requireIncoming(operation agentmodem.Operation) error {
 	})
 }
 
+func (manager *Manager) wakeWatchdog() {
+	manager.active.Store(true)
+	manager.nudgeWatchdog()
+}
+
+func (manager *Manager) nudgeWatchdog() {
+	if manager.wake == nil {
+		return
+	}
+	select {
+	case manager.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (manager *Manager) Run(ctx context.Context) error {
-	ticker := time.NewTicker(watchdogEvery)
-	defer ticker.Stop()
+	if err := manager.sweep(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
 	for {
+		if !manager.active.Load() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-manager.wake:
+			}
+		} else {
+			timer := time.NewTimer(watchdogEvery)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-manager.wake:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
 		if err := manager.sweep(ctx); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
 		}
 	}
 }
@@ -269,9 +311,11 @@ func (manager *Manager) sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	remaining := 0
 	now := manager.now()
 	for _, record := range records {
 		if now.Before(record.ExpiresAt) || !manager.hangupDue(record.EquipmentID, now) {
+			remaining++
 			continue
 		}
 		attempt := manager.beginHangupAttempt(record.EquipmentID, now)
@@ -284,11 +328,13 @@ func (manager *Manager) sweep(ctx context.Context) error {
 				manager.deferHangupAttempt(record.EquipmentID, now, attempt)
 				log.Printf("mdd-agent: paid-call terminal hangup was confirmed for modem %s but durable lease clear failed: %v; retrying in %s",
 					record.EquipmentID, clearErr, attempt.delay)
+				remaining++
 				continue
 			}
 			manager.resetAttempts(record.EquipmentID)
 			continue
 		}
+		remaining++
 		detail := "modem did not return terminal confirmation"
 		if operationErr != nil {
 			detail = operationErr.Error()
@@ -297,6 +343,7 @@ func (manager *Manager) sweep(ctx context.Context) error {
 		log.Printf("mdd-agent: paid-call safety hangup %d was not confirmed for modem %s: %s; durable hold retained and retrying in %s",
 			attempt.count, record.EquipmentID, detail, attempt.delay)
 	}
+	manager.active.Store(remaining > 0)
 	return nil
 }
 

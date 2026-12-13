@@ -80,9 +80,11 @@ func TestArchivedNotificationRoundTripRetainsPayloadAndNeverRemoves(t *testing.T
 			transport := server.Client().Transport.(*http.Transport).Clone()
 			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 			transport.TLSClientConfig.ServerName = server.Certificate().DNSNames[0]
-			transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			customDial := func(ctx context.Context, network, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 			}
+			useTestNotificationDialer(t, customDial)
+			transport.DialContext = customDial
 			defer transport.CloseIdleConnections()
 			client.HTTP.Client = &http.Client{Transport: transport, Timeout: 5 * time.Second}
 			request := agentlink.EUICCNotificationRequest{OperationID: "archive-test", SessionGeneration: "fixture", EID: testEID, Action: agentlink.EUICCNotificationArchive, Expected: &expected}

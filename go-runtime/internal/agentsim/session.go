@@ -97,6 +97,7 @@ type Manager struct {
 	downloadTimeout     time.Duration
 	downloadMu          sync.Mutex
 	downloads           map[string]*downloadJob
+	latestDownloads     map[string]agentlink.EUICCDownloadFact
 	mu                  sync.RWMutex
 	sessions            map[string]*session
 	refreshExpected     map[string]string
@@ -146,6 +147,7 @@ func NewManagerWithDownloadStore(connector Connector, pins PINResolver, store *D
 		listNotifications: listEUICCNotifications, deliverNotification: deliverEUICCNotification,
 		removeNotification: removeEUICCNotification,
 		downloads:          make(map[string]*downloadJob),
+		latestDownloads:    make(map[string]agentlink.EUICCDownloadFact),
 		sessions:           make(map[string]*session),
 		pinFailed:          make(map[string][sha256.Size]byte),
 	}, nil
@@ -257,6 +259,7 @@ func (manager *Manager) Run(ctx context.Context, reader agentreader.Reader) erro
 func (current *session) requestRefresh() { current.refreshOnce.Do(func() { close(current.refresh) }) }
 
 func (manager *Manager) Sessions() []SessionView {
+	latestByEID := manager.snapshotLatestDownloadsByEID()
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	views := make([]SessionView, 0, len(manager.sessions))
@@ -264,21 +267,8 @@ func (manager *Manager) Sessions() []SessionView {
 		slots := cloneSecureElements(current.secureElements)
 		for index := range slots {
 			euicc := slots[index].fact
-			manager.downloadMu.Lock()
-			var latestOperation string
-			var latest agentlink.EUICCDownloadJob
-			for operationID, job := range manager.downloads {
-				if job.eid != euicc.EID {
-					continue
-				}
-				status := job.snapshot()
-				if latestOperation == "" || status.StartedAt.After(latest.StartedAt) {
-					latestOperation, latest = operationID, status
-				}
-			}
-			manager.downloadMu.Unlock()
-			if latestOperation != "" {
-				euicc.Download = &agentlink.EUICCDownloadFact{OperationID: latestOperation, Job: latest}
+			if fact, ok := latestByEID[euicc.EID]; ok {
+				euicc.Download = cloneEUICCDownloadFact(&fact)
 			}
 		}
 		view := SessionView{

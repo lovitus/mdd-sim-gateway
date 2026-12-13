@@ -65,3 +65,46 @@ func TestXHTTPProfileProbeOwnsBothChildrenAndCleansAfterFailure(t *testing.T) {
 		})
 	}
 }
+
+type recordingController struct {
+	fakeController
+	checkBinaries []string
+	startBinaries []string
+}
+
+func (r *recordingController) Check(ctx context.Context, binary, config string) error {
+	r.checkBinaries = append(r.checkBinaries, binary)
+	return r.fakeController.Check(ctx, binary, config)
+}
+
+func (r *recordingController) Start(binary, config string) (managedProcess, error) {
+	r.startBinaries = append(r.startBinaries, binary)
+	return r.fakeController.Start(binary, config)
+}
+
+func TestProfileProbeEmptyXrayPathFallsBackToDefaultXray(t *testing.T) {
+	root := t.TempDir()
+	sing := &recordingController{}
+	xray := &recordingController{}
+	profile := egressconfig.Profile{
+		Name:  "XHTTP",
+		Type:  "node",
+		Value: "vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443?security=reality&type=xhttp&pbk=fixture",
+	}
+	result, err := probeProfile(context.Background(), "/opt/proxy/sing-box", "", root, profile, sing, xray,
+		func(_ context.Context, _ string) (egressprobe.Result, error) {
+			return egressprobe.Result{LatencyMS: 9, Target: "fixture"}, nil
+		})
+	if err != nil {
+		t.Fatalf("empty xrayPath failed: %v", err)
+	}
+	if result.Node != "XHTTP" || result.LatencyMS != 9 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if len(xray.checkBinaries) != 1 || xray.checkBinaries[0] != "/opt/proxy/xray" {
+		t.Fatalf("xray Check binaries = %v, want [/opt/proxy/xray]", xray.checkBinaries)
+	}
+	if len(xray.startBinaries) != 1 || xray.startBinaries[0] != "/opt/proxy/xray" {
+		t.Fatalf("xray Start binaries = %v, want [/opt/proxy/xray]", xray.startBinaries)
+	}
+}

@@ -26,15 +26,26 @@ type DnsBridge struct {
 }
 
 var (
-	globalDnsMu     sync.RWMutex
-	globalDnsBridge *DnsBridge
-	installOnce     sync.Once
+	globalDnsMu         sync.RWMutex
+	globalDnsBridge     *DnsBridge
+	installedDnsBridges []*DnsBridge
+	installOnce         sync.Once
 )
 
 func NewDnsBridge(resolveFn DnsResolveFunc, servers []string) *DnsBridge {
 	b := &DnsBridge{resolveFn: resolveFn}
 	b.SetServers(servers)
 	return b
+}
+
+// Close clears the resolve callback so closed runtimes retain no freed callback closures.
+func (b *DnsBridge) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.resolveFn = nil
+	b.mu.Unlock()
 }
 
 func (b *DnsBridge) SetServers(servers []string) {
@@ -173,6 +184,15 @@ func (b *DnsBridge) fallbackResolver() *net.Resolver {
 // InstallGlobalDnsBridge hooks net.DefaultResolver for Android where /etc/resolv.conf is absent.
 func InstallGlobalDnsBridge(bridge *DnsBridge) {
 	globalDnsMu.Lock()
+	if bridge != nil {
+		filtered := installedDnsBridges[:0]
+		for _, item := range installedDnsBridges {
+			if item != nil && item != bridge {
+				filtered = append(filtered, item)
+			}
+		}
+		installedDnsBridges = append(filtered, bridge)
+	}
 	globalDnsBridge = bridge
 	globalDnsMu.Unlock()
 
@@ -193,6 +213,30 @@ func InstallGlobalDnsBridge(bridge *DnsBridge) {
 			return dialer.DialContext(ctx, network, address)
 		}
 	})
+}
+
+// UninstallGlobalDnsBridge removes bridge from active tracking and restores the most recent
+// remaining installed bridge (or nil if none remain) when bridge was active.
+func UninstallGlobalDnsBridge(bridge *DnsBridge) {
+	if bridge == nil {
+		return
+	}
+	globalDnsMu.Lock()
+	filtered := installedDnsBridges[:0]
+	for _, item := range installedDnsBridges {
+		if item != nil && item != bridge {
+			filtered = append(filtered, item)
+		}
+	}
+	installedDnsBridges = filtered
+	if globalDnsBridge == bridge {
+		if len(installedDnsBridges) > 0 {
+			globalDnsBridge = installedDnsBridges[len(installedDnsBridges)-1]
+		} else {
+			globalDnsBridge = nil
+		}
+	}
+	globalDnsMu.Unlock()
 }
 
 func ipNetwork(network string) string {

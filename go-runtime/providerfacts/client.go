@@ -10,9 +10,20 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 )
+
+var defaultHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 type Client struct {
 	URL        string
@@ -37,12 +48,12 @@ func (client Client) Report(ctx context.Context, snapshot vowifiipc.Snapshot) er
 	}
 	request.Header.Set("Authorization", "Bearer "+client.Token)
 	request.Header.Set("Content-Type", "application/json")
-	httpClient := &http.Client{}
+	httpClient := defaultHTTPClient
 	if client.HTTPClient != nil {
 		clone := *client.HTTPClient
+		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &clone
 	}
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := httpClient.Do(request)
 	if err != nil {
 		return err

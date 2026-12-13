@@ -1026,21 +1026,36 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 		widget.NewFormItem("", rememberChk),
 	)
 	var popup dialog.Dialog
-	submitBtn := widget.NewButtonWithIcon("登录", theme.LoginIcon(), func() {
+	var inFlight, closed atomic.Bool
+	var submitBtn *widget.Button
+	submitBtn = widget.NewButtonWithIcon("登录", theme.LoginIcon(), func() {
+		if closed.Load() || !inFlight.CompareAndSwap(false, true) {
+			return
+		}
 		u := userEntry.Text
 		p := passEntry.Text
 		rem := rememberChk.Checked
 		passEntry.SetText("")
+		userEntry.Disable()
+		passEntry.Disable()
+		rememberChk.Disable()
+		submitBtn.Disable()
 		statusLbl.SetText("正在登录 Core…")
 		ws.launchBG(func(baseCtx context.Context) {
 			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 			defer cancel()
 			err := ws.comms.Login(ctx, u, p, rem)
 			doFyneUI(func() {
-				if ws.closed.Load() || baseCtx.Err() != nil {
+				if closed.Load() || ws.closed.Load() || baseCtx.Err() != nil {
+					inFlight.Store(false)
 					return
 				}
+				inFlight.Store(false)
 				if err != nil {
+					userEntry.Enable()
+					passEntry.Enable()
+					rememberChk.Enable()
+					submitBtn.Enable()
 					statusLbl.SetText(err.Error())
 					return
 				}
@@ -1058,6 +1073,9 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 		container.NewHBox(submitBtn),
 	)
 	popup = dialog.NewCustom("Core 操作员登录", "取消", content, ws.ctrl.window)
+	popup.SetOnClosed(func() {
+		closed.Store(true)
+	})
 	popup.Resize(fyne.NewSize(460, 280))
 	popup.Show()
 }
@@ -1072,20 +1090,33 @@ func (ws *windowsDesktopWorkspace) showSIMPINModal(cardID, readerName, equipment
 	statusLbl := guiLabel("提交前将先读取剩余尝试次数（<=2 次将拒绝自动提交）", false)
 
 	var popup dialog.Dialog
-	submitBtn := widget.NewButton("解锁 SIM PIN", func() {
+	var inFlight, closed atomic.Bool
+	var submitBtn *widget.Button
+	submitBtn = widget.NewButton("解锁 SIM PIN", func() {
+		if closed.Load() || !inFlight.CompareAndSwap(false, true) {
+			return
+		}
 		pin := pinEntry.Text
 		save := saveChk.Checked
 		pinEntry.SetText("")
+		pinEntry.Disable()
+		saveChk.Disable()
+		submitBtn.Disable()
 		statusLbl.SetText("正在校验并解锁 SIM PIN…")
 		ws.launchBG(func(baseCtx context.Context) {
 			ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 			defer cancel()
 			resp, err := ws.comms.UnlockSIMPIN(ctx, cardID, readerName, equipmentID, pin, save)
 			doFyneUI(func() {
-				if ws.closed.Load() || baseCtx.Err() != nil {
+				if closed.Load() || ws.closed.Load() || baseCtx.Err() != nil {
+					inFlight.Store(false)
 					return
 				}
+				inFlight.Store(false)
 				if err != nil {
+					pinEntry.Enable()
+					saveChk.Enable()
+					submitBtn.Enable()
 					statusLbl.SetText(err.Error())
 					return
 				}
@@ -1107,6 +1138,9 @@ func (ws *windowsDesktopWorkspace) showSIMPINModal(cardID, readerName, equipment
 		container.NewHBox(submitBtn),
 	)
 	popup = dialog.NewCustom("SIM PIN 解锁", "关闭", content, ws.ctrl.window)
+	popup.SetOnClosed(func() {
+		closed.Store(true)
+	})
 	popup.Resize(fyne.NewSize(440, 260))
 	popup.Show()
 }

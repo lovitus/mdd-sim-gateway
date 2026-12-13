@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,6 +94,7 @@ type Server struct {
 	policyVersion      atomic.Uint64
 	deviceProjCacheMu  sync.Mutex
 	deviceProjValid    bool
+	deviceProjRev      uint64
 	deviceProjHash     [sha256.Size]byte
 	deviceProjDevices  []DeviceProjection
 	wake               *wssWakeHub
@@ -716,7 +718,30 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 		server.mux.HandleFunc("GET /v1/browser/ws", server.browserState)
 		server.mux.HandleFunc("GET /v1/mobile/ws", server.mobileState)
 	}
+	server.wireStateChangeNotifiers()
 	return server
+}
+
+func (s *Server) wireStateChangeNotifiers() {
+	type stateChangeNotifier interface {
+		SetOnChange(func())
+	}
+	wire := func(candidate any) {
+		if candidate == nil {
+			return
+		}
+		if v := reflect.ValueOf(candidate); v.Kind() == reflect.Ptr && v.IsNil() {
+			return
+		}
+		if notifier, ok := candidate.(stateChangeNotifier); ok {
+			notifier.SetOnChange(s.NotifyStateChanged)
+		}
+	}
+	wire(s.replay)
+	wire(s.catalog)
+	wire(s.agents)
+	wire(s.cellularCalls)
+	wire(s.messages)
 }
 
 func (s *Server) browserState(response http.ResponseWriter, request *http.Request) {
@@ -788,6 +813,8 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 			cellularCallError = "cellular_call_state_unavailable"
 		}
 	}
+	var rawSnapshot DeviceSnapshot
+	hasDevices := false
 	if s.catalog != nil {
 		var err error
 		catalog, err = s.catalog.Snapshot()
@@ -799,22 +826,31 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 		// offline; omitting devices also prevents the browser from selecting any
 		// cellular endpoint until the dedicated projection is readable again.
 		if rawBindings, rawErr := s.catalog.RawModemBindings(); rawErr == nil {
-			devices = projectDevices(at, agents, catalog, lines, rawBindings).Devices
+			rawSnapshot = s.buildDeviceSnapshot(at, agents, catalog, lines, rawBindings)
+			hasDevices = true
 		}
 	} else {
-		devices = projectDevices(at, agents, catalog, lines, linecatalog.RawModemSnapshot{
+		rawSnapshot = s.buildDeviceSnapshot(at, agents, catalog, lines, linecatalog.RawModemSnapshot{
 			SchemaVersion: linecatalog.RawModemBindingSchemaVersion, Bindings: []linecatalog.RawModemBinding{},
-		}).Devices
+		})
+		hasDevices = true
 	}
-	if devices != nil && s.devicePresentation != nil {
-		s.overlayCachedPolicies(devices)
-		if projected, ok := s.cachedBrowserDevices(devices); ok {
-			devices = projected
-		} else if projected, err := s.currentDevices(); err == nil {
-			s.rememberBrowserDevices(devices, projected.Devices)
-			devices = projected.Devices
-		} else {
-			devices = nil
+	if hasDevices {
+		devices = rawSnapshot.Devices
+		if s.devicePresentation != nil {
+			if projected, ok := s.cachedBrowserDevices(rawSnapshot.Devices); ok {
+				devices = projected
+			} else {
+				s.deviceProjectionMu.Lock()
+				projected, projErr := s.devicePresentation.project(rawSnapshot)
+				s.deviceProjectionMu.Unlock()
+				if projErr == nil {
+					s.rememberBrowserDevices(rawSnapshot.Devices, projected.Devices)
+					devices = projected.Devices
+				} else {
+					devices = nil
+				}
+			}
 		}
 	}
 	return wsjson.Write(ctx, socket, BrowserSnapshot{
@@ -880,17 +916,23 @@ func (s *Server) ServeHTTP(response http.ResponseWriter, request *http.Request) 
 		if s.audit != nil {
 			s.audit.record(request, status, s.now())
 		}
-		if status >= 200 && status < 300 && strings.HasPrefix(request.URL.Path, "/v1/") {
-			if strings.HasSuffix(request.URL.Path, "/hide") {
+		if status >= 200 && status < 300 {
+			if strings.HasPrefix(request.URL.Path, "/v1/") {
+				if strings.HasSuffix(request.URL.Path, "/hide") {
+					s.invalidateBrowserDevices()
+				}
+				if strings.HasSuffix(request.URL.Path, "/policy") ||
+					strings.HasSuffix(request.URL.Path, "/profiles") ||
+					strings.HasSuffix(request.URL.Path, "/raw-modem") {
+					s.policyVersion.Add(1)
+					s.invalidateBrowserDevices()
+				}
+				s.notifyWSSSubscribers()
+			} else if request.URL.Path == "/api/auth/agent-credentials" ||
+				strings.HasPrefix(request.URL.Path, "/api/auth/agent-credentials/") {
 				s.invalidateBrowserDevices()
+				s.notifyWSSSubscribers()
 			}
-			if strings.HasSuffix(request.URL.Path, "/policy") ||
-				strings.HasSuffix(request.URL.Path, "/profiles") ||
-				strings.HasSuffix(request.URL.Path, "/raw-modem") {
-				s.policyVersion.Add(1)
-				s.invalidateBrowserDevices()
-			}
-			s.notifyWSSSubscribers()
 		}
 		return
 	}
@@ -936,12 +978,16 @@ func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjectio
 	if err != nil {
 		return nil, false
 	}
+	var rev uint64
+	if s.devicePresentation != nil {
+		rev = s.devicePresentation.Revision()
+	}
 	s.deviceProjCacheMu.Lock()
 	defer s.deviceProjCacheMu.Unlock()
-	if !s.deviceProjValid || hash != s.deviceProjHash {
+	if !s.deviceProjValid || s.deviceProjRev != rev || hash != s.deviceProjHash {
 		return nil, false
 	}
-	return append([]DeviceProjection(nil), s.deviceProjDevices...), true
+	return cloneDeviceProjections(s.deviceProjDevices), true
 }
 
 func (s *Server) rememberBrowserDevices(raw, projected []DeviceProjection) {
@@ -949,9 +995,14 @@ func (s *Server) rememberBrowserDevices(raw, projected []DeviceProjection) {
 	if err != nil {
 		return
 	}
+	var rev uint64
+	if s.devicePresentation != nil {
+		rev = s.devicePresentation.Revision()
+	}
 	s.deviceProjCacheMu.Lock()
+	s.deviceProjRev = rev
 	s.deviceProjHash = hash
-	s.deviceProjDevices = append([]DeviceProjection(nil), projected...)
+	s.deviceProjDevices = cloneDeviceProjections(projected)
 	s.deviceProjValid = true
 	s.deviceProjCacheMu.Unlock()
 }

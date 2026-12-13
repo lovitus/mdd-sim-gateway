@@ -27,15 +27,44 @@ var (
 	bucketNotify         = []byte("notification_source_outbox")
 	bucketCellularNotify = []byte("cellular_notification_source_outbox_v1")
 	bucketPurgedLines    = []byte("purged_lines_v1")
+	bucketIndexEvent     = []byte("index_event")
+	bucketIndexLine      = []byte("index_line")
+	bucketIndexLinePeer  = []byte("index_line_peer")
+	bucketIndexMsgPeer   = []byte("index_msg_peer")
 	keySchema            = []byte("schema_version")
+	keyIndexesVersion    = []byte("indexes_version")
+	indexesVersion       = []byte("1")
 	ErrConflict          = errors.New("message event ID conflict")
 	ErrWindowTooLarge    = errors.New("message receive window is too large")
 )
 
 type Store struct {
-	db        *bolt.DB
-	closeOnce sync.Once
-	closeErr  error
+	db         *bolt.DB
+	closeOnce  sync.Once
+	closeErr   error
+	onChangeMu sync.RWMutex
+	onChange   func()
+}
+
+func (store *Store) SetOnChange(fn func()) {
+	if store == nil {
+		return
+	}
+	store.onChangeMu.Lock()
+	store.onChange = fn
+	store.onChangeMu.Unlock()
+}
+
+func (store *Store) notifyChange() {
+	if store == nil {
+		return
+	}
+	store.onChangeMu.RLock()
+	fn := store.onChange
+	store.onChangeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func OpenStore(path string, timeout time.Duration) (*Store, error) {
@@ -82,10 +111,33 @@ func (store *Store) initialize() error {
 		if stored == nil {
 			var wire [8]byte
 			binary.BigEndian.PutUint64(wire[:], storeSchemaVersion)
-			return meta.Put(keySchema, wire[:])
-		}
-		if len(stored) != 8 || binary.BigEndian.Uint64(stored) != storeSchemaVersion {
+			if err := meta.Put(keySchema, wire[:]); err != nil {
+				return err
+			}
+		} else if len(stored) != 8 || binary.BigEndian.Uint64(stored) != storeSchemaVersion {
 			return errors.New("unsupported message store schema")
+		}
+		indexBuckets := [][]byte{bucketIndexEvent, bucketIndexLine, bucketIndexLinePeer, bucketIndexMsgPeer}
+		if !bytes.Equal(meta.Get(keyIndexesVersion), indexesVersion) {
+			for _, name := range indexBuckets {
+				if tx.Bucket(name) != nil {
+					if err := tx.DeleteBucket(name); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.CreateBucket(name); err != nil {
+					return err
+				}
+			}
+			if err := backfillIndexesTx(tx); err != nil {
+				return err
+			}
+			return meta.Put(keyIndexesVersion, indexesVersion)
+		}
+		for _, name := range indexBuckets {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -133,6 +185,7 @@ func (store *Store) accept(event Event, receivedAt time.Time, enqueueNotificatio
 	}
 	var record Record
 	stored := false
+	mutated := false
 	err = store.db.Update(func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketPurgedLines).Get([]byte(event.LineID)) != nil {
 			return errors.New("message line was permanently deleted")
@@ -154,7 +207,9 @@ func (store *Store) accept(event Event, receivedAt time.Time, enqueueNotificatio
 				return ErrConflict
 			}
 			if enqueueNotification && event.Kind == KindReceived && notificationTransport == "cellular" {
-				return putNotificationSource(tx, event, notificationCardID, notificationTransport, receivedAt)
+				var err error
+				mutated, err = putNotificationSource(tx, event, notificationCardID, notificationTransport, receivedAt)
+				return err
 			}
 			return nil
 		}
@@ -171,7 +226,7 @@ func (store *Store) accept(event Event, receivedAt time.Time, enqueueNotificatio
 			return err
 		}
 		if enqueueNotification && event.Kind == KindReceived {
-			if err := putNotificationSource(tx, event, notificationCardID, notificationTransport, receivedAt); err != nil {
+			if _, err := putNotificationSource(tx, event, notificationCardID, notificationTransport, receivedAt); err != nil {
 				return err
 			}
 		}
@@ -180,13 +235,20 @@ func (store *Store) accept(event Event, receivedAt time.Time, enqueueNotificatio
 				return err
 			}
 		}
+		if err := indexRecordTx(tx, recordKey[:], record); err != nil {
+			return err
+		}
 		stored = true
+		mutated = true
 		return nil
 	})
+	if err == nil && mutated {
+		store.notifyChange()
+	}
 	return record, stored, err
 }
 
-func putNotificationSource(tx *bolt.Tx, event Event, cardID, transport string, receivedAt time.Time) error {
+func putNotificationSource(tx *bolt.Tx, event Event, cardID, transport string, receivedAt time.Time) (bool, error) {
 	source := NotificationSource{
 		SchemaVersion: NotificationSourceSchemaVersion,
 		SourceID:      notificationSourceID(event, transport),
@@ -198,11 +260,11 @@ func putNotificationSource(tx *bolt.Tx, event Event, cardID, transport string, r
 		ReceivedAt:    receivedAt,
 	}
 	if err := source.Validate(); err != nil {
-		return err
+		return false, err
 	}
 	encoded, err := json.Marshal(source)
 	if err != nil {
-		return err
+		return false, err
 	}
 	bucket := tx.Bucket(bucketNotify)
 	if transport == "cellular" {
@@ -211,18 +273,21 @@ func putNotificationSource(tx *bolt.Tx, event Event, cardID, transport string, r
 	if prior := bucket.Get([]byte(source.SourceID)); prior != nil {
 		var existing NotificationSource
 		if json.Unmarshal(prior, &existing) != nil || existing.Validate() != nil {
-			return ErrConflict
+			return false, ErrConflict
 		}
 		if existing.Acked {
-			return nil
+			return false, nil
 		}
 		if existing.SourceID != source.SourceID || existing.LineID != source.LineID || existing.CardID != source.CardID ||
 			existing.Transport != source.Transport || existing.Sender != source.Sender || existing.Body != source.Body {
-			return ErrConflict
+			return false, ErrConflict
 		}
-		return nil
+		return false, nil
 	}
-	return bucket.Put([]byte(source.SourceID), encoded)
+	if err := bucket.Put([]byte(source.SourceID), encoded); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // PendingNotificationSources returns only new received-message facts written
@@ -271,42 +336,63 @@ func (store *Store) AckNotificationSource(sourceID string) error {
 	if !identifier(sourceID) {
 		return errors.New("invalid notification source identity")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	mutated := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		switch {
 		case strings.HasPrefix(sourceID, "cellular-sms-"):
-			return ackNotificationSourceInBucket(tx.Bucket(bucketCellularNotify), sourceID)
+			var err error
+			mutated, err = ackNotificationSourceInBucket(tx.Bucket(bucketCellularNotify), sourceID)
+			return err
 		case strings.HasPrefix(sourceID, "vowifi-sms-"):
 			if tx.Bucket(bucketNotify).Get([]byte(sourceID)) != nil {
-				return ackNotificationSourceInBucket(tx.Bucket(bucketNotify), sourceID)
+				var err error
+				mutated, err = ackNotificationSourceInBucket(tx.Bucket(bucketNotify), sourceID)
+				return err
+			}
+			if tx.Bucket(bucketCellularNotify).Get([]byte(sourceID)) != nil {
+				mutated = true
 			}
 			return tx.Bucket(bucketCellularNotify).Delete([]byte(sourceID))
 		default:
+			if tx.Bucket(bucketNotify).Get([]byte(sourceID)) != nil {
+				mutated = true
+			}
 			if err := tx.Bucket(bucketNotify).Delete([]byte(sourceID)); err != nil {
 				return err
+			}
+			if tx.Bucket(bucketCellularNotify).Get([]byte(sourceID)) != nil {
+				mutated = true
 			}
 			return tx.Bucket(bucketCellularNotify).Delete([]byte(sourceID))
 		}
 	})
+	if err == nil && mutated {
+		store.notifyChange()
+	}
+	return err
 }
 
-func ackNotificationSourceInBucket(bucket *bolt.Bucket, sourceID string) error {
+func ackNotificationSourceInBucket(bucket *bolt.Bucket, sourceID string) (bool, error) {
 	wire := bucket.Get([]byte(sourceID))
 	if wire == nil {
-		return nil
+		return false, nil
 	}
 	var source NotificationSource
 	if json.Unmarshal(wire, &source) != nil || source.Validate() != nil {
-		return ErrInvalidNotificationSource
+		return false, ErrInvalidNotificationSource
 	}
 	if source.Acked {
-		return nil
+		return false, nil
 	}
 	source.Acked, source.CardID, source.Sender, source.Body = true, "", "", ""
 	encoded, err := json.Marshal(source)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return bucket.Put([]byte(sourceID), encoded)
+	if err := bucket.Put([]byte(sourceID), encoded); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 type deliveryLink struct {
@@ -395,22 +481,52 @@ func (store *Store) ListTransport(lineID, transport string, limit int) ([]Record
 	}
 	result := make([]Record, 0, limit)
 	err := store.db.View(func(tx *bolt.Tx) error {
-		cursor := tx.Bucket(bucketRecords).Cursor()
-		for key, value := cursor.Last(); key != nil && len(result) < limit; key, value = cursor.Prev() {
+		recordsBucket := tx.Bucket(bucketRecords)
+		decodeAndAppend := func(value []byte) error {
 			var record Record
 			if err := json.Unmarshal(value, &record); err != nil {
 				return fmt.Errorf("decode message record: %w", err)
 			}
-			if record.Kind == KindDelivery && strings.TrimSpace(record.MessageID) == "" {
-				if messageID, part, found := resolveDeliveryLink(tx.Bucket(bucketLinks), record.Event, inferTransport(record.Event)); found {
-					record.MessageID, record.Part = messageID, part
-				}
-			}
 			if record.Transport == "" {
 				record.Transport = inferTransport(record.Event)
 			}
+			if record.Kind == KindDelivery && strings.TrimSpace(record.MessageID) == "" {
+				if messageID, part, found := resolveDeliveryLink(tx.Bucket(bucketLinks), record.Event, record.Transport); found {
+					record.MessageID, record.Part = messageID, part
+				}
+			}
 			if (lineID == "" || record.LineID == lineID) && (transport == "" || record.Transport == transport) {
 				result = append(result, record)
+			}
+			return nil
+		}
+		if lineID != "" {
+			var seqs [][]byte
+			if transport != "" {
+				seqs = collectReversePrefixSeqs(tx.Bucket(bucketIndexLine), encodeKey(lineID, transport), 0, limit)
+			} else {
+				vowifiSeqs := collectReversePrefixSeqs(tx.Bucket(bucketIndexLine), encodeKey(lineID, "vowifi"), 0, limit)
+				cellSeqs := collectReversePrefixSeqs(tx.Bucket(bucketIndexLine), encodeKey(lineID, "cellular"), 0, limit)
+				seqs = mergeDescSeqs(vowifiSeqs, cellSeqs, limit)
+			}
+			for _, seq := range seqs {
+				value := recordsBucket.Get(seq)
+				if value == nil {
+					continue
+				}
+				if err := decodeAndAppend(value); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		cursor := recordsBucket.Cursor()
+		for key, value := cursor.Last(); key != nil && len(result) < limit; key, value = cursor.Prev() {
+			if len(key) != 8 {
+				continue
+			}
+			if err := decodeAndAppend(value); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -437,56 +553,145 @@ func (store *Store) DeleteHistory(lineID, transport, peer string, eventIDs []str
 	}
 	deleted := 0
 	err := store.db.Update(func(tx *bolt.Tx) error {
-		peersByTransport := make(map[string]map[string]string)
-		if peer != "" {
-			for _, scope := range []string{"vowifi", "cellular"} {
-				if transport != "" && scope != transport {
-					continue
+		scopes := []string{"vowifi", "cellular"}
+		if transport != "" {
+			scopes = []string{transport}
+		}
+		matched := make(map[string]struct{})
+		recordsBucket := tx.Bucket(bucketRecords)
+		idxLine := tx.Bucket(bucketIndexLine)
+		idxLinePeer := tx.Bucket(bucketIndexLinePeer)
+		idxEvent := tx.Bucket(bucketIndexEvent)
+
+		if all {
+			for _, scope := range scopes {
+				prefix := encodeKey(lineID, scope)
+				cursor := idxLine.Cursor()
+				for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+					seq := key[len(prefix):]
+					if len(seq) == 8 {
+						matched[string(seq)] = struct{}{}
+					}
 				}
-				peers, err := historyPeers(tx, lineID, scope)
-				if err != nil {
-					return err
+			}
+		} else {
+			if peer != "" {
+				for _, scope := range scopes {
+					prefix := encodeKey(lineID, scope, peer)
+					cursor := idxLinePeer.Cursor()
+					for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+						seq := key[len(prefix):]
+						if len(seq) == 8 {
+							matched[string(seq)] = struct{}{}
+						}
+					}
 				}
-				peersByTransport[scope] = peers
+			}
+			for id := range wanted {
+				prefix := encodeKey(id)
+				cursor := idxEvent.Cursor()
+				for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+					seq := key[len(prefix):]
+					if len(seq) != 8 {
+						continue
+					}
+					value := recordsBucket.Get(seq)
+					if value == nil {
+						continue
+					}
+					var record Record
+					if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
+						return errors.New("stored message record is invalid")
+					}
+					if record.Transport == "" {
+						record.Transport = inferTransport(record.Event)
+					}
+					if record.LineID == lineID && (transport == "" || record.Transport == transport) {
+						matched[string(seq)] = struct{}{}
+					}
+				}
 			}
 		}
-		bucket := tx.Bucket(bucketRecords)
-		cursor := bucket.Cursor()
-		keys := make([][]byte, 0)
-		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
-			var record Record
-			if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
-				return errors.New("stored message record is invalid")
-			}
-			if record.Transport == "" {
-				record.Transport = inferTransport(record.Event)
-			}
-			if record.LineID != lineID || transport != "" && record.Transport != transport {
+
+		if len(matched) == 0 {
+			return nil
+		}
+		seqs := make([][]byte, 0, len(matched))
+		for raw := range matched {
+			seqs = append(seqs, []byte(raw))
+		}
+		sort.Slice(seqs, func(i, j int) bool { return bytes.Compare(seqs[i], seqs[j]) < 0 })
+
+		type msgPeerScope struct {
+			lineID, transport, messageID string
+		}
+		peerDeltas := make(map[msgPeerScope]map[string]int)
+
+		for _, seq := range seqs {
+			value := recordsBucket.Get(seq)
+			if value == nil {
 				continue
 			}
-			matches := all
-			if peer != "" {
-				resolved, err := historyRecord(tx, value)
+			record, err := historyRecord(tx, value)
+			if err != nil || record.Event.Validate() != nil {
+				return errors.New("stored message record is invalid")
+			}
+			directPeer := historyPeer(record)
+			indexedPeer := directPeer
+			if indexedPeer == "" && strings.TrimSpace(record.MessageID) != "" {
+				resolved, err := uniqueMsgPeerTx(tx, record.LineID, record.Transport, record.MessageID)
 				if err != nil {
 					return err
 				}
-				matches = resolvedHistoryPeer(resolved, peersByTransport[record.Transport]) == peer
+				indexedPeer = resolved
 			}
-			if _, exact := wanted[record.EventID]; exact {
-				matches = true
+			if directPeer != "" && strings.TrimSpace(record.MessageID) != "" {
+				scope := msgPeerScope{record.LineID, record.Transport, record.MessageID}
+				if peerDeltas[scope] == nil {
+					peerDeltas[scope] = make(map[string]int)
+				}
+				peerDeltas[scope][directPeer]++
 			}
-			if matches {
-				keys = append(keys, append([]byte(nil), key...))
+			if err := recordsBucket.Delete(seq); err != nil {
+				return err
 			}
-		}
-		for _, key := range keys {
-			if err := bucket.Delete(key); err != nil {
+			if err := idxEvent.Delete(append(encodeKey(record.EventID), seq...)); err != nil {
+				return err
+			}
+			if err := idxLine.Delete(append(encodeKey(record.LineID, record.Transport), seq...)); err != nil {
+				return err
+			}
+			if err := idxLinePeer.Delete(append(encodeKey(record.LineID, record.Transport, indexedPeer), seq...)); err != nil {
 				return err
 			}
 			deleted++
 		}
+
+		for scope, counts := range peerDeltas {
+			oldUnique, err := uniqueMsgPeerTx(tx, scope.lineID, scope.transport, scope.messageID)
+			if err != nil {
+				return err
+			}
+			for p, dec := range counts {
+				if _, _, err := adjustMsgPeerTx(tx, scope.lineID, scope.transport, scope.messageID, p, -dec); err != nil {
+					return err
+				}
+			}
+			newUnique, err := uniqueMsgPeerTx(tx, scope.lineID, scope.transport, scope.messageID)
+			if err != nil {
+				return err
+			}
+			if oldUnique != newUnique {
+				if err := reindexPeerlessDeliveriesTx(tx, scope.lineID, scope.transport, scope.messageID, oldUnique, newUnique); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
 	})
+	if err == nil && deleted > 0 {
+		store.notifyChange()
+	}
 	return deleted, err
 }
 
@@ -498,77 +703,64 @@ func (store *Store) PurgeLine(lineID string) error {
 	if !identifier(lineID) {
 		return errors.New("invalid message purge line identity")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
-		if err := tx.Bucket(bucketPurgedLines).Put([]byte(lineID), []byte{1}); err != nil {
-			return err
+	mutated := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
+		purgedBucket := tx.Bucket(bucketPurgedLines)
+		if purgedBucket.Get([]byte(lineID)) == nil {
+			if err := purgedBucket.Put([]byte(lineID), []byte{1}); err != nil {
+				return err
+			}
+			mutated = true
 		}
 		var identityKeys [][]byte
-		for _, bucketName := range [][]byte{bucketRecords, bucketNotify, bucketCellularNotify} {
-			bucket := tx.Bucket(bucketName)
-			var keys [][]byte
-			if err := bucket.ForEach(func(key, value []byte) error {
-				matches := false
-				if bytes.Equal(bucketName, bucketRecords) {
-					var record Record
-					if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
-						return errors.New("stored message record is invalid")
-					}
-					matches = record.LineID == lineID
-					if matches {
-						identityKeys = append(identityKeys, append([]byte(nil), eventIdentity(record.Event)...))
-					}
-				} else {
-					var source NotificationSource
-					if json.Unmarshal(value, &source) != nil || source.Validate() != nil {
-						return errors.New("stored notification source is invalid")
-					}
-					matches = source.LineID == lineID
-				}
-				if matches {
-					keys = append(keys, append([]byte(nil), key...))
-				}
-				return nil
-			}); err != nil {
-				return err
+		recordsBucket := tx.Bucket(bucketRecords)
+		idxEvent := tx.Bucket(bucketIndexEvent)
+		idxLine := tx.Bucket(bucketIndexLine)
+		for _, scope := range []string{"vowifi", "cellular"} {
+			linePrefix := encodeKey(lineID, scope)
+			cursor := idxLine.Cursor()
+			var idxKeys [][]byte
+			for key, _ := cursor.Seek(linePrefix); key != nil && bytes.HasPrefix(key, linePrefix); key, _ = cursor.Next() {
+				idxKeys = append(idxKeys, append([]byte(nil), key...))
 			}
-			for _, key := range keys {
-				if err := bucket.Delete(key); err != nil {
+			for _, idxKey := range idxKeys {
+				seq := idxKey[len(linePrefix):]
+				if len(seq) == 8 {
+					if value := recordsBucket.Get(seq); value != nil {
+						var record Record
+						if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
+							return errors.New("stored message record is invalid")
+						}
+						identityKeys = append(identityKeys, append([]byte(nil), eventIdentity(record.Event)...))
+						if err := recordsBucket.Delete(seq); err != nil {
+							return err
+						}
+						if err := idxEvent.Delete(append(encodeKey(record.EventID), seq...)); err != nil {
+							return err
+						}
+						mutated = true
+					}
+				}
+				if err := idxLine.Delete(idxKey); err != nil {
 					return err
 				}
+				mutated = true
 			}
 		}
-		for _, key := range identityKeys {
-			if err := tx.Bucket(bucketIDs).Delete(key); err != nil {
-				return err
+		lineSegPrefix := encodeKey(lineID)
+		for _, bucketName := range [][]byte{bucketIndexLinePeer, bucketIndexMsgPeer} {
+			b := tx.Bucket(bucketName)
+			c := b.Cursor()
+			var keys [][]byte
+			for key, _ := c.Seek(lineSegPrefix); key != nil && bytes.HasPrefix(key, lineSegPrefix); key, _ = c.Next() {
+				keys = append(keys, append([]byte(nil), key...))
 			}
-		}
-		links := tx.Bucket(bucketLinks)
-		prefix := []byte(lineID + "\x00")
-		cursor := links.Cursor()
-		var linkKeys [][]byte
-		for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
-			linkKeys = append(linkKeys, append([]byte(nil), key...))
-		}
-		for _, key := range linkKeys {
-			if err := links.Delete(key); err != nil {
-				return err
+			for _, key := range keys {
+				if err := b.Delete(key); err != nil {
+					return err
+				}
+				mutated = true
 			}
-		}
-		return nil
-	})
-}
-
-// RetainLine freezes existing user-visible history while removing queued
-// notification payload. The tombstone prevents a late Provider retry from
-// appending to the retired business identity.
-func (store *Store) RetainLine(lineID string) error {
-	lineID = strings.TrimSpace(lineID)
-	if !identifier(lineID) {
-		return errors.New("invalid message retention line identity")
-	}
-	return store.db.Update(func(tx *bolt.Tx) error {
-		if err := tx.Bucket(bucketPurgedLines).Put([]byte(lineID), []byte{1}); err != nil {
-			return err
 		}
 		for _, bucketName := range [][]byte{bucketNotify, bucketCellularNotify} {
 			bucket := tx.Bucket(bucketName)
@@ -589,10 +781,83 @@ func (store *Store) RetainLine(lineID string) error {
 				if err := bucket.Delete(key); err != nil {
 					return err
 				}
+				mutated = true
+			}
+		}
+		for _, key := range identityKeys {
+			if tx.Bucket(bucketIDs).Get(key) != nil {
+				if err := tx.Bucket(bucketIDs).Delete(key); err != nil {
+					return err
+				}
+				mutated = true
+			}
+		}
+		links := tx.Bucket(bucketLinks)
+		prefix := []byte(lineID + "\x00")
+		cursor := links.Cursor()
+		var linkKeys [][]byte
+		for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+			linkKeys = append(linkKeys, append([]byte(nil), key...))
+		}
+		for _, key := range linkKeys {
+			if err := links.Delete(key); err != nil {
+				return err
+			}
+			mutated = true
+		}
+		return nil
+	})
+	if err == nil && mutated {
+		store.notifyChange()
+	}
+	return err
+}
+
+// RetainLine freezes existing user-visible history while removing queued
+// notification payload. The tombstone prevents a late Provider retry from
+// appending to the retired business identity.
+func (store *Store) RetainLine(lineID string) error {
+	lineID = strings.TrimSpace(lineID)
+	if !identifier(lineID) {
+		return errors.New("invalid message retention line identity")
+	}
+	mutated := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
+		purgedBucket := tx.Bucket(bucketPurgedLines)
+		if purgedBucket.Get([]byte(lineID)) == nil {
+			if err := purgedBucket.Put([]byte(lineID), []byte{1}); err != nil {
+				return err
+			}
+			mutated = true
+		}
+		for _, bucketName := range [][]byte{bucketNotify, bucketCellularNotify} {
+			bucket := tx.Bucket(bucketName)
+			var keys [][]byte
+			if err := bucket.ForEach(func(key, value []byte) error {
+				var source NotificationSource
+				if json.Unmarshal(value, &source) != nil || source.Validate() != nil {
+					return errors.New("stored notification source is invalid")
+				}
+				if source.LineID == lineID {
+					keys = append(keys, append([]byte(nil), key...))
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, key := range keys {
+				if err := bucket.Delete(key); err != nil {
+					return err
+				}
+				mutated = true
 			}
 		}
 		return nil
 	})
+	if err == nil && mutated {
+		store.notifyChange()
+	}
+	return err
 }
 
 func inferTransport(event Event) string {
@@ -613,18 +878,31 @@ func (store *Store) Window(lineID string, start, end time.Time, limit int) ([]Re
 	}
 	result := make([]Record, 0)
 	err := store.db.View(func(tx *bolt.Tx) error {
-		cursor := tx.Bucket(bucketRecords).Cursor()
-		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
-			var record Record
-			if err := json.Unmarshal(value, &record); err != nil {
-				return fmt.Errorf("decode message record: %w", err)
-			}
-			if record.LineID != lineID || record.ReceivedAt.Before(start) || record.ReceivedAt.After(end) {
-				continue
-			}
-			result = append(result, record)
-			if len(result) > limit {
-				return ErrWindowTooLarge
+		recordsBucket := tx.Bucket(bucketRecords)
+		idxLine := tx.Bucket(bucketIndexLine)
+		for _, scope := range []string{"vowifi", "cellular"} {
+			prefix := encodeKey(lineID, scope)
+			cursor := idxLine.Cursor()
+			for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+				seq := key[len(prefix):]
+				if len(seq) != 8 {
+					continue
+				}
+				value := recordsBucket.Get(seq)
+				if value == nil {
+					continue
+				}
+				var record Record
+				if err := json.Unmarshal(value, &record); err != nil {
+					return fmt.Errorf("decode message record: %w", err)
+				}
+				if record.LineID != lineID || record.ReceivedAt.Before(start) || record.ReceivedAt.After(end) {
+					continue
+				}
+				result = append(result, record)
+				if len(result) > limit {
+					return ErrWindowTooLarge
+				}
 			}
 		}
 		return nil
@@ -651,8 +929,14 @@ func (store *Store) Find(lineID, providerID, eventID string) (Record, bool, erro
 	var result Record
 	found := false
 	err := store.db.View(func(tx *bolt.Tx) error {
-		cursor := tx.Bucket(bucketRecords).Cursor()
-		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
+		recordsBucket := tx.Bucket(bucketRecords)
+		idxEvent := tx.Bucket(bucketIndexEvent)
+		prefix := encodeKey(eventID)
+		for _, seq := range collectReversePrefixSeqs(idxEvent, prefix, 0, 0) {
+			value := recordsBucket.Get(seq)
+			if value == nil {
+				continue
+			}
 			var record Record
 			if err := json.Unmarshal(value, &record); err != nil {
 				return fmt.Errorf("decode message record: %w", err)
@@ -678,13 +962,25 @@ func (store *Store) FindEvent(lineID, eventID string) (Record, bool, error) {
 	var result Record
 	found := false
 	err := store.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucketRecords).ForEach(func(_, value []byte) error {
+		recordsBucket := tx.Bucket(bucketRecords)
+		idxEvent := tx.Bucket(bucketIndexEvent)
+		prefix := encodeKey(eventID)
+		cursor := idxEvent.Cursor()
+		for key, _ := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+			seq := key[len(prefix):]
+			if len(seq) != 8 {
+				continue
+			}
+			value := recordsBucket.Get(seq)
+			if value == nil {
+				continue
+			}
 			var record Record
 			if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
 				return errors.New("stored message record is invalid")
 			}
 			if lineID != "" && record.LineID != lineID || record.EventID != eventID {
-				return nil
+				continue
 			}
 			if found {
 				left, right := result.Event, record.Event
@@ -697,8 +993,8 @@ func (store *Store) FindEvent(lineID, eventID string) (Record, bool, error) {
 				}
 			}
 			result, found = record, true
-			return nil
-		})
+		}
+		return nil
 	})
 	return result, found, err
 }
@@ -718,4 +1014,271 @@ func eventIdentity(event Event) []byte {
 func notificationSourceID(event Event, transport string) string {
 	digest := sha256.Sum256(eventIdentity(event))
 	return transport + "-sms-" + fmt.Sprintf("%x", digest[:16])
+}
+
+func encodeKey(segments ...string) []byte {
+	total := 0
+	for _, s := range segments {
+		total += 4 + len(s) + 1
+	}
+	buf := make([]byte, 0, total)
+	var lenBuf [4]byte
+	for _, s := range segments {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+		buf = append(buf, lenBuf[:]...)
+		buf = append(buf, s...)
+		buf = append(buf, 0)
+	}
+	return buf
+}
+
+func decodeKey(key []byte, numSegments int) ([]string, []byte, bool) {
+	segments := make([]string, 0, numSegments)
+	pos := 0
+	for i := 0; i < numSegments; i++ {
+		if pos+4 > len(key) {
+			return nil, nil, false
+		}
+		n := int(binary.BigEndian.Uint32(key[pos : pos+4]))
+		pos += 4
+		if n < 0 || pos+n+1 > len(key) || key[pos+n] != 0 {
+			return nil, nil, false
+		}
+		segments = append(segments, string(key[pos:pos+n]))
+		pos += n + 1
+	}
+	return segments, key[pos:], true
+}
+
+func prefixUpperBound(prefix []byte) ([]byte, bool) {
+	upper := append([]byte(nil), prefix...)
+	for i := len(upper) - 1; i >= 0; i-- {
+		if upper[i] < 0xff {
+			upper[i]++
+			return upper[:i+1], true
+		}
+	}
+	return nil, false
+}
+
+func seekReversePrefix(cursor *bolt.Cursor, prefix []byte, boundary uint64) ([]byte, []byte) {
+	if boundary > 0 {
+		var encoded [8]byte
+		binary.BigEndian.PutUint64(encoded[:], boundary)
+		seekKey := append(append([]byte(nil), prefix...), encoded[:]...)
+		key, val := cursor.Seek(seekKey)
+		if key == nil {
+			key, val = cursor.Last()
+		} else {
+			key, val = cursor.Prev()
+		}
+		if key != nil && bytes.HasPrefix(key, prefix) {
+			return key, val
+		}
+		return nil, nil
+	}
+	upper, ok := prefixUpperBound(prefix)
+	var key, val []byte
+	if ok {
+		key, val = cursor.Seek(upper)
+		if key == nil {
+			key, val = cursor.Last()
+		} else {
+			key, val = cursor.Prev()
+		}
+	} else {
+		key, val = cursor.Last()
+	}
+	if key != nil && bytes.HasPrefix(key, prefix) {
+		return key, val
+	}
+	return nil, nil
+}
+
+func collectReversePrefixSeqs(bucket *bolt.Bucket, prefix []byte, boundary uint64, limit int) [][]byte {
+	cursor := bucket.Cursor()
+	var seqs [][]byte
+	for key, _ := seekReversePrefix(cursor, prefix, boundary); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Prev() {
+		seq := key[len(prefix):]
+		if len(seq) != 8 {
+			continue
+		}
+		seqs = append(seqs, append([]byte(nil), seq...))
+		if limit > 0 && len(seqs) >= limit {
+			break
+		}
+	}
+	return seqs
+}
+
+func mergeDescSeqs(a, b [][]byte, limit int) [][]byte {
+	result := make([][]byte, 0, min(len(a)+len(b), limit))
+	i, j := 0, 0
+	for len(result) < limit && (i < len(a) || j < len(b)) {
+		if j >= len(b) || (i < len(a) && bytes.Compare(a[i], b[j]) >= 0) {
+			result = append(result, a[i])
+			i++
+		} else {
+			result = append(result, b[j])
+			j++
+		}
+	}
+	return result
+}
+
+func backfillIndexesTx(tx *bolt.Tx) error {
+	cursor := tx.Bucket(bucketRecords).Cursor()
+	for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+		if len(key) != 8 {
+			continue
+		}
+		var record Record
+		if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
+			continue
+		}
+		if record.Transport == "" {
+			record.Transport = inferTransport(record.Event)
+		}
+		if record.Kind == KindDelivery && strings.TrimSpace(record.MessageID) == "" {
+			if id, part, ok := resolveDeliveryLink(tx.Bucket(bucketLinks), record.Event, record.Transport); ok {
+				record.MessageID, record.Part = id, part
+			}
+		}
+		if err := indexRecordTx(tx, key, record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func indexRecordTx(tx *bolt.Tx, seq []byte, record Record) error {
+	if record.Transport == "" {
+		record.Transport = inferTransport(record.Event)
+	}
+	if err := tx.Bucket(bucketIndexEvent).Put(append(encodeKey(record.EventID), seq...), []byte{}); err != nil {
+		return err
+	}
+	if err := tx.Bucket(bucketIndexLine).Put(append(encodeKey(record.LineID, record.Transport), seq...), []byte{}); err != nil {
+		return err
+	}
+	directPeer := historyPeer(record)
+	resolvedPeer := directPeer
+	if resolvedPeer == "" && strings.TrimSpace(record.MessageID) != "" {
+		var err error
+		resolvedPeer, err = uniqueMsgPeerTx(tx, record.LineID, record.Transport, record.MessageID)
+		if err != nil {
+			return err
+		}
+	}
+	if err := tx.Bucket(bucketIndexLinePeer).Put(append(encodeKey(record.LineID, record.Transport, resolvedPeer), seq...), []byte{}); err != nil {
+		return err
+	}
+	if directPeer != "" && strings.TrimSpace(record.MessageID) != "" {
+		oldUnique, newUnique, err := adjustMsgPeerTx(tx, record.LineID, record.Transport, record.MessageID, directPeer, 1)
+		if err != nil {
+			return err
+		}
+		if oldUnique != newUnique {
+			return reindexPeerlessDeliveriesTx(tx, record.LineID, record.Transport, record.MessageID, oldUnique, newUnique)
+		}
+	}
+	return nil
+}
+
+func adjustMsgPeerTx(tx *bolt.Tx, lineID, transport, messageID, peer string, delta int) (string, string, error) {
+	bucket := tx.Bucket(bucketIndexMsgPeer)
+	key := encodeKey(lineID, transport, messageID)
+	counts := make(map[string]uint32)
+	if raw := bucket.Get(key); raw != nil {
+		if err := json.Unmarshal(raw, &counts); err != nil {
+			return "", "", err
+		}
+	}
+	oldUnique := uniquePeerFromMap(counts)
+	if delta > 0 {
+		counts[peer] += uint32(delta)
+	} else if delta < 0 {
+		dec := uint32(-delta)
+		if counts[peer] <= dec {
+			delete(counts, peer)
+		} else {
+			counts[peer] -= dec
+		}
+	}
+	newUnique := uniquePeerFromMap(counts)
+	if len(counts) == 0 {
+		if bucket.Get(key) != nil {
+			if err := bucket.Delete(key); err != nil {
+				return "", "", err
+			}
+		}
+		return oldUnique, newUnique, nil
+	}
+	encoded, err := json.Marshal(counts)
+	if err != nil {
+		return "", "", err
+	}
+	if err := bucket.Put(key, encoded); err != nil {
+		return "", "", err
+	}
+	return oldUnique, newUnique, nil
+}
+
+func uniquePeerFromMap(counts map[string]uint32) string {
+	if len(counts) != 1 {
+		return ""
+	}
+	for peer, count := range counts {
+		if count > 0 {
+			return peer
+		}
+	}
+	return ""
+}
+
+func uniqueMsgPeerTx(tx *bolt.Tx, lineID, transport, messageID string) (string, error) {
+	raw := tx.Bucket(bucketIndexMsgPeer).Get(encodeKey(lineID, transport, messageID))
+	if raw == nil {
+		return "", nil
+	}
+	var counts map[string]uint32
+	if err := json.Unmarshal(raw, &counts); err != nil {
+		return "", err
+	}
+	return uniquePeerFromMap(counts), nil
+}
+
+func reindexPeerlessDeliveriesTx(tx *bolt.Tx, lineID, transport, messageID, fromPeer, toPeer string) error {
+	idxLinePeer := tx.Bucket(bucketIndexLinePeer)
+	recordsBucket := tx.Bucket(bucketRecords)
+	fromPrefix := encodeKey(lineID, transport, fromPeer)
+	toPrefix := encodeKey(lineID, transport, toPeer)
+	var toMove [][]byte
+	cursor := idxLinePeer.Cursor()
+	for key, _ := cursor.Seek(fromPrefix); key != nil && bytes.HasPrefix(key, fromPrefix); key, _ = cursor.Next() {
+		seq := key[len(fromPrefix):]
+		if len(seq) != 8 {
+			continue
+		}
+		val := recordsBucket.Get(seq)
+		if val == nil {
+			continue
+		}
+		rec, err := historyRecord(tx, val)
+		if err != nil {
+			return err
+		}
+		if historyPeer(rec) == "" && rec.MessageID == messageID {
+			toMove = append(toMove, append([]byte(nil), seq...))
+		}
+	}
+	for _, seq := range toMove {
+		if err := idxLinePeer.Delete(append(append([]byte(nil), fromPrefix...), seq...)); err != nil {
+			return err
+		}
+		if err := idxLinePeer.Put(append(append([]byte(nil), toPrefix...), seq...), []byte{}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

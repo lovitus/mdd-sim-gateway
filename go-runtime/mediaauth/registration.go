@@ -12,9 +12,20 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const maximumRegistrationBytes = 16 << 10
+
+var defaultRegistrationHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 type RegistrationHandler struct {
 	directory *ProviderDirectory
@@ -127,12 +138,12 @@ func (client RegistrationClient) request(ctx context.Context, method string, val
 	}
 	request.Header.Set("Authorization", "Bearer "+client.Token)
 	request.Header.Set("Content-Type", "application/json")
-	httpClient := &http.Client{}
+	httpClient := defaultRegistrationHTTPClient
 	if client.HTTPClient != nil {
 		clone := *client.HTTPClient
+		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &clone
 	}
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := httpClient.Do(request)
 	if err != nil {
 		return err

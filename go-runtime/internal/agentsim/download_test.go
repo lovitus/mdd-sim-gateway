@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,17 +206,159 @@ func waitForStoredDownload(t *testing.T, manager *Manager, operationID string) a
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		manager.downloadMu.Lock()
-		job := manager.downloads[operationID]
-		manager.downloadMu.Unlock()
-		if job != nil {
-			status := job.snapshot()
-			if downloadTerminal(status.State) {
-				return status
+		record, found, err := manager.downloadStore.Get(operationID)
+		if err != nil {
+			t.Fatalf("downloadStore.Get(%q): %v", operationID, err)
+		}
+		if found && downloadTerminal(record.Job.State) {
+			manager.downloadMu.Lock()
+			_, stillBuffered := manager.downloads[operationID]
+			manager.downloadMu.Unlock()
+			if !stillBuffered {
+				return cloneDownloadJob(record.Job)
 			}
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Fatal("stored download did not reach a terminal state")
+	t.Fatal("stored download did not reach a terminal state and evict from memory")
 	return agentlink.EUICCDownloadJob{}
+}
+
+func TestEUICCDownloadEvictsTerminalFromMemoryAndUpdatesLatestDownloads(t *testing.T) {
+	card := euiccCard(t, emptyProfileResponse())
+	store, err := OpenDownloadStore(t.TempDir()+"/downloads.db", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager, err := NewManagerWithDownloadStore(fakeConnector{cards: map[string]*fakeCard{"reader": card}}, nil, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.downloadProfile = func(_ context.Context, _ Card, _ agentlink.EUICCDownloadRequest, _ []byte,
+		progress func(agentlink.EUICCDownloadStage), _ func(*agentlink.EUICCDownloadMetadata)) error {
+		progress(agentlink.EUICCDownloadStageAuthenticateServer)
+		return errors.New("pre-install stop")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.Run(ctx, agentreader.Reader{Name: "reader", CardPresent: true, SessionGeneration: "insertion-1"})
+	}()
+	waitForSession(t, manager, "insertion-1")
+
+	req := downloadStartRequestForTest("download-evict-1")
+	started := manager.ExecuteEUICCDownload(context.Background(), req)
+	if started.Failure != nil {
+		t.Fatalf("start=%+v", started)
+	}
+	terminal := waitForDownload(t, manager, req)
+	if terminal.State != agentlink.EUICCDownloadFailed {
+		t.Fatalf("terminal=%+v", terminal)
+	}
+
+	// Verify terminal download was evicted from manager.downloads after downloadStore.Mark succeeded.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		manager.downloadMu.Lock()
+		_, stillInMap := manager.downloads[req.OperationID]
+		manager.downloadMu.Unlock()
+		if !stillInMap {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	manager.downloadMu.Lock()
+	_, stillInMap := manager.downloads[req.OperationID]
+	manager.downloadMu.Unlock()
+	if stillInMap {
+		t.Fatalf("terminal download %q was not evicted from manager.downloads", req.OperationID)
+	}
+
+	// Sessions() MUST still surface the latest download for this EID via latestDownloads.
+	views := manager.Sessions()
+	if len(views) != 1 || views[0].EUICC == nil || views[0].EUICC.Download == nil ||
+		views[0].EUICC.Download.OperationID != req.OperationID ||
+		views[0].EUICC.Download.Job.State != agentlink.EUICCDownloadFailed {
+		t.Fatalf("Sessions() did not preserve latest download after eviction: %+v", views)
+	}
+
+	// Idempotent replay after eviction MUST return stored result without re-inserting into manager.downloads.
+	replayed := manager.ExecuteEUICCDownload(context.Background(), req)
+	if replayed.Failure != nil || replayed.Job == nil || replayed.Job.State != agentlink.EUICCDownloadFailed {
+		t.Fatalf("replayed=%+v", replayed)
+	}
+	manager.downloadMu.Lock()
+	_, reInserted := manager.downloads[req.OperationID]
+	manager.downloadMu.Unlock()
+	if reInserted {
+		t.Fatal("startEUICCDownload re-inserted completed/terminal record from downloadStore into manager.downloads")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestEUICCDownloadWithoutStoreCapsTerminalAndSessionsConcurrent(t *testing.T) {
+	card := euiccCard(t, emptyProfileResponse())
+	manager, err := NewManager(fakeConnector{cards: map[string]*fakeCard{"reader": card}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.downloadProfile = func(_ context.Context, _ Card, _ agentlink.EUICCDownloadRequest, _ []byte,
+		_ func(agentlink.EUICCDownloadStage), _ func(*agentlink.EUICCDownloadMetadata)) error {
+		return errors.New("bounded fail")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.Run(ctx, agentreader.Reader{Name: "reader", CardPresent: true, SessionGeneration: "insertion-1"})
+	}()
+	waitForSession(t, manager, "insertion-1")
+
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopReaders:
+				return
+			default:
+				_ = manager.Sessions()
+			}
+		}
+	}()
+
+	const total = 70
+	for i := 0; i < total; i++ {
+		req := downloadStartRequestForTest(fmt.Sprintf("download-cap-%02d", i))
+		started := manager.ExecuteEUICCDownload(context.Background(), req)
+		if started.Failure != nil {
+			t.Fatalf("start %d=%+v", i, started)
+		}
+		term := waitForDownload(t, manager, req)
+		if term.State != agentlink.EUICCDownloadFailed {
+			t.Fatalf("terminal %d=%+v", i, term)
+		}
+	}
+	close(stopReaders)
+	wg.Wait()
+
+	manager.downloadMu.Lock()
+	count := len(manager.downloads)
+	manager.downloadMu.Unlock()
+	if count > 64 {
+		t.Fatalf("in-memory downloads without store grew to %d (> 64 cap)", count)
+	}
+
+	views := manager.Sessions()
+	if len(views) != 1 || views[0].EUICC == nil || views[0].EUICC.Download == nil {
+		t.Fatalf("Sessions() missing latest download: %+v", views)
+	}
+	cancel()
+	<-done
 }

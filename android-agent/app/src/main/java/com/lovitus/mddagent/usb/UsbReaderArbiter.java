@@ -304,6 +304,7 @@ public final class UsbReaderArbiter {
         CardTransport card;
         String atrHex = "";
         String lastError = "";
+        Exception lastFailure;
         ActiveLease activeLease;
         ActiveBarrier activeBarrier;
         final List<WaitTicket> queue = new ArrayList<>();
@@ -651,6 +652,68 @@ public final class UsbReaderArbiter {
                     e.state = ReaderState.ERROR_RECOVERY;
                     e.ownerMode = OwnerMode.NONE;
                     e.lastError = safeMsg(failure);
+                    e.lastFailure = failure;
+                }
+                e.lock.notifyAll();
+            }
+            notifyListeners(e);
+            throw failure;
+        }
+    }
+
+    /**
+     * Resets a REMOTE_SHARED USB reader transport synchronously from ReaderHub.scan()
+     * without invoking RemoteOwnerHooks.onWithdrawRemoteReader (which would re-enter readerIO
+     * and deadlock while scan() already holds readerIO and removed the failed entry).
+     */
+    public CardTransport resetRemoteTransport(String readerKey) throws Exception {
+        ReaderEntry e = getEntry(readerKey);
+        if (e == null) throw new IOException("Reader not attached");
+        long gen;
+        synchronized (e.lock) {
+            if (!e.attached || !e.hasPermission) throw new IOException("Reader unavailable");
+            if (e.state == ReaderState.SWITCHING) throw new BusyException("switch_in_progress", "Mode switch in progress");
+            if (e.activeBarrier != null) throw new BusyException("esim_write_in_progress", "eSIM write active");
+            if (e.ownerMode == OwnerMode.LOCAL_OWNED || e.state == ReaderState.LOCAL_OWNED) {
+                throw new BusyException("reader_local_owned", "Reader is locally owned");
+            }
+            if (e.ownerMode != OwnerMode.REMOTE_SHARED
+                    && !(e.ownerMode == OwnerMode.NONE && e.state == ReaderState.ERROR_RECOVERY)) {
+                throw new BusyException("reader_not_remote_shared", "Reader is not in REMOTE_SHARED mode");
+            }
+            if (e.activeLease != null) {
+                throw new BusyException("remote_aka_or_readback_active", "Remote operation active");
+            }
+            e.state = ReaderState.SWITCHING;
+            e.ownerMode = OwnerMode.NONE;
+            e.acquiringInFlight = true;
+            e.lastError = "";
+            e.lastFailure = null;
+            gen = ++e.generation;
+            e.lock.notifyAll();
+        }
+        notifyListeners(e);
+
+        try {
+            synchronized (e.lock) {
+                closeCardLocked(e);
+            }
+            acquireAndEnterMode(e, OwnerMode.REMOTE_SHARED, true, gen);
+            synchronized (e.lock) {
+                if (e.state == ReaderState.ERROR_RECOVERY || e.card == null || e.card.isClosed()) {
+                    if (e.lastFailure != null) throw e.lastFailure;
+                    throw new IOException(e.lastError.isEmpty() ? "USB reset failed" : e.lastError);
+                }
+                return e.card;
+            }
+        } catch (Exception failure) {
+            synchronized (e.lock) {
+                if (e.generation == gen) e.acquiringInFlight = false;
+                if (e.attached && e.generation == gen && e.state == ReaderState.SWITCHING) {
+                    e.state = ReaderState.ERROR_RECOVERY;
+                    e.ownerMode = OwnerMode.NONE;
+                    e.lastError = safeMsg(failure);
+                    e.lastFailure = failure;
                 }
                 e.lock.notifyAll();
             }
@@ -858,6 +921,7 @@ public final class UsbReaderArbiter {
                     e.state = modeToState(targetMode);
                     e.acquiringInFlight = false;
                     e.lastError = "";
+                    e.lastFailure = null;
                     availableTransport = e.card;
                     e.lock.notifyAll();
                 }
@@ -876,6 +940,7 @@ public final class UsbReaderArbiter {
                             e.state = ReaderState.ERROR_RECOVERY;
                             e.ownerMode = OwnerMode.NONE;
                             e.lastError = safeMsg(failure);
+                            e.lastFailure = failure;
                         }
                         e.lock.notifyAll();
                     }

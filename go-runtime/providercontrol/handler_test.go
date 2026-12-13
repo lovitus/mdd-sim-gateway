@@ -337,6 +337,50 @@ func TestAllowanceMessageDispatchIsRevokedAtFinalPaidBoundary(t *testing.T) {
 	}
 }
 
+func TestCallsStartRejectsAllowanceQueryID(t *testing.T) {
+	backend := newFakeBackend("generation-1")
+	provider := providerServer(t, backend)
+	directory := mediaauth.NewProviderDirectory()
+	registerProvider(t, directory, provider.URL, "generation-1")
+	handler, err := NewHandler(directory, paidActionCatalog(), provider.Client(), WithCardRouteResolver(fakeCardRoutes{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorizer := &fakeAllowanceAuthorizer{}
+	if err := handler.BindAllowanceDispatchAuthorizer(authorizer); err != nil {
+		t.Fatal(err)
+	}
+	public := publicServer(handler)
+	defer public.Close()
+
+	rejected := postJSON(t, public.URL+"/v1/lines/line-1/vowifi/calls/start",
+		`{"operation_id":"call-with-allowance","call_id":"call-allowance","callee":"+44123","media_buffer_ms":500,"expected_card_id":"8944100000000000001","allowance_query_id":"allowance-query"}`)
+	assertFailure(t, rejected, http.StatusBadRequest, "invalid_request")
+	if authorizer.calls != 0 {
+		t.Fatalf("calls/start invoked allowance authorizer %d times", authorizer.calls)
+	}
+
+	acceptedCall := postJSON(t, public.URL+"/v1/lines/line-1/vowifi/calls/start",
+		`{"operation_id":"call-normal","call_id":"call-normal","callee":"+44123","media_buffer_ms":500,"expected_card_id":"8944100000000000001"}`)
+	if acceptedCall.status != http.StatusOK {
+		t.Fatalf("normal calls/start status=%d body=%s", acceptedCall.status, acceptedCall.body)
+	}
+
+	acceptedSMS := postJSON(t, public.URL+"/v1/lines/line-1/vowifi/messages/send",
+		`{"operation_id":"sms-with-allowance","message_id":"msg-allowance","recipient":"6700","body":"BAL","expected_card_id":"8944100000000000001","allowance_query_id":"allowance-query"}`)
+	if acceptedSMS.status != http.StatusOK {
+		t.Fatalf("messages/send with allowance_query_id status=%d body=%s", acceptedSMS.status, acceptedSMS.body)
+	}
+	if authorizer.calls != 1 {
+		t.Fatalf("messages/send authorize calls=%d, want 1", authorizer.calls)
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if strings.Join(backend.operations, ",") != "calls/start,messages/send" {
+		t.Fatalf("operations=%v", backend.operations)
+	}
+}
+
 func TestOutgoingCallRequiresCurrentExpectedSIMBeforeProvider(t *testing.T) {
 	backend := newFakeBackend("generation-1")
 	provider := providerServer(t, backend)

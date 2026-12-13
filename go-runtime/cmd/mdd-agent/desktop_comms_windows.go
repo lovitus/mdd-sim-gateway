@@ -42,6 +42,11 @@ import (
 
 const browserAuthCloseCode = websocket.StatusCode(4401)
 
+const (
+	maxHistoricalSeenMessageIDs   = 500
+	maxSubmittedSMSJournalEntries = 200
+)
+
 var (
 	reE164Target    = regexp.MustCompile(`^\+[1-9][0-9]{5,14}$`)
 	reServiceTarget = regexp.MustCompile(`^[0-9]{2,6}$`)
@@ -495,6 +500,7 @@ type desktopCommsEngine struct {
 
 	seededMessages    bool
 	seenMessageIDs    map[string]struct{}
+	seenMessageOrder  []string
 	seenIncomingCalls map[string]struct{}
 	unreadSMSCount    int
 
@@ -514,6 +520,7 @@ type desktopCommsEngine struct {
 	selectedPlayback string
 	selectedCapture  string
 	smsJournal       map[string]*smsJournalEntry
+	smsJournalOrder  []string
 
 	deltaRefreshSem chan struct{}
 	onStateChange   func()
@@ -564,20 +571,47 @@ func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
 	if tlsPin != "" && tlsMode == "" {
 		tlsMode = "pin"
 	}
+	if secure && (tlsMode == "" || tlsMode == "pin") {
+		if normalized, normErr := desktopmedia.NormalizePin(tlsPin); normErr == nil {
+			tlsPin = normalized
+		}
+	}
+
+	e.mu.Lock()
+	if e.baseURL == baseURL && e.origin == origin && e.secure == secure &&
+		e.tlsMode == tlsMode && e.tlsPin == tlsPin && e.httpClient != nil {
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+
 	client, clientErr := buildPinnedCoreHTTPClient(secure, tlsMode, tlsPin)
 
 	e.mu.Lock()
+	if e.baseURL == baseURL && e.origin == origin && e.secure == secure &&
+		e.tlsMode == tlsMode && e.tlsPin == tlsPin && e.httpClient != nil {
+		e.mu.Unlock()
+		if clientErr == nil && client != nil {
+			client.CloseIdleConnections()
+		}
+		return
+	}
 	changed := e.baseURL != baseURL || e.tlsMode != tlsMode || e.tlsPin != tlsPin
+	var oldClient *http.Client
 	e.baseURL = baseURL
 	e.origin = origin
 	e.secure = secure
 	e.tlsMode = tlsMode
 	e.tlsPin = tlsPin
 	if clientErr == nil {
+		oldClient = e.httpClient
 		e.httpClient = client
 	}
 	e.mu.Unlock()
 
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
 	if changed {
 		e.emitChange()
 	}
@@ -748,6 +782,7 @@ func (e *desktopCommsEngine) activateSession(username, sessionToken, csrfToken s
 	e.wsState = "connecting"
 	e.seededMessages = false
 	e.seenMessageIDs = make(map[string]struct{})
+	e.seenMessageOrder = nil
 	e.seenIncomingCalls = make(map[string]struct{})
 	e.unreadSMSCount = 0
 	e.wssReconnects = 0
@@ -867,6 +902,7 @@ func (e *desktopCommsEngine) linesClearLocked() {
 	e.calls = nil
 	e.seededMessages = false
 	e.seenMessageIDs = make(map[string]struct{})
+	e.seenMessageOrder = nil
 	e.seenIncomingCalls = make(map[string]struct{})
 	e.unreadSMSCount = 0
 }
@@ -1034,12 +1070,17 @@ func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Rec
 	var newlyReceived []providermessages.Record
 	if !e.seededMessages {
 		for _, m := range incoming {
-			e.seenMessageIDs[m.EventID] = struct{}{}
+			if _, seen := e.seenMessageIDs[m.EventID]; !seen {
+				e.seenMessageIDs[m.EventID] = struct{}{}
+				e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
+			}
 		}
 		e.seededMessages = true
 		if !sameMessages(e.messages, incoming) {
 			e.messages = sortMessagesDesc(incoming)
 		}
+		e.pruneSeenMessageIDsLocked()
+		e.pruneSMSJournalLocked()
 		return nil
 	}
 
@@ -1050,6 +1091,7 @@ func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Rec
 	for _, m := range incoming {
 		if _, seen := e.seenMessageIDs[m.EventID]; !seen {
 			e.seenMessageIDs[m.EventID] = struct{}{}
+			e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
 			if m.Kind == providermessages.KindReceived {
 				newlyReceived = append(newlyReceived, m)
 				e.unreadSMSCount++
@@ -1065,7 +1107,110 @@ func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Rec
 	if !sameMessages(e.messages, merged) {
 		e.messages = merged
 	}
+	e.pruneSeenMessageIDsLocked()
+	e.pruneSMSJournalLocked()
 	return newlyReceived
+}
+
+func (e *desktopCommsEngine) pruneSeenMessageIDsLocked() {
+	if len(e.seenMessageIDs) <= maxHistoricalSeenMessageIDs {
+		return
+	}
+	active := make(map[string]struct{}, len(e.messages))
+	for _, m := range e.messages {
+		active[m.EventID] = struct{}{}
+	}
+	historicalCount := 0
+	for _, id := range e.seenMessageOrder {
+		if _, isActive := active[id]; !isActive {
+			historicalCount++
+		}
+	}
+	if historicalCount <= maxHistoricalSeenMessageIDs {
+		return
+	}
+	toDrop := historicalCount - maxHistoricalSeenMessageIDs
+	kept := e.seenMessageOrder[:0]
+	for _, id := range e.seenMessageOrder {
+		if _, isActive := active[id]; !isActive && toDrop > 0 {
+			delete(e.seenMessageIDs, id)
+			toDrop--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	e.seenMessageOrder = kept
+}
+
+func (e *desktopCommsEngine) removeSMSJournalKeyOrderLocked(key string) {
+	kept := e.smsJournalOrder[:0]
+	for _, existing := range e.smsJournalOrder {
+		if existing != key {
+			kept = append(kept, existing)
+		}
+	}
+	e.smsJournalOrder = kept
+}
+
+func (e *desktopCommsEngine) pruneSMSJournalLocked() {
+	if len(e.smsJournal) == 0 {
+		e.smsJournalOrder = nil
+		return
+	}
+	for key, entry := range e.smsJournal {
+		if entry == nil || entry.State != "submitted" {
+			continue
+		}
+		if e.smsJournalEntryReconciledLocked(entry) {
+			delete(e.smsJournal, key)
+		}
+	}
+	submittedCount := 0
+	for _, entry := range e.smsJournal {
+		if entry != nil && entry.State == "submitted" {
+			submittedCount++
+		}
+	}
+	if submittedCount > maxSubmittedSMSJournalEntries {
+		toDrop := submittedCount - maxSubmittedSMSJournalEntries
+		for _, key := range e.smsJournalOrder {
+			if toDrop <= 0 {
+				break
+			}
+			entry := e.smsJournal[key]
+			if entry != nil && entry.State == "submitted" {
+				delete(e.smsJournal, key)
+				toDrop--
+			}
+		}
+	}
+	kept := e.smsJournalOrder[:0]
+	seenInOrder := make(map[string]struct{}, len(e.smsJournal))
+	for _, key := range e.smsJournalOrder {
+		if _, ok := e.smsJournal[key]; ok {
+			if _, dup := seenInOrder[key]; !dup {
+				seenInOrder[key] = struct{}{}
+				kept = append(kept, key)
+			}
+		}
+	}
+	e.smsJournalOrder = kept
+}
+
+func (e *desktopCommsEngine) smsJournalEntryReconciledLocked(entry *smsJournalEntry) bool {
+	for _, m := range e.messages {
+		if m.Kind != providermessages.KindSubmitted {
+			continue
+		}
+		if entry.MessageID != "" && m.MessageID == entry.MessageID {
+			return true
+		}
+		if m.LineID == entry.LineID && m.Transport == entry.Transport &&
+			m.Recipient == entry.Recipient && m.Body == entry.Body {
+			return true
+		}
+	}
+	return false
 }
 
 func sortMessagesDesc(in []providermessages.Record) []providermessages.Record {
@@ -1811,8 +1956,8 @@ func (e *desktopCommsEngine) releaseLease(ctx context.Context, mode, sessionID s
 	if mode == "cellular" {
 		path = "/v1/cellular/media/leases"
 	}
-	baseCtx := e.ctx
-	if baseCtx == nil {
+	baseCtx := context.Background()
+	if ctx != nil {
 		baseCtx = context.WithoutCancel(ctx)
 	}
 	relCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
@@ -1833,11 +1978,24 @@ func (e *desktopCommsEngine) handleMediaEvent(session *activeCallSession, ev des
 			session.Message = "媒体已恢复"
 		}
 	}
-	e.mu.Unlock()
 	if ev.Kind == desktopmedia.EventEnded {
-		go e.retireActiveCall(context.Background(), session)
+		if e.closed {
+			e.mu.Unlock()
+			return
+		}
+		bgCtx := e.bgCtx
+		if bgCtx == nil {
+			bgCtx = context.Background()
+		}
+		e.bgWG.Add(1)
+		e.mu.Unlock()
+		go func() {
+			defer e.bgWG.Done()
+			e.retireActiveCall(bgCtx, session)
+		}()
 		return
 	}
+	e.mu.Unlock()
 	e.emitChange()
 }
 
@@ -1883,6 +2041,8 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 			State:       "pending",
 		}
 		e.smsJournal[journalKey] = entry
+		e.removeSMSJournalKeyOrderLocked(journalKey)
+		e.smsJournalOrder = append(e.smsJournalOrder, journalKey)
 	}
 	opID := entry.OperationID
 	msgID := entry.MessageID
@@ -1909,12 +2069,14 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	if sendErr == nil {
 		entry.State = "submitted"
 		entry.Error = ""
+		e.pruneSMSJournalLocked()
 	} else if isAmbiguousCallStartError(sendErr) {
 		entry.State = "uncertain"
 		entry.Error = sendErr.Error()
 	} else {
 		// Definite 4xx rejection: allow a fresh operation_id on next user edit/attempt.
 		delete(e.smsJournal, journalKey)
+		e.removeSMSJournalKeyOrderLocked(journalKey)
 	}
 	e.mu.Unlock()
 

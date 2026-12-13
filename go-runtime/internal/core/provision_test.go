@@ -840,3 +840,43 @@ func TestReprovisionTransportFailureRemainsDisabledAndUnknown(t *testing.T) {
 			response.Code, line, receipt, lineErr, receiptErr, response.Body.String())
 	}
 }
+
+func TestProvisionHandlerUsesInjectedClockOnUnknownAndUnrecognizedStates(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		state agentlink.ProvisionState
+	}{
+		{name: "unknown", state: agentlink.ProvisionUnknown},
+		{name: "unrecognized_prepared", state: agentlink.ProvisionPrepared},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := linecatalog.Open(filepath.Join(t.TempDir(), "catalog.db"), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			stub := &provisionRuntimeStub{result: agentlink.ProvisionResponse{State: test.state, ErrorCode: "executor_unavailable"}}
+			handler, err := NewProvisionHandler(stub, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixedNow := time.Now().UTC().Add(45 * time.Second).Truncate(time.Second)
+			opID := "provision-clock-" + test.name
+			payload := withProvisionPrecondition(t, store, `{"operation_id":"`+opID+`","line_id":"line-clock","equipment_id":"862547055201716","card_id":"89010000000000000001","attachment_id":"attach-1","sim_session_generation":"session-1","imsi":"460001234567890","mcc":"460","mnc":"01","imei":"356789012345678","smsc":"+8613800138000"}`)
+			handler.now = func() time.Time { return fixedNow }
+
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/provision", strings.NewReader(payload)))
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			receipt, found, err := store.GetOperation(opID)
+			if err != nil || !found {
+				t.Fatalf("receipt=%+v found=%t err=%v", receipt, found, err)
+			}
+			if !receipt.UpdatedAt.Equal(fixedNow) {
+				t.Fatalf("receipt.UpdatedAt=%s, want injected clock %s", receipt.UpdatedAt, fixedNow)
+			}
+		})
+	}
+}

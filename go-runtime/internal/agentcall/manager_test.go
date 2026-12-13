@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -316,6 +317,85 @@ func TestBackgroundScannerYieldsToAnyPaidCallLease(t *testing.T) {
 	})
 	if !errors.Is(err, ErrAuxiliaryDuringCall) || called {
 		t.Fatalf("err=%v called=%t", err, called)
+	}
+}
+
+func TestManagerRunIdleZeroReadsUntilWakeAndReturnsToZero(t *testing.T) {
+	store := openTestStore(t)
+	hangups := make(chan struct{}, 4)
+	now := time.Unix(1700000000, 0)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	setNow := func(t time.Time) {
+		nowMu.Lock()
+		now = t
+		nowMu.Unlock()
+	}
+
+	manager, err := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+		switch operation.Action {
+		case agentmodem.OperationCallStatus:
+			return callResult("idle", false), nil
+		case agentmodem.OperationCallDial:
+			return callResult("dialing", false), nil
+		case agentmodem.OperationCallHangup:
+			hangups <- struct{}{}
+			return callResult("idle", true), nil
+		default:
+			return agentmodem.OperationResult{}, nil
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.now = getNow
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- manager.Run(ctx)
+	}()
+
+	// Allow startup sweep to finish, then confirm 0 bbolt read txns while idle across > watchdogEvery.
+	time.Sleep(100 * time.Millisecond)
+	idleStart := store.db.Stats().TxN
+	time.Sleep(700 * time.Millisecond)
+	idleEnd := store.db.Stats().TxN
+	if idleEnd != idleStart {
+		t.Fatalf("idle Run executed %d bbolt read txns (want 0)", idleEnd-idleStart)
+	}
+
+	// Begin a paid-call lease -> Run must wake and start ticking/sweeping.
+	op := testOperation(agentmodem.OperationCallDial)
+	op.Number = "+15550100123"
+	if _, err := manager.Operate(context.Background(), op); err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	// Advance clock past lease expiry and ensure watchdog clears the lease.
+	setNow(now.Add(leaseDuration + time.Second))
+	select {
+	case <-hangups:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog did not wake and hang up expired lease")
+	}
+
+	// Wait for sweep to finish clearing lease and observe 0 reads once idle again.
+	time.Sleep(150 * time.Millisecond)
+	postClearStart := store.db.Stats().TxN
+	time.Sleep(700 * time.Millisecond)
+	postClearEnd := store.db.Stats().TxN
+	if postClearEnd != postClearStart {
+		t.Fatalf("Run did not return to 0 reads after lease cleared: delta=%d", postClearEnd-postClearStart)
+	}
+
+	cancel()
+	if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error=%v", err)
 	}
 }
 

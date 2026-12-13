@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -56,7 +57,30 @@ type ImportReceipt struct {
 	ImportedAt         time.Time `json:"imported_at"`
 }
 
-type Store struct{ db *bolt.DB }
+type Store struct {
+	db       *bolt.DB
+	onChange atomic.Pointer[func()]
+}
+
+func (store *Store) SetOnChange(fn func()) {
+	if store == nil {
+		return
+	}
+	if fn == nil {
+		store.onChange.Store(nil)
+		return
+	}
+	store.onChange.Store(&fn)
+}
+
+func (store *Store) notifyChanged() {
+	if store == nil {
+		return
+	}
+	if fn := store.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
 
 func Open(path string, timeout time.Duration) (*Store, error) {
 	if !filepath.IsAbs(path) || timeout <= 0 {
@@ -263,6 +287,9 @@ func (store *Store) CreateExpected(input Line, expectedRevision uint64) (Line, u
 		revision++
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), revision, err
 }
 
@@ -325,6 +352,9 @@ func (store *Store) CreateExpectedWithOperation(input Line, expectedRevision uin
 		}
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), receipt, err
 }
 
@@ -396,6 +426,9 @@ func (store *Store) FinalizeReaderProvision(lineID string, expectedRevision uint
 		}
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), receipt, err
 }
 
@@ -467,6 +500,9 @@ func (store *Store) BeginExistingProvisionOperation(lineID string, expectedRevis
 		}
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), receipt, err
 }
 
@@ -540,6 +576,9 @@ func (store *Store) FinalizeExistingProvision(input Line, operationID, requestDi
 		}
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), receipt, err
 }
 
@@ -601,6 +640,9 @@ func (store *Store) FailProvisionOperation(operationID, requestDigest, code, det
 		}
 		return operations.Put([]byte(operationID), payload)
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), receipt, err
 }
 
@@ -676,6 +718,9 @@ func (store *Store) FinalizeProvision(lineID, operationID, requestDigest string,
 		}
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), receipt, err
 }
 
@@ -749,6 +794,9 @@ func (store *Store) put(input Line, expectedRevision *uint64, managedIMEI bool) 
 		revision++
 		return metadata.Put(revisionKey, uint64Bytes(revision))
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
 	return cloneLine(line), revision, err
 }
 
@@ -824,6 +872,7 @@ var ErrLineActive = errors.New("line must be disabled and stopped before soft-de
 func (store *Store) SetDeletedExpected(id string, deleted bool, expectedRevision uint64) (Line, uint64, error) {
 	var line Line
 	var revision uint64
+	changed := false
 	err := store.db.Update(func(transaction *bolt.Tx) error {
 		payload := transaction.Bucket(linesBucket).Get([]byte(id))
 		if payload == nil {
@@ -874,8 +923,12 @@ func (store *Store) SetDeletedExpected(id string, deleted bool, expectedRevision
 			return err
 		}
 		line.Deleted = deleted
+		changed = true
 		return nil
 	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
 	return cloneLine(line), revision, err
 }
 
@@ -940,6 +993,9 @@ func (store *Store) SetRuntimeIntent(id string, enabled bool, expectedCard ...st
 		revision++
 		return metadata.Put(runtimeIntentRevisionKey, uint64Bytes(revision))
 	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
 	return
 }
 
@@ -967,7 +1023,7 @@ func (store *Store) ImportEmpty(inputs []Line, receipt ImportReceipt) error {
 	if err != nil {
 		return err
 	}
-	return store.db.Update(func(transaction *bolt.Tx) error {
+	err = store.db.Update(func(transaction *bolt.Tx) error {
 		lineBucket, cardBucket := transaction.Bucket(linesBucket), transaction.Bucket(cardsBucket)
 		key, _ := lineBucket.Cursor().First()
 		pendingKey, _ := transaction.Bucket(pendingIMEIBindingsBucket).Cursor().First()
@@ -992,6 +1048,10 @@ func (store *Store) ImportEmpty(inputs []Line, receipt ImportReceipt) error {
 		}
 		return incrementRevision(metadata)
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func incrementRevision(metadata *bolt.Bucket) error {

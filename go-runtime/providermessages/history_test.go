@@ -151,3 +151,142 @@ func TestPeerlessDeliveryFollowsExactConversationAndDeletion(t *testing.T) {
 		t.Fatalf("deleted report replayed: %v %v", stored, err)
 	}
 }
+
+func TestOutOfOrderDeliveryResolvesInConversationsPageAndDelete(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "messages.db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := time.Unix(1800200000, 0).UTC()
+	// 1. Delivery arrives BEFORE Submitted (peerless on arrival, unresolved messageID).
+	delivery := validEvent()
+	delivery.EventID, delivery.Kind, delivery.MessageID = "del-ooo-1", KindDelivery, ""
+	delivery.Sender, delivery.Recipient, delivery.Body = "", "", ""
+	delivery.State, delivery.InReplyTo = "delivered", "sip-ooo-1"
+	delivery.ObservedAt = base
+	if _, _, err := store.Accept(delivery, base); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before submission arrives, delivery has no resolved peer yet.
+	if threads, err := store.Conversations("line-1", "vowifi"); err != nil || len(threads) != 0 {
+		t.Fatalf("unresolved delivery appeared in Conversations: %+v err=%v", threads, err)
+	}
+	// Empty-peer MessagePage MUST still return the unresolved delivery via bucketIndexLine.
+	allPage, err := store.MessagePage("line-1", "vowifi", "", "", 50)
+	if err != nil || len(allPage.Messages) != 1 || allPage.Messages[0].EventID != "del-ooo-1" {
+		t.Fatalf("empty-peer MessagePage missed unresolved delivery: %+v err=%v", allPage, err)
+	}
+
+	// 2. Submitted arrives later with matching CallID and peer "+447700900001".
+	submitted := validEvent()
+	submitted.EventID, submitted.Kind, submitted.MessageID = "sub-ooo-1", KindSubmitted, "msg-ooo-1"
+	submitted.Part, submitted.Sender, submitted.Recipient, submitted.Body = 1, "", "+447700900001", ""
+	submitted.CallID = "sip-ooo-1"
+	submitted.ObservedAt = base.Add(time.Second)
+	if _, _, err := store.Accept(submitted, base.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conversations & peer-filtered MessagePage MUST now include the prior out-of-order delivery.
+	threads, err := store.Conversations("line-1", "vowifi")
+	if err != nil || len(threads) != 1 || threads[0].Peer != "+447700900001" || threads[0].Count != 2 {
+		t.Fatalf("Conversations after late submitted=%+v err=%v", threads, err)
+	}
+	peerPage, err := store.MessagePage("line-1", "vowifi", "+447700900001", "", 50)
+	if err != nil || len(peerPage.Messages) != 2 || peerPage.Messages[0].EventID != "del-ooo-1" || peerPage.Messages[0].MessageID != "msg-ooo-1" {
+		t.Fatalf("peer MessagePage after late submitted=%+v err=%v", peerPage, err)
+	}
+
+	// 3. Conflicting Submitted with same MessageID and a different peer demotes peerless delivery back to unresolved.
+	conflictSub := validEvent()
+	conflictSub.EventID, conflictSub.Kind, conflictSub.MessageID = "sub-ooo-conflict", KindSubmitted, "msg-ooo-1"
+	conflictSub.Part, conflictSub.Sender, conflictSub.Recipient, conflictSub.Body = 2, "", "+447700900002", ""
+	conflictSub.CallID = "sip-ooo-2"
+	conflictSub.ObservedAt = base.Add(2 * time.Second)
+	if _, _, err := store.Accept(conflictSub, base.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	page1, err := store.MessagePage("line-1", "vowifi", "+447700900001", "", 50)
+	if err != nil || len(page1.Messages) != 1 || page1.Messages[0].EventID != "sub-ooo-1" {
+		t.Fatalf("conflicting peer still claimed delivery: %+v err=%v", page1, err)
+	}
+
+	// 4. Deleting the conflicting Submitted restores unique peer resolution for the delivery.
+	deleted, err := store.DeleteHistory("line-1", "vowifi", "", []string{"sub-ooo-conflict"}, false)
+	if err != nil || deleted != 1 {
+		t.Fatalf("delete conflict submitted=%d err=%v", deleted, err)
+	}
+	page1Restored, err := store.MessagePage("line-1", "vowifi", "+447700900001", "", 50)
+	if err != nil || len(page1Restored.Messages) != 2 {
+		t.Fatalf("peer MessagePage after conflict deleted=%+v err=%v", page1Restored, err)
+	}
+
+	// 5. Deleting sub-ooo-1 leaves del-ooo-1 without a peer (removed from Conversations, still in empty-peer MessagePage).
+	deleted, err = store.DeleteHistory("line-1", "vowifi", "", []string{"sub-ooo-1"}, false)
+	if err != nil || deleted != 1 {
+		t.Fatalf("delete sub-ooo-1=%d err=%v", deleted, err)
+	}
+	if threads, err := store.Conversations("line-1", "vowifi"); err != nil || len(threads) != 0 {
+		t.Fatalf("Conversations after submitted deleted=%+v err=%v", threads, err)
+	}
+	allPageAfter, err := store.MessagePage("line-1", "vowifi", "", "", 50)
+	if err != nil || len(allPageAfter.Messages) != 1 || allPageAfter.Messages[0].EventID != "del-ooo-1" {
+		t.Fatalf("empty-peer MessagePage after submitted deleted=%+v err=%v", allPageAfter, err)
+	}
+}
+
+func TestMessagePageEmptyPeerIncludesAllPeersAndNullBytePeersNeverCollide(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "messages.db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := time.Unix(1800300000, 0).UTC()
+	peers := []string{"peer-a", "peer-b", "a\x00b", "a"}
+	for i, peer := range peers {
+		event := validEvent()
+		event.EventID = fmt.Sprintf("evt-%d", i)
+		event.Sender = peer
+		event.ObservedAt = base.Add(time.Duration(i) * time.Second)
+		if _, _, err := store.Accept(event, event.ObservedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Also add an unresolved delivery report (peer == "").
+	del := validEvent()
+	del.EventID, del.Kind, del.Sender, del.Recipient, del.Body = "evt-del", KindDelivery, "", "", ""
+	del.State, del.InReplyTo = "delivered", "missing-call"
+	del.ObservedAt = base.Add(10 * time.Second)
+	if _, _, err := store.Accept(del, del.ObservedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty peer MUST return ALL 5 records for (line-1, vowifi).
+	allPage, err := store.MessagePage("line-1", "vowifi", "", "", 50)
+	if err != nil || len(allPage.Messages) != 5 {
+		t.Fatalf("empty-peer MessagePage len=%d err=%v", len(allPage.Messages), err)
+	}
+	// Prefix-overlapping lineID "line-10" must not leak into "line-1".
+	otherLine := validEvent()
+	otherLine.LineID, otherLine.EventID, otherLine.Sender = "line-10", "evt-other-line", "peer-a"
+	if _, _, err := store.Accept(otherLine, base.Add(11*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Null byte in peer must not collide with shorter prefix.
+	pageA, err := store.MessagePage("line-1", "vowifi", "a", "", 50)
+	if err != nil || len(pageA.Messages) != 1 || pageA.Messages[0].Sender != "a" {
+		t.Fatalf("peer='a' page=%+v err=%v", pageA, err)
+	}
+	pageAB, err := store.MessagePage("line-1", "vowifi", "a\x00b", "", 50)
+	if err != nil || len(pageAB.Messages) != 1 || pageAB.Messages[0].Sender != "a\x00b" {
+		t.Fatalf("peer='a\\x00b' page=%+v err=%v", pageAB, err)
+	}
+	threads, err := store.Conversations("line-1", "vowifi")
+	if err != nil || len(threads) != 4 {
+		t.Fatalf("Conversations len=%d threads=%+v err=%v", len(threads), threads, err)
+	}
+}

@@ -80,6 +80,27 @@ type Server struct {
 	nextID               atomic.Uint64
 	pingEvery            time.Duration
 	pingWait             time.Duration
+	onChange             atomic.Pointer[func()]
+}
+
+func (server *Server) SetOnChange(fn func()) {
+	if server == nil {
+		return
+	}
+	if fn == nil {
+		server.onChange.Store(nil)
+		return
+	}
+	server.onChange.Store(&fn)
+}
+
+func (server *Server) notifyChanged() {
+	if server == nil {
+		return
+	}
+	if fn := server.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 type serverConnection struct {
@@ -380,6 +401,7 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	if err != nil {
 		return
 	}
+	server.notifyChanged()
 	connectionContext, stopConnection := context.WithCancel(request.Context())
 	pingDone := make(chan struct{})
 	go func() {
@@ -429,6 +451,9 @@ func (server *Server) DisconnectAgent(agentID string) {
 	server.mu.Unlock()
 	for _, connection := range connections {
 		connection.socket.CloseNow()
+	}
+	if len(connections) > 0 {
+		server.notifyChanged()
 	}
 }
 
@@ -1669,9 +1694,11 @@ func (server *Server) add(connection *serverConnection, credentialEpoch uint64) 
 
 func (server *Server) remove(connection *serverConnection) {
 	now := time.Now().UTC()
+	removed := false
 	server.mu.Lock()
 	if server.agents[connection.hello.AgentID] == connection {
 		delete(server.agents, connection.hello.AgentID)
+		removed = true
 		if !connection.revoked {
 			server.recordUnexpectedDisconnectLocked(connection.hello.AgentID, now)
 		}
@@ -1684,6 +1711,9 @@ func (server *Server) remove(connection *serverConnection) {
 		close(connection.closed)
 	}
 	connection.mu.Unlock()
+	if removed {
+		server.notifyChanged()
+	}
 }
 
 func (server *Server) recordUnexpectedDisconnectLocked(agentID string, now time.Time) {
@@ -1736,11 +1766,15 @@ func (server *Server) readLoop(ctx context.Context, connection *serverConnection
 			return
 		}
 		if message.Kind == kindHealth {
-			if err := connection.applyHealth(*message.Health); err != nil {
+			changed, err := connection.applyHealthWithChange(*message.Health)
+			if err != nil {
 				_ = connection.socket.Close(websocket.StatusPolicyViolation, "invalid health")
 				return
 			}
 			connection.lastSeen.Store(time.Now().UnixNano())
+			if changed {
+				server.notifyChanged()
+			}
 			if err := server.syncDeviceDefaults(ctx, connection); err != nil {
 				return
 			}
@@ -1799,36 +1833,42 @@ func (server *Server) readLoop(ctx context.Context, connection *serverConnection
 }
 
 func (connection *serverConnection) applyHealth(report HealthReport) error {
+	_, err := connection.applyHealthWithChange(report)
+	return err
+}
+
+func (connection *serverConnection) applyHealthWithChange(report HealthReport) (bool, error) {
 	connection.healthMu.Lock()
 	defer connection.healthMu.Unlock()
 	if report.Sequence <= connection.healthSeq {
-		return errors.New("Agent health sequence did not increase")
+		return false, errors.New("Agent health sequence did not increase")
 	}
+	changed := false
 	if report.Topology == nil {
 		if connection.healthSeq == 0 || report.TopologyRevision != connection.wireTopoRev {
-			return errors.New("Agent health heartbeat has no matching topology")
+			return false, errors.New("Agent health heartbeat has no matching topology")
 		}
 	} else {
 		if report.Topology.Host != nil && !featureEnabled(strings.Join(connection.capabilities, ","), agentHostHealthFeature) {
-			return errors.New("Agent published host health without negotiation")
+			return false, errors.New("Agent published host health without negotiation")
 		}
 		if !featureEnabled(strings.Join(connection.capabilities, ","), deviceDefaultsFeature) {
 			for _, modem := range report.Topology.Modems {
 				if modem.Policy != nil && modem.Policy.Enrollment != nil {
-					return errors.New("Agent published device enrollment without negotiation")
+					return false, errors.New("Agent published device enrollment without negotiation")
 				}
 			}
 		}
 		if !featureEnabled(strings.Join(connection.capabilities, ","), modemSIMAPDUPrepareFeature) {
 			for _, modem := range report.Topology.Modems {
 				if modem.AT.SIMAPDUOnDemand {
-					return errors.New("Agent published on-demand SIM APDU without negotiation")
+					return false, errors.New("Agent published on-demand SIM APDU without negotiation")
 				}
 			}
 		}
 		canonicalRevision, err := report.Topology.Revision()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if connection.modemFlaps != nil && connection.healthSeq > 0 && connection.topology != nil && len(connection.topology.Modems) > 0 {
 			nextByEquip := make(map[string]string, len(report.Topology.Modems))
@@ -1846,6 +1886,7 @@ func (connection *serverConnection) applyHealth(report HealthReport) error {
 				}
 			}
 		}
+		changed = connection.topologyRev != canonicalRevision || connection.topology == nil
 		connection.topology = cloneTopology(report.Topology)
 		// The authenticated Agent's wire revision is valid only for deciding
 		// whether its later lightweight heartbeat refers to the same payload.
@@ -1856,7 +1897,7 @@ func (connection *serverConnection) applyHealth(report HealthReport) error {
 	}
 	connection.healthSeq = report.Sequence
 	connection.lastReport = time.Now()
-	return nil
+	return changed, nil
 }
 
 func cloneTopology(source *TopologySnapshot) *TopologySnapshot {

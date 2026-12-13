@@ -26,12 +26,22 @@ import (
 )
 
 type wakeTestCellularFacts struct {
-	mu    sync.Mutex
-	calls []cellularmedia.IncomingCallView
+	mu       sync.Mutex
+	calls    []cellularmedia.IncomingCallView
+	onChange func()
 }
 
 func (f *wakeTestCellularFacts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
+}
+
+func (f *wakeTestCellularFacts) SetOnChange(fn func()) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.onChange = fn
+	f.mu.Unlock()
 }
 
 func (f *wakeTestCellularFacts) IncomingCalls() ([]cellularmedia.IncomingCallView, error) {
@@ -43,12 +53,36 @@ func (f *wakeTestCellularFacts) IncomingCalls() ([]cellularmedia.IncomingCallVie
 func (f *wakeTestCellularFacts) set(calls []cellularmedia.IncomingCallView) {
 	f.mu.Lock()
 	f.calls = append([]cellularmedia.IncomingCallView(nil), calls...)
+	fn := f.onChange
 	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 type wakeTestAgentFacts struct {
 	mu       sync.Mutex
 	statuses []agentlink.ConnectionStatus
+	onChange func()
+}
+
+func (f *wakeTestAgentFacts) SetOnChange(fn func()) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.onChange = fn
+	f.mu.Unlock()
+}
+
+func (f *wakeTestAgentFacts) setStatuses(statuses []agentlink.ConnectionStatus) {
+	f.mu.Lock()
+	f.statuses = append([]agentlink.ConnectionStatus(nil), statuses...)
+	fn := f.onChange
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (f *wakeTestAgentFacts) Statuses() []agentlink.ConnectionStatus {
@@ -560,5 +594,75 @@ func TestMobileSnapshotCancelledContextDoesNotPoisonCache(t *testing.T) {
 	good := server.mobileSnapshot(t.Context())
 	if good.Incomplete || len(good.Lines) != 1 || good.Lines[0].IMS != "ready" {
 		t.Fatalf("healthy subscriber received poisoned or incomplete snapshot: %+v", good)
+	}
+}
+
+func TestWSSWakeOnAgentCredentialsMutationAndAgentTopologyChange(t *testing.T) {
+	now := time.Now().UTC().Round(0)
+	agents := &wakeTestAgentFacts{}
+	verifier := &toggleBrowserVerifier{}
+	verifier.allowed.Store(true)
+
+	server := NewServer(testReplay(t, now), time.Now,
+		WithBrowserControl(verifier),
+		WithAgentFacts(agents),
+		WithAdminAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})),
+	)
+	server.browserEvery = 5 * time.Second
+
+	host := httptest.NewServer(server)
+	defer host.Close()
+	wsBase := "ws" + strings.TrimPrefix(host.URL, "http")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	browserConn, _, err := websocket.Dial(ctx, wsBase+"/v1/browser/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browserConn.CloseNow()
+
+	var initSnap BrowserSnapshot
+	if err := wsjson.Read(ctx, browserConn, &initSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) POST /api/auth/agent-credentials 2xx wakes WS in <800ms.
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/agent-credentials", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	authAt := time.Now()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("agent-credentials status=%d", rec.Code)
+	}
+	var authSnap BrowserSnapshot
+	if err := wsjson.Read(ctx, browserConn, &authSnap); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(authAt); elapsed >= 800*time.Millisecond {
+		t.Fatalf("agent-credentials wake took %v, want <800ms", elapsed)
+	}
+
+	// 2) AgentFacts SetOnChange wakes WS in <800ms.
+	topoAt := time.Now()
+	agents.setStatuses([]agentlink.ConnectionStatus{{
+		AgentID:           "agent-2",
+		ProcessGeneration: "proc-2",
+		ConnectedAt:       now,
+		LastSeen:          now,
+		LastReport:        now,
+	}})
+	var topoSnap BrowserSnapshot
+	if err := wsjson.Read(ctx, browserConn, &topoSnap); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(topoAt); elapsed >= 800*time.Millisecond {
+		t.Fatalf("agent topology wake took %v, want <800ms", elapsed)
+	}
+	if len(topoSnap.Agents) != 1 || topoSnap.Agents[0].AgentID != "agent-2" {
+		t.Fatalf("unexpected agents in wake snapshot: %+v", topoSnap.Agents)
 	}
 }

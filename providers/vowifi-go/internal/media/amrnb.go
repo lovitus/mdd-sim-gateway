@@ -20,6 +20,15 @@ type AMRNBConfig struct {
 	NeighborOnly bool
 }
 
+func lowestAMRNBMode(modeSet uint8) int {
+	for mode := 0; mode < 8; mode++ {
+		if modeSet&(1<<uint(mode)) != 0 {
+			return mode
+		}
+	}
+	return amrNBDefaultMode
+}
+
 func normalizeAMRNBConfig(config AMRNBConfig) (AMRNBConfig, int, error) {
 	mode := amrNBDefaultMode
 	if config.ModeSet == 0 {
@@ -28,8 +37,7 @@ func normalizeAMRNBConfig(config AMRNBConfig) (AMRNBConfig, int, error) {
 		// Deliberate low-bandwidth policy: start at the lowest negotiated mode.
 		// CMR=15 means no request, not an instruction to increase the bitrate.
 		// Keep this mode unless the peer requests a valid mode from the set.
-		for mode = 0; config.ModeSet&(1<<mode) == 0; mode++ {
-		}
+		mode = lowestAMRNBMode(config.ModeSet)
 	}
 	if config.ChangePeriod == 0 {
 		config.ChangePeriod = 1
@@ -41,16 +49,28 @@ func normalizeAMRNBConfig(config AMRNBConfig) (AMRNBConfig, int, error) {
 }
 
 func nextAMRNBMode(config AMRNBConfig, mode, requested int, frame uint64) int {
-	if config.ChangePeriod > 0 && frame%uint64(config.ChangePeriod) == 0 && requested != mode {
-		if config.NeighborOnly {
-			step := 1
-			if requested < mode {
-				step = -1
-			}
-			for mode += step; config.ModeSet&(1<<mode) == 0; mode += step {
-			}
-		} else {
-			mode = requested
+	if config.ModeSet == 0 {
+		config.ModeSet = 0xff
+	}
+	if mode < 0 || mode > 7 || config.ModeSet&(1<<uint(mode)) == 0 {
+		mode = lowestAMRNBMode(config.ModeSet)
+	}
+	if requested < 0 || requested > 7 || config.ModeSet&(1<<uint(requested)) == 0 {
+		return mode
+	}
+	if config.ChangePeriod <= 0 || frame%uint64(config.ChangePeriod) != 0 || requested == mode {
+		return mode
+	}
+	if !config.NeighborOnly {
+		return requested
+	}
+	step := 1
+	if requested < mode {
+		step = -1
+	}
+	for next := mode + step; next >= 0 && next <= 7; next += step {
+		if config.ModeSet&(1<<uint(next)) != 0 {
+			return next
 		}
 	}
 	return mode
@@ -58,8 +78,14 @@ func nextAMRNBMode(config AMRNBConfig, mode, requested int, frame uint64) int {
 
 func validateAMRNBRTP(config AMRNBConfig, payload []byte) error {
 	_, _, frameType, err := unpackAMRNBFrame(payload)
-	if err == nil && frameType < 8 && config.ModeSet&(1<<frameType) == 0 {
-		return fmt.Errorf("%w: AMR frame outside negotiated mode set", ErrInvalidPayload)
+	if err == nil && frameType >= 0 && frameType < 8 {
+		modeSet := config.ModeSet
+		if modeSet == 0 {
+			modeSet = 0xff
+		}
+		if modeSet&(1<<uint(frameType)) == 0 {
+			return fmt.Errorf("%w: AMR frame outside negotiated mode set", ErrInvalidPayload)
+		}
 	}
 	return err
 }

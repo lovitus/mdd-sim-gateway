@@ -228,7 +228,7 @@ func (handler *ProvisionHandler) executeProvision(ctx context.Context, input pro
 			receipt.State = linecatalog.OperationUnknown
 			receipt.ErrorCode = result.ErrorCode
 			receipt.ErrorDetail = result.Error
-			receipt.UpdatedAt = time.Now().UTC()
+			receipt.UpdatedAt = handler.now().UTC()
 			if recordErr := handler.store.UpdateOperationCAS(receipt, linecatalog.OperationCatalogCommitted, digest); recordErr != nil {
 				return http.StatusInternalServerError, map[string]string{"code": "provision_operation_record_failed"}
 			}
@@ -249,7 +249,7 @@ func (handler *ProvisionHandler) executeProvision(ctx context.Context, input pro
 			receipt.State = linecatalog.OperationUnknown
 			receipt.ErrorCode = "provision_unrecognized_state"
 			receipt.ErrorDetail = "Agent returned a non-terminal provision state"
-			receipt.UpdatedAt = time.Now().UTC()
+			receipt.UpdatedAt = handler.now().UTC()
 			if recordErr := handler.store.UpdateOperationCAS(receipt, linecatalog.OperationCatalogCommitted, digest); recordErr != nil {
 				return http.StatusInternalServerError, map[string]string{"code": "provision_operation_record_failed"}
 			}

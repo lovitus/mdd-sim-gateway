@@ -10,7 +10,7 @@ import (
 
 const (
 	defaultWSSWakeDebounce = 100 * time.Millisecond
-	defaultWSSWatchEvery   = 50 * time.Millisecond
+	defaultWSSWatchEvery   = 5 * time.Second
 )
 
 type wssWakeHub struct {
@@ -40,6 +40,15 @@ func (s *Server) ensureWakeHub() *wssWakeHub {
 		return s.wake
 	}
 	return nil
+}
+
+// NotifyStateChanged invalidates cached mobile snapshots and wakes active
+// browser and mobile WebSocket subscribers after a state mutation.
+func (s *Server) NotifyStateChanged() {
+	if s == nil {
+		return
+	}
+	s.notifyWSSSubscribers()
 }
 
 // notifyWSSSubscribers invalidates the 1-second mobile snapshot cache and

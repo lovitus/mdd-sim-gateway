@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
@@ -107,6 +108,27 @@ type Store struct {
 	db        *bolt.DB
 	closeOnce sync.Once
 	closeErr  error
+	onChange  atomic.Pointer[func()]
+}
+
+func (store *Store) SetOnChange(fn func()) {
+	if store == nil {
+		return
+	}
+	if fn == nil {
+		store.onChange.Store(nil)
+		return
+	}
+	store.onChange.Store(&fn)
+}
+
+func (store *Store) notifyChanged() {
+	if store == nil {
+		return
+	}
+	if fn := store.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 func Open(path string, timeout time.Duration) (*Store, error) {
@@ -148,23 +170,30 @@ func (store *Store) start(lineID, transport, callID, direction, peer string, at 
 		return errors.New("invalid call history start")
 	}
 	at, notificationReceivedAt = at.UTC(), notificationReceivedAt.UTC()
-	return store.db.Update(func(tx *bolt.Tx) error {
-		return startTx(tx, lineID, transport, callID, direction, peer, at,
+	changed := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
+		var err error
+		changed, err = startTx(tx, lineID, transport, callID, direction, peer, at,
 			notificationCardID, notificationReceivedAt)
+		return err
 	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func startTx(tx *bolt.Tx, lineID, transport, callID, direction, peer string, at time.Time,
 	notificationCardID string, notificationReceivedAt time.Time,
-) error {
+) (bool, error) {
 	if tx.Bucket(purgedLinesBucket).Get([]byte(lineID)) != nil {
-		return errors.New("call line was permanently deleted")
+		return false, errors.New("call line was permanently deleted")
 	}
 	bucket := tx.Bucket(recordsBucket)
 	key := recordKey(lineID, transport, callID)
 	current, found, err := decodeRecord(bucket.Get(key))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !found {
 		status := "dialing"
@@ -175,7 +204,7 @@ func startTx(tx *bolt.Tx, lineID, transport, callID, direction, peer string, at 
 			Direction: direction, Peer: strings.TrimSpace(peer), Status: status, StartedAt: at}
 	} else {
 		if current.EndedAt != nil {
-			return nil
+			return false, nil
 		}
 		if current.Peer == "" {
 			current.Peer = strings.TrimSpace(peer)
@@ -185,13 +214,13 @@ func startTx(tx *bolt.Tx, lineID, transport, callID, direction, peer string, at 
 		}
 	}
 	if err := putRecord(bucket, key, current); err != nil {
-		return err
+		return false, err
 	}
 	// Only a real Provider/Agent event supplies notificationReceivedAt.
 	// Browser preparation never calls this notification path.
 	if direction != "in" || (transport != "vowifi" && transport != "cellular") ||
 		notificationReceivedAt.IsZero() || !validCardID(notificationCardID) {
-		return nil
+		return true, nil
 	}
 	sources := tx.Bucket(notificationSourceBucket)
 	if transport == "cellular" {
@@ -207,30 +236,36 @@ func startTx(tx *bolt.Tx, lineID, transport, callID, direction, peer string, at 
 			NotBefore: notificationReceivedAt.Add(4 * time.Second),
 		}
 		if source.validate() != nil {
-			return errors.New("invalid call notification source")
+			return false, errors.New("invalid call notification source")
 		}
 		wire, err := json.Marshal(source)
 		if err != nil {
-			return err
+			return false, err
 		}
-		return sources.Put([]byte(sourceID), wire)
+		if err := sources.Put([]byte(sourceID), wire); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if strings.TrimSpace(peer) == "" {
-		return nil
+		return true, nil
 	}
 	var source NotificationSource
 	if json.Unmarshal(wire, &source) != nil || source.validate() != nil {
-		return errors.New("stored call notification source is invalid")
+		return false, errors.New("stored call notification source is invalid")
 	}
 	if source.Acked || source.Peer != "" {
-		return nil
+		return true, nil
 	}
 	source.Peer = strings.TrimSpace(peer)
 	encoded, err := json.Marshal(source)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return sources.Put([]byte(sourceID), encoded)
+	if err := sources.Put([]byte(sourceID), encoded); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (store *Store) Active(lineID, transport, callID string, at time.Time) error {
@@ -268,9 +303,13 @@ func (store *Store) update(lineID, transport, callID string, at time.Time, mutat
 	if !validRecordIdentity(lineID, transport, callID, "unknown") || at.IsZero() || mutate == nil {
 		return errors.New("invalid call history identity")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		return updateRecordTx(tx, lineID, transport, callID, at.UTC(), mutate)
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func updateRecordTx(tx *bolt.Tx, lineID, transport, callID string, at time.Time, mutate func(*Record)) error {
@@ -392,12 +431,12 @@ func (store *Store) AcceptCellularEvent(source CellularCallSource) (bool, error)
 				if source.Notify {
 					notificationAt = source.ReceivedAt
 				}
-				if err := startTx(tx, source.LineID, "cellular", source.IncomingEventID, "in", source.Number,
+				if _, err := startTx(tx, source.LineID, "cellular", source.IncomingEventID, "in", source.Number,
 					source.FirstObservedAt, source.CardID, notificationAt); err != nil {
 					return err
 				}
 			case "active", "held":
-				if err := startTx(tx, source.LineID, "cellular", source.IncomingEventID, "in", source.Number,
+				if _, err := startTx(tx, source.LineID, "cellular", source.IncomingEventID, "in", source.Number,
 					source.FirstObservedAt, "", time.Time{}); err != nil {
 					return err
 				}
@@ -446,6 +485,9 @@ func (store *Store) AcceptCellularEvent(source CellularCallSource) (bool, error)
 		stored = true
 		return nil
 	})
+	if err == nil && stored {
+		store.notifyChanged()
+	}
 	return stored, err
 }
 
@@ -512,7 +554,7 @@ func (store *Store) markCellularAction(incomingEventID, sourceState, historyStat
 		return errors.New("invalid cellular call action time")
 	}
 	at = at.UTC()
-	return store.db.Update(func(tx *bolt.Tx) error {
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(cellularSourceBucket)
 		wire := bucket.Get([]byte(strings.TrimSpace(incomingEventID)))
 		if wire == nil {
@@ -546,6 +588,10 @@ func (store *Store) markCellularAction(incomingEventID, sourceState, historyStat
 			}
 		})
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func (store *Store) PendingNotificationSources(now time.Time, limit int) ([]NotificationSource, error) {
@@ -619,7 +665,8 @@ func (store *Store) AckNotificationSource(sourceID string) error {
 }
 
 func (store *Store) finishOpenExcept(lineID, transport, keepCallID, status string, at time.Time) error {
-	return store.db.Update(func(tx *bolt.Tx) error {
+	changed := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(recordsBucket)
 		return bucket.ForEach(func(key, value []byte) error {
 			record, found, err := decodeRecord(value)
@@ -631,13 +678,22 @@ func (store *Store) finishOpenExcept(lineID, transport, keepCallID, status strin
 			}
 			ended := at.UTC()
 			record.Status, record.EndedAt = status, &ended
-			return putRecord(bucket, key, record)
+			if err := putRecord(bucket, key, record); err != nil {
+				return err
+			}
+			changed = true
+			return nil
 		})
 	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func (store *Store) finishOpen(lineID, transport string, status func(Record) string, at time.Time) error {
-	return store.db.Update(func(tx *bolt.Tx) error {
+	changed := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(recordsBucket)
 		return bucket.ForEach(func(key, value []byte) error {
 			record, found, err := decodeRecord(value)
@@ -653,9 +709,17 @@ func (store *Store) finishOpen(lineID, transport string, status func(Record) str
 			}
 			ended := at.UTC()
 			record.Status, record.EndedAt = terminal, &ended
-			return putRecord(bucket, key, record)
+			if err := putRecord(bucket, key, record); err != nil {
+				return err
+			}
+			changed = true
+			return nil
 		})
 	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func (store *Store) List(lineID string, limit int) ([]Record, error) {
@@ -741,6 +805,9 @@ func (store *Store) Delete(ids []string) (int, error) {
 		}
 		return nil
 	})
+	if err == nil && deleted > 0 {
+		store.notifyChanged()
+	}
 	return deleted, err
 }
 
@@ -781,6 +848,9 @@ func (store *Store) ClearLine(lineID, transport string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if deleted > 0 {
+		store.notifyChanged()
+	}
 	return deleted, nil
 }
 
@@ -791,7 +861,7 @@ func (store *Store) PurgeLine(lineID string) error {
 	if lineID == "" {
 		return errors.New("line ID is required")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		if err := tx.Bucket(purgedLinesBucket).Put([]byte(lineID), []byte{1}); err != nil {
 			return err
 		}
@@ -841,6 +911,10 @@ func (store *Store) PurgeLine(lineID string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
+	return err
 }
 
 // RetainLine freezes ended call records while erasing current call and
@@ -850,7 +924,7 @@ func (store *Store) RetainLine(lineID string) error {
 	if lineID == "" {
 		return errors.New("line ID is required")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	err := store.db.Update(func(tx *bolt.Tx) error {
 		if err := tx.Bucket(recordsBucket).ForEach(func(_, value []byte) error {
 			record, found, err := decodeRecord(value)
 			if err != nil || !found {
@@ -902,6 +976,10 @@ func (store *Store) RetainLine(lineID string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		store.notifyChanged()
+	}
+	return err
 }
 
 func (store *Store) Close() error {

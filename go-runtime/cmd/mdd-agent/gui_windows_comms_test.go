@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1237,4 +1239,464 @@ func TestGuiWindowsBuildPlatformTabsInlineFyneDoNoPanic(t *testing.T) {
 	})
 
 	ws.onClosed()
+}
+
+func TestGuiWindowsCommsUpdateConnectionConfigReusesClientAndClosesIdle(t *testing.T) {
+	var closedConns atomic.Int32
+	srv1 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	srv1.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closedConns.Add(1)
+		}
+	}
+	srv1.StartTLS()
+	defer srv1.Close()
+
+	srv2 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv2.Close()
+
+	settings, err := newEditableConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Agent.ServerURL = strings.Replace(srv1.URL, "https://", "wss://", 1) + "/v1/agent/ws"
+	settings.Agent.TLSMode = "pin"
+	settings.Agent.TLSFingerprint = serverCertPin(srv1)
+
+	eng := newDesktopCommsEngine(t.Context(), settings, nil, &testHeadlessAudioFactory{}, &dpapiSessionStore{}, nil)
+	defer eng.Close()
+
+	eng.mu.Lock()
+	c1 := eng.httpClient
+	eng.mu.Unlock()
+	if c1 == nil {
+		t.Fatal("expected initial httpClient")
+	}
+
+	// Open an idle keepalive connection to srv1 via c1.
+	resp, err := c1.Get(srv1.URL + "/ping")
+	if err != nil {
+		t.Fatalf("GET srv1: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Identical config MUST reuse the exact same *http.Client without rebuilding.
+	eng.UpdateConnectionConfig(settings)
+	eng.mu.Lock()
+	c2 := eng.httpClient
+	eng.mu.Unlock()
+	if c2 != c1 {
+		t.Fatal("UpdateConnectionConfig recreated httpClient for identical config")
+	}
+
+	// Changed config MUST swap client and call CloseIdleConnections on c1.
+	settings2 := settings
+	settings2.Agent.ServerURL = strings.Replace(srv2.URL, "https://", "wss://", 1) + "/v1/agent/ws"
+	settings2.Agent.TLSFingerprint = serverCertPin(srv2)
+	eng.UpdateConnectionConfig(settings2)
+
+	eng.mu.Lock()
+	c3 := eng.httpClient
+	eng.mu.Unlock()
+	if c3 == nil || c3 == c1 {
+		t.Fatal("UpdateConnectionConfig did not install new httpClient on config change")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && closedConns.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if closedConns.Load() == 0 {
+		t.Fatal("replaced httpClient idle connection was not closed")
+	}
+}
+
+func findButtonByText(obj fyne.CanvasObject, label string) *widget.Button {
+	for _, candidate := range test.LaidOutObjects(obj) {
+		if b, ok := candidate.(*widget.Button); ok && b.Text == label {
+			return b
+		}
+	}
+	return nil
+}
+
+func TestGuiWindowsCommsModalDoubleSubmitGuardsLoginAndSIMPIN(t *testing.T) {
+	var loginHits atomic.Int32
+	loginGate := make(chan struct{})
+	var closeLoginGate sync.Once
+	var pinHits atomic.Int32
+	pinGate := make(chan struct{})
+	var closePinGate sync.Once
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/login":
+			n := loginHits.Add(1)
+			if n == 1 {
+				<-loginGate
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": "invalid_credentials"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "authenticated": true, "token": "tok-modal", "csrf": "csrf-modal",
+			})
+		case "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			<-r.Context().Done()
+		case "/v1/sim-pin":
+			if pinHits.Add(1) == 1 {
+				<-pinGate
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "pin_failed"})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+	defer closeLoginGate.Do(func() { close(loginGate) })
+	defer closePinGate.Do(func() { close(pinGate) })
+
+	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	// 1. Login modal double-submit guard.
+	var loginBtn *widget.Button
+	doFyneUIAndWait(func() {
+		ws.showLoginModal()
+		overlay := window.Canvas().Overlays().Top()
+		for _, obj := range test.LaidOutObjects(overlay) {
+			if e, ok := obj.(*widget.Entry); ok && e.Password {
+				e.SetText("secret")
+			}
+		}
+		loginBtn = findButtonByText(overlay, "登录")
+	})
+	if loginBtn == nil {
+		t.Fatal("login submit button not found")
+	}
+	doFyneUIAndWait(func() {
+		test.Tap(loginBtn)
+		test.Tap(loginBtn)
+	})
+	time.Sleep(40 * time.Millisecond)
+	if loginHits.Load() != 1 {
+		t.Fatalf("loginHits=%d, want 1 during in-flight submit", loginHits.Load())
+	}
+	var disabledWhileInFlight bool
+	doFyneUIAndWait(func() {
+		disabledWhileInFlight = loginBtn.Disabled()
+	})
+	if !disabledWhileInFlight {
+		t.Fatal("login submit button was not disabled while request in flight")
+	}
+	closeLoginGate.Do(func() { close(loginGate) })
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var enabled bool
+		doFyneUIAndWait(func() {
+			enabled = !loginBtn.Disabled()
+		})
+		if enabled {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var reEnabledAfterError bool
+	doFyneUIAndWait(func() {
+		reEnabledAfterError = !loginBtn.Disabled()
+		window.Canvas().Overlays().Top().Hide()
+	})
+	if !reEnabledAfterError {
+		t.Fatal("login submit button stayed disabled after error")
+	}
+
+	// Authenticate so SIM PIN modal request reaches server.
+	if err := ws.comms.Login(t.Context(), "admin", "secret", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. SIM PIN modal double-submit guard.
+	var pinBtn *widget.Button
+	doFyneUIAndWait(func() {
+		ws.showSIMPINModal("8944100000000000001", "ACS ACR122U 00 00", "")
+		overlay := window.Canvas().Overlays().Top()
+		for _, obj := range test.LaidOutObjects(overlay) {
+			if e, ok := obj.(*widget.Entry); ok && e.Password {
+				e.SetText("1234")
+			}
+		}
+		pinBtn = findButtonByText(overlay, "解锁 SIM PIN")
+	})
+	if pinBtn == nil {
+		t.Fatal("SIM PIN submit button not found")
+	}
+	doFyneUIAndWait(func() {
+		test.Tap(pinBtn)
+		test.Tap(pinBtn)
+	})
+	time.Sleep(40 * time.Millisecond)
+	if pinHits.Load() != 1 {
+		t.Fatalf("pinHits=%d, want 1 during in-flight submit", pinHits.Load())
+	}
+	doFyneUIAndWait(func() {
+		disabledWhileInFlight = pinBtn.Disabled()
+	})
+	if !disabledWhileInFlight {
+		t.Fatal("SIM PIN submit button was not disabled while request in flight")
+	}
+	closePinGate.Do(func() { close(pinGate) })
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var enabled bool
+		doFyneUIAndWait(func() {
+			enabled = !pinBtn.Disabled()
+		})
+		if enabled {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	doFyneUIAndWait(func() {
+		reEnabledAfterError = !pinBtn.Disabled()
+		window.Canvas().Overlays().Top().Hide()
+	})
+	if !reEnabledAfterError {
+		t.Fatal("SIM PIN submit button stayed disabled after error")
+	}
+}
+
+func TestGuiWindowsCommsBoundedSeenMessageIDsAndSMSJournal(t *testing.T) {
+	var failNextSMS atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "authenticated": true, "token": "tok-bnd", "csrf": "csrf-bnd",
+			})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/lines/line-1/vowifi/messages/send":
+			if failNextSMS.Load() {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": "operation_timeout"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	settings, err := newEditableConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Agent.ServerURL = strings.Replace(srv.URL, "https://", "wss://", 1) + "/v1/agent/ws"
+	settings.Agent.TLSMode = "pin"
+	settings.Agent.TLSFingerprint = serverCertPin(srv)
+
+	eng := newDesktopCommsEngine(t.Context(), settings, nil, &testHeadlessAudioFactory{}, &dpapiSessionStore{}, nil)
+	defer eng.Close()
+	if err := eng.Login(t.Context(), "admin", "password", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 5 active messages, then feed 650 transient historical messages.
+	active := make([]providermessages.Record, 5)
+	for i := range active {
+		active[i] = providermessages.Record{
+			Event: providermessages.Event{
+				EventID: fmt.Sprintf("active-msg-%d", i), LineID: "line-1",
+				Kind: providermessages.KindReceived, Sender: "+447700900100", Body: "keep",
+				ObservedAt: time.Now().UTC(),
+			},
+			Transport: "vowifi",
+		}
+	}
+	eng.applyBrowserSnapshot(browserSnapshot{
+		Catalog:  linecatalog.Snapshot{Lines: []linecatalog.Line{{ID: "line-1", Name: "L1", CardID: "8944100000000000001", Enabled: true}}},
+		Messages: active,
+	})
+	for i := 0; i < 650; i++ {
+		eng.mu.Lock()
+		eng.messages = append([]providermessages.Record(nil), active...)
+		_ = eng.mergeMessagesLocked([]providermessages.Record{{
+			Event: providermessages.Event{
+				EventID: fmt.Sprintf("hist-msg-%d", i), LineID: "line-1",
+				Kind: providermessages.KindReceived, Sender: "+447700900101", Body: "transient",
+				ObservedAt: time.Now().UTC(),
+			},
+			Transport: "vowifi",
+		}})
+		eng.mu.Unlock()
+	}
+	// Reset e.messages back to only the 5 active messages and trigger one more merge.
+	eng.mu.Lock()
+	eng.messages = append([]providermessages.Record(nil), active...)
+	eng.mergeMessagesLocked(nil)
+	seenLen := len(eng.seenMessageIDs)
+	for _, m := range active {
+		if _, ok := eng.seenMessageIDs[m.EventID]; !ok {
+			eng.mu.Unlock()
+			t.Fatalf("active message %q was evicted from seenMessageIDs", m.EventID)
+		}
+	}
+	eng.mu.Unlock()
+	if seenLen > len(active)+500 {
+		t.Fatalf("seenMessageIDs grew to %d (want <= %d)", seenLen, len(active)+500)
+	}
+
+	// Submit 220 SMS (state="submitted"), 2 uncertain SMS, and 1 pending entry.
+	for i := 0; i < 220; i++ {
+		if err := eng.SendSMS(t.Context(), "line-1", "vowifi", "+447700900200", fmt.Sprintf("msg-%d", i)); err != nil {
+			t.Fatalf("SendSMS %d failed: %v", i, err)
+		}
+	}
+	failNextSMS.Store(true)
+	for i := 0; i < 2; i++ {
+		_ = eng.SendSMS(t.Context(), "line-1", "vowifi", "+447700900201", fmt.Sprintf("uncertain-%d", i))
+	}
+	eng.mu.Lock()
+	eng.smsJournal["pending-key"] = &smsJournalEntry{Key: "pending-key", State: "pending"}
+	submittedCount, uncertainCount, pendingCount := 0, 0, 0
+	for _, entry := range eng.smsJournal {
+		switch entry.State {
+		case "submitted":
+			submittedCount++
+		case "uncertain":
+			uncertainCount++
+		case "pending":
+			pendingCount++
+		}
+	}
+	eng.mu.Unlock()
+	if submittedCount > 200 {
+		t.Fatalf("submitted smsJournal count = %d, want <= 200", submittedCount)
+	}
+	if uncertainCount != 2 || pendingCount != 1 {
+		t.Fatalf("lost non-submitted journal entries: uncertain=%d pending=%d", uncertainCount, pendingCount)
+	}
+
+	// Reconciling a submitted entry via e.messages MUST prune it from smsJournal.
+	eng.mu.Lock()
+	var targetKey, targetMsgID string
+	for k, entry := range eng.smsJournal {
+		if entry != nil && entry.State == "submitted" {
+			targetKey, targetMsgID = k, entry.MessageID
+			break
+		}
+	}
+	eng.mu.Unlock()
+	if targetKey == "" || targetMsgID == "" {
+		t.Fatal("expected at least one submitted smsJournal entry")
+	}
+	eng.applyBrowserSnapshot(browserSnapshot{
+		Messages: []providermessages.Record{{
+			Event: providermessages.Event{
+				EventID: "reconciled-evt-1", LineID: "line-1", Kind: providermessages.KindSubmitted,
+				MessageID: targetMsgID, Recipient: "+447700900200", Body: "reconciled",
+				ObservedAt: time.Now().UTC(),
+			},
+			Transport: "vowifi",
+		}},
+	})
+	eng.mu.Lock()
+	_, stillPresent := eng.smsJournal[targetKey]
+	eng.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("reconciled submitted smsJournal entry %q was not pruned", targetKey)
+	}
+}
+
+func TestGuiWindowsCommsRetireActiveCallTrackedInBGWG(t *testing.T) {
+	leaseReleaseEntered := make(chan struct{}, 1)
+	releaseLeaseGate := make(chan struct{})
+	var closeGateOnce sync.Once
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "authenticated": true, "token": "tok-wg", "csrf": "csrf-wg",
+			})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			<-r.Context().Done()
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/media/leases":
+			select {
+			case leaseReleaseEntered <- struct{}{}:
+			default:
+			}
+			<-releaseLeaseGate
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+	defer closeGateOnce.Do(func() { close(releaseLeaseGate) })
+
+	settings, err := newEditableConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Agent.ServerURL = strings.Replace(srv.URL, "https://", "wss://", 1) + "/v1/agent/ws"
+	settings.Agent.TLSMode = "pin"
+	settings.Agent.TLSFingerprint = serverCertPin(srv)
+
+	eng := newDesktopCommsEngine(t.Context(), settings, nil, &testHeadlessAudioFactory{}, &dpapiSessionStore{}, nil)
+	if err := eng.Login(t.Context(), "admin", "password", false); err != nil {
+		t.Fatal(err)
+	}
+
+	session := &activeCallSession{Mode: "vowifi", LineID: "line-1", CallID: "call-wg-1", SessionID: "sess-wg-1"}
+	eng.mu.Lock()
+	eng.activeCall = session
+	eng.mu.Unlock()
+
+	eng.handleMediaEvent(session, desktopmedia.Event{Kind: desktopmedia.EventEnded})
+
+	select {
+	case <-leaseReleaseEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retireActiveCall did not start lease release")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		eng.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+		t.Fatal("eng.Close() returned before retireActiveCall finished (not tracked in bgWG)")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	closeGateOnce.Do(func() { close(releaseLeaseGate) })
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("eng.Close() did not finish after retireActiveCall completed")
+	}
 }

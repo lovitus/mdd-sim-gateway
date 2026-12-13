@@ -15,6 +15,26 @@ final class ReaderHub implements AutoCloseable {
         boolean isRemoteAllowed(UsbDevice device, String readerKey);
         UsbReaderArbiter.CardTransport borrowTransport(String readerKey);
         UsbReaderArbiter.ApduLease acquireRemoteLease(String readerKey, String owner, long timeoutMs) throws Exception;
+        UsbReaderArbiter.CardTransport resetRemoteTransport(String readerKey) throws Exception;
+    }
+
+    static final class UsbDeviceDescriptor {
+        final UsbDevice device;
+        final String readerKey;
+        final String name;
+
+        UsbDeviceDescriptor(UsbDevice device, String readerKey, String name) {
+            this.device = device;
+            this.readerKey = readerKey;
+            this.name = name;
+        }
+    }
+
+    interface UsbPort {
+        List<UsbDeviceDescriptor> listPermittedCcidDevices();
+        SimProtocol.Card openCard(UsbDeviceDescriptor dev) throws Exception;
+        SimProtocol.Card resetCard(UsbDeviceDescriptor dev) throws Exception;
+        long insertionGeneration(SimProtocol.Card card);
     }
 
     static final class UsbCardTransportAdapter implements UsbReaderArbiter.CardTransport, SimProtocol.Card {
@@ -81,7 +101,7 @@ final class ReaderHub implements AutoCloseable {
         }
     }
 
-    private final UsbManager usb;private SEService se;private final ConcurrentNavigableMap<String,Entry> entries=new ConcurrentSkipListMap<>();
+    private final UsbPort usbPort;private SEService se;private final ConcurrentNavigableMap<String,Entry> entries=new ConcurrentSkipListMap<>();
     volatile boolean closed;volatile UiText diagnostic=UiText.of(R.string.reader_permission_missing);
     private volatile long topologyRevision;
     private volatile RemoteCardPolicy remotePolicy;
@@ -103,7 +123,29 @@ final class ReaderHub implements AutoCloseable {
         }
     }
     private static final class Receipt{String fingerprint;JSONObject response;Receipt(String f,JSONObject r){fingerprint=f;response=r;}}
-    ReaderHub(Context context){usb=context.getSystemService(UsbManager.class);try{se=new SEService(context,Runnable::run,()->{});}catch(Exception ignored){}}
+    ReaderHub(Context context){this(androidUsbPort(context.getSystemService(UsbManager.class)));try{se=new SEService(context,Runnable::run,()->{});}catch(Exception ignored){}}
+    ReaderHub(UsbPort usbPort){this.usbPort=usbPort;}
+    private static UsbPort androidUsbPort(final UsbManager usb){
+        return new UsbPort(){
+            @Override public List<UsbDeviceDescriptor> listPermittedCcidDevices(){
+                if(usb==null)return Collections.emptyList();
+                List<UsbDeviceDescriptor> out=new ArrayList<>();
+                for(UsbDevice d:usb.getDeviceList().values()){
+                    if(!usb.hasPermission(d))continue;
+                    boolean ccid=false;
+                    for(int i=0;i<d.getInterfaceCount();i++)ccid|=d.getInterface(i).getInterfaceClass()==11;
+                    if(!ccid)continue;
+                    String stableKey=UsbPreferences.resolveReaderKey(usb,d);
+                    String name="USB-"+d.getVendorId()+"-"+d.getProductId()+"-"+d.getDeviceId()+"-slot0";
+                    out.add(new UsbDeviceDescriptor(d,stableKey,name));
+                }
+                return out;
+            }
+            @Override public SimProtocol.Card openCard(UsbDeviceDescriptor dev)throws Exception{return new UsbCard(usb,dev.device);}
+            @Override public SimProtocol.Card resetCard(UsbDeviceDescriptor dev)throws Exception{return UsbRecovery.reset(usb,dev.device);}
+            @Override public long insertionGeneration(SimProtocol.Card card){return card instanceof UsbCard?((UsbCard)card).insertion.get():1L;}
+        };
+    }
     void setRemoteCardPolicy(RemoteCardPolicy policy){this.remotePolicy=policy;}
     boolean isBusy(){return operationBusy;}
 
@@ -123,14 +165,13 @@ final class ReaderHub implements AutoCloseable {
         try{
         Set<String> seen=new HashSet<>();Map<String,UiText> failures=new LinkedHashMap<>();boolean omapiFailed=false;
         RemoteCardPolicy policy=remotePolicy;
-        if(usb!=null)for(UsbDevice d:usb.getDeviceList().values()){
-            if(!usb.hasPermission(d))continue;boolean ccid=false;for(int i=0;i<d.getInterfaceCount();i++)ccid|=d.getInterface(i).getInterfaceClass()==11;if(!ccid)continue;
-            String stableKey=UsbPreferences.resolveReaderKey(usb,d);
-            if(policy!=null&&!policy.isRemoteAllowed(d,stableKey)){
+        if(usbPort!=null)for(UsbDeviceDescriptor d:usbPort.listPermittedCcidDevices()){
+            String stableKey=d.readerKey;
+            if(policy!=null&&!policy.isRemoteAllowed(d.device,stableKey)){
                 // Reader is LOCAL_OWNED or SWITCHING in UsbReaderArbiter: strictly do NOT claim or scan here!
                 continue;
             }
-            String name="USB-"+d.getVendorId()+"-"+d.getProductId()+"-"+d.getDeviceId()+"-slot0";seen.add(name);
+            String name=d.name;seen.add(name);
             UsbRecovery recovery=usbRecovery.computeIfAbsent(name,ignored->new UsbRecovery());
             if(recheck)recovery.recheck();
             try{
@@ -158,12 +199,13 @@ final class ReaderHub implements AutoCloseable {
                         UsbReaderArbiter.CardTransport borrowed=policy.borrowTransport(stableKey);
                         if(borrowed==null||borrowed.isClosed()){continue;}
                         TransportCardWrapper wrapper=new TransportCardWrapper(stableKey,policy,borrowed);
+                        wrapper.status();
+                        wrapper.insertionMirror.set(borrowed.getInsertionGeneration());
                         openedCard=wrapper;
                         ins=wrapper.insertionMirror.get();
                     }else{
-                        UsbCard card=new UsbCard(usb,d);
-                        openedCard=card;
-                        ins=card.insertion.get();
+                        openedCard=usbPort.openCard(d);
+                        ins=usbPort.insertionGeneration(openedCard);
                     }
                     e=new Entry(name,openedCard);e.readerKey=stableKey;entries.put(name,e);discover(e);e.insertion=ins;
                 }
@@ -184,10 +226,25 @@ final class ReaderHub implements AutoCloseable {
                     android.util.Log.i("MDDUSB",diagnostic);
                 }
                 boolean transportFailure=failure instanceof UsbCard.TransportFailure&&!"native_library".equals(((UsbCard.TransportFailure)failure).phase);
-                if(policy==null&&canRecover.getAsBoolean()&&recovery.failed(transportFailure,android.os.SystemClock.elapsedRealtime())){
+                if(canRecover.getAsBoolean()&&recovery.failed(transportFailure,android.os.SystemClock.elapsedRealtime())){
                     try{
-                        UsbCard card=UsbRecovery.reset(usb,d);Entry restored=new Entry(name,card);restored.readerKey=stableKey;entries.put(name,restored);
-                        discover(restored);restored.insertion=card.insertion.get();
+                        Entry restored;
+                        long ins;
+                        if(policy!=null){
+                            UsbReaderArbiter.CardTransport transport=policy.resetRemoteTransport(stableKey);
+                            if(transport==null||transport.isClosed()){
+                                throw new java.io.IOException("USB transport unavailable after reset");
+                            }
+                            TransportCardWrapper wrapper=new TransportCardWrapper(stableKey,policy,transport);
+                            restored=new Entry(name,wrapper);
+                            ins=wrapper.insertionMirror.get();
+                        }else{
+                            SimProtocol.Card card=usbPort.resetCard(d);
+                            restored=new Entry(name,card);
+                            ins=usbPort.insertionGeneration(card);
+                        }
+                        restored.readerKey=stableKey;entries.put(name,restored);
+                        discover(restored);restored.insertion=ins;
                         recovery.resetResult=0;recovery.resetStage="";recovery.healthy(android.os.SystemClock.elapsedRealtime());
                         android.util.Log.i("MDDUSB","USB port recovery result=0 stage=identified");
                         continue;

@@ -6,11 +6,14 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 )
+
+const maxRetainedTerminalDownloads = 64
 
 type downloadJob struct {
 	mu                sync.RWMutex
@@ -108,13 +111,19 @@ func (manager *Manager) startEUICCDownload(current *session, request agentlink.E
 			return result
 		}
 		if !created {
-			prior := &downloadJob{
-				sessionGeneration: request.SessionGeneration, eid: request.EID,
-				status: cloneDownloadJob(record.Job),
+			clonedJob := cloneDownloadJob(record.Job)
+			manager.recordLatestDownloadLocked(request.EID, request.OperationID, clonedJob)
+			if !downloadTerminal(clonedJob.State) {
+				prior := &downloadJob{
+					sessionGeneration: request.SessionGeneration, eid: request.EID,
+					status: clonedJob,
+				}
+				manager.downloads[request.OperationID] = prior
+				snapshot := prior.snapshot()
+				result.Job = &snapshot
+				return result
 			}
-			manager.downloads[request.OperationID] = prior
-			job := prior.snapshot()
-			result.Job = &job
+			result.Job = &clonedJob
 			return result
 		}
 	}
@@ -128,6 +137,7 @@ func (manager *Manager) startEUICCDownload(current *session, request agentlink.E
 	}
 	manager.downloads[request.OperationID] = job
 	jobSnapshot := job.snapshot()
+	manager.recordLatestDownloadLocked(request.EID, request.OperationID, jobSnapshot)
 	result.Job = &jobSnapshot
 	go manager.runEUICCDownload(jobContext, current, request, job)
 	return result
@@ -188,6 +198,7 @@ func (manager *Manager) cancelEUICCDownload(request agentlink.EUICCDownloadReque
 	if !downloadTerminal(status.State) && job.cancel != nil {
 		job.cancel()
 	}
+	manager.updateLatestDownload(job.eid, request.OperationID, status)
 	result.Job = &status
 	return result
 }
@@ -246,23 +257,26 @@ func (manager *Manager) runEUICCDownload(ctx context.Context, current *session,
 		return
 	}
 	stage := agentlink.EUICCDownloadStageAuthenticateClient
-	job.update(func(status *agentlink.EUICCDownloadJob) {
+	runningStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
 		status.State, status.Stage, status.Code = agentlink.EUICCDownloadRunning, stage, ""
 		status.UpdatedAt = time.Now().UTC()
 	})
+	manager.updateLatestDownload(request.EID, request.OperationID, runningStatus)
 	err = manager.downloadProfile(ctx, current.card, request, target.aid,
 		func(next agentlink.EUICCDownloadStage) {
 			stage = next
-			job.update(func(status *agentlink.EUICCDownloadJob) {
+			progressStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
 				status.State, status.Stage, status.Code = agentlink.EUICCDownloadRunning, next, ""
 				status.UpdatedAt = time.Now().UTC()
 			})
+			manager.updateLatestDownload(request.EID, request.OperationID, progressStatus)
 		},
 		func(metadata *agentlink.EUICCDownloadMetadata) {
-			job.update(func(status *agentlink.EUICCDownloadJob) {
+			metaStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
 				status.Metadata = metadata
 				status.UpdatedAt = time.Now().UTC()
 			})
+			manager.updateLatestDownload(request.EID, request.OperationID, metaStatus)
 		})
 	endErr := endTransaction()
 	if err == nil && endErr == nil {
@@ -294,15 +308,108 @@ func (manager *Manager) finishDownload(request agentlink.EUICCDownloadRequest, j
 		status.Metadata = metadata
 		status.UpdatedAt = time.Now().UTC()
 	})
-	if manager.downloadStore == nil {
+	if manager.downloadStore != nil {
+		if _, err := manager.downloadStore.Mark(request.OperationID, status); err != nil {
+			status = job.update(func(status *agentlink.EUICCDownloadJob) {
+				status.State = agentlink.EUICCDownloadUncertain
+				status.Code = "euicc_download_state_unavailable"
+				status.UpdatedAt = time.Now().UTC()
+			})
+			manager.updateLatestDownload(request.EID, request.OperationID, status)
+			return
+		}
+		manager.downloadMu.Lock()
+		manager.recordLatestDownloadLocked(request.EID, request.OperationID, status)
+		if downloadTerminal(status.State) {
+			delete(manager.downloads, request.OperationID)
+		}
+		manager.downloadMu.Unlock()
 		return
 	}
-	if _, err := manager.downloadStore.Mark(request.OperationID, status); err != nil {
-		job.update(func(status *agentlink.EUICCDownloadJob) {
-			status.State = agentlink.EUICCDownloadUncertain
-			status.Code = "euicc_download_state_unavailable"
-			status.UpdatedAt = time.Now().UTC()
-		})
+	manager.downloadMu.Lock()
+	manager.recordLatestDownloadLocked(request.EID, request.OperationID, status)
+	if downloadTerminal(status.State) {
+		manager.pruneTerminalDownloadsLocked(maxRetainedTerminalDownloads)
+	}
+	manager.downloadMu.Unlock()
+}
+
+func (manager *Manager) updateLatestDownload(eid, operationID string, status agentlink.EUICCDownloadJob) {
+	manager.downloadMu.Lock()
+	manager.recordLatestDownloadLocked(eid, operationID, status)
+	manager.downloadMu.Unlock()
+}
+
+func (manager *Manager) recordLatestDownloadLocked(eid, operationID string, status agentlink.EUICCDownloadJob) {
+	if eid == "" || operationID == "" {
+		return
+	}
+	if manager.latestDownloads == nil {
+		manager.latestDownloads = make(map[string]agentlink.EUICCDownloadFact)
+	}
+	current, exists := manager.latestDownloads[eid]
+	if !exists || current.OperationID == operationID || !status.StartedAt.Before(current.Job.StartedAt) {
+		manager.latestDownloads[eid] = agentlink.EUICCDownloadFact{
+			OperationID: operationID,
+			Job:         cloneDownloadJob(status),
+		}
+	}
+}
+
+func (manager *Manager) snapshotLatestDownloadsByEID() map[string]agentlink.EUICCDownloadFact {
+	manager.downloadMu.Lock()
+	defer manager.downloadMu.Unlock()
+	byEID := make(map[string]agentlink.EUICCDownloadFact, len(manager.latestDownloads))
+	for eid, fact := range manager.latestDownloads {
+		byEID[eid] = *cloneEUICCDownloadFact(&fact)
+	}
+	for operationID, job := range manager.downloads {
+		status := job.snapshot()
+		if downloadTerminal(status.State) {
+			if existing, ok := byEID[job.eid]; !ok || existing.OperationID == operationID || status.StartedAt.After(existing.Job.StartedAt) {
+				byEID[job.eid] = agentlink.EUICCDownloadFact{OperationID: operationID, Job: status}
+			}
+			continue
+		}
+		if existing, ok := byEID[job.eid]; !ok || existing.OperationID == operationID || !status.StartedAt.Before(existing.Job.StartedAt) {
+			byEID[job.eid] = agentlink.EUICCDownloadFact{OperationID: operationID, Job: status}
+		}
+	}
+	return byEID
+}
+
+func (manager *Manager) pruneTerminalDownloadsLocked(limit int) {
+	type terminalEntry struct {
+		operationID string
+		updatedAt   time.Time
+		startedAt   time.Time
+	}
+	var terminal []terminalEntry
+	for operationID, job := range manager.downloads {
+		status := job.snapshot()
+		if downloadTerminal(status.State) {
+			terminal = append(terminal, terminalEntry{
+				operationID: operationID,
+				updatedAt:   status.UpdatedAt,
+				startedAt:   status.StartedAt,
+			})
+		}
+	}
+	if len(terminal) <= limit {
+		return
+	}
+	sort.Slice(terminal, func(i, j int) bool {
+		if !terminal[i].updatedAt.Equal(terminal[j].updatedAt) {
+			return terminal[i].updatedAt.Before(terminal[j].updatedAt)
+		}
+		if !terminal[i].startedAt.Equal(terminal[j].startedAt) {
+			return terminal[i].startedAt.Before(terminal[j].startedAt)
+		}
+		return terminal[i].operationID < terminal[j].operationID
+	})
+	excess := len(terminal) - limit
+	for i := 0; i < excess; i++ {
+		delete(manager.downloads, terminal[i].operationID)
 	}
 }
 

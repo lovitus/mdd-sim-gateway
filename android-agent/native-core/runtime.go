@@ -90,12 +90,24 @@ func (r *Runtime) opCtx(timeout time.Duration) (context.Context, context.CancelF
 }
 
 func (r *Runtime) Close() {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
 	r.closed = true
 	cancel := r.cancel
 	client := r.vowifi
 	r.vowifi = nil
+	dns := r.dns
 	r.mu.Unlock()
+	if dns != nil {
+		dns.Close()
+		UninstallGlobalDnsBridge(dns)
+	}
 	if cancel != nil {
 		cancel()
 	}

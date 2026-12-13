@@ -340,3 +340,146 @@ func TestRuntimeInitialStatusAndCleanup(t *testing.T) {
 		t.Fatal("expected dial when stopped to fail")
 	}
 }
+
+func TestRuntimeCloseClearsDnsBridgeAndGlobalDnsBridge(t *testing.T) {
+	// Ensure clean starting global state even if earlier tests left a bridge installed.
+	globalDnsMu.Lock()
+	globalDnsBridge = nil
+	installedDnsBridges = nil
+	globalDnsMu.Unlock()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	dnsCalled := 0
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		dnsCalled++
+		return []string{"203.0.113.1"}, nil
+	}, []string{"127.0.0.1:1"})
+
+	globalDnsMu.RLock()
+	activeBefore := globalDnsBridge
+	globalDnsMu.RUnlock()
+	if activeBefore != rt.dns {
+		t.Fatalf("expected globalDnsBridge == rt.dns before Close, got %v", activeBefore)
+	}
+
+	rt.Close()
+	rt.Close() // idempotent second close
+
+	rt.dns.mu.RLock()
+	fnAfter := rt.dns.resolveFn
+	rt.dns.mu.RUnlock()
+	if fnAfter != nil {
+		t.Fatal("expected rt.dns.resolveFn to be cleared after Runtime.Close()")
+	}
+
+	globalDnsMu.RLock()
+	activeAfter := globalDnsBridge
+	globalDnsMu.RUnlock()
+	if activeAfter != nil {
+		t.Fatalf("expected globalDnsBridge == nil after last Runtime.Close(), got %v", activeAfter)
+	}
+
+	// Calling net.DefaultResolver.Dial when globalDnsBridge == nil must fall back cleanly
+	// to dialer.DialContext(ctx, network, address) without invoking any DnsBridge callback.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := net.DefaultResolver.Dial(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("expected DefaultResolver.Dial fallback to succeed, got %v", err)
+	}
+	_ = conn.Close()
+	if dnsCalled != 0 {
+		t.Fatalf("expected 0 DnsResolveFunc invocations after Close, got %d", dnsCalled)
+	}
+}
+
+func TestOverlappingRuntimesPreserveRemainingGlobalDnsBridge(t *testing.T) {
+	globalDnsMu.Lock()
+	globalDnsBridge = nil
+	installedDnsBridges = nil
+	globalDnsMu.Unlock()
+
+	rt1 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		return []string{"203.0.113.11"}, nil
+	}, []string{"8.8.8.8"})
+	rt2 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		return []string{"203.0.113.22"}, nil
+	}, []string{"1.1.1.1"})
+
+	globalDnsMu.RLock()
+	got := globalDnsBridge
+	globalDnsMu.RUnlock()
+	if got != rt2.dns {
+		t.Fatalf("expected globalDnsBridge == rt2.dns, got %v", got)
+	}
+
+	// Close rt1 first: rt1.dns.resolveFn must clear, while globalDnsBridge stays on rt2.dns.
+	rt1.Close()
+
+	rt1.dns.mu.RLock()
+	rt1Fn := rt1.dns.resolveFn
+	rt1.dns.mu.RUnlock()
+	if rt1Fn != nil {
+		t.Fatal("expected rt1.dns.resolveFn to be nil after rt1.Close()")
+	}
+
+	globalDnsMu.RLock()
+	got = globalDnsBridge
+	globalDnsMu.RUnlock()
+	if got != rt2.dns {
+		t.Fatalf("expected globalDnsBridge to remain rt2.dns after rt1.Close(), got %v", got)
+	}
+
+	addrs, err := rt2.dns.ResolveContext(context.Background(), "ip4", "ims.example.org")
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.22" {
+		t.Fatalf("expected rt2.dns to continue resolving, got addrs=%+v err=%v", addrs, err)
+	}
+
+	// Close rt2: now globalDnsBridge becomes nil.
+	rt2.Close()
+	globalDnsMu.RLock()
+	got = globalDnsBridge
+	globalDnsMu.RUnlock()
+	if got != nil {
+		t.Fatalf("expected globalDnsBridge == nil after rt2.Close(), got %v", got)
+	}
+
+	// Reverse order: open rt3 then rt4, close rt4 first -> globalDnsBridge falls back to rt3.dns.
+	rt3 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		return []string{"203.0.113.33"}, nil
+	}, []string{"9.9.9.9"})
+	rt4 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		return []string{"203.0.113.44"}, nil
+	}, []string{"8.8.4.4"})
+
+	rt4.Close()
+	globalDnsMu.RLock()
+	got = globalDnsBridge
+	globalDnsMu.RUnlock()
+	if got != rt3.dns {
+		t.Fatalf("expected globalDnsBridge to fall back to rt3.dns after rt4.Close(), got %v", got)
+	}
+	rt3.Close()
+	globalDnsMu.RLock()
+	got = globalDnsBridge
+	globalDnsMu.RUnlock()
+	if got != nil {
+		t.Fatalf("expected globalDnsBridge == nil after rt3.Close(), got %v", got)
+	}
+}

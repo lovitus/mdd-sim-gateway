@@ -66,7 +66,17 @@ func TestListNotificationsContainsMalformedUpstreamResponsePanic(t *testing.T) {
 	}
 }
 
+func useTestNotificationDialer(t *testing.T, dial func(context.Context, string, string) (net.Conn, error)) {
+	t.Helper()
+	prev := testNotificationDeliveryDialer
+	testNotificationDeliveryDialer = dial
+	t.Cleanup(func() {
+		testNotificationDeliveryDialer = prev
+	})
+}
+
 func TestSendPendingNotificationRequiresExactHTTP204AndDoesNotRetry(t *testing.T) {
+	useTestNotificationDialer(t, (&net.Dialer{}).DialContext)
 	requests := 0
 	status := http.StatusNoContent
 	server := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -80,7 +90,7 @@ func TestSendPendingNotificationRequiresExactHTTP204AndDoesNotRetry(t *testing.T
 			t.Errorf("body=%v err=%v", body, err)
 		}
 		if status == http.StatusTemporaryRedirect {
-			response.Header().Set("Location", "/gsma/rsp2/es9plus/handleNotification")
+			response.Header().Set("Location", "https://169.254.169.254/latest/meta-data")
 		}
 		response.WriteHeader(status)
 	}))
@@ -101,6 +111,183 @@ func TestSendPendingNotificationRequiresExactHTTP204AndDoesNotRetry(t *testing.T
 	if err := sendPendingNotification(context.Background(), client, receiver, pending); !errors.Is(err, errNotificationReceiverRejected) || requests != 3 {
 		t.Fatalf("redirect err=%v requests=%d", err, requests)
 	}
+}
+
+func TestNotificationSSRFBlockedOnProductionPaths(t *testing.T) {
+	t.Run("receiver_url_rejects_ssrf_targets", func(t *testing.T) {
+		blocked := []string{
+			"localhost",
+			"localhost.",
+			"sub.localhost",
+			"127.0.0.1",
+			"127.0.0.1:8443",
+			"169.254.169.254",
+			"10.0.0.1",
+			"172.16.0.1",
+			"192.168.1.1",
+			"100.64.0.1",
+			"198.18.0.1",
+			"224.0.0.1",
+			"[::1]",
+			"[::ffff:127.0.0.1]",
+			"[::ffff:169.254.169.254]",
+			"[fc00::1]",
+			"[fe80::1]",
+			"[ff02::1]",
+			"[64:ff9b::10.0.0.1]",
+		}
+		for _, addr := range blocked {
+			if _, err := notificationReceiverURL(addr); !errors.Is(err, errNotificationAddress) {
+				t.Fatalf("notificationReceiverURL(%q) unexpectedly allowed: err=%v", addr, err)
+			}
+		}
+	})
+
+	t.Run("send_pending_notification_blocks_loopback_and_private_targets", func(t *testing.T) {
+		var hits int
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer server.Close()
+
+		pending := &sgp22.PendingNotification{PendingNotification: bertlv.NewChildren(bertlv.ContextSpecific.Constructed(55))}
+		client := &lpa.Client{HTTP: &euichttp.Client{
+			Client: server.Client(), AdminProtocolVersion: "2.5.0",
+		}}
+
+		// Literal 127.0.0.1 httptest endpoint MUST be rejected before dialing.
+		receiver, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sendPendingNotification(context.Background(), client, receiver, pending); err == nil || hits != 0 {
+			t.Fatalf("sendPendingNotification reached loopback server: hits=%d err=%v", hits, err)
+		}
+
+		// Other private/metadata/IPv4-mapped targets MUST also fail closed before dialing.
+		for _, rawURL := range []string{
+			"https://169.254.169.254",
+			"https://10.0.0.1",
+			"https://[::1]:8443",
+			"https://[::ffff:127.0.0.1]:8443",
+		} {
+			u, err := url.Parse(rawURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Supply a custom transport DialContext that would redirect to server if not replaced by netguard.PublicDialer.
+			hijacked := &lpa.Client{HTTP: &euichttp.Client{
+				AdminProtocolVersion: "2.5.0",
+				Client: &http.Client{
+					Transport: &http.Transport{
+						TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+						DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+							return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+						},
+					},
+				},
+			}}
+			if err := sendPendingNotification(context.Background(), hijacked, u, pending); err == nil || hits != 0 {
+				t.Fatalf("sendPendingNotification(%q) bypassed dialer guard: hits=%d err=%v", rawURL, hits, err)
+			}
+			// Supply a custom transport DialTLSContext that would also bypass DialContext if not cleared.
+			hijackedTLS := &lpa.Client{HTTP: &euichttp.Client{
+				AdminProtocolVersion: "2.5.0",
+				Client: &http.Client{
+					Transport: &http.Transport{
+						TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+						DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+							conn, dialErr := (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+							if dialErr != nil {
+								return nil, dialErr
+							}
+							return tls.Client(conn, &tls.Config{InsecureSkipVerify: true}), nil
+						},
+					},
+				},
+			}}
+			if err := sendPendingNotification(context.Background(), hijackedTLS, u, pending); err == nil || hits != 0 {
+				t.Fatalf("sendPendingNotification(%q) bypassed DialTLSContext guard: hits=%d err=%v", rawURL, hits, err)
+			}
+		}
+	})
+
+	t.Run("deliver_notification_enforces_public_dialer_over_transport_override", func(t *testing.T) {
+		var hits int
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer server.Close()
+
+		card := euiccCard(t, emptyProfileResponse())
+		base := card.handler
+		card.handler = func(command []byte) ([]byte, error) {
+			if len(command) >= 5 && command[1] == 0xE2 && bytes.Contains(command, []byte{0xBF, 0x2B}) {
+				metadata := notificationMetadata(t, 29, 3, "8944000000000000001", "notify.example.com")
+				pending := bertlv.NewChildren(bertlv.ContextSpecific.Constructed(55),
+					bertlv.NewChildren(bertlv.ContextSpecific.Constructed(39), metadata))
+				payload := bertlv.NewChildren(bertlv.ContextSpecific.Constructed(43),
+					bertlv.NewChildren(bertlv.ContextSpecific.Constructed(0), pending)).Bytes()
+				return append(payload, 0x90, 0x00), nil
+			}
+			return base(command)
+		}
+		client, err := lpa.New(&lpa.Options{
+			Channel: &euiccCardChannel{ctx: context.Background(), card: card},
+			Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		client.HTTP.Client = &http.Client{Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			},
+		}}
+		expected := agentlink.EUICCNotificationEntry{
+			SequenceNumber: 29, Event: "delete", ICCID: "8944000000000000001", Address: "notify.example.com",
+		}
+		acknowledged, removed, err := deliverEUICCNotificationWithClient(context.Background(), client, expected)
+		if err == nil || acknowledged || removed || hits != 0 {
+			t.Fatalf("deliverEUICCNotificationWithClient used untrusted DialContext: ack=%t rem=%t hits=%d err=%v",
+				acknowledged, removed, hits, err)
+		}
+	})
+
+	t.Run("send_pending_notification_never_follows_302_to_private_ip", func(t *testing.T) {
+		var targetHits int
+		privateTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits++
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer privateTarget.Close()
+
+		var originHits int
+		origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			originHits++
+			w.Header().Set("Location", privateTarget.URL+"/gsma/rsp2/es9plus/handleNotification")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer origin.Close()
+
+		useTestNotificationDialer(t, (&net.Dialer{}).DialContext)
+		receiver, err := url.Parse(origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &lpa.Client{HTTP: &euichttp.Client{
+			Client: origin.Client(), AdminProtocolVersion: "2.5.0",
+		}}
+		pending := &sgp22.PendingNotification{PendingNotification: bertlv.NewChildren(bertlv.ContextSpecific.Constructed(55))}
+		err = sendPendingNotification(context.Background(), client, receiver, pending)
+		if !errors.Is(err, errNotificationReceiverRejected) || originHits != 1 || targetHits != 0 {
+			t.Fatalf("302 redirect err=%v originHits=%d targetHits=%d", err, originHits, targetHits)
+		}
+	})
 }
 
 func TestNotificationReceiverAcceptsOnlyHTTPSHostMetadata(t *testing.T) {
@@ -152,11 +339,13 @@ func TestDeliverNotificationSendsOnceThenRemovesAfter204(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	customDial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	useTestNotificationDialer(t, customDial)
 	client.HTTP.Client = &http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // test server only
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-		},
+		DialContext:     customDial,
 	}}
 	expected := agentlink.EUICCNotificationEntry{
 		SequenceNumber: 17, Event: "delete", ICCID: "8944000000000000001", Address: "notify.example.com",

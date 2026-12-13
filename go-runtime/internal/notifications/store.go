@@ -18,6 +18,7 @@ import (
 )
 
 const storeSchemaVersion uint64 = 1
+const maxTerminalDeliveries = 500
 
 var (
 	bucketMeta        = []byte("metadata")
@@ -25,12 +26,14 @@ var (
 	bucketEvents      = []byte("events")
 	bucketReceipts    = []byte("source_receipts")
 	bucketDeliveries  = []byte("deliveries")
+	bucketPending     = []byte("pending_index_v1")
 	bucketOperations  = []byte("test_operations")
 	bucketHostState   = []byte("host_alert_state")
 	bucketPurgedLines = []byte("purged_lines_v1")
 	keySchema         = []byte("schema_version")
 	keyConfig         = []byte("current")
 	keySeeded         = []byte("producer_baseline_seeded")
+	keyPendingIndex   = []byte("pending_index_v1")
 
 	ErrRevision     = errors.New("notification config revision changed")
 	ErrConflict     = errors.New("notification identity conflict")
@@ -121,7 +124,7 @@ func Open(path string, timeout time.Duration) (*Store, error) {
 func (store *Store) initialize(now time.Time) error {
 	return store.db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{bucketMeta, bucketConfig, bucketEvents, bucketReceipts,
-			bucketDeliveries, bucketOperations, bucketHostState, bucketPurgedLines} {
+			bucketDeliveries, bucketPending, bucketOperations, bucketHostState, bucketPurgedLines} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -146,7 +149,30 @@ func (store *Store) initialize(now time.Time) error {
 		if json.Unmarshal(tx.Bucket(bucketConfig).Get(keyConfig), &config) != nil || config.Validate() != nil {
 			return errors.New("stored notification config is invalid")
 		}
-		return recoverSendingTx(tx, now)
+		// Run sending recovery BEFORE backfilling bucketPending so recovered
+		// DeliveryUncertain rows are never indexed as pending.
+		if err := recoverSendingTx(tx, now); err != nil {
+			return err
+		}
+		if !bytes.Equal(meta.Get(keyPendingIndex), []byte{1}) {
+			pending := tx.Bucket(bucketPending)
+			if err := tx.Bucket(bucketDeliveries).ForEach(func(key, wire []byte) error {
+				var delivery Delivery
+				if json.Unmarshal(wire, &delivery) != nil || delivery.Validate() != nil {
+					return errors.New("stored notification delivery is invalid")
+				}
+				if delivery.State == DeliveryPending {
+					return pending.Put(key, []byte{})
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := meta.Put(keyPendingIndex, []byte{1}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -300,6 +326,9 @@ func intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool,
 			return Event{}, nil, false, errors.New("invalid notification delivery")
 		}
 		if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
+			return Event{}, nil, false, err
+		}
+		if err := tx.Bucket(bucketPending).Put([]byte(delivery.DeliveryID), []byte{}); err != nil {
 			return Event{}, nil, false, err
 		}
 		deliveries = append(deliveries, delivery)
@@ -488,7 +517,12 @@ func (store *Store) Pending(channel string, now time.Time) (Delivery, bool, erro
 	var result Delivery
 	found := false
 	err := store.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucketDeliveries).ForEach(func(_, wire []byte) error {
+		deliveries := tx.Bucket(bucketDeliveries)
+		return tx.Bucket(bucketPending).ForEach(func(key, _ []byte) error {
+			wire := deliveries.Get(key)
+			if wire == nil {
+				return nil
+			}
 			var delivery Delivery
 			if json.Unmarshal(wire, &delivery) != nil || delivery.Validate() != nil {
 				return errors.New("stored notification delivery is invalid")
@@ -546,7 +580,13 @@ func (store *Store) Claim(deliveryID string, now time.Time) (Delivery, Event, Co
 			if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
 				return err
 			}
-			return finalizeEventTx(tx, delivery.EventID)
+			if err := tx.Bucket(bucketPending).Delete([]byte(delivery.DeliveryID)); err != nil {
+				return err
+			}
+			if err := finalizeEventTx(tx, delivery.EventID); err != nil {
+				return err
+			}
+			return pruneTerminalDeliveriesTx(tx)
 		}
 		event, err = eventFromTx(tx, delivery.EventID)
 		if err != nil {
@@ -557,6 +597,9 @@ func (store *Store) Claim(deliveryID string, now time.Time) (Delivery, Event, Co
 			return errors.New("notification delivery attempts exceeded")
 		}
 		if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketPending).Delete([]byte(delivery.DeliveryID)); err != nil {
 			return err
 		}
 		claimed = true
@@ -594,8 +637,22 @@ func (store *Store) Complete(deliveryID, state, code string, httpStatus int, nex
 		if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
 			return err
 		}
+		if delivery.State == DeliveryPending {
+			if err := tx.Bucket(bucketPending).Put([]byte(delivery.DeliveryID), []byte{}); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.Bucket(bucketPending).Delete([]byte(delivery.DeliveryID)); err != nil {
+				return err
+			}
+		}
 		if delivery.Terminal() {
-			return finalizeEventTx(tx, delivery.EventID)
+			if err := finalizeEventTx(tx, delivery.EventID); err != nil {
+				return err
+			}
+			if delivery.State == DeliveryDelivered || delivery.State == DeliveryFailed || delivery.State == DeliveryCanceled {
+				return pruneTerminalDeliveriesTx(tx)
+			}
 		}
 		return nil
 	})
@@ -624,7 +681,13 @@ func (store *Store) Cancel(deliveryID, code string, now time.Time) (Delivery, er
 		if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
 			return err
 		}
-		return finalizeEventTx(tx, delivery.EventID)
+		if err := tx.Bucket(bucketPending).Delete([]byte(delivery.DeliveryID)); err != nil {
+			return err
+		}
+		if err := finalizeEventTx(tx, delivery.EventID); err != nil {
+			return err
+		}
+		return pruneTerminalDeliveriesTx(tx)
 	})
 	return delivery, err
 }
@@ -672,6 +735,9 @@ func (store *Store) ClearTerminal() (int, error) {
 		}
 		for _, key := range keys {
 			if err := bucket.Delete(key); err != nil {
+				return err
+			}
+			if err := tx.Bucket(bucketPending).Delete(key); err != nil {
 				return err
 			}
 			deleted++
@@ -759,6 +825,9 @@ func (store *Store) PurgeLine(lineID string) error {
 			if err := tx.Bucket(bucketDeliveries).Delete(key); err != nil {
 				return err
 			}
+			if err := tx.Bucket(bucketPending).Delete(key); err != nil {
+				return err
+			}
 		}
 		for _, key := range eventKeys {
 			if err := tx.Bucket(bucketEvents).Delete(key); err != nil {
@@ -815,6 +884,9 @@ func (store *Store) EnqueueTest(operationID, channel string, now time.Time) (Del
 			NotBefore: now, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketPending).Put([]byte(delivery.DeliveryID), []byte{}); err != nil {
 			return err
 		}
 		operation := testOperation{OperationID: operationID, Channel: channel, EventID: event.EventID}
@@ -920,8 +992,67 @@ func cancelStalePendingTx(tx *bolt.Tx, config Config, now time.Time) error {
 		if err := putJSON(bucket, []byte(delivery.DeliveryID), delivery); err != nil {
 			return err
 		}
+		if err := tx.Bucket(bucketPending).Delete([]byte(delivery.DeliveryID)); err != nil {
+			return err
+		}
 		if err := finalizeEventTx(tx, delivery.EventID); err != nil {
 			return err
+		}
+	}
+	if len(changed) > 0 {
+		return pruneTerminalDeliveriesTx(tx)
+	}
+	return nil
+}
+
+func pruneTerminalDeliveriesTx(tx *bolt.Tx) error {
+	deliveries := tx.Bucket(bucketDeliveries)
+	var candidates []Delivery
+	if err := deliveries.ForEach(func(_, wire []byte) error {
+		var delivery Delivery
+		if json.Unmarshal(wire, &delivery) != nil || delivery.Validate() != nil {
+			return errors.New("stored notification delivery is invalid")
+		}
+		if delivery.Kind != KindTest && (delivery.State == DeliveryDelivered || delivery.State == DeliveryFailed || delivery.State == DeliveryCanceled) {
+			candidates = append(candidates, delivery)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(candidates) <= maxTerminalDeliveries {
+		return nil
+	}
+	sort.Slice(candidates, func(left, right int) bool {
+		if !candidates[left].FinishedAt.Equal(candidates[right].FinishedAt) {
+			return candidates[left].FinishedAt.Before(candidates[right].FinishedAt)
+		}
+		if !candidates[left].UpdatedAt.Equal(candidates[right].UpdatedAt) {
+			return candidates[left].UpdatedAt.Before(candidates[right].UpdatedAt)
+		}
+		return candidates[left].DeliveryID < candidates[right].DeliveryID
+	})
+	excess := candidates[:len(candidates)-maxTerminalDeliveries]
+	pending := tx.Bucket(bucketPending)
+	eventIDs := make(map[string]struct{}, len(excess))
+	for _, delivery := range excess {
+		if err := deliveries.Delete([]byte(delivery.DeliveryID)); err != nil {
+			return err
+		}
+		if err := pending.Delete([]byte(delivery.DeliveryID)); err != nil {
+			return err
+		}
+		eventIDs[delivery.EventID] = struct{}{}
+	}
+	for eventID := range eventIDs {
+		remaining, err := deliveriesForEventTx(tx, eventID)
+		if err != nil {
+			return err
+		}
+		if len(remaining) == 0 {
+			if err := tx.Bucket(bucketEvents).Delete([]byte(eventID)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -946,6 +1077,9 @@ func recoverSendingTx(tx *bolt.Tx, now time.Time) error {
 	}
 	for _, delivery := range changed {
 		if err := putJSON(bucket, []byte(delivery.DeliveryID), delivery); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketPending).Delete([]byte(delivery.DeliveryID)); err != nil {
 			return err
 		}
 		if err := finalizeEventTx(tx, delivery.EventID); err != nil {

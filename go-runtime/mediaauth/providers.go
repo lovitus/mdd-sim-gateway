@@ -45,12 +45,15 @@ func (provider Provider) Fence() ProviderFence {
 	}
 }
 
+const maxSeenGenerationsPerLine = 64
+
 // ProviderDirectory contains routing identity only. Runtime health and
 // recovery state deliberately stay outside this directory.
 type ProviderDirectory struct {
 	mu        sync.RWMutex
 	current   map[string]providerRecord
 	seen      map[string]map[string]struct{}
+	seenOrder map[string][]string
 	operation sync.Mutex
 	lineLocks map[string]*sync.RWMutex
 	now       func() time.Time
@@ -73,6 +76,7 @@ func NewProviderDirectoryWithClock(now func() time.Time, ttl time.Duration) (*Pr
 	}
 	return &ProviderDirectory{
 		current: make(map[string]providerRecord), seen: make(map[string]map[string]struct{}),
+		seenOrder: make(map[string][]string),
 		lineLocks: make(map[string]*sync.RWMutex), now: now, ttl: ttl,
 	}, nil
 }
@@ -121,8 +125,49 @@ func (directory *ProviderDirectory) Replace(provider Provider) error {
 		directory.seen[provider.LineID] = make(map[string]struct{})
 	}
 	directory.seen[provider.LineID][provider.Generation] = struct{}{}
+	order := append(directory.seenOrder[provider.LineID], provider.Generation)
+	for len(order) > maxSeenGenerationsPerLine {
+		evictIdx := -1
+		for idx, gen := range order {
+			if gen != provider.Generation {
+				evictIdx = idx
+				break
+			}
+		}
+		if evictIdx < 0 {
+			break
+		}
+		delete(directory.seen[provider.LineID], order[evictIdx])
+		order = append(order[:evictIdx], order[evictIdx+1:]...)
+	}
+	directory.seenOrder[provider.LineID] = order
 	directory.current[provider.LineID] = providerRecord{Provider: provider, lastSeen: directory.now().UTC()}
 	return nil
+}
+
+// ForgetLine permanently removes routing history and per-line state after a
+// line has been deleted.
+func (directory *ProviderDirectory) ForgetLine(lineID string) {
+	if directory == nil {
+		return
+	}
+	lineID = strings.TrimSpace(lineID)
+	if lineID == "" {
+		return
+	}
+	lineLock := directory.lineLock(lineID)
+	lineLock.Lock()
+	defer lineLock.Unlock()
+	directory.mu.Lock()
+	delete(directory.current, lineID)
+	delete(directory.seen, lineID)
+	delete(directory.seenOrder, lineID)
+	directory.mu.Unlock()
+	directory.operation.Lock()
+	if directory.lineLocks[lineID] == lineLock {
+		delete(directory.lineLocks, lineID)
+	}
+	directory.operation.Unlock()
 }
 
 // Remove is generation-aware so a late shutdown cannot remove its replacement.

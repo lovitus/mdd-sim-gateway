@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -504,5 +506,286 @@ func validEvent() Event {
 		SchemaVersion: SchemaVersion, EventID: "sip-call:1", LineID: "line-1",
 		ProviderID: "provider-1", ProcessGeneration: "generation-1", Kind: KindReceived,
 		ObservedAt: time.Now(), Sender: "+100", Recipient: "+200", Body: "hello",
+	}
+}
+
+func TestIndexedQueriesAndLargeStorePagination(t *testing.T) {
+	store := openStoreForCellularTest(t)
+	store.db.NoSync = true
+	base := time.Unix(1_800_500_000, 0).UTC()
+
+	const total = 10000
+	for i := 0; i < total; i++ {
+		ev := validEvent()
+		ev.EventID = fmt.Sprintf("bulk-%05d", i)
+		ev.ObservedAt = base.Add(time.Duration(i) * time.Second)
+		if i%2 == 0 {
+			ev.LineID = "line-a"
+			ev.Sender = fmt.Sprintf("peer-%d", i%5)
+		} else {
+			ev.LineID = "line-b"
+			ev.ProviderID = "cellular"
+			ev.Sender = fmt.Sprintf("cell-%d", i%3)
+		}
+		if _, stored, err := store.Accept(ev, ev.ObservedAt); err != nil || !stored {
+			t.Fatalf("Accept %d stored=%v err=%v", i, stored, err)
+		}
+	}
+
+	// Find & FindEvent
+	queryStart := time.Now()
+	rec, found, err := store.Find("line-a", "provider-1", "bulk-01234")
+	if err != nil || !found || rec.EventID != "bulk-01234" {
+		t.Fatalf("Find=%+v found=%v err=%v", rec, found, err)
+	}
+	rec2, found2, err := store.FindEvent("line-b", "bulk-09999")
+	if err != nil || !found2 || rec2.EventID != "bulk-09999" {
+		t.Fatalf("FindEvent=%+v found=%v err=%v", rec2, found2, err)
+	}
+
+	// ListTransport
+	listed, err := store.ListTransport("line-a", "vowifi", 25)
+	if err != nil || len(listed) != 25 || listed[24].EventID != "bulk-09998" {
+		t.Fatalf("ListTransport len=%d err=%v", len(listed), err)
+	}
+
+	// Window
+	win, err := store.Window("line-a", base.Add(100*time.Second), base.Add(110*time.Second), 50)
+	if err != nil || len(win) != 6 {
+		t.Fatalf("Window len=%d err=%v", len(win), err)
+	}
+
+	// Conversations & AllConversations
+	threads, err := store.Conversations("line-a", "vowifi")
+	if err != nil || len(threads) != 5 {
+		t.Fatalf("Conversations len=%d err=%v", len(threads), err)
+	}
+	allThreads, err := store.AllConversations()
+	if err != nil || len(allThreads) != 8 {
+		t.Fatalf("AllConversations len=%d err=%v", len(allThreads), err)
+	}
+
+	// MessagePage with peer != "" and peer == ""
+	p1, err := store.MessagePage("line-a", "vowifi", "peer-0", "", 100)
+	if err != nil || len(p1.Messages) != 100 || p1.NextBefore == "" {
+		t.Fatalf("MessagePage peer-0 len=%d next=%q err=%v", len(p1.Messages), p1.NextBefore, err)
+	}
+	pAll, err := store.MessagePage("line-a", "vowifi", "", "", 500)
+	if err != nil || len(pAll.Messages) != 500 || pAll.NextBefore == "" {
+		t.Fatalf("MessagePage empty peer len=%d next=%q err=%v", len(pAll.Messages), pAll.NextBefore, err)
+	}
+	if elapsed := time.Since(queryStart); elapsed > 2*time.Second {
+		t.Fatalf("indexed 10k queries took %v, expected < 2s", elapsed)
+	}
+
+	// PurgeLine removes only line-b, preserving line-a.
+	if err := store.PurgeLine("line-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.Find("line-b", "cellular", "bulk-09999"); err != nil || found {
+		t.Fatalf("purged record still found=%v err=%v", found, err)
+	}
+	if threads, err := store.Conversations("line-a", "vowifi"); err != nil || len(threads) != 5 {
+		t.Fatalf("line-a threads affected by line-b purge: %+v err=%v", threads, err)
+	}
+}
+
+func TestLegacyStoreBackfillsIndexesSkippingSentinelEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-backfill.db")
+	db, err := bolt.Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1_800_600_000, 0).UTC()
+	sub := Event{
+		SchemaVersion: SchemaVersion, EventID: "legacy-sub-1", LineID: "line-1",
+		ProviderID: "provider-1", ProcessGeneration: "gen-1", Kind: KindSubmitted,
+		ObservedAt: at, MessageID: "legacy-msg-1", Part: 1, Recipient: "+441234", CallID: "legacy-call-1",
+	}
+	del := Event{
+		SchemaVersion: SchemaVersion, EventID: "legacy-del-1", LineID: "line-1",
+		ProviderID: "provider-1", ProcessGeneration: "gen-1", Kind: KindDelivery,
+		ObservedAt: at.Add(time.Second), State: "delivered", InReplyTo: "legacy-call-1",
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		for _, name := range [][]byte{bucketMeta, bucketRecords, bucketIDs, bucketLinks} {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
+		}
+		var schema [8]byte
+		binary.BigEndian.PutUint64(schema[:], storeSchemaVersion)
+		if err := tx.Bucket(bucketMeta).Put(keySchema, schema[:]); err != nil {
+			return err
+		}
+		var k1, k2, kSentinel [8]byte
+		binary.BigEndian.PutUint64(k1[:], 1)
+		binary.BigEndian.PutUint64(k2[:], 2)
+		binary.BigEndian.PutUint64(kSentinel[:], 3)
+		b1, _ := json.Marshal(Record{Event: del, Transport: "vowifi", ReceivedAt: at})
+		b2, _ := json.Marshal(Record{Event: sub, Transport: "vowifi", ReceivedAt: at.Add(time.Second)})
+		if err := tx.Bucket(bucketRecords).Put(k1[:], b1); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketRecords).Put(k2[:], b2); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketRecords).Put(kSentinel[:], []byte("sentinel")); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketRecords).Put([]byte("sentinel"), []byte("not-json")); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketRecords).SetSequence(10); err != nil {
+			return err
+		}
+		linkWire, _ := json.Marshal(deliveryLink{MessageID: "legacy-msg-1", Part: 1})
+		return tx.Bucket(bucketLinks).Put([]byte("line-1\x00vowifi\x00call:legacy-call-1"), linkWire)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenStore(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	threads, err := store.Conversations("line-1", "vowifi")
+	if err != nil || len(threads) != 1 || threads[0].Peer != "+441234" || threads[0].Count != 2 {
+		t.Fatalf("backfilled Conversations=%+v err=%v", threads, err)
+	}
+	page, err := store.MessagePage("line-1", "vowifi", "+441234", "", 10)
+	if err != nil || len(page.Messages) != 2 {
+		t.Fatalf("backfilled MessagePage=%+v err=%v", page, err)
+	}
+	rec, found, err := store.Find("line-1", "provider-1", "legacy-sub-1")
+	if err != nil || !found || rec.MessageID != "legacy-msg-1" {
+		t.Fatalf("backfilled Find=%+v found=%v err=%v", rec, found, err)
+	}
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		if !bytes.Equal(tx.Bucket(bucketRecords).Get([]byte("sentinel")), []byte("not-json")) {
+			t.Fatal("non-8-byte sentinel overwritten")
+		}
+		var kSentinel [8]byte
+		binary.BigEndian.PutUint64(kSentinel[:], 3)
+		if !bytes.Equal(tx.Bucket(bucketRecords).Get(kSentinel[:]), []byte("sentinel")) {
+			t.Fatal("8-byte sentinel overwritten")
+		}
+		if !bytes.Equal(tx.Bucket(bucketMeta).Get(keyIndexesVersion), indexesVersion) {
+			t.Fatal("indexes_version not persisted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen a second time: indexes remain intact.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStore(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if threads, err := reopened.Conversations("line-1", "vowifi"); err != nil || len(threads) != 1 || threads[0].Count != 2 {
+		t.Fatalf("reopened Conversations=%+v err=%v", threads, err)
+	}
+}
+
+func TestSetOnChangeFiresOnlyOnMutatedCommitsOutsideTransaction(t *testing.T) {
+	store := openStoreForCellularTest(t)
+	var calls atomic.Int64
+	var readInsideCallbackOK atomic.Bool
+	store.SetOnChange(func() {
+		calls.Add(1)
+		// Prove callback runs outside db.Update (can safely open a View/read without deadlock).
+		if _, err := store.List("", 10); err == nil {
+			readInsideCallbackOK.Store(true)
+		}
+	})
+
+	now := time.Unix(1_800_700_000, 0).UTC()
+	ev := validEvent()
+	// 1. New Accept mutates -> 1
+	if _, stored, err := store.Accept(ev, now); err != nil || !stored {
+		t.Fatalf("Accept stored=%v err=%v", stored, err)
+	}
+	if calls.Load() != 1 || !readInsideCallbackOK.Load() {
+		t.Fatalf("after first Accept calls=%d readOK=%v", calls.Load(), readInsideCallbackOK.Load())
+	}
+
+	// 2. Duplicate Accept does not mutate -> still 1
+	if _, stored, err := store.Accept(ev, now.Add(time.Second)); err != nil || stored {
+		t.Fatalf("duplicate Accept stored=%v err=%v", stored, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("duplicate Accept fired onChange: calls=%d", calls.Load())
+	}
+
+	// 3. Conflicting Accept returns ErrConflict -> still 1
+	conflict := ev
+	conflict.Body = "conflict-body"
+	if _, _, err := store.Accept(conflict, now.Add(2*time.Second)); err != ErrConflict {
+		t.Fatalf("conflict err=%v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("conflicting Accept fired onChange: calls=%d", calls.Load())
+	}
+
+	// 4. DeleteHistory with 0 matches -> still 1
+	if deleted, err := store.DeleteHistory("line-1", "vowifi", "nonexistent", nil, false); err != nil || deleted != 0 {
+		t.Fatalf("empty DeleteHistory deleted=%d err=%v", deleted, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("no-op DeleteHistory fired onChange: calls=%d", calls.Load())
+	}
+
+	// 5. DeleteHistory matching 1 record -> 2
+	if deleted, err := store.DeleteHistory("line-1", "vowifi", ev.Sender, nil, false); err != nil || deleted != 1 {
+		t.Fatalf("DeleteHistory deleted=%d err=%v", deleted, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("DeleteHistory did not fire onChange: calls=%d", calls.Load())
+	}
+
+	// 6. RetainLine first time mutates -> 3; second time is no-op -> still 3
+	if err := store.RetainLine("line-1"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("RetainLine did not fire onChange: calls=%d", calls.Load())
+	}
+	if err := store.RetainLine("line-1"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("repeat RetainLine fired onChange: calls=%d", calls.Load())
+	}
+
+	// 7. PurgeLine on new line -> 4; repeat PurgeLine -> still 4
+	ev2 := validEvent()
+	ev2.LineID, ev2.EventID = "line-2", "evt-line-2"
+	if _, _, err := store.Accept(ev2, now); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("Accept line-2 calls=%d", calls.Load())
+	}
+	if err := store.PurgeLine("line-2"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("PurgeLine did not fire onChange: calls=%d", calls.Load())
+	}
+	if err := store.PurgeLine("line-2"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("repeat PurgeLine fired onChange: calls=%d", calls.Load())
 	}
 }

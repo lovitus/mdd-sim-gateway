@@ -126,7 +126,16 @@ func (s *Server) currentDevices() (DeviceSnapshot, error) {
 			return DeviceSnapshot{}, err
 		}
 	}
-	snapshot := projectDevices(at, statuses, catalog, s.replay.Projections(at), rawBindings)
+	snapshot := s.buildDeviceSnapshot(at, statuses, catalog, s.replay.Projections(at), rawBindings)
+	if s.devicePresentation != nil {
+		return s.devicePresentation.project(snapshot)
+	}
+	return snapshot, nil
+}
+
+func (s *Server) buildDeviceSnapshot(at time.Time, statuses []agentlink.ConnectionStatus,
+	catalog linecatalog.Snapshot, lines []events.LineProjection, rawBindings linecatalog.RawModemSnapshot) DeviceSnapshot {
+	snapshot := projectDevices(at, statuses, catalog, lines, rawBindings)
 	s.overlayCachedPolicies(snapshot.Devices)
 	for index := range snapshot.Devices {
 		for _, status := range statuses {
@@ -136,10 +145,7 @@ func (s *Server) currentDevices() (DeviceSnapshot, error) {
 			}
 		}
 	}
-	if s.devicePresentation != nil {
-		return s.devicePresentation.project(snapshot)
-	}
-	return snapshot, nil
+	return snapshot
 }
 
 func (s *Server) rememberPolicy(device DeviceProjection, policy agentlink.ModemPolicyFact) {

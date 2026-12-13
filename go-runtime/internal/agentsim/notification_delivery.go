@@ -18,7 +18,16 @@ import (
 	"github.com/damonto/euicc-go/lpa"
 	sgp22 "github.com/damonto/euicc-go/v2"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/netguard"
 )
+
+const notificationHTTPTimeout = 30 * time.Second
+
+type notificationDeliveryOptions struct {
+	dialContext func(context.Context, string, string) (net.Conn, error)
+}
+
+var testNotificationDeliveryDialer func(context.Context, string, string) (net.Conn, error)
 
 var (
 	errNotificationChanged          = errors.New("eUICC notification changed")
@@ -166,12 +175,11 @@ func notificationReceiverURL(address string) (*url.URL, error) {
 		}
 	}
 	host := strings.TrimSuffix(strings.ToLower(candidate.Hostname()), ".")
-	if host == "localhost" {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return nil, errNotificationAddress
 	}
-	if address := net.ParseIP(host); address != nil &&
-		(address.IsLoopback() || address.IsPrivate() || address.IsUnspecified() || address.IsLinkLocalUnicast()) {
-		return nil, errNotificationAddress
+	if _, err := netguard.ValidatePublicURL(candidate.String()); err != nil {
+		return nil, errors.Join(errNotificationAddress, err)
 	}
 	candidate.Path = ""
 	return candidate, nil
@@ -179,6 +187,13 @@ func notificationReceiverURL(address string) (*url.URL, error) {
 
 func sendPendingNotification(ctx context.Context, client *lpa.Client, receiver *url.URL,
 	pending *sgp22.PendingNotification) error {
+	return sendPendingNotificationWithOptions(ctx, client, receiver, pending, notificationDeliveryOptions{
+		dialContext: testNotificationDeliveryDialer,
+	})
+}
+
+func sendPendingNotificationWithOptions(ctx context.Context, client *lpa.Client, receiver *url.URL,
+	pending *sgp22.PendingNotification, opts notificationDeliveryOptions) error {
 	payload, err := json.Marshal(&sgp22.ES9HandleNotificationRequest{
 		PendingNotification: pending.PendingNotification,
 	})
@@ -191,7 +206,30 @@ func sendPendingNotification(ctx context.Context, client *lpa.Client, receiver *
 		return err
 	}
 	request.Header = client.HTTP.Header()
-	httpClient := *client.HTTP.Client
+	var httpClient http.Client
+	if client.HTTP.Client != nil {
+		httpClient = *client.HTTP.Client
+	}
+	var transport *http.Transport
+	if base, ok := httpClient.Transport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else if baseDefault, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = baseDefault.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.Proxy = nil
+	transport.DialTLSContext = nil
+	transport.DialTLS = nil
+	if opts.dialContext != nil {
+		transport.DialContext = opts.dialContext
+	} else {
+		transport.DialContext = netguard.PublicDialer(notificationHTTPTimeout, nil)
+	}
+	httpClient.Transport = transport
+	if httpClient.Timeout <= 0 || httpClient.Timeout > notificationHTTPTimeout {
+		httpClient.Timeout = notificationHTTPTimeout
+	}
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := httpClient.Do(request)
 	if err != nil {

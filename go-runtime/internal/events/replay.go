@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/operations"
@@ -25,10 +26,31 @@ type LineProjection struct {
 }
 
 type Replay struct {
-	mu      sync.Mutex
-	reducer *state.Reducer
-	lines   map[string]struct{}
-	lastAt  time.Time
+	mu       sync.Mutex
+	reducer  *state.Reducer
+	lines    map[string]struct{}
+	lastAt   time.Time
+	onChange atomic.Pointer[func()]
+}
+
+func (r *Replay) SetOnChange(fn func()) {
+	if r == nil {
+		return
+	}
+	if fn == nil {
+		r.onChange.Store(nil)
+		return
+	}
+	r.onChange.Store(&fn)
+}
+
+func (r *Replay) notifyChanged() {
+	if r == nil {
+		return
+	}
+	if fn := r.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 func NewReplay(ttl time.Duration) (*Replay, error) {
@@ -49,15 +71,17 @@ func (r *Replay) Apply(record Record) (state.ApplyResult, error) {
 		return "", err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	result, err := r.reducer.Apply(lineID, observation)
 	if err != nil {
+		r.mu.Unlock()
 		return "", err
 	}
 	r.lines[lineID] = struct{}{}
 	if record.ReceivedAt.After(r.lastAt) {
 		r.lastAt = record.ReceivedAt
 	}
+	r.mu.Unlock()
+	r.notifyChanged()
 	return result, nil
 }
 
@@ -66,17 +90,19 @@ func (r *Replay) Confirm(checkpoint ProducerCheckpoint) error {
 		return err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if err := r.reducer.Confirm(
 		checkpoint.LineID, string(checkpoint.ProducerRole), checkpoint.ProducerID,
 		checkpoint.Generation, checkpoint.Layers, checkpoint.Sequence, checkpoint.ReceivedAt,
 	); err != nil {
+		r.mu.Unlock()
 		return err
 	}
 	r.lines[checkpoint.LineID] = struct{}{}
 	if checkpoint.ReceivedAt.After(r.lastAt) {
 		r.lastAt = checkpoint.ReceivedAt
 	}
+	r.mu.Unlock()
+	r.notifyChanged()
 	return nil
 }
 
@@ -110,9 +136,13 @@ func (r *Replay) RemoveLine(lineID string) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	_, existed := r.lines[lineID]
 	delete(r.lines, lineID)
 	r.reducer.RemoveLine(lineID)
+	r.mu.Unlock()
+	if existed {
+		r.notifyChanged()
+	}
 }
 
 func ReadJSONLines(reader io.Reader, replay *Replay, maxRecordBytes int) error {

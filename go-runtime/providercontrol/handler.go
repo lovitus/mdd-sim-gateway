@@ -553,13 +553,12 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 			return preparedOperation{}, errInvalidRequest
 		}
 		var input struct {
-			OperationID      string `json:"operation_id"`
-			CallID           string `json:"call_id"`
-			MediaSessionID   string `json:"media_session_id,omitempty"`
-			Callee           string `json:"callee"`
-			MediaBufferMS    int    `json:"media_buffer_ms"`
-			ExpectedCardID   string `json:"expected_card_id"`
-			AllowanceQueryID string `json:"allowance_query_id,omitempty"`
+			OperationID    string `json:"operation_id"`
+			CallID         string `json:"call_id"`
+			MediaSessionID string `json:"media_session_id,omitempty"`
+			Callee         string `json:"callee"`
+			MediaBufferMS  int    `json:"media_buffer_ms"`
+			ExpectedCardID string `json:"expected_card_id"`
 		}
 		if err := decodeRequest(request, &input); err != nil || !validCardID(input.ExpectedCardID) {
 			return preparedOperation{}, errInvalidRequest

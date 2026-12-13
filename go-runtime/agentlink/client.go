@@ -376,8 +376,10 @@ func (client Client) reportEvents(ctx context.Context, socket *websocket.Conn, w
 		if err != nil {
 			return err
 		}
+		active := make(map[string]struct{}, len(events))
 		for index := range events {
 			event := events[index]
+			active[event.EventID] = struct{}{}
 			if sent := lastSent[event.EventID]; !sent.IsZero() && now.Sub(sent) < ModemEventRetryEvery {
 				continue
 			}
@@ -388,6 +390,19 @@ func (client Client) reportEvents(ctx context.Context, socket *websocket.Conn, w
 				return err
 			}
 			lastSent[event.EventID] = now
+		}
+		if len(events) < 64 {
+			for eventID := range lastSent {
+				if _, ok := active[eventID]; !ok {
+					delete(lastSent, eventID)
+				}
+			}
+		} else {
+			for eventID, sent := range lastSent {
+				if _, ok := active[eventID]; !ok && now.Sub(sent) >= ModemEventRetryEvery {
+					delete(lastSent, eventID)
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():

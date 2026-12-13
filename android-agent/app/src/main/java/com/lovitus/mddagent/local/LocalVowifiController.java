@@ -266,6 +266,8 @@ public final class LocalVowifiController {
     private Overrides overrides = Overrides.defaults();
     private String lastOverridesEncoded = "";
     private final File overridesFile;
+    private volatile java.util.function.BooleanSupplier externalCallBusyCheck;
+    private boolean callOperationInFlight;
 
     public LocalVowifiController(Context context,
                                  UsbReaderArbiter arbiter,
@@ -350,9 +352,24 @@ public final class LocalVowifiController {
         }
     }
 
+    public void setExternalCallBusyCheck(java.util.function.BooleanSupplier check) {
+        this.externalCallBusyCheck = check;
+    }
+
+    private boolean isExternalCallBusy() {
+        java.util.function.BooleanSupplier check = externalCallBusyCheck;
+        return check != null && check.getAsBoolean();
+    }
+
+    public boolean hasActiveCall() {
+        synchronized (stateLock) {
+            return activeCall != null || pendingIncoming != null || callOperationInFlight;
+        }
+    }
+
     public boolean isCallActiveForReader(String key) {
         synchronized (stateLock) {
-            return key != null && key.equals(readerKey) && activeCall != null;
+            return key != null && key.equals(readerKey) && (activeCall != null || callOperationInFlight);
         }
     }
 
@@ -501,15 +518,19 @@ public final class LocalVowifiController {
     public ActiveCall dial(String callee) throws Exception {
         String target = normalizeDialTarget(callee);
         synchronized (callOpLock) {
+            if (isExternalCallBusy()) {
+                throw new IllegalStateException("Another call is currently active");
+            }
             long handle;
             synchronized (stateLock) {
+                if (activeCall != null || pendingIncoming != null || callOperationInFlight) {
+                    throw new IllegalStateException("Local VoWiFi call is already active or ringing");
+                }
                 handle = runtimeHandle;
                 if (handle <= 0 || !imsRegistered) {
                     throw new IllegalStateException("Local VoWiFi is not registered");
                 }
-                if (activeCall != null) {
-                    throw new IllegalStateException("Local VoWiFi call is already active");
-                }
+                callOperationInFlight = true;
             }
 
             String callId = UUID.randomUUID().toString();
@@ -537,16 +558,26 @@ public final class LocalVowifiController {
             } catch (Exception failure) {
                 closeAudioBridge();
                 throw failure;
+            } finally {
+                synchronized (stateLock) {
+                    callOperationInFlight = false;
+                }
             }
         }
     }
 
     public void answer(String callId) throws Exception {
         synchronized (callOpLock) {
+            if (isExternalCallBusy()) {
+                throw new IllegalStateException("Another call is currently active");
+            }
             long handle;
             String targetCallId;
             String peer;
             synchronized (stateLock) {
+                if (activeCall != null || callOperationInFlight) {
+                    throw new IllegalStateException("Local VoWiFi call is already active");
+                }
                 handle = runtimeHandle;
                 if (handle <= 0) throw new IllegalStateException("Local VoWiFi is not registered");
                 targetCallId = (callId == null || callId.isEmpty()) && pendingIncoming != null
@@ -556,6 +587,7 @@ public final class LocalVowifiController {
                 }
                 peer = pendingIncoming != null && targetCallId.equals(pendingIncoming.callId)
                     ? pendingIncoming.caller : "";
+                callOperationInFlight = true;
             }
 
             try {
@@ -580,6 +612,10 @@ public final class LocalVowifiController {
             } catch (Exception failure) {
                 closeAudioBridge();
                 throw failure;
+            } finally {
+                synchronized (stateLock) {
+                    callOperationInFlight = false;
+                }
             }
         }
     }
@@ -759,6 +795,11 @@ public final class LocalVowifiController {
     }
 
     private void startAudioBridgeLocked(long handle) throws IOException {
+        if (hardwareAudioEnabled && appContext != null
+                && appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            throw new SecurityException("Microphone permission required for local VoWiFi call");
+        }
         LocalAudioBridge ab;
         synchronized (stateLock) {
             if (audioBridge != null) audioBridge.close();
@@ -798,6 +839,8 @@ public final class LocalVowifiController {
             JSONObject ev = new JSONObject(eventJson);
             String kind = ev.optString("kind");
             boolean audioToClose = false;
+            long rejectHandle = 0;
+            String rejectCallId = null;
             synchronized (stateLock) {
                 switch (kind) {
                     case "registration_state": {
@@ -832,7 +875,12 @@ public final class LocalVowifiController {
                         String cid = ev.optString("call_id");
                         String caller = ev.optString("caller");
                         if (!cid.isEmpty()) {
-                            pendingIncoming = new IncomingCall(cid, caller, System.currentTimeMillis());
+                            if (activeCall != null || callOperationInFlight || isExternalCallBusy()) {
+                                rejectHandle = runtimeHandle;
+                                rejectCallId = cid;
+                            } else {
+                                pendingIncoming = new IncomingCall(cid, caller, System.currentTimeMillis());
+                            }
                         }
                         break;
                     }
@@ -841,7 +889,7 @@ public final class LocalVowifiController {
                         if (activeCall != null && (cid.isEmpty() || cid.equals(activeCall.callId))) {
                             activeCall = new ActiveCall(activeCall.callId, activeCall.peer,
                                 activeCall.direction, "ACTIVE", activeCall.startedAtMs);
-                        } else if (!cid.isEmpty()) {
+                        } else if (!cid.isEmpty() && !isExternalCallBusy()) {
                             String peer = ev.optString("callee", ev.optString("caller"));
                             activeCall = new ActiveCall(cid, peer, "out", "ACTIVE", System.currentTimeMillis());
                         }
@@ -894,6 +942,12 @@ public final class LocalVowifiController {
                         break;
                 }
             }
+            if (rejectHandle > 0 && rejectCallId != null && !rejectCallId.isEmpty()) {
+                try {
+                    bridge.vowifiReject(rejectHandle, rejectCallId);
+                } catch (RuntimeException ignored) {
+                }
+            }
             if (audioToClose) {
                 closeAudioBridge();
             }
@@ -925,7 +979,8 @@ public final class LocalVowifiController {
                 regState = RegistrationState.REGISTERING;
             }
             String pendingId = st.optString("pending_incoming_call_id");
-            if (!pendingId.isEmpty() && (pendingIncoming == null || !pendingId.equals(pendingIncoming.callId))) {
+            if (!pendingId.isEmpty() && activeCall == null && !callOperationInFlight && !isExternalCallBusy()
+                    && (pendingIncoming == null || !pendingId.equals(pendingIncoming.callId))) {
                 pendingIncoming = new IncomingCall(pendingId, st.optString("pending_caller"), System.currentTimeMillis());
             }
         }

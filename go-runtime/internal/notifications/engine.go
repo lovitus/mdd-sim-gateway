@@ -28,7 +28,7 @@ type Engine struct {
 	now      func() time.Time
 	ctx      context.Context
 	cancel   context.CancelFunc
-	wake     chan struct{}
+	wakes    map[string]chan struct{}
 
 	mu       sync.Mutex
 	inflight map[string]context.CancelCauseFunc
@@ -44,8 +44,13 @@ func NewEngine(config EngineConfig) (*Engine, error) {
 		config.Now = time.Now
 	}
 	ctx, cancel := context.WithCancel(config.Context)
+	wakes := map[string]chan struct{}{
+		ChannelWebhook:  make(chan struct{}, 1),
+		ChannelTelegram: make(chan struct{}, 1),
+		ChannelPushPlus: make(chan struct{}, 1),
+	}
 	return &Engine{store: config.Store, sender: config.Sender, verifier: config.Verifier,
-		now: config.Now, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1),
+		now: config.Now, ctx: ctx, cancel: cancel, wakes: wakes,
 		inflight: map[string]context.CancelCauseFunc{}}, nil
 }
 
@@ -91,9 +96,11 @@ func (engine *Engine) Close() error {
 }
 
 func (engine *Engine) Wake() {
-	select {
-	case engine.wake <- struct{}{}:
-	default:
+	for _, ch := range engine.wakes {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -108,6 +115,7 @@ func (engine *Engine) ConfigChanged() {
 
 func (engine *Engine) runChannel(channel string) {
 	defer engine.wait.Done()
+	wakeCh := engine.wakes[channel]
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -121,7 +129,7 @@ func (engine *Engine) runChannel(channel string) {
 		select {
 		case <-engine.ctx.Done():
 			return
-		case <-engine.wake:
+		case <-wakeCh:
 		case <-ticker.C:
 		}
 	}

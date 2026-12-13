@@ -1,6 +1,7 @@
 package providermessages
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -102,41 +103,73 @@ func (store *Store) Conversations(lineID, transport string) ([]Conversation, err
 func (store *Store) AllConversations() ([]Conversation, error) { return store.conversations("", "") }
 
 func (store *Store) conversations(lineID, transport string) ([]Conversation, error) {
-	byPeer := make(map[string]*Conversation)
+	var result []Conversation
 	err := store.db.View(func(tx *bolt.Tx) error {
-		peers, err := historyPeers(tx, lineID, transport)
-		if err != nil {
-			return err
+		recordsBucket := tx.Bucket(bucketRecords)
+		idxLinePeer := tx.Bucket(bucketIndexLinePeer)
+		cursor := idxLinePeer.Cursor()
+
+		var prefix []byte
+		var key []byte
+		if lineID != "" && transport != "" {
+			prefix = encodeKey(lineID, transport)
+			key, _ = cursor.Seek(prefix)
+		} else {
+			key, _ = cursor.First()
 		}
-		cursor := tx.Bucket(bucketRecords).Cursor()
-		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
-			record, err := historyRecord(tx, value)
+
+		var curLine, curTransport, curPeer string
+		var curCount int
+		var curLastSeq [8]byte
+
+		flush := func() error {
+			if curCount == 0 {
+				return nil
+			}
+			value := recordsBucket.Get(curLastSeq[:])
+			if value == nil {
+				return nil
+			}
+			last, err := historyRecord(tx, value)
 			if err != nil {
 				return err
 			}
-			if lineID != "" && record.LineID != lineID || transport != "" && record.Transport != transport {
-				continue
-			}
-			peer := resolvedHistoryPeer(record, peers)
-			if peer == "" {
-				continue
-			}
-			key := record.LineID + "\x00" + record.Transport + "\x00" + peer
-			item := byPeer[key]
-			if item == nil {
-				item = &Conversation{LineID: record.LineID, Transport: record.Transport, Peer: peer, Last: record}
-				byPeer[key] = item
-			}
-			item.Count++
+			result = append(result, Conversation{
+				LineID:    curLine,
+				Transport: curTransport,
+				Peer:      curPeer,
+				Count:     curCount,
+				Last:      last,
+			})
+			return nil
 		}
-		return nil
+
+		for ; key != nil; key, _ = cursor.Next() {
+			if len(prefix) > 0 && !bytes.HasPrefix(key, prefix) {
+				break
+			}
+			segments, rest, ok := decodeKey(key, 3)
+			if !ok || len(rest) != 8 {
+				continue
+			}
+			l, t, p := segments[0], segments[1], segments[2]
+			if lineID != "" && l != lineID || transport != "" && t != transport || p == "" {
+				continue
+			}
+			if curCount > 0 && (l != curLine || t != curTransport || p != curPeer) {
+				if err := flush(); err != nil {
+					return err
+				}
+				curCount = 0
+			}
+			curLine, curTransport, curPeer = l, t, p
+			curCount++
+			copy(curLastSeq[:], rest)
+		}
+		return flush()
 	})
 	if err != nil {
 		return nil, err
-	}
-	result := make([]Conversation, 0, len(byPeer))
-	for _, item := range byPeer {
-		result = append(result, *item)
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Last.ReceivedAt.Equal(result[j].Last.ReceivedAt) {
@@ -166,39 +199,36 @@ func (store *Store) MessagePage(lineID, transport, peer, before string, limit in
 	}
 	page := HistoryPage{Messages: make([]Record, 0, limit)}
 	err := store.db.View(func(tx *bolt.Tx) error {
-		peers, err := historyPeers(tx, lineID, transport)
-		if err != nil {
-			return err
+		recordsBucket := tx.Bucket(bucketRecords)
+		var indexBucket *bolt.Bucket
+		var prefix []byte
+		if peer == "" {
+			indexBucket = tx.Bucket(bucketIndexLine)
+			prefix = encodeKey(lineID, transport)
+		} else {
+			indexBucket = tx.Bucket(bucketIndexLinePeer)
+			prefix = encodeKey(lineID, transport, peer)
 		}
-		cursor := tx.Bucket(bucketRecords).Cursor()
-		key, value := cursor.Last()
-		if before != "" {
-			var encoded [8]byte
-			binary.BigEndian.PutUint64(encoded[:], boundary)
-			key, value = cursor.Seek(encoded[:])
-			if key == nil {
-				key, value = cursor.Last()
-			} else {
-				key, value = cursor.Prev()
-			}
-		}
+		cursor := indexBucket.Cursor()
 		var oldest uint64
-		for ; key != nil; key, value = cursor.Prev() {
-			record, err := historyRecord(tx, value)
-			if err != nil {
-				return err
-			}
-			if record.LineID != lineID || record.Transport != transport || peer != "" && resolvedHistoryPeer(record, peers) != peer {
-				continue
+		for key, _ := seekReversePrefix(cursor, prefix, boundary); key != nil && bytes.HasPrefix(key, prefix); key, _ = cursor.Prev() {
+			seq := key[len(prefix):]
+			if len(seq) != 8 {
+				return errors.New("invalid message record sequence")
 			}
 			if len(page.Messages) == limit {
 				page.NextBefore = strconv.FormatUint(oldest, 10)
 				break
 			}
-			if len(key) != 8 {
-				return errors.New("invalid message record sequence")
+			value := recordsBucket.Get(seq)
+			if value == nil {
+				continue
 			}
-			oldest = binary.BigEndian.Uint64(key)
+			record, err := historyRecord(tx, value)
+			if err != nil {
+				return err
+			}
+			oldest = binary.BigEndian.Uint64(seq)
 			page.Messages = append(page.Messages, record)
 		}
 		return nil
