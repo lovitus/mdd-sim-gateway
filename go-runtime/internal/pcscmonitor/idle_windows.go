@@ -27,6 +27,10 @@ func allowIdleNoReaders(err error) bool {
 	return allowIdleNoReadersWith(err, querySmartCardServiceState, querySmartCardReaderPresent)
 }
 
+func defaultHasUSBCCID() bool {
+	return false
+}
+
 func allowIdleNoReadersWith(
 	err error,
 	queryService func() (svc.State, uint32, error),

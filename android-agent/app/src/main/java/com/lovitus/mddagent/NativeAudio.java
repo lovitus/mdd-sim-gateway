@@ -37,6 +37,7 @@ final class NativeAudio implements AutoCloseable {
     private final AtomicLong received = new AtomicLong(), receivedSignal = new AtomicLong();
     private final AtomicLong inputPeak = new AtomicLong(), outputPeak = new AtomicLong();
     private final CompletableFuture<Void> ready = new CompletableFuture<>();
+    private final byte[] downlinkFrame = new byte[320];
 
     private WebSocket socket;
     private String session, path, ticket, resumeTicket = "", challenge = "";
@@ -157,10 +158,12 @@ final class NativeAudio implements AutoCloseable {
                         fail(R.string.audio_invalid_frame);
                         return;
                     }
-                    byte[] frame = bytes.toByteArray();
+                    for (int i = 0; i < 320; i++) {
+                        downlinkFrame[i] = bytes.getByte(i);
+                    }
                     received.incrementAndGet();
-                    if (measure(frame, frame.length, outputPeak)) receivedSignal.incrementAndGet();
-                    engine.enqueueDownlink(frame);
+                    if (measure(downlinkFrame, downlinkFrame.length, outputPeak)) receivedSignal.incrementAndGet();
+                    engine.enqueueDownlink(downlinkFrame);
                 }
             }
 

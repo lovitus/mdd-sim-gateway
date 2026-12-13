@@ -10,12 +10,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/ebfe/scard"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentreader"
+)
+
+const (
+	ReaderDiagnosticPCSCDriverMissing = "pcsc_driver_missing"
+	pnpNotificationReader             = `\\?PnP?\Notification`
 )
 
 type pcscContext interface {
@@ -64,12 +72,15 @@ type cardState struct {
 }
 
 type Monitor struct {
-	pcscMu    sync.Mutex
-	pcsc      pcscContext
-	closed    bool
-	open      func() (pcscContext, error)
-	allowIdle func(error) bool
-	id        string
+	pcscMu         sync.Mutex
+	pcsc           pcscContext
+	closed         bool
+	pnpUnsupported bool
+	diagnostic     string
+	open           func() (pcscContext, error)
+	allowIdle      func(error) bool
+	hasUSBCCID     func() bool
+	id             string
 
 	states         map[string]scard.StateFlag
 	cards          map[string]cardState
@@ -84,10 +95,42 @@ func newMonitor(pcsc pcscContext, id string) *Monitor {
 
 func newMonitorWithHooks(pcsc pcscContext, id string, open func() (pcscContext, error), allowIdle func(error) bool) *Monitor {
 	return &Monitor{
-		pcsc: pcsc, open: open, allowIdle: allowIdle, id: id,
+		pcsc: pcsc, open: open, allowIdle: allowIdle, hasUSBCCID: defaultHasUSBCCID, id: id,
 		states: make(map[string]scard.StateFlag),
 		cards:  make(map[string]cardState),
 	}
+}
+
+func (monitor *Monitor) Diagnostic() string {
+	monitor.pcscMu.Lock()
+	defer monitor.pcscMu.Unlock()
+	return monitor.diagnostic
+}
+
+func (monitor *Monitor) setDiagnostic(value string) {
+	monitor.pcscMu.Lock()
+	monitor.diagnostic = value
+	monitor.pcscMu.Unlock()
+}
+
+func (monitor *Monitor) updateEmptyReaderDiagnostic() {
+	if monitor.hasUSBCCID != nil && monitor.hasUSBCCID() {
+		monitor.setDiagnostic(ReaderDiagnosticPCSCDriverMissing)
+		return
+	}
+	monitor.setDiagnostic("")
+}
+
+func (monitor *Monitor) isPnPUnsupported() bool {
+	monitor.pcscMu.Lock()
+	defer monitor.pcscMu.Unlock()
+	return monitor.pnpUnsupported
+}
+
+func (monitor *Monitor) markPnPUnsupported() {
+	monitor.pcscMu.Lock()
+	monitor.pnpUnsupported = true
+	monitor.pcscMu.Unlock()
 }
 
 func (monitor *Monitor) currentPCSC() pcscContext {
@@ -135,8 +178,10 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 			if monitor.allowIdle != nil && monitor.allowIdle(err) {
 				monitor.states = make(map[string]scard.StateFlag)
 				monitor.cards = make(map[string]cardState)
+				monitor.setDiagnostic("")
 				return []agentreader.Reader{}, nil
 			}
+			monitor.setDiagnostic("")
 			return nil, fmt.Errorf("establish PC/SC context: %w", err)
 		}
 		monitor.pcscMu.Lock()
@@ -153,6 +198,7 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 	if errors.Is(err, scard.ErrNoReadersAvailable) {
 		monitor.states = make(map[string]scard.StateFlag)
 		monitor.cards = make(map[string]cardState)
+		monitor.updateEmptyReaderDiagnostic()
 		return []agentreader.Reader{}, nil
 	}
 	if err != nil {
@@ -160,9 +206,18 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 			monitor.dropIdlePCSC(pcsc)
 			monitor.states = make(map[string]scard.StateFlag)
 			monitor.cards = make(map[string]cardState)
+			monitor.setDiagnostic("")
 			return []agentreader.Reader{}, nil
 		}
+		monitor.setDiagnostic("")
 		return nil, fmt.Errorf("list PC/SC readers: %w", err)
+	}
+	names = filterVirtualPCDReaders(names)
+	if len(names) == 0 {
+		monitor.states = make(map[string]scard.StateFlag)
+		monitor.cards = make(map[string]cardState)
+		monitor.updateEmptyReaderDiagnostic()
+		return []agentreader.Reader{}, nil
 	}
 	if err := validateNames(names); err != nil {
 		return nil, err
@@ -176,6 +231,7 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 			return nil, fmt.Errorf("snapshot PC/SC readers: %w", err)
 		}
 	}
+	monitor.setDiagnostic("")
 	return monitor.update(states), nil
 }
 
@@ -187,14 +243,50 @@ func (monitor *Monitor) Wait(ctx context.Context, _ []agentreader.Reader, maximu
 		return err
 	}
 	if len(monitor.states) == 0 {
-		timer := time.NewTimer(maximum)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
+		pcsc := monitor.currentPCSC()
+		if pcsc == nil || monitor.isPnPUnsupported() {
+			return waitTimer(ctx, maximum)
+		}
+		states := []scard.ReaderState{{Reader: pnpNotificationReader, CurrentState: scard.StateUnaware}}
+		cancelDone := make(chan struct{})
+		stopCancel := context.AfterFunc(ctx, func() {
+			defer close(cancelDone)
+			_ = pcsc.Cancel()
+		})
+		started := time.Now()
+		err := pcsc.GetStatusChange(states, maximum)
+		if !stopCancel() {
+			<-cancelDone
+		}
+		if ctx.Err() != nil {
 			return ctx.Err()
-		case <-timer.C:
+		}
+		if errors.Is(err, scard.ErrTimeout) {
 			return nil
 		}
+		if err == nil {
+			if states[0].EventState&(scard.StateUnknown|scard.StateUnavailable|scard.StateIgnore) != 0 {
+				monitor.markPnPUnsupported()
+				if remaining := maximum - time.Since(started); remaining > 0 {
+					return waitTimer(ctx, remaining)
+				}
+			}
+			return nil
+		}
+		if isPnPFallbackError(err) {
+			if !errors.Is(err, scard.ErrNoService) && !errors.Is(err, scard.ErrServiceStopped) {
+				monitor.markPnPUnsupported()
+			}
+			if monitor.allowIdle != nil && monitor.allowIdle(err) {
+				monitor.dropIdlePCSC(pcsc)
+			}
+			remaining := maximum - time.Since(started)
+			if remaining <= 0 {
+				return nil
+			}
+			return waitTimer(ctx, remaining)
+		}
+		return fmt.Errorf("wait for PC/SC reader change: %w", err)
 	}
 	pcsc := monitor.currentPCSC()
 	if pcsc == nil {
@@ -306,4 +398,58 @@ func randomID() (string, error) {
 		return "", fmt.Errorf("create PC/SC monitor generation: %w", err)
 	}
 	return hex.EncodeToString(value), nil
+}
+
+func waitTimer(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isPnPFallbackError(err error) bool {
+	return errors.Is(err, scard.ErrNoService) ||
+		errors.Is(err, scard.ErrServiceStopped) ||
+		errors.Is(err, scard.ErrUnsupportedFeature) ||
+		errors.Is(err, scard.ErrUnknownReader) ||
+		errors.Is(err, scard.ErrInvalidParameter) ||
+		errors.Is(err, scard.ErrInvalidValue) ||
+		errors.Is(err, scard.ErrReaderUnsupported)
+}
+
+func filterVirtualPCDReaders(names []string) []string {
+	filtered := make([]string, 0, len(names))
+	for _, name := range names {
+		normalized := strings.ToLower(strings.TrimSpace(name))
+		if normalized == "virtual pcd" || strings.HasPrefix(normalized, "virtual pcd ") {
+			continue
+		}
+		filtered = append(filtered, name)
+	}
+	return filtered
+}
+
+func hasPhysicalUSBCCID(sysRoot string) bool {
+	if sysRoot == "" {
+		return false
+	}
+	usbRoot := filepath.Join(filepath.Clean(sysRoot), "bus", "usb", "devices")
+	entries, err := os.ReadDir(usbRoot)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		raw, err := os.ReadFile(filepath.Join(usbRoot, entry.Name(), "bInterfaceClass"))
+		if err != nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(string(raw)), "0b") {
+			return true
+		}
+	}
+	return false
 }

@@ -44,8 +44,8 @@ func (m *mockCallStream) WritePCM(frame []byte, _ time.Time) (bool, error) {
 	return true, nil
 }
 
-func (m *mockCallStream) PCM() <-chan media.PCMFrame               { return m.pcm }
-func (m *mockCallStream) Errors() <-chan error                    { return m.errs }
+func (m *mockCallStream) PCM() <-chan media.PCMFrame                            { return m.pcm }
+func (m *mockCallStream) Errors() <-chan error                                  { return m.errs }
 func (m *mockCallStream) SendDTMF(context.Context, string, int) (string, error) { return "rtp", nil }
 func (m *mockCallStream) End(context.Context) (voicehost.DialogInfoResult, error) {
 	m.mu.Lock()
@@ -137,6 +137,162 @@ func TestPushUplinkPCMRechunks8kHzAnd16kHz(t *testing.T) {
 		t.Fatalf("expected 2nd frame of %d bytes after 16kHz push, got %d", DefaultPCMFrameBytes, len(stream.written))
 	}
 	stream.mu.Unlock()
+}
+
+type sinkCallStream struct {
+	pcm      chan media.PCMFrame
+	errs     chan error
+	lastByte byte
+	frames   int
+}
+
+func (s *sinkCallStream) WritePCM(frame []byte, _ time.Time) (bool, error) {
+	if len(frame) > 0 {
+		s.lastByte = frame[0]
+	}
+	s.frames++
+	return true, nil
+}
+
+func (s *sinkCallStream) PCM() <-chan media.PCMFrame                            { return s.pcm }
+func (s *sinkCallStream) Errors() <-chan error                                  { return s.errs }
+func (s *sinkCallStream) SendDTMF(context.Context, string, int) (string, error) { return "rtp", nil }
+func (s *sinkCallStream) End(context.Context) (voicehost.DialogInfoResult, error) {
+	return voicehost.DialogInfoResult{Accepted: true, StatusCode: 200}, nil
+}
+
+func TestPushUplinkPCMZeroAllocsAndNonRetention(t *testing.T) {
+	client, err := NewClient(Config{
+		IMSI:    "234100000000001",
+		MCC:     "234",
+		MNC:     "10",
+		SIMAuth: fakeSIMAuth{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := &mockCallStream{pcm: make(chan media.PCMFrame), errs: make(chan error)}
+	if err := client.attachActiveCall("call-nonretain", stream, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Hangup(context.Background(), "call-nonretain") }()
+
+	// Caller mutates input slice right after PushUplinkPCM returns; emitted frame must keep original data.
+	buf := make([]byte, DefaultPCMFrameBytes)
+	for i := range buf {
+		buf[i] = 0x5A
+	}
+	if err := client.PushUplinkPCM(8000, buf); err != nil {
+		t.Fatal(err)
+	}
+	for i := range buf {
+		buf[i] = 0x00
+	}
+	stream.mu.Lock()
+	if len(stream.written) != 1 || stream.written[0][0] != 0x5A || stream.written[0][DefaultPCMFrameBytes-1] != 0x5A {
+		t.Fatalf("emitted frame mutated or missing: len=%d", len(stream.written))
+	}
+	stream.mu.Unlock()
+
+	// Odd chunking across multiple cycles must not decay uplinkFIFO backing-array capacity.
+	odd := make([]byte, 160)
+	for cycle := 0; cycle < 32; cycle++ {
+		if err := client.PushUplinkPCM(8000, odd); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.PushUplinkPCM(8000, odd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client.pcmMu.Lock()
+	fifoCap := cap(client.uplinkFIFO)
+	client.pcmMu.Unlock()
+	if fifoCap < DefaultPCMFrameBytes {
+		t.Fatalf("uplinkFIFO capacity decayed to %d", fifoCap)
+	}
+
+	// Steady-state zero-alloc verification on both 8kHz and 16kHz paths.
+	sinkClient, err := NewClient(Config{
+		IMSI:    "234100000000001",
+		MCC:     "234",
+		MNC:     "10",
+		SIMAuth: fakeSIMAuth{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &sinkCallStream{pcm: make(chan media.PCMFrame), errs: make(chan error)}
+	if err := sinkClient.attachActiveCall("call-allocs", sink, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sinkClient.Hangup(context.Background(), "call-allocs") }()
+
+	pcm8k := make([]byte, DefaultPCMFrameBytes)
+	pcm16k := make([]byte, DefaultPCMFrameBytes*2)
+	// Warmup one frame of each rate.
+	if err := sinkClient.PushUplinkPCM(8000, pcm8k); err != nil {
+		t.Fatal(err)
+	}
+	if err := sinkClient.PushUplinkPCM(16000, pcm16k); err != nil {
+		t.Fatal(err)
+	}
+
+	allocs8k := testing.AllocsPerRun(100, func() {
+		if err := sinkClient.PushUplinkPCM(8000, pcm8k); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs8k != 0 {
+		t.Fatalf("8kHz PushUplinkPCM allocated %.2f allocs/op, want 0", allocs8k)
+	}
+	allocs16k := testing.AllocsPerRun(100, func() {
+		if err := sinkClient.PushUplinkPCM(16000, pcm16k); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs16k != 0 {
+		t.Fatalf("16kHz PushUplinkPCM allocated %.2f allocs/op, want 0", allocs16k)
+	}
+}
+
+func BenchmarkPushUplinkPCM(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		rate int
+		size int
+	}{
+		{name: "8kHz", rate: 8000, size: DefaultPCMFrameBytes},
+		{name: "16kHz", rate: 16000, size: DefaultPCMFrameBytes * 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			client, err := NewClient(Config{
+				IMSI:    "234100000000001",
+				MCC:     "234",
+				MNC:     "10",
+				SIMAuth: fakeSIMAuth{},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink := &sinkCallStream{pcm: make(chan media.PCMFrame), errs: make(chan error)}
+			if err := client.attachActiveCall("bench-call", sink, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = client.Hangup(context.Background(), "bench-call") })
+
+			frame := make([]byte, tc.size)
+			if err := client.PushUplinkPCM(tc.rate, frame); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := client.PushUplinkPCM(tc.rate, frame); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestMobileInboundHandlerEmitsSMSReceived(t *testing.T) {
@@ -506,9 +662,9 @@ func TestClientDialUsesSharedRecoveryAndSurfacesHealthAndFaults(t *testing.T) {
 	// here let's provide a transport returning 503 + Retry-After? Actually RoundTripInvite error triggers RegistrationRecoveryNeeded
 	// when Recover!=nil; let's test with a failing SIP transport on Dial().
 	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
-		Registered: true,
-		Profile:    voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"},
-		Binding:    voiceclient.RegistrationBinding{PublicIdentity: "sip:user@ims.example", ContactURI: "sip:user@10.0.0.2:5060"},
+		Registered:     true,
+		Profile:        voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"},
+		Binding:        voiceclient.RegistrationBinding{PublicIdentity: "sip:user@ims.example", ContactURI: "sip:user@10.0.0.2:5060"},
 		VoiceTransport: failingDialTransport{},
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			recoverCalled++

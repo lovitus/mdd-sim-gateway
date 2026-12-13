@@ -649,5 +649,9 @@ func writeRuntimeSummary(output io.Writer, snapshot agentcontrol.Snapshot, topol
 		fmt.Fprintf(output, "[INFO] Hardware:  readers=%d (%d with SIM, %s) · modems=%d (%d SIM ready, %s)\n",
 			len(topology.Readers), readyReaders, topology.ReaderCondition,
 			len(topology.Modems), readyModems, topology.ModemCondition)
+		if topology.ReaderDiagnostic == agentlink.ReaderDiagnosticPCSCDriverMissing {
+			fmt.Fprintf(output, "[WARN] Reader:    %s (USB CCID smart card reader detected, but pcscd reports 0 readers; verify pcscd/libccid)\n",
+				topology.ReaderDiagnostic)
+		}
 	}
 }

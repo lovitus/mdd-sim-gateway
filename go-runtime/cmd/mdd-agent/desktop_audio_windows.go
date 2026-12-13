@@ -104,10 +104,9 @@ func (wasapiAudioFactory) OpenDuplex(playbackID, captureID string) (desktopmedia
 
 	cleanupCtx = false
 	return &wasapiDuplexDevice{
-		ctx:       ctx,
-		playback:  *playback,
-		capture:   *capture,
-		rechunker: desktopmedia.NewRechunker(),
+		ctx:      ctx,
+		playback: *playback,
+		capture:  *capture,
 	}, nil
 }
 
@@ -136,14 +135,13 @@ func selectWASAPIDevice(devices []malgo.DeviceInfo, requestedID string) (*malgo.
 }
 
 type wasapiDuplexDevice struct {
-	mu        sync.Mutex
-	ctx       *malgo.AllocatedContext
-	playback  malgo.DeviceInfo
-	capture   malgo.DeviceInfo
-	rechunker *desktopmedia.Rechunker
-	device    *malgo.Device
-	started   bool
-	closed    bool
+	mu       sync.Mutex
+	ctx      *malgo.AllocatedContext
+	playback malgo.DeviceInfo
+	capture  malgo.DeviceInfo
+	device   *malgo.Device
+	started  bool
+	closed   bool
 }
 
 func (d *wasapiDuplexDevice) Start(onCapture func(pcm []byte), onPlayback func(out []byte) int) error {
@@ -176,7 +174,7 @@ func (d *wasapiDuplexDevice) Start(onCapture func(pcm []byte), onPlayback func(o
 				}
 			}
 			if len(input) > 0 && onCapture != nil {
-				d.rechunker.Push(input, onCapture)
+				onCapture(input)
 			}
 		},
 	})

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1866,4 +1867,132 @@ func waitForHealth(t *testing.T, server *Server, agentID string, ready func(Conn
 	}
 	t.Fatalf("Agent %s health did not reach the expected state", agentID)
 	return ConnectionStatus{}
+}
+
+func TestReaderDiagnosticFeatureGatingForLegacyAndCapableCore(t *testing.T) {
+	// Legacy Core server without reader-diagnostic-v1 and strict DisallowUnknownFields().
+	type legacyTopology struct {
+		ReaderCondition ReaderCondition `json:"reader_condition"`
+		ReaderDetail    string          `json:"reader_detail,omitempty"`
+		Readers         []ReaderFact    `json:"readers"`
+	}
+	type legacyHealth struct {
+		SchemaVersion    int             `json:"schema_version"`
+		Sequence         uint64          `json:"sequence"`
+		TopologyRevision string          `json:"topology_revision"`
+		Topology         *legacyTopology `json:"topology,omitempty"`
+	}
+	type legacyEnvelope struct {
+		Kind   string        `json:"kind"`
+		Hello  *Hello        `json:"hello,omitempty"`
+		Health *legacyHealth `json:"health,omitempty"`
+	}
+
+	legacyReceived := make(chan legacyTopology, 1)
+	legacyFailed := make(chan error, 1)
+	oldCore := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		socket, err := websocket.Accept(response, request, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+		if err != nil {
+			legacyFailed <- err
+			return
+		}
+		defer socket.CloseNow()
+		_, rawHello, err := socket.Read(request.Context())
+		if err != nil {
+			legacyFailed <- err
+			return
+		}
+		var helloMsg legacyEnvelope
+		dec := json.NewDecoder(strings.NewReader(string(rawHello)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&helloMsg); err != nil {
+			legacyFailed <- err
+			return
+		}
+		if err := writeEnvelope(request.Context(), socket, envelope{Kind: kindHelloAck}); err != nil {
+			legacyFailed <- err
+			return
+		}
+		_, rawHealth, err := socket.Read(request.Context())
+		if err != nil {
+			legacyFailed <- err
+			return
+		}
+		var healthMsg legacyEnvelope
+		dec = json.NewDecoder(strings.NewReader(string(rawHealth)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&healthMsg); err != nil {
+			legacyFailed <- fmt.Errorf("legacy DisallowUnknownFields rejected health: %w", err)
+			return
+		}
+		if healthMsg.Health == nil || healthMsg.Health.Topology == nil {
+			legacyFailed <- errors.New("missing topology in health")
+			return
+		}
+		legacyReceived <- *healthMsg.Health.Topology
+		<-request.Context().Done()
+	}))
+	defer oldCore.Close()
+
+	diagTopology := TopologySnapshot{
+		ReaderCondition:  ReaderReady,
+		ReaderDiagnostic: ReaderDiagnosticPCSCDriverMissing,
+		Readers:          []ReaderFact{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- (Client{
+			URL:              strings.Replace(oldCore.URL, "http://", "ws://", 1) + "/v1/agent/ws",
+			Token:            testToken,
+			Hello:            Hello{SchemaVersion: SchemaVersion, AgentID: "diag-agent", ProcessGeneration: "proc-1"},
+			Authenticator:    &fakeAuthenticator{},
+			Health:           func() TopologySnapshot { return diagTopology },
+			HealthEvery:      10 * time.Millisecond,
+			OperationTimeout: time.Second,
+		}).Run(ctx)
+	}()
+
+	select {
+	case got := <-legacyReceived:
+		if got.ReaderCondition != ReaderReady {
+			t.Fatalf("unexpected legacy topology: %+v", got)
+		}
+	case err := <-legacyFailed:
+		t.Fatalf("legacy Core failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for legacy Core health")
+	}
+	cancel()
+	<-done
+
+	// Capable Core server negotiates reader-diagnostic-v1 and receives ReaderDiagnostic.
+	server, err := NewServer(TokenResolverFunc(func(context.Context, string) (string, error) { return testToken, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	capableCore := httptest.NewServer(server)
+	defer capableCore.Close()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- (Client{
+			URL:              strings.Replace(capableCore.URL, "http://", "ws://", 1) + "/v1/agent/ws",
+			Token:            testToken,
+			Hello:            Hello{SchemaVersion: SchemaVersion, AgentID: "diag-agent", ProcessGeneration: "proc-2"},
+			Authenticator:    &fakeAuthenticator{},
+			Health:           func() TopologySnapshot { return diagTopology },
+			HealthEvery:      10 * time.Millisecond,
+			OperationTimeout: time.Second,
+		}).Run(ctx2)
+	}()
+	status := waitForHealth(t, server, "diag-agent", func(s ConnectionStatus) bool {
+		return s.Topology != nil
+	})
+	if status.Topology.ReaderDiagnostic != ReaderDiagnosticPCSCDriverMissing {
+		t.Fatalf("capable Core did not receive reader_diagnostic: %+v", status.Topology)
+	}
+	cancel2()
+	<-done2
 }

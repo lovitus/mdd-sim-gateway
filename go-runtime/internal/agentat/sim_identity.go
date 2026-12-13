@@ -3,8 +3,6 @@ package agentat
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strconv"
 	"time"
 )
 
@@ -54,22 +52,12 @@ func (owner *Owner) ReadMNCLength(ctx context.Context) (length int, err error) {
 	if !owner.capabilities.SIMAPDU || owner.port == nil {
 		return 0, errors.New("modem SIM identity APDU unavailable")
 	}
-	open, err := owner.exchangeLocked(ctx, `AT+CCHO="`+usimAID+`"`, 3*time.Second)
+	channel, err := owner.openSIMLogicalChannelLocked(ctx, "usim")
 	if err != nil {
 		return 0, err
 	}
-	match := cchoResponse.FindSubmatch(open)
-	if len(match) != 2 {
-		return 0, errors.New("modem omitted logical channel identity")
-	}
-	channel, err := strconv.Atoi(string(match[1]))
-	if err != nil || channel < 1 || channel > 19 {
-		return 0, errors.New("invalid SIM logical channel")
-	}
 	defer func() {
-		closeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if _, closeErr := owner.exchangeLocked(closeContext, fmt.Sprintf("AT+CCHC=%d", channel), 2*time.Second); closeErr != nil {
+		if closeErr := owner.closeSIMLogicalChannelLocked(channel); closeErr != nil {
 			length = 0
 			err = errors.Join(err, closeErr)
 		}

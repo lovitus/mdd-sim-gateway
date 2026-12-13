@@ -22,9 +22,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/jsimonetti/rtnetlink"
+	"github.com/mdlayher/netlink"
 	"github.com/moby/sys/atomicwriter"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -73,17 +77,52 @@ type DeviceIdentity struct {
 
 type commandFunc func(context.Context, []byte, string, ...string) ([]byte, error)
 
-type Guard struct {
-	sysRoot   string
-	etcRoot   string
-	stateRoot string
-	run       commandFunc
-	now       func() time.Time
+type netlinkLinkConn interface {
+	Execute(rtnetlink.Message, uint16, netlink.HeaderFlags) ([]rtnetlink.Message, error)
+	Close() error
+}
 
-	importMu sync.Mutex
-	imports  map[string]*importAuthorizationLease
-	policyMu sync.Mutex
-	permits  map[uint32]DataPermit
+type netlinkDialFunc func(context.Context) (netlinkLinkConn, error)
+
+type fileStatFingerprint struct {
+	dev       uint64
+	ino       uint64
+	size      int64
+	mode      uint32
+	mtimeSec  int64
+	mtimeNsec int64
+}
+
+type udevVerifyCache struct {
+	valid bool
+	path  string
+	stat  fileStatFingerprint
+}
+
+type nmVerifyCache struct {
+	valid        bool
+	loadState    string
+	mainPID      string
+	invocationID string
+	confDirStat  fileStatFingerprint
+	snippetStat  fileStatFingerprint
+}
+
+type Guard struct {
+	sysRoot     string
+	etcRoot     string
+	stateRoot   string
+	run         commandFunc
+	netlinkDial netlinkDialFunc
+	now         func() time.Time
+
+	importMu   sync.Mutex
+	imports    map[string]*importAuthorizationLease
+	policyMu   sync.Mutex
+	permits    map[uint32]DataPermit
+	contractMu sync.Mutex
+	udevCache  udevVerifyCache
+	nmCache    nmVerifyCache
 }
 
 type DataPermit struct {
@@ -151,15 +190,39 @@ func ProtectNetdev(ctx context.Context, name string) error {
 }
 
 func newGuard(sysRoot, etcRoot, stateRoot string, run commandFunc) *Guard {
-	return &Guard{sysRoot: filepath.Clean(sysRoot), etcRoot: filepath.Clean(etcRoot),
-		stateRoot: filepath.Clean(stateRoot), run: run, now: time.Now,
-		imports: make(map[string]*importAuthorizationLease), permits: make(map[uint32]DataPermit)}
+	return &Guard{
+		sysRoot: filepath.Clean(sysRoot), etcRoot: filepath.Clean(etcRoot),
+		stateRoot: filepath.Clean(stateRoot), run: run,
+		netlinkDial: func(ctx context.Context) (netlinkLinkConn, error) { return routeNetlink(ctx) },
+		now:         time.Now,
+		imports:     make(map[string]*importAuthorizationLease), permits: make(map[uint32]DataPermit),
+	}
+}
+
+func (guard *Guard) invalidateUdevCache() {
+	guard.contractMu.Lock()
+	guard.udevCache = udevVerifyCache{}
+	guard.contractMu.Unlock()
+}
+
+func (guard *Guard) invalidateNMCache() {
+	guard.contractMu.Lock()
+	guard.nmCache = nmVerifyCache{}
+	guard.contractMu.Unlock()
+}
+
+func (guard *Guard) invalidateStaticContractCache() {
+	guard.contractMu.Lock()
+	guard.udevCache = udevVerifyCache{}
+	guard.nmCache = nmVerifyCache{}
+	guard.contractMu.Unlock()
 }
 
 func (guard *Guard) Apply(ctx context.Context) error {
 	if guard == nil || guard.run == nil || !filepath.IsAbs(guard.sysRoot) || !filepath.IsAbs(guard.etcRoot) || !filepath.IsAbs(guard.stateRoot) {
 		return errors.New("invalid Linux cellular guard configuration")
 	}
+	guard.invalidateStaticContractCache()
 	if err := guard.armPersistence(); err != nil {
 		return err
 	}
@@ -312,46 +375,148 @@ func (guard *Guard) CloseDataPermit(ctx context.Context, permit DataPermit) erro
 }
 
 func (guard *Guard) verifyUdevRule(ctx context.Context, path string) error {
+	beforeStat, err := statFingerprint(path)
+	if err != nil {
+		guard.invalidateUdevCache()
+		return fmt.Errorf("stat udev cellular policy: %w", err)
+	}
+	guard.contractMu.Lock()
+	cached := guard.udevCache.valid && guard.udevCache.path == path && guard.udevCache.stat == beforeStat
+	guard.contractMu.Unlock()
+	if cached {
+		return nil
+	}
+
 	output, err := guard.run(ctx, nil, "udevadm", "--version")
 	if err != nil {
+		guard.invalidateUdevCache()
 		return fmt.Errorf("read udev version: %w", err)
 	}
 	version, err := leadingUint(strings.TrimSpace(string(output)))
 	if err != nil {
+		guard.invalidateUdevCache()
 		return errors.New("udev returned an invalid version")
 	}
 	// udevadm verify was added in systemd 254. Older supported hosts still
 	// receive the exact compiled-in rule file and a successful daemon reload;
 	// newer hosts additionally validate udev's own parsed rule contract.
-	if version < 254 {
-		return nil
+	if version >= 254 {
+		if _, err := guard.run(ctx, nil, "udevadm", "verify", "--no-summary", "--no-style", path); err != nil {
+			guard.invalidateUdevCache()
+			return fmt.Errorf("verify loaded udev cellular policy syntax: %w", err)
+		}
 	}
-	if _, err := guard.run(ctx, nil, "udevadm", "verify", "--no-summary", "--no-style", path); err != nil {
-		return fmt.Errorf("verify loaded udev cellular policy syntax: %w", err)
+	afterStat, statErr := statFingerprint(path)
+	guard.contractMu.Lock()
+	if statErr == nil && afterStat == beforeStat {
+		guard.udevCache = udevVerifyCache{valid: true, path: path, stat: afterStat}
+	} else {
+		guard.udevCache = udevVerifyCache{}
 	}
+	guard.contractMu.Unlock()
 	return nil
 }
 
 func (guard *Guard) verifyNetworkManagerConfig(ctx context.Context) error {
-	output, err := guard.run(ctx, nil, "systemctl", "show", "--property=LoadState", "--value", "NetworkManager.service")
+	output, err := guard.run(ctx, nil, "systemctl", "show", "--property=LoadState,MainPID,InvocationID", "NetworkManager.service")
 	if err != nil {
+		guard.invalidateNMCache()
 		return fmt.Errorf("inspect NetworkManager availability: %w", err)
 	}
-	loadState := strings.TrimSpace(string(output))
+	fields, err := parseSystemdProperties(string(output))
+	if err != nil {
+		guard.invalidateNMCache()
+		return fmt.Errorf("inspect NetworkManager availability: %w", err)
+	}
+	loadState := fields["LoadState"]
 	if loadState == "not-found" {
+		guard.invalidateNMCache()
 		return nil
 	}
 	if loadState == "" {
+		guard.invalidateNMCache()
 		return errors.New("NetworkManager load state is empty")
 	}
+	mainPID := fields["MainPID"]
+	invocationID := fields["InvocationID"]
+	confDirPath := filepath.Join(guard.etcRoot, "NetworkManager", "conf.d")
+	snippetPath := filepath.Join(confDirPath, networkManagerSnippetName)
+	confDirStat, dirStatErr := statFingerprint(confDirPath)
+	snippetStat, snippetStatErr := statFingerprint(snippetPath)
+	if dirStatErr == nil && snippetStatErr == nil {
+		guard.contractMu.Lock()
+		cached := guard.nmCache.valid &&
+			guard.nmCache.loadState == loadState &&
+			guard.nmCache.mainPID == mainPID &&
+			guard.nmCache.invocationID == invocationID &&
+			guard.nmCache.confDirStat == confDirStat &&
+			guard.nmCache.snippetStat == snippetStat
+		guard.contractMu.Unlock()
+		if cached {
+			return nil
+		}
+	}
+
 	output, err = guard.run(ctx, nil, "NetworkManager", "--print-config")
 	if err != nil {
+		guard.invalidateNMCache()
 		return fmt.Errorf("read merged NetworkManager configuration: %w", err)
 	}
 	if !mergedConfigHasStrictGSMGuard(output) {
+		guard.invalidateNMCache()
 		return errors.New("merged NetworkManager configuration does not strictly quarantine GSM devices")
 	}
+	afterDirStat, afterDirErr := statFingerprint(confDirPath)
+	afterSnippetStat, afterSnippetErr := statFingerprint(snippetPath)
+	guard.contractMu.Lock()
+	if dirStatErr == nil && snippetStatErr == nil && afterDirErr == nil && afterSnippetErr == nil &&
+		afterDirStat == confDirStat && afterSnippetStat == snippetStat {
+		guard.nmCache = nmVerifyCache{
+			valid:        true,
+			loadState:    loadState,
+			mainPID:      mainPID,
+			invocationID: invocationID,
+			confDirStat:  afterDirStat,
+			snippetStat:  afterSnippetStat,
+		}
+	} else {
+		guard.nmCache = nmVerifyCache{}
+	}
+	guard.contractMu.Unlock()
 	return nil
+}
+
+// rtnetlink v1.3.5 LinkAttributes.encode omits IFLA_GROUP and unconditionally
+// serializes empty IFLA_LINK/IFLA_QDISC attributes. Embed LinkMessage so only
+// the exact link header and IFLA_IFNAME/IFLA_GROUP attributes are encoded.
+type linkGroupMessage struct {
+	rtnetlink.LinkMessage
+	ifName string
+	group  *uint32
+}
+
+func (message *linkGroupMessage) MarshalBinary() ([]byte, error) {
+	base := message.LinkMessage
+	base.Attributes = nil
+	payload, err := base.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	if message.ifName == "" && message.group == nil {
+		return payload, nil
+	}
+	encoder := netlink.NewAttributeEncoder()
+	if message.ifName != "" {
+		encoder.String(unix.IFLA_IFNAME, message.ifName)
+	}
+	if message.group != nil {
+		encoder.Uint32(unix.IFLA_GROUP, *message.group)
+	}
+	attributes, err := encoder.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return append(payload, attributes...), nil
 }
 
 func (guard *Guard) ProtectNetdev(ctx context.Context, name string) error {
@@ -362,6 +527,95 @@ func (guard *Guard) ProtectNetdev(ctx context.Context, name string) error {
 	if _, err := os.Lstat(filepath.Join(guard.sysRoot, "class", "net", name)); err != nil {
 		return err
 	}
+	if guard.netlinkDial == nil {
+		return errors.New("netlink transport unavailable for MDD cellular devgroup")
+	}
+	conn, err := guard.netlinkDial(ctx)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			return guard.protectNetdevFallback(ctx, name)
+		}
+		return fmt.Errorf("open netlink for MDD cellular devgroup: %w", err)
+	}
+	defer conn.Close()
+
+	links, err := conn.Execute(&linkGroupMessage{ifName: name}, unix.RTM_GETLINK, netlink.Request)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			return guard.protectNetdevFallback(ctx, name)
+		}
+		return fmt.Errorf("inspect MDD cellular netdev: %w", err)
+	}
+	link, err := singleVerifiedLink(links, name, 0)
+	if err != nil {
+		return err
+	}
+	if link.Flags&unix.IFF_UP == 0 && link.Attributes.NetDevGroup != nil && *link.Attributes.NetDevGroup == InterfaceGroup {
+		return nil
+	}
+	// Down precedes the devgroup change so an already-configured interface
+	// cannot emit a packet in the first-install window.
+	var downErr error
+	if link.Flags&unix.IFF_UP != 0 {
+		_, downErr = conn.Execute(&linkGroupMessage{
+			LinkMessage: rtnetlink.LinkMessage{Index: link.Index, Flags: 0, Change: unix.IFF_UP},
+		}, unix.RTM_NEWLINK, netlink.Request|netlink.Acknowledge)
+		if errors.Is(downErr, unix.ENOSYS) {
+			return guard.protectNetdevFallback(ctx, name)
+		}
+	}
+	if link.Attributes.NetDevGroup == nil || *link.Attributes.NetDevGroup != InterfaceGroup {
+		group := uint32(InterfaceGroup)
+		if _, err := conn.Execute(&linkGroupMessage{
+			LinkMessage: rtnetlink.LinkMessage{Index: link.Index},
+			group:       &group,
+		}, unix.RTM_NEWLINK, netlink.Request|netlink.Acknowledge); err != nil {
+			if errors.Is(err, unix.ENOSYS) {
+				return guard.protectNetdevFallback(ctx, name)
+			}
+			return fmt.Errorf("assign MDD cellular devgroup: %w", errors.Join(downErr, err))
+		}
+	}
+	verifiedLinks, err := conn.Execute(&linkGroupMessage{
+		LinkMessage: rtnetlink.LinkMessage{Index: link.Index},
+	}, unix.RTM_GETLINK, netlink.Request)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			return guard.protectNetdevFallback(ctx, name)
+		}
+		return fmt.Errorf("verify MDD cellular devgroup: %w", errors.Join(downErr, err))
+	}
+	verified, err := singleVerifiedLink(verifiedLinks, name, link.Index)
+	if err != nil {
+		return errors.Join(downErr, err)
+	}
+	if verified.Attributes.NetDevGroup == nil || *verified.Attributes.NetDevGroup != InterfaceGroup {
+		return errors.Join(downErr, errors.New("cellular network interface did not retain the MDD devgroup"))
+	}
+	if verified.Flags&unix.IFF_UP != 0 {
+		return errors.Join(downErr, errors.New("cellular network interface remained up during quarantine"))
+	}
+	if downErr != nil {
+		return fmt.Errorf("disable MDD cellular netdev: %w", downErr)
+	}
+	return nil
+}
+
+func singleVerifiedLink(links []rtnetlink.Message, expectedName string, expectedIndex uint32) (*rtnetlink.LinkMessage, error) {
+	if len(links) != 1 {
+		return nil, errors.New("unexpected netlink reply count for cellular network interface")
+	}
+	link, ok := links[0].(*rtnetlink.LinkMessage)
+	if !ok || link == nil || link.Index == 0 || link.Attributes == nil || link.Attributes.Name != expectedName {
+		return nil, errors.New("cellular network interface identity mismatch in netlink reply")
+	}
+	if expectedIndex != 0 && link.Index != expectedIndex {
+		return nil, errors.New("cellular network interface index changed during quarantine")
+	}
+	return link, nil
+}
+
+func (guard *Guard) protectNetdevFallback(ctx context.Context, name string) error {
 	// Down precedes the devgroup change so an already-configured interface
 	// cannot emit a packet in the first-install window.
 	_, downErr := guard.run(ctx, nil, "ip", "link", "set", "dev", name, "down")
@@ -370,17 +624,61 @@ func (guard *Guard) ProtectNetdev(ctx context.Context, name string) error {
 	}
 	output, err := guard.run(ctx, nil, "ip", "-j", "link", "show", "dev", name)
 	if err != nil {
-		return fmt.Errorf("verify MDD cellular devgroup: %w", err)
+		return fmt.Errorf("verify MDD cellular devgroup: %w", errors.Join(downErr, err))
 	}
 	var links []struct {
 		IfName string          `json:"ifname"`
+		Flags  []string        `json:"flags"`
 		Group  json.RawMessage `json:"group"`
 	}
 	if err := json.Unmarshal(output, &links); err != nil || len(links) != 1 || links[0].IfName != name ||
 		!exactInterfaceGroup(links[0].Group) {
-		return errors.New("cellular network interface did not retain the MDD devgroup")
+		return errors.Join(downErr, errors.New("cellular network interface did not retain the MDD devgroup"))
 	}
-	return nil
+	for _, flag := range links[0].Flags {
+		if flag == "UP" {
+			return errors.Join(downErr, errors.New("cellular network interface remained up during quarantine"))
+		}
+	}
+	return downErr
+}
+
+func statFingerprint(path string) (fileStatFingerprint, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fileStatFingerprint{}, err
+	}
+	raw, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || raw == nil {
+		return fileStatFingerprint{}, errors.New("missing stat identity")
+	}
+	return fileStatFingerprint{
+		dev:       uint64(raw.Dev),
+		ino:       uint64(raw.Ino),
+		size:      raw.Size,
+		mode:      uint32(raw.Mode),
+		mtimeSec:  int64(raw.Mtim.Sec),
+		mtimeNsec: int64(raw.Mtim.Nsec),
+	}, nil
+}
+
+func parseSystemdProperties(output string) (map[string]string, error) {
+	fields := make(map[string]string)
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		key, value, found := strings.Cut(line, "=")
+		if !found || key == "" {
+			return nil, errors.New("malformed systemd property line")
+		}
+		if _, duplicate := fields[key]; duplicate {
+			return nil, errors.New("duplicate systemd property line")
+		}
+		fields[key] = value
+	}
+	return fields, nil
 }
 
 func exactInterfaceGroup(raw json.RawMessage) bool {

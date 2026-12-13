@@ -3,6 +3,9 @@ package pcscmonitor
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -156,5 +159,173 @@ func TestCloseCancelsAndReleasesOnce(t *testing.T) {
 	defer fake.mu.Unlock()
 	if !fake.canceled || !fake.released {
 		t.Fatalf("cancel=%v release=%v", fake.canceled, fake.released)
+	}
+}
+
+func TestWaitUsesPnPNotificationAndHonorsCancel(t *testing.T) {
+	fake := &fakePCSC{
+		states: map[string]scard.ReaderState{
+			`\\?PnP?\Notification`: {EventState: scard.StateChanged},
+		},
+	}
+	monitor := newMonitor(fake, "monitor")
+	start := time.Now()
+	if err := monitor.Wait(context.Background(), nil, 5*time.Second); err != nil {
+		t.Fatalf("pnp wait failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("pnp wait did not wake on PnP notification: elapsed=%v", elapsed)
+	}
+
+	// Verify unsupported PnP error falls back cleanly without failing Wait.
+	fallbackMonitor := newMonitor(&fakePCSC{waitErr: scard.ErrUnsupportedFeature}, "monitor")
+	if err := fallbackMonitor.Wait(context.Background(), nil, 10*time.Millisecond); err != nil {
+		t.Fatalf("unsupported pnp fallback failed: %v", err)
+	}
+}
+
+func TestScanFiltersVirtualPCDReaders(t *testing.T) {
+	fake := &fakePCSC{
+		names: []string{"Virtual PCD 00 00", "Virtual PCD", "ACS ACR122U 00 00"},
+		states: map[string]scard.ReaderState{
+			"Virtual PCD 00 00": {EventState: scard.StateEmpty},
+			"Virtual PCD":       {EventState: scard.StateEmpty},
+			"ACS ACR122U 00 00": {EventState: scard.StatePresent, Atr: []byte{1, 2}},
+		},
+	}
+	monitor := newMonitor(fake, "monitor")
+	readers, err := monitor.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(readers) != 1 || readers[0].Name != "ACS ACR122U 00 00" {
+		t.Fatalf("virtual PCD readers were not filtered: %+v", readers)
+	}
+}
+
+type blockingPnPPCSC struct {
+	mu       sync.Mutex
+	started  chan struct{}
+	unblock  chan struct{}
+	canceled bool
+}
+
+func (b *blockingPnPPCSC) ListReaders() ([]string, error) { return nil, scard.ErrNoReadersAvailable }
+func (b *blockingPnPPCSC) GetStatusChange(states []scard.ReaderState, _ time.Duration) error {
+	if len(states) == 1 && states[0].Reader == pnpNotificationReader {
+		close(b.started)
+		<-b.unblock
+		return scard.ErrCancelled
+	}
+	return nil
+}
+func (b *blockingPnPPCSC) Cancel() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.canceled {
+		b.canceled = true
+		close(b.unblock)
+	}
+	return nil
+}
+func (b *blockingPnPPCSC) Release() error { return nil }
+
+func TestPnPWaitCancelsViaSCardCancelOnContextCancel(t *testing.T) {
+	fake := &blockingPnPPCSC{started: make(chan struct{}), unblock: make(chan struct{})}
+	monitor := newMonitor(fake, "monitor")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- monitor.Wait(ctx, nil, 5*time.Second)
+	}()
+	<-fake.started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Wait did not unblock after Cancel")
+	}
+	fake.mu.Lock()
+	canceled := fake.canceled
+	fake.mu.Unlock()
+	if !canceled {
+		t.Fatal("SCardCancel was not called on context cancel")
+	}
+}
+
+func TestDiagnosticReportsMissingCCIDDriverAndClearsOnReaderArrival(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux sysfs USB interface paths contain ':' which is unsupported on Windows NTFS")
+	}
+	sysRoot := t.TempDir()
+	ifaceDir := filepath.Join(sysRoot, "bus", "usb", "devices", "1-2:1.0")
+	if err := os.MkdirAll(ifaceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ifaceDir, "bInterfaceClass"), []byte("0b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakePCSC{
+		names: []string{"Virtual PCD 00 00"},
+		states: map[string]scard.ReaderState{
+			"ACS ACR122U 00 00": {EventState: scard.StateEmpty},
+		},
+	}
+	monitor := newMonitor(fake, "monitor")
+	monitor.hasUSBCCID = func() bool { return hasPhysicalUSBCCID(sysRoot) }
+
+	readers, err := monitor.Scan(context.Background())
+	if err != nil || len(readers) != 0 {
+		t.Fatalf("readers=%+v err=%v", readers, err)
+	}
+	if got := monitor.Diagnostic(); got != ReaderDiagnosticPCSCDriverMissing {
+		t.Fatalf("Diagnostic() = %q, want %q", got, ReaderDiagnosticPCSCDriverMissing)
+	}
+
+	fake.mu.Lock()
+	fake.names = []string{"ACS ACR122U 00 00"}
+	fake.mu.Unlock()
+	readers, err = monitor.Scan(context.Background())
+	if err != nil || len(readers) != 1 {
+		t.Fatalf("readers=%+v err=%v", readers, err)
+	}
+	if got := monitor.Diagnostic(); got != "" {
+		t.Fatalf("Diagnostic() did not clear after reader arrival: %q", got)
+	}
+}
+
+func TestIdleStoppedServiceNeverReportsPCSCDriverMissing(t *testing.T) {
+	monitor := newMonitorWithHooks(
+		nil,
+		"monitor",
+		func() (pcscContext, error) { return nil, scard.ErrServiceStopped },
+		func(err error) bool { return errors.Is(err, scard.ErrServiceStopped) },
+	)
+	monitor.hasUSBCCID = func() bool { return true }
+	readers, err := monitor.Scan(context.Background())
+	if err != nil || len(readers) != 0 {
+		t.Fatalf("readers=%+v err=%v", readers, err)
+	}
+	if got := monitor.Diagnostic(); got != "" {
+		t.Fatalf("stopped service idle reported diagnostic %q", got)
+	}
+}
+
+func TestDiagnosticWithZeroReadersWithoutCCIDStaysEmpty(t *testing.T) {
+	fake := &fakePCSC{listErr: scard.ErrNoReadersAvailable}
+	monitor := newMonitor(fake, "monitor")
+	monitor.hasUSBCCID = defaultHasUSBCCID
+	if runtime.GOOS == "linux" {
+		monitor.hasUSBCCID = func() bool { return false }
+	}
+	readers, err := monitor.Scan(context.Background())
+	if err != nil || len(readers) != 0 {
+		t.Fatalf("readers=%+v err=%v", readers, err)
+	}
+	if got := monitor.Diagnostic(); got != "" {
+		t.Fatalf("expected empty diagnostic without physical CCID, got %q", got)
 	}
 }

@@ -75,3 +75,27 @@ func TestAPDULengthCorrectionReplacesExistingLe(t *testing.T) {
 		t.Fatal("Le correction appended instead of replacing", err)
 	}
 }
+
+func TestReadMNCLengthUsesFullEFDIRAIDAndClosesChannel(t *testing.T) {
+	const fullUSIM = "A0000000871002FF86FFFF89FFFFFFFF" // 16 bytes (>12 bytes)
+	const efDirRecord1 = "61184F10" + fullUSIM + "50045553494D"
+	port := &fakePort{responses: map[string][]byte{
+		`AT+CCHO="A0000000871002"`:        []byte("\r\nERROR\r\n"),
+		`AT+CSIM=16,"00A40004023F0000"`:   []byte("\r\n+CSIM: 4,\"9000\"\r\nOK\r\n"),
+		`AT+CSIM=16,"00A40004022F0000"`:   []byte("\r\n+CSIM: 4,\"9000\"\r\nOK\r\n"),
+		`AT+CSIM=10,"00B2010400"`:         []byte(fmt.Sprintf("\r\n+CSIM: %d,\"%s9000\"\r\nOK\r\n", len(efDirRecord1)+4, efDirRecord1)),
+		`AT+CSIM=10,"00B2020400"`:         []byte("\r\n+CSIM: 4,\"6A83\"\r\nOK\r\n"),
+		`AT+CCHO="` + fullUSIM + `"`:      []byte("\r\n+CCHO: 4\r\nOK\r\n"),
+		`AT+CGLA=4,16,"00A40004026FAD00"`: []byte("\r\n+CGLA: 4,\"9000\"\r\nOK\r\n"),
+		`AT+CGLA=4,10,"00B0000004"`:       []byte("\r\n+CGLA: 12,\"000000039000\"\r\nOK\r\n"),
+		`AT+CCHC=4`:                       []byte("\r\nOK\r\n"),
+	}}
+	owner := &Owner{port: port, capabilities: Capabilities{SIMAPDU: true}}
+	got, err := owner.ReadMNCLength(context.Background())
+	if err != nil || got != 3 {
+		t.Fatalf("ReadMNCLength with full EF.DIR AID failed: got=%d err=%v commands=%v", got, err, port.commands)
+	}
+	if port.commands[len(port.commands)-1] != "AT+CCHC=4" {
+		t.Fatalf("channel 4 was not closed: %v", port.commands)
+	}
+}

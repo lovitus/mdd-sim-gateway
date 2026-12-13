@@ -286,6 +286,8 @@ func (controller *guiController) renderSnapshot(value map[string]any) {
 			text, level := "未发现读卡器", widget.MediumImportance
 			if topology.ReaderCondition != agentlink.ReaderReady {
 				text, level = "读卡器状态："+guiState(string(topology.ReaderCondition)), widget.WarningImportance
+			} else if topology.ReaderDiagnostic == agentlink.ReaderDiagnosticPCSCDriverMissing {
+				text, level = "未发现读卡器（检测到 USB CCID 设备但 pcscd 未识别，可能缺少 CCID 驱动）", widget.WarningImportance
 			}
 			rows = append(rows, guiStatus(text, level))
 		}
@@ -468,6 +470,9 @@ func guiDiagnosticMap(value map[string]any) map[string]any {
 	}
 	if topology, ok := value["topology"].(agentlink.TopologySnapshot); ok {
 		result["reader_condition"], result["reader_count"] = topology.ReaderCondition, len(topology.Readers)
+		if topology.ReaderDiagnostic != "" {
+			result["reader_diagnostic"] = topology.ReaderDiagnostic
+		}
 		result["modem_condition"], result["modem_count"] = topology.ModemCondition, len(topology.Modems)
 		result["raw_session_count"], result["raw_recovery_count"] = len(topology.RawUSBSessions), len(topology.RawUSBRecoveries)
 		if topology.Host != nil {

@@ -1700,3 +1700,167 @@ func TestGuiWindowsCommsRetireActiveCallTrackedInBGWG(t *testing.T) {
 		t.Fatal("eng.Close() did not finish after retireActiveCall completed")
 	}
 }
+
+func TestGuiWindowsCommsBrowserHeartbeatPreservesSlicesAndRefreshesLastSnapshotAt(t *testing.T) {
+	initialAt := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	heartbeatAt := initialAt.Add(30 * time.Second)
+	preSnapshotHeartbeatAt := initialAt.Add(-30 * time.Second)
+
+	var wsLock sync.Mutex
+	var wsConn *websocket.Conn
+	var wsCtx context.Context
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "authenticated": true, "token": "tok-hb", "csrf": "csrf-hb",
+			})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			wsLock.Lock()
+			wsConn = sock
+			wsCtx = r.Context()
+			wsLock.Unlock()
+
+			// A heartbeat before any snapshot must NOT fabricate lastSnapshotAt.
+			preHB, _ := json.Marshal(map[string]any{
+				"type":           "browser.heartbeat",
+				"schema_version": 1,
+				"sequence":       1,
+				"at":             preSnapshotHeartbeatAt,
+			})
+			_ = sock.Write(r.Context(), websocket.MessageText, preHB)
+			<-r.Context().Done()
+		case r.URL.Path == "/v1/messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{"messages": nil})
+		case r.URL.Path == "/v1/calls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"calls": nil})
+		case r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": nil})
+		case r.URL.Path == "/v1/lines/line-1/vowifi/status":
+			_ = json.NewEncoder(w).Encode(vowifiipc.Snapshot{LineID: "line-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	settings, err := newEditableConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Agent.ServerURL = strings.Replace(srv.URL, "https://", "wss://", 1) + "/v1/agent/ws"
+	settings.Agent.TLSMode = "pin"
+	settings.Agent.TLSFingerprint = serverCertPin(srv)
+
+	var changeCalls atomic.Int32
+	eng := newDesktopCommsEngine(t.Context(), settings, nil, &testHeadlessAudioFactory{}, &dpapiSessionStore{}, func() {
+		changeCalls.Add(1)
+	})
+	defer eng.Close()
+
+	if err := eng.Login(t.Context(), "admin", "password", false); err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		wsLock.Lock()
+		ready := wsConn != nil
+		wsLock.Unlock()
+		if ready && eng.Snapshot().WSState == "connected" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !eng.Snapshot().LastSnapshotAt.IsZero() {
+		t.Fatalf("heartbeat before first snapshot populated LastSnapshotAt=%v", eng.Snapshot().LastSnapshotAt)
+	}
+
+	wsLock.Lock()
+	sock := wsConn
+	sctx := wsCtx
+	wsLock.Unlock()
+	if sock == nil {
+		t.Fatal("browser WS connection not established")
+	}
+
+	snap := browserSnapshot{
+		Type:          "browser.snapshot",
+		SchemaVersion: 1,
+		Sequence:      2,
+		At:            initialAt,
+		Catalog: linecatalog.Snapshot{
+			Lines: []linecatalog.Line{{ID: "line-1", Name: "UK Line", CardID: "8944100000000000001", Enabled: true}},
+		},
+		Lines: []browserLineProjection{{LineID: "line-1"}},
+		Devices: []coreDeviceProjection{{
+			ID:        "dev-1",
+			Kind:      "reader",
+			Mode:      "remote_card",
+			AgentID:   "agent-1",
+			Condition: "ready",
+		}},
+		Messages: []providermessages.Record{{
+			Event: providermessages.Event{
+				EventID:    "msg-hb-1",
+				LineID:     "line-1",
+				Kind:       providermessages.KindReceived,
+				Sender:     "+447700900111",
+				Body:       "Retained SMS",
+				ObservedAt: initialAt,
+			},
+			Transport: "vowifi",
+		}},
+		CellularCalls: []cellularmedia.IncomingCallView{{
+			CellularCallSource: callhistory.CellularCallSource{
+				IncomingEventID: "inc-hb-1",
+				LineID:          "line-1",
+				State:           "ringing_in",
+			},
+			Actionable: true,
+		}},
+	}
+	rawSnap, _ := json.Marshal(snap)
+	if err := sock.Write(sctx, websocket.MessageText, rawSnap); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !eng.Snapshot().LastSnapshotAt.Equal(initialAt) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !eng.Snapshot().LastSnapshotAt.Equal(initialAt) {
+		t.Fatalf("LastSnapshotAt = %v, want %v", eng.Snapshot().LastSnapshotAt, initialAt)
+	}
+
+	beforeChanges := changeCalls.Load()
+	hb, _ := json.Marshal(map[string]any{
+		"type":           "browser.heartbeat",
+		"schema_version": 1,
+		"sequence":       3,
+		"at":             heartbeatAt,
+	})
+	if err := sock.Write(sctx, websocket.MessageText, hb); err != nil {
+		t.Fatalf("write heartbeat: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !eng.Snapshot().LastSnapshotAt.Equal(heartbeatAt) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	got := eng.Snapshot()
+	if !got.LastSnapshotAt.Equal(heartbeatAt) {
+		t.Fatalf("heartbeat LastSnapshotAt = %v, want %v", got.LastSnapshotAt, heartbeatAt)
+	}
+	if changeCalls.Load() <= beforeChanges {
+		t.Fatal("expected emitChange after browser.heartbeat")
+	}
+	if len(got.Lines) != 1 || len(got.Devices) != 1 || len(got.Messages) != 1 || len(got.IncomingCalls) != 1 {
+		t.Fatalf("heartbeat wiped cached slices: lines=%d devices=%d messages=%d incoming=%d",
+			len(got.Lines), len(got.Devices), len(got.Messages), len(got.IncomingCalls))
+	}
+}

@@ -51,6 +51,64 @@ func (monitor *fakeMonitor) Close() error {
 	return nil
 }
 
+type diagnosticMonitor struct {
+	*fakeMonitor
+	mu         sync.Mutex
+	diagnostic string
+}
+
+func (m *diagnosticMonitor) Diagnostic() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.diagnostic
+}
+
+func TestWorkerSurfacesMonitorDiagnosticOnReadyAndClearsOnRecovering(t *testing.T) {
+	failing := &diagnosticMonitor{
+		fakeMonitor: &fakeMonitor{steps: []monitorStep{{err: errors.New("pcscd error")}}, changes: make(chan struct{})},
+		diagnostic:  "pcsc_driver_missing",
+	}
+	readyMon := &diagnosticMonitor{
+		fakeMonitor: &fakeMonitor{
+			steps:   []monitorStep{{readers: []Reader{}}, {readers: []Reader{{Name: "reader-a", CardPresent: false}}}},
+			changes: make(chan struct{}, 1),
+		},
+		diagnostic: "pcsc_driver_missing",
+	}
+	observed := make(chan Observation, 8)
+	worker := Worker{
+		Monitors:     &sequenceFactory{monitors: []Monitor{failing, readyMon}},
+		Sessions:     &fakeSessions{events: make(chan sessionEvent, 4), runs: make(chan error)},
+		ScanInterval: time.Millisecond,
+		Recovery:     recovery.Policy{Base: time.Millisecond, Cap: time.Millisecond},
+		Observed:     func(obs Observation) { observed <- obs },
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx, func() {}) }()
+
+	starting := <-observed
+	recovering := <-observed
+	readyEmpty := <-observed
+	if starting.Diagnostic != "" || recovering.Condition != MonitorRecovering || recovering.Diagnostic != "" {
+		t.Fatalf("unexpected non-ready diagnostic: starting=%+v recovering=%+v", starting, recovering)
+	}
+	if readyEmpty.Condition != MonitorReady || readyEmpty.Diagnostic != "pcsc_driver_missing" {
+		t.Fatalf("missing ready diagnostic: %+v", readyEmpty)
+	}
+
+	readyMon.mu.Lock()
+	readyMon.diagnostic = ""
+	readyMon.mu.Unlock()
+	readyMon.changes <- struct{}{}
+	readyPresent := <-observed
+	if readyPresent.Diagnostic != "" || len(readyPresent.Readers) != 1 {
+		t.Fatalf("diagnostic did not clear when reader appeared: %+v", readyPresent)
+	}
+	cancel()
+	<-done
+}
+
 type fakeFactory struct{ monitor Monitor }
 
 func (factory fakeFactory) Open(context.Context) (Monitor, error) { return factory.monitor, nil }

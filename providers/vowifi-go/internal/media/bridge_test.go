@@ -227,6 +227,117 @@ func TestRemoteSequenceWrapProducesExtendedRTCPSequence(t *testing.T) {
 	}
 }
 
+type zeroAllocCodec struct {
+	payload []byte
+}
+
+func (c zeroAllocCodec) ValidateRTP([]byte) error         { return nil }
+func (c zeroAllocCodec) EncodePCM([]byte) ([]byte, error) { return c.payload, nil }
+func (c zeroAllocCodec) DecodeRTP([]byte) ([]byte, error) { return make([]byte, PCMFrameBytes), nil }
+func (c zeroAllocCodec) Close()                           {}
+
+type sinkPacketConn struct {
+	lastLen int
+	last    []byte
+	capture bool
+}
+
+func (s *sinkPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.EOF }
+func (s *sinkPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	s.lastLen = len(p)
+	if s.capture {
+		s.last = append(s.last[:0], p...)
+	}
+	return len(p), nil
+}
+func (s *sinkPacketConn) Close() error { return nil }
+func (s *sinkPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 4000}
+}
+func (s *sinkPacketConn) SetDeadline(time.Time) error      { return nil }
+func (s *sinkPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (s *sinkPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func newTestWriteBridge(payload []byte, initialTXBufCap int, capture bool) (*Bridge, *sinkPacketConn) {
+	conn := &sinkPacketConn{capture: capture}
+	ready := make(chan struct{})
+	close(ready)
+	var txBuf []byte
+	if initialTXBufCap > 0 {
+		txBuf = make([]byte, initialTXBufCap)
+	}
+	bridge := &Bridge{
+		rtpConn:        conn,
+		rtpPeer:        &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 5000},
+		payloadType:    0,
+		frames:         zeroAllocCodec{payload: payload},
+		ssrc:           0x12345678,
+		ctx:            context.Background(),
+		peerReady:      ready,
+		sendEnabled:    true,
+		receiveEnabled: true,
+		txBuf:          txBuf,
+	}
+	return bridge, conn
+}
+
+func TestBridgeWriteRTPZeroAllocAndGrowsTXBuf(t *testing.T) {
+	payload := make([]byte, 160)
+	bridge, conn := newTestWriteBridge(payload, 1500, false)
+	frame := PCMFrame{Data: make([]byte, PCMFrameBytes), CapturedAt: time.Now()}
+
+	if !bridge.writeRTP(frame, false) {
+		t.Fatal("warmup writeRTP failed")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if !bridge.writeRTP(frame, false) {
+			t.Fatal("writeRTP failed")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("writeRTP allocated %.2f allocs/op, want 0", allocs)
+	}
+	if conn.lastLen != 12+len(payload) {
+		t.Fatalf("written RTP len = %d, want %d", conn.lastLen, 12+len(payload))
+	}
+
+	// Verify txBuf grows cleanly when a packet exceeds initial txBuf length.
+	largePayload := make([]byte, 2000)
+	for i := range largePayload {
+		largePayload[i] = byte(i)
+	}
+	growBridge, growConn := newTestWriteBridge(largePayload, 64, true)
+	if !growBridge.writeRTP(frame, false) {
+		t.Fatal("grow writeRTP failed")
+	}
+	if growConn.lastLen != 12+len(largePayload) {
+		t.Fatalf("large RTP len = %d, want %d", growConn.lastLen, 12+len(largePayload))
+	}
+	var pkt rtp.Packet
+	if err := pkt.Unmarshal(growConn.last); err != nil {
+		t.Fatalf("unmarshal large RTP failed: %v", err)
+	}
+	if len(pkt.Payload) != len(largePayload) || pkt.Payload[1999] != largePayload[1999] {
+		t.Fatalf("large RTP payload mismatch")
+	}
+}
+
+func BenchmarkBridgeWriteRTP(b *testing.B) {
+	payload := make([]byte, 160)
+	bridge, _ := newTestWriteBridge(payload, 1500, false)
+	frame := PCMFrame{Data: make([]byte, PCMFrameBytes), CapturedAt: time.Now()}
+	if !bridge.writeRTP(frame, false) {
+		b.Fatal("warmup writeRTP failed")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !bridge.writeRTP(frame, false) {
+			b.Fatal("writeRTP failed")
+		}
+	}
+}
+
 func nonSilentPCM(value int16) []byte {
 	pcm := make([]byte, PCMFrameBytes)
 	for index := 0; index < FrameSamples; index++ {

@@ -107,7 +107,7 @@ func (manager *Manager) Reconcile(ctx context.Context, targets []Target) map[str
 		present[strings.ToLower(candidate.Name)] = struct{}{}
 	}
 	for equipmentID, owned := range manager.owners {
-		if _, exists := present[strings.ToLower(owned.owner.Name())]; !exists {
+		if _, exists := present[strings.ToLower(owned.owner.Name())]; !exists || owned.owner.Poisoned() {
 			_ = owned.owner.Close()
 			delete(manager.owners, equipmentID)
 		}
@@ -122,11 +122,17 @@ func (manager *Manager) Reconcile(ctx context.Context, targets []Target) map[str
 			continue
 		}
 		owned := manager.owners[equipmentID]
+		if owned != nil && owned.owner.Poisoned() {
+			delete(claimed, strings.ToLower(owned.owner.Name()))
+			_ = owned.owner.Close()
+			delete(manager.owners, equipmentID)
+			owned = nil
+		}
 		if owned != nil && now.Sub(owned.lastHealthAt) >= manager.healthEvery {
 			healthContext, cancel := context.WithTimeout(ctx, 3*time.Second)
 			healthErr := owned.owner.Healthy(healthContext)
 			cancel()
-			if healthErr != nil {
+			if healthErr != nil || owned.owner.Poisoned() {
 				delete(claimed, strings.ToLower(owned.owner.Name()))
 				_ = owned.owner.Close()
 				delete(manager.owners, equipmentID)
@@ -139,7 +145,12 @@ func (manager *Manager) Reconcile(ctx context.Context, targets []Target) map[str
 					probeContext, stopProbe := context.WithTimeout(ctx, 3*time.Second)
 					probeErr := owned.owner.refreshCallSignalling(probeContext)
 					stopProbe()
-					if probeErr != nil {
+					if owned.owner.Poisoned() {
+						delete(claimed, strings.ToLower(owned.owner.Name()))
+						_ = owned.owner.Close()
+						delete(manager.owners, equipmentID)
+						owned = nil
+					} else if probeErr != nil {
 						owned.callProbeCode = "call_signalling_probe_failed"
 						if errors.Is(probeErr, context.DeadlineExceeded) {
 							owned.callProbeCode = "call_signalling_probe_timeout"
@@ -544,16 +555,18 @@ func (manager *Manager) anyOwner(equipmentID string) (*managedOwner, error) {
 	if owned == nil {
 		return nil, errors.New("AT control owner is unavailable")
 	}
+	if owned.owner.Poisoned() {
+		_ = owned.owner.Close()
+		delete(manager.owners, equipmentID)
+		return nil, errors.New("AT control owner is poisoned")
+	}
 	return owned, nil
 }
 
 func (manager *Manager) smsOwner(equipmentID string) (*Owner, error) {
-	if !equipmentIDPattern.MatchString(equipmentID) {
-		return nil, errors.New("invalid modem equipment identity")
-	}
-	owned := manager.owners[equipmentID]
-	if owned == nil {
-		return nil, errors.New("AT control owner is unavailable")
+	owned, err := manager.anyOwner(equipmentID)
+	if err != nil {
+		return nil, err
 	}
 	if !owned.owner.Capabilities().SMS {
 		return nil, errors.New("AT control owner has no SMS capability")
@@ -562,12 +575,9 @@ func (manager *Manager) smsOwner(equipmentID string) (*Owner, error) {
 }
 
 func (manager *Manager) simAPDUOwner(equipmentID string) (*Owner, error) {
-	if !equipmentIDPattern.MatchString(equipmentID) {
-		return nil, errors.New("invalid modem equipment identity")
-	}
-	owned := manager.owners[equipmentID]
-	if owned == nil {
-		return nil, errors.New("AT control owner is unavailable")
+	owned, err := manager.anyOwner(equipmentID)
+	if err != nil {
+		return nil, err
 	}
 	if !owned.owner.Capabilities().SIMAPDU {
 		return nil, errors.New("AT control owner has no SIM APDU capability")

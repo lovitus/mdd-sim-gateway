@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,11 +89,11 @@ func (prober *Prober) PrepareData(ctx context.Context, target agentdata.Target, 
 	if err != nil {
 		return "", err
 	}
-	profile, err := connectData(ctx, target.AttachmentID, requestedProfile.Name)
+	profile, err := prober.connectData(ctx, target.AttachmentID, requestedProfile.Name)
 	if err != nil {
 		permitErr := borrow.Close()
 		cleanupContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		disconnectErr := disconnectData(cleanupContext, target.AttachmentID)
+		disconnectErr := prober.disconnectData(cleanupContext, target.AttachmentID)
 		cancel()
 		return "", errors.Join(err, permitErr, disconnectErr)
 	}
@@ -166,7 +165,7 @@ func (prober *Prober) StopData(ctx context.Context, target agentdata.Target) err
 		if err != nil || target.SIMSessionGeneration == "" || !matchesDataTarget(facts, target) {
 			return agentpolicyTargetError(err)
 		}
-		return disconnectData(ctx, target.AttachmentID)
+		return prober.disconnectData(ctx, target.AttachmentID)
 	}
 	if current.target != target {
 		return agentmodem.ErrOperationTargetReplaced
@@ -174,7 +173,7 @@ func (prober *Prober) StopData(ctx context.Context, target agentdata.Target) err
 	delete(prober.data, target.EquipmentID)
 	// Remove all traffic permits before asking MBN to tear down the PDP context.
 	permitErr := current.borrow.Close()
-	disconnectErr := disconnectData(ctx, target.AttachmentID)
+	disconnectErr := prober.disconnectData(ctx, target.AttachmentID)
 	return errors.Join(permitErr, disconnectErr)
 }
 
@@ -191,8 +190,8 @@ func matchesDataTarget(facts []agentmodem.Fact, target agentdata.Target) bool {
 	return matches == 1
 }
 
-func connectData(ctx context.Context, attachmentID, requested string) (string, error) {
-	return withMBNInterface(ctx, attachmentID, func(value *mbn.IMbnInterface) (string, error) {
+func (prober *Prober) connectData(ctx context.Context, attachmentID, requested string) (string, error) {
+	return prober.withMBNInterface(ctx, attachmentID, func(value *mbn.IMbnInterface) (string, error) {
 		connection, err := value.GetConnection()
 		if err != nil || connection == nil {
 			if connection != nil {
@@ -237,8 +236,8 @@ func connectData(ctx context.Context, attachmentID, requested string) (string, e
 	})
 }
 
-func disconnectData(ctx context.Context, attachmentID string) error {
-	_, err := withMBNInterface(ctx, attachmentID, func(value *mbn.IMbnInterface) (string, error) {
+func (prober *Prober) disconnectData(ctx context.Context, attachmentID string) error {
+	_, err := prober.withMBNInterface(ctx, attachmentID, func(value *mbn.IMbnInterface) (string, error) {
 		connection, err := value.GetConnection()
 		if err != nil || connection == nil {
 			if connection != nil {
@@ -273,58 +272,51 @@ func disconnectData(ctx context.Context, attachmentID string) error {
 	return err
 }
 
-func withMBNInterface(ctx context.Context, attachmentID string, operation func(*mbn.IMbnInterface) (string, error)) (string, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if _, err := com.CoInitializeEx(uint32(com.COINIT_MULTITHREADED)); err != nil {
-		return "", err
-	}
-	defer com.CoUninitialize()
-	var root *win32.IUnknown
-	if err := com.CoCreateInstance(&clsidMbnInterfaceManager, nil, com.CLSCTX_INPROC_SERVER, &mbn.IID_IMbnInterfaceManager, &root); err != nil {
-		if root != nil {
-			root.Release()
+func (prober *Prober) withMBNInterface(ctx context.Context, attachmentID string, operation func(*mbn.IMbnInterface) (string, error)) (string, error) {
+	var result string
+	err := prober.comWorker().doMBN(ctx, func(manager *mbn.IMbnInterfaceManager) (bool, error) {
+		var interfaces *com.SAFEARRAY
+		if err := manager.GetInterfaces(&interfaces); err != nil {
+			if interfaces != nil {
+				ole.SafeArrayDestroy(interfaces)
+			}
+			return true, err
 		}
-		return "", err
-	}
-	manager := win32.Cast[mbn.IMbnInterfaceManager](root)
-	defer manager.Release()
-	var interfaces *com.SAFEARRAY
-	if err := manager.GetInterfaces(&interfaces); err != nil {
-		if interfaces != nil {
-			ole.SafeArrayDestroy(interfaces)
+		if interfaces == nil {
+			return false, errors.New("MBN interface is unavailable")
 		}
-		return "", err
-	}
-	if interfaces == nil {
-		return "", errors.New("MBN interface is unavailable")
-	}
-	defer ole.SafeArrayDestroy(interfaces)
-	lower, upper, err := bounds(interfaces)
-	if err != nil {
-		return "", err
-	}
-	want := normalizeAttachmentID(attachmentID)
-	for index := lower; index <= upper; index++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
+		defer ole.SafeArrayDestroy(interfaces)
+		lower, upper, err := bounds(interfaces)
+		if err != nil {
+			return true, err
 		}
-		var current *mbn.IMbnInterface
-		if err := ole.SafeArrayGetElement(interfaces, &index, unsafe.Pointer(&current)); err != nil {
-			return "", err
-		}
-		if current == nil {
-			continue
-		}
-		id := normalizeAttachmentID(readBSTR(current.Get_InterfaceID))
-		if id == want {
-			result, operationErr := operation(current)
+		want := normalizeAttachmentID(attachmentID)
+		for index := lower; index <= upper; index++ {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			var current *mbn.IMbnInterface
+			if err := ole.SafeArrayGetElement(interfaces, &index, unsafe.Pointer(&current)); err != nil {
+				if current != nil {
+					current.Release()
+				}
+				return true, err
+			}
+			if current == nil {
+				continue
+			}
+			id := normalizeAttachmentID(readBSTR(current.Get_InterfaceID))
+			if id == want {
+				res, operationErr := operation(current)
+				current.Release()
+				result = res
+				return false, operationErr
+			}
 			current.Release()
-			return result, operationErr
 		}
-		current.Release()
-	}
-	return "", agentmodem.ErrOperationTargetReplaced
+		return false, agentmodem.ErrOperationTargetReplaced
+	})
+	return result, err
 }
 
 func connectionProfiles(value *mbn.IMbnInterface) ([]mbnProfileXML, error) {

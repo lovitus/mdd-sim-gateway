@@ -25,10 +25,16 @@ import (
 )
 
 const (
-	browserSchemaVersion = 1
-	defaultBrowserEvery  = 3 * time.Second
-	browserWriteTimeout  = 5 * time.Second
-	browserAuthClose     = websocket.StatusCode(4401)
+	browserSchemaVersion         = 1
+	defaultBrowserEvery          = 3 * time.Second
+	defaultBrowserHeartbeatEvery = 30 * time.Second
+	browserWriteTimeout          = 5 * time.Second
+	browserAuthClose             = websocket.StatusCode(4401)
+)
+
+var (
+	browserHeartbeatEvery      = defaultBrowserHeartbeatEvery
+	emptyDeviceProjectionsHash = sha256.Sum256([]byte("[]"))
 )
 
 // AuthDeps groups operator session verification and admin audit dependencies.
@@ -114,22 +120,24 @@ type Server struct {
 	SystemDeps
 	EgressDeps
 
-	mobileMu           sync.Mutex
-	mobileAt           time.Time
-	mobileCached       mobileData
-	now                func() time.Time
-	mux                *http.ServeMux
-	browserEvery       time.Duration
-	deviceProjectionMu sync.Mutex
-	policyCacheMu      sync.RWMutex
-	policyCache        map[string]policyCacheEntry
-	policyVersion      atomic.Uint64
-	deviceProjCacheMu  sync.Mutex
-	deviceProjValid    bool
-	deviceProjRev      uint64
-	deviceProjHash     [sha256.Size]byte
-	deviceProjDevices  []DeviceProjection
-	wake               *wssWakeHub
+	mobileMu              sync.Mutex
+	mobileAt              time.Time
+	mobileCached          mobileData
+	now                   func() time.Time
+	mux                   *http.ServeMux
+	browserEvery          time.Duration
+	browserHeartbeatEvery time.Duration
+	deviceProjectionMu    sync.Mutex
+	policyCacheMu         sync.RWMutex
+	policyCache           map[string]policyCacheEntry
+	policyVersion         atomic.Uint64
+	agentCredEpoch        atomic.Uint64
+	deviceProjCacheMu     sync.Mutex
+	deviceProjValid       bool
+	deviceProjRev         uint64
+	deviceProjHash        [sha256.Size]byte
+	deviceProjDevices     []DeviceProjection
+	wake                  *wssWakeHub
 }
 
 type AgentFacts interface {
@@ -175,6 +183,13 @@ type BrowserSnapshot struct {
 	Devices           []DeviceProjection               `json:"devices,omitempty"`
 	CellularCalls     []cellularmedia.IncomingCallView `json:"cellular_calls,omitempty"`
 	CellularCallError string                           `json:"cellular_call_error,omitempty"`
+}
+
+type browserEnvelope struct {
+	Type          string    `json:"type"`
+	SchemaVersion int       `json:"schema_version"`
+	Sequence      uint64    `json:"sequence"`
+	At            time.Time `json:"at"`
 }
 
 type Option func(*Server)
@@ -792,18 +807,63 @@ func (s *Server) browserState(response http.ResponseWriter, request *http.Reques
 	readContext := socket.CloseRead(request.Context())
 	wakeCh, unsubscribe := s.subscribeWSS()
 	defer unsubscribe()
-	ticker := time.NewTicker(s.browserEvery)
+	every := s.browserEvery
+	if every <= 0 {
+		every = defaultBrowserEvery
+	}
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
-	for sequence := uint64(1); ; sequence++ {
-		if sequence > 1 {
-			current, verifyErr := s.browser.VerifyBrowserSession(request.Context(), request)
-			if verifyErr != nil || current != subject {
-				_ = socket.Close(browserAuthClose, "browser session expired")
+
+	var (
+		sequence           uint64
+		hasLastDigest      bool
+		lastDigest         [sha256.Size]byte
+		lastSentAt         time.Time
+		lastAgentCredEpoch uint64
+	)
+	for {
+		current, verifyErr := s.browser.VerifyBrowserSession(readContext, request)
+		if verifyErr != nil || current != subject {
+			_ = socket.Close(browserAuthClose, "browser session expired")
+			return
+		}
+		credEpoch := s.agentCredEpoch.Load()
+		snapshot, snapErr := s.buildBrowserSnapshot()
+		if snapErr != nil {
+			return
+		}
+		digest, digestErr := browserDigest(snapshot)
+		if digestErr != nil {
+			return
+		}
+		heartbeatEvery := s.browserHeartbeatEvery
+		if heartbeatEvery <= 0 {
+			heartbeatEvery = browserHeartbeatEvery
+		}
+		changed := !hasLastDigest || digest != lastDigest || credEpoch != lastAgentCredEpoch
+		if changed || time.Since(lastSentAt) >= heartbeatEvery {
+			sequence++
+			ctx, cancel := context.WithTimeout(readContext, browserWriteTimeout)
+			var writeErr error
+			if changed {
+				snapshot.Sequence = sequence
+				writeErr = wsjson.Write(ctx, socket, snapshot)
+			} else {
+				writeErr = wsjson.Write(ctx, socket, browserEnvelope{
+					Type:          "browser.heartbeat",
+					SchemaVersion: browserSchemaVersion,
+					Sequence:      sequence,
+					At:            snapshot.At,
+				})
+			}
+			cancel()
+			if writeErr != nil {
 				return
 			}
-		}
-		if err := s.writeBrowserSnapshot(request.Context(), socket, sequence); err != nil {
-			return
+			hasLastDigest = true
+			lastDigest = digest
+			lastSentAt = time.Now()
+			lastAgentCredEpoch = credEpoch
 		}
 		select {
 		case <-request.Context().Done():
@@ -816,9 +876,17 @@ func (s *Server) browserState(response http.ResponseWriter, request *http.Reques
 	}
 }
 
-func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.Conn, sequence uint64) error {
-	ctx, cancel := context.WithTimeout(parent, browserWriteTimeout)
-	defer cancel()
+func browserDigest(snapshot BrowserSnapshot) ([sha256.Size]byte, error) {
+	snapshot.At = time.Time{}
+	snapshot.Sequence = 0
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(raw), nil
+}
+
+func (s *Server) buildBrowserSnapshot() (BrowserSnapshot, error) {
 	agents := []agentlink.ConnectionStatus{}
 	if s.agents != nil {
 		agents = s.enrichedAgentStatuses()
@@ -829,7 +897,7 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 		var err error
 		messages, err = s.messages.List("", 50)
 		if err != nil {
-			return err
+			return BrowserSnapshot{}, err
 		}
 	}
 	lines := s.replay.Projections(at)
@@ -845,51 +913,33 @@ func (s *Server) writeBrowserSnapshot(parent context.Context, socket *websocket.
 			cellularCallError = "cellular_call_state_unavailable"
 		}
 	}
-	var rawSnapshot DeviceSnapshot
-	hasDevices := false
 	if s.catalog != nil {
 		var err error
 		catalog, err = s.catalog.Snapshot()
 		if err != nil {
-			return err
+			return BrowserSnapshot{}, err
 		}
 		// Devices is an additive, fail-closed presentation. A raw-binding read
 		// failure must not take the existing lines/agents/messages state stream
 		// offline; omitting devices also prevents the browser from selecting any
 		// cellular endpoint until the dedicated projection is readable again.
 		if rawBindings, rawErr := s.catalog.RawModemBindings(); rawErr == nil {
-			rawSnapshot = s.buildDeviceSnapshot(at, agents, catalog, lines, rawBindings)
-			hasDevices = true
-		}
-	} else {
-		rawSnapshot = s.buildDeviceSnapshot(at, agents, catalog, lines, linecatalog.RawModemSnapshot{
-			SchemaVersion: linecatalog.RawModemBindingSchemaVersion, Bindings: []linecatalog.RawModemBinding{},
-		})
-		hasDevices = true
-	}
-	if hasDevices {
-		devices = rawSnapshot.Devices
-		if s.devicePresentation != nil {
-			if projected, ok := s.cachedBrowserDevices(rawSnapshot.Devices); ok {
-				devices = projected
-			} else {
-				s.deviceProjectionMu.Lock()
-				projected, projErr := s.devicePresentation.project(rawSnapshot)
-				s.deviceProjectionMu.Unlock()
-				if projErr == nil {
-					s.rememberBrowserDevices(rawSnapshot.Devices, projected.Devices)
-					devices = projected.Devices
-				} else {
-					devices = nil
-				}
+			if devSnap, devErr := s.currentDevicesFromSnapshot(at, agents, catalog, lines, rawBindings); devErr == nil {
+				devices = devSnap.Devices
 			}
 		}
+	} else {
+		if devSnap, devErr := s.currentDevicesFromSnapshot(at, agents, catalog, lines, linecatalog.RawModemSnapshot{
+			SchemaVersion: linecatalog.RawModemBindingSchemaVersion, Bindings: []linecatalog.RawModemBinding{},
+		}); devErr == nil {
+			devices = devSnap.Devices
+		}
 	}
-	return wsjson.Write(ctx, socket, BrowserSnapshot{
-		Type: "browser.snapshot", SchemaVersion: browserSchemaVersion, Sequence: sequence,
+	return BrowserSnapshot{
+		Type: "browser.snapshot", SchemaVersion: browserSchemaVersion,
 		At: at, Lines: lines, Agents: agents, Messages: messages, Catalog: catalog, Devices: devices,
 		CellularCalls: cellularCalls, CellularCallError: cellularCallError,
-	})
+	}, nil
 }
 
 func (s *Server) agentList(response http.ResponseWriter, _ *http.Request) {
@@ -963,6 +1013,7 @@ func (s *Server) ServeHTTP(response http.ResponseWriter, request *http.Request) 
 			} else if request.URL.Path == "/api/auth/agent-credentials" ||
 				strings.HasPrefix(request.URL.Path, "/api/auth/agent-credentials/") {
 				s.invalidateBrowserDevices()
+				s.agentCredEpoch.Add(1)
 				s.notifyWSSSubscribers()
 			}
 		}
@@ -1002,15 +1053,20 @@ func writeJSON(response http.ResponseWriter, status int, value any) {
 	httpx.WriteJSON(response, status, value)
 }
 
-func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjection, bool) {
+func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjection, [sha256.Size]byte, bool, error) {
 	hash, err := hashDeviceProjections(raw)
 	if err != nil {
-		return nil, false
+		return nil, [sha256.Size]byte{}, false, err
 	}
 	var rev uint64
 	if s.devicePresentation != nil {
 		rev = s.devicePresentation.Revision()
 	}
+	projected, ok := s.cachedBrowserDevicesWithHash(rev, hash)
+	return projected, hash, ok, nil
+}
+
+func (s *Server) cachedBrowserDevicesWithHash(rev uint64, hash [sha256.Size]byte) ([]DeviceProjection, bool) {
 	s.deviceProjCacheMu.Lock()
 	defer s.deviceProjCacheMu.Unlock()
 	if !s.deviceProjValid || s.deviceProjRev != rev || hash != s.deviceProjHash {
@@ -1019,20 +1075,14 @@ func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjectio
 	return cloneDeviceProjections(s.deviceProjDevices), true
 }
 
-func (s *Server) rememberBrowserDevices(raw, projected []DeviceProjection) {
-	hash, err := hashDeviceProjections(raw)
-	if err != nil {
-		return
-	}
-	var rev uint64
-	if s.devicePresentation != nil {
-		rev = s.devicePresentation.Revision()
-	}
+func (s *Server) rememberBrowserDevicesWithHash(rev uint64, hash [sha256.Size]byte, projected []DeviceProjection) {
 	s.deviceProjCacheMu.Lock()
-	s.deviceProjRev = rev
-	s.deviceProjHash = hash
-	s.deviceProjDevices = cloneDeviceProjections(projected)
-	s.deviceProjValid = true
+	if s.devicePresentation == nil || s.devicePresentation.Revision() == rev {
+		s.deviceProjRev = rev
+		s.deviceProjHash = hash
+		s.deviceProjDevices = cloneDeviceProjections(projected)
+		s.deviceProjValid = true
+	}
 	s.deviceProjCacheMu.Unlock()
 }
 
@@ -1044,6 +1094,9 @@ func (s *Server) invalidateBrowserDevices() {
 }
 
 func hashDeviceProjections(devices []DeviceProjection) ([sha256.Size]byte, error) {
+	if len(devices) == 0 {
+		return emptyDeviceProjectionsHash, nil
+	}
 	encoded, err := json.Marshal(devices)
 	if err != nil {
 		return [sha256.Size]byte{}, err

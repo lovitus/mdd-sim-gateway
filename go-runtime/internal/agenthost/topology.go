@@ -17,6 +17,7 @@ type topologyState struct {
 	mu         sync.RWMutex
 	condition  agentreader.MonitorCondition
 	detail     string
+	diagnostic string
 	readers    []agentreader.Reader
 	failures   map[string]string
 	observedAt time.Time
@@ -33,6 +34,7 @@ func (state *topologyState) observe(observation agentreader.Observation) {
 	state.mu.Lock()
 	state.condition = observation.Condition
 	state.detail = observation.Detail
+	state.diagnostic = observation.Diagnostic
 	state.readers = copy
 	current := make(map[string]struct{}, len(copy))
 	for _, reader := range copy {
@@ -73,6 +75,7 @@ func (state *topologyState) snapshot(sessions []agentsim.SessionView, staleAfter
 	state.mu.RLock()
 	condition := state.condition
 	detail := state.detail
+	diagnostic := state.diagnostic
 	observedAt := state.observedAt
 	readers := make([]agentreader.Reader, len(state.readers))
 	failures := make(map[string]string, len(state.failures))
@@ -91,12 +94,16 @@ func (state *topologyState) snapshot(sessions []agentsim.SessionView, staleAfter
 		(observedAt.IsZero() || state.currentTime().Sub(observedAt) > staleAfter) {
 		condition = agentreader.MonitorRecovering
 		detail = "PC/SC observation is stale"
+		diagnostic = ""
 		readers = nil
 	}
 
 	topology := agentlink.TopologySnapshot{
 		ReaderCondition: agentlink.ReaderCondition(condition), ReaderDetail: detail,
 		Readers: make([]agentlink.ReaderFact, 0, len(readers)),
+	}
+	if condition == agentreader.MonitorReady && len(readers) == 0 {
+		topology.ReaderDiagnostic = diagnostic
 	}
 	for _, reader := range readers {
 		fact := agentlink.ReaderFact{ReaderName: reader.Name, IdentityState: agentlink.CardAbsent}

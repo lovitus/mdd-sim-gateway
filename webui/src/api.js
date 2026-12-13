@@ -763,6 +763,13 @@ export function connectWs(onMsg, onAuthLost) {
           onMsg({ type: 'go.snapshot', snapshot: latestGoSnapshot, raw: message })
           return
         }
+        if (message?.type === 'browser.heartbeat') {
+          if (latestGoSnapshot) {
+            latestGoSnapshot = { ...latestGoSnapshot, at: message.at || latestGoSnapshot.at }
+          }
+          onMsg({ type: 'go.heartbeat', at: message.at, raw: message })
+          return
+        }
         onMsg(message)
       } catch {}
     }

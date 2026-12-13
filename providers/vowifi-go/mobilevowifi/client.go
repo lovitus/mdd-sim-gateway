@@ -74,12 +74,15 @@ type Client struct {
 	observedPCSCF   []string
 	peerEpoch       uint64
 
-	runtime     *mobileRuntime
-	activeCall  *activeCallState
-	startCancel context.CancelFunc
-	startDone   chan struct{}
-	uplinkFIFO  []byte
-	pcmMu       sync.Mutex
+	runtime         *mobileRuntime
+	activeCall      *activeCallState
+	startCancel     context.CancelFunc
+	startDone       chan struct{}
+	uplinkFIFO      []byte
+	uplinkHead      int
+	pcmBuf          []byte
+	resampleScratch []byte
+	pcmMu           sync.Mutex
 }
 
 type activeCallState struct {
@@ -174,9 +177,12 @@ func NewClient(cfg Config) (*Client, error) {
 		cfg.AccessType = accessType
 	}
 	return &Client{
-		cfg:   cfg,
-		state: "stopped",
-		code:  "stopped",
+		cfg:             cfg,
+		state:           "stopped",
+		code:            "stopped",
+		uplinkFIFO:      make([]byte, 0, DefaultPCMFrameBytes*8),
+		pcmBuf:          make([]byte, DefaultPCMFrameBytes),
+		resampleScratch: make([]byte, 0, DefaultPCMFrameBytes*2),
 	}, nil
 }
 
@@ -763,13 +769,6 @@ func (c *Client) PushUplinkPCM(sampleRate int, pcm []byte) error {
 	if len(pcm)%2 != 0 {
 		return fmt.Errorf("%w: PCM byte length must be even", ErrInvalidConfig)
 	}
-	if sampleRate == 16000 {
-		downsampled := make([]byte, 0, len(pcm)/2)
-		for i := 0; i+3 < len(pcm); i += 4 {
-			downsampled = append(downsampled, pcm[i], pcm[i+1])
-		}
-		pcm = downsampled
-	}
 
 	c.mu.Lock()
 	active := c.activeCall
@@ -780,13 +779,60 @@ func (c *Client) PushUplinkPCM(sampleRate int, pcm []byte) error {
 
 	c.pcmMu.Lock()
 	defer c.pcmMu.Unlock()
+
+	if sampleRate == 16000 {
+		needed := (len(pcm) / 4) * 2
+		if cap(c.resampleScratch) < needed {
+			c.resampleScratch = make([]byte, needed, max(needed, DefaultPCMFrameBytes*2))
+		} else {
+			c.resampleScratch = c.resampleScratch[:needed]
+		}
+		for i, j := 0, 0; i+3 < len(pcm); i, j = i+4, j+2 {
+			c.resampleScratch[j] = pcm[i]
+			c.resampleScratch[j+1] = pcm[i+1]
+		}
+		pcm = c.resampleScratch
+		if len(pcm) == 0 {
+			return nil
+		}
+	}
+
+	if len(c.pcmBuf) != DefaultPCMFrameBytes {
+		c.pcmBuf = make([]byte, DefaultPCMFrameBytes)
+	}
+
+	if c.uplinkHead == len(c.uplinkFIFO) {
+		c.uplinkHead = 0
+		c.uplinkFIFO = c.uplinkFIFO[:0]
+	}
+	unread := len(c.uplinkFIFO) - c.uplinkHead
+	if len(c.uplinkFIFO)+len(pcm) > cap(c.uplinkFIFO) {
+		if c.uplinkHead > 0 {
+			copy(c.uplinkFIFO, c.uplinkFIFO[c.uplinkHead:])
+			c.uplinkFIFO = c.uplinkFIFO[:unread]
+			c.uplinkHead = 0
+		}
+		if unread+len(pcm) > cap(c.uplinkFIFO) {
+			newCap := max(cap(c.uplinkFIFO)*2, unread+len(pcm))
+			if newCap < DefaultPCMFrameBytes*8 {
+				newCap = DefaultPCMFrameBytes * 8
+			}
+			grown := make([]byte, unread, newCap)
+			copy(grown, c.uplinkFIFO[:unread])
+			c.uplinkFIFO = grown
+			c.uplinkHead = 0
+		}
+	}
 	c.uplinkFIFO = append(c.uplinkFIFO, pcm...)
-	for len(c.uplinkFIFO) >= DefaultPCMFrameBytes {
-		frame := make([]byte, DefaultPCMFrameBytes)
-		copy(frame, c.uplinkFIFO[:DefaultPCMFrameBytes])
-		rem := copy(c.uplinkFIFO, c.uplinkFIFO[DefaultPCMFrameBytes:])
-		c.uplinkFIFO = c.uplinkFIFO[:rem]
-		if _, err := active.stream.WritePCM(frame, time.Now()); err != nil {
+
+	for len(c.uplinkFIFO)-c.uplinkHead >= DefaultPCMFrameBytes {
+		copy(c.pcmBuf, c.uplinkFIFO[c.uplinkHead:c.uplinkHead+DefaultPCMFrameBytes])
+		c.uplinkHead += DefaultPCMFrameBytes
+		if c.uplinkHead == len(c.uplinkFIFO) {
+			c.uplinkHead = 0
+			c.uplinkFIFO = c.uplinkFIFO[:0]
+		}
+		if _, err := active.stream.WritePCM(c.pcmBuf, time.Now()); err != nil {
 			return err
 		}
 	}
@@ -812,6 +858,7 @@ func (c *Client) attachActiveCall(callID string, stream callStream, remoteEnded 
 	c.mu.Unlock()
 
 	c.pcmMu.Lock()
+	c.uplinkHead = 0
 	c.uplinkFIFO = c.uplinkFIFO[:0]
 	c.pcmMu.Unlock()
 

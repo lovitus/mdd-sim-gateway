@@ -1,4 +1,28 @@
 plugins { id 'com.android.application' }
+def mddSupportedAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64']
+def mddDebugAbis = mddSupportedAbis
+def rawAbiOverride = null
+if (project.hasProperty('mddAbis')) {
+    rawAbiOverride = project.property('mddAbis')?.toString() ?: ''
+} else if (project.hasProperty('android.injected.build.abi')) {
+    def injected = project.property('android.injected.build.abi')?.toString()?.trim()
+    if (injected) {
+        rawAbiOverride = injected
+    }
+}
+if (rawAbiOverride != null) {
+    def parsedAbis = rawAbiOverride.split(',').collect { it.trim() }.findAll { !it.isEmpty() }.unique()
+    if (parsedAbis.isEmpty()) {
+        throw new GradleException("mddAbis must specify at least one ABI; supported ABIs: ${mddSupportedAbis.join(', ')}")
+    }
+    def unknownAbis = parsedAbis.findAll { !(it in mddSupportedAbis) }
+    if (!unknownAbis.isEmpty()) {
+        throw new GradleException("Unsupported ABI(s): ${unknownAbis.join(', ')}; supported ABIs: ${mddSupportedAbis.join(', ')}")
+    }
+    mddDebugAbis = parsedAbis
+}
+ext.mddSupportedAbis = mddSupportedAbis
+ext.mddDebugAbis = mddDebugAbis
 android {
     namespace 'com.lovitus.mddagent'
     compileSdk 36
@@ -18,14 +42,6 @@ android {
         def revision = System.getenv('GITHUB_SHA') ?: ''
         resValue 'string', 'source_revision', (revision ==~ /[0-9a-fA-F]{40}/ ? revision.toLowerCase() : 'unknown')
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
-        ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
-        }
-        externalNativeBuild {
-            ndkBuild {
-                arguments "MDD_NATIVE_BUILD_DIR=${layout.buildDirectory.dir('generated/mdd-native').get().asFile.absolutePath}"
-            }
-        }
     }
     signingConfigs { preview {
         if (System.getenv('MDD_ANDROID_KEYSTORE')) storeFile file(System.getenv('MDD_ANDROID_KEYSTORE'))
@@ -35,8 +51,32 @@ android {
         keyPassword System.getenv('MDD_ANDROID_KEY_PASSWORD')
     } }
     buildTypes {
-        debug { applicationIdSuffix '.qa' }
-        release { minifyEnabled false; debuggable false; signingConfig signingConfigs.preview }
+        debug {
+            applicationIdSuffix '.qa'
+            ndk {
+                abiFilters.addAll(mddDebugAbis)
+            }
+            externalNativeBuild {
+                ndkBuild {
+                    arguments "MDD_NATIVE_BUILD_DIR=${layout.buildDirectory.dir('generated/mdd-native/debug').get().asFile.absolutePath}"
+                }
+            }
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            debuggable false
+            signingConfig signingConfigs.preview
+            ndk {
+                abiFilters.addAll(mddSupportedAbis)
+            }
+            externalNativeBuild {
+                ndkBuild {
+                    arguments "MDD_NATIVE_BUILD_DIR=${layout.buildDirectory.dir('generated/mdd-native/release').get().asFile.absolutePath}"
+                }
+            }
+        }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     lint { abortOnError true; checkReleaseBuilds true }

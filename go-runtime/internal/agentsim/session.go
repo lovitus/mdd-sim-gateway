@@ -114,6 +114,7 @@ type session struct {
 	simIdentity              *agentlink.ReaderSIMFact
 	secureElements           []secureElement
 	atr                      []byte
+	dirCache                 dirAIDCache
 	card                     Card
 	active                   atomic.Bool
 	operation                sync.Mutex
@@ -252,11 +253,17 @@ func (manager *Manager) Run(ctx context.Context, reader agentreader.Reader) erro
 	current.active.Store(false)
 	manager.mu.Unlock()
 	current.operation.Lock()
+	current.dirCache.invalidate()
 	defer current.operation.Unlock()
 	return errors.Join(runErr, card.Close())
 }
 
-func (current *session) requestRefresh() { current.refreshOnce.Do(func() { close(current.refresh) }) }
+func (current *session) requestRefresh() {
+	current.refreshOnce.Do(func() {
+		current.dirCache.invalidate()
+		close(current.refresh)
+	})
+}
 
 func (manager *Manager) Sessions() []SessionView {
 	latestByEID := manager.snapshotLatestDownloadsByEID()
@@ -343,18 +350,23 @@ func (manager *Manager) readCardScopedLocked(ctx context.Context, current *sessi
 	}
 	endErr := current.card.EndTransaction()
 	if endErr != nil {
+		current.dirCache.invalidate()
 		return CardReadback{}, readbackFailure("reader_readback_transaction_release_failed", fmt.Errorf("end readback transaction: %w", endErr))
 	}
 	if !current.active.Load() || current.ctx.Err() != nil {
+		current.dirCache.invalidate()
 		return CardReadback{}, readbackFailure("reader_readback_identity_stale", errors.New("reader session changed during readback"))
 	}
 	if identityErr != nil {
+		current.dirCache.invalidate()
 		return CardReadback{}, readbackFailure("reader_readback_iccid_failed", fmt.Errorf("readback ICCID: %w", identityErr))
 	}
 	if readID != cardID {
+		current.dirCache.invalidate()
 		return CardReadback{}, readbackFailure("reader_readback_identity_changed", errors.New("reader readback ICCID changed"))
 	}
 	if secureErr != nil {
+		current.dirCache.invalidate()
 		return CardReadback{}, readbackFailure("reader_readback_secure_element_failed", fmt.Errorf("readback secure elements: %w", secureErr))
 	}
 	probe := agentlink.ReaderFact{ReaderName: readerName, CardPresent: true, SessionGeneration: generation, CardID: readID,
@@ -621,6 +633,7 @@ func (manager *Manager) AuthenticateAKA(ctx context.Context, request agentlink.A
 	}
 	result = manager.authenticateInTransaction(ctx, current, request, result)
 	if err := current.card.EndTransaction(); err != nil {
+		current.dirCache.invalidate()
 		result.Body, result.SW1, result.SW2 = nil, 0, 0
 		result.Failure = failure("transport", "pcsc_transaction_release_failed", true)
 	}
@@ -807,7 +820,7 @@ func findEUICCProfile(profiles []agentlink.EUICCProfileFact, iccid string) (agen
 
 func (manager *Manager) authenticateInTransaction(ctx context.Context, current *session,
 	request agentlink.AKARequest, result agentlink.AKAResponse) agentlink.AKAResponse {
-	if err := selectApplication(ctx, current.card, request.Application); err != nil {
+	if err := selectApplicationWithCache(ctx, current.card, request.Application, &current.dirCache, current.generation, current.atr, current.cardID); err != nil {
 		if errors.Is(err, errApplicationUnavailable) || isAPDUStatus(err) {
 			result.Failure = failure("not_ready", "sim_application_unavailable", false)
 		} else {

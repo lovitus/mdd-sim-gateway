@@ -4,6 +4,7 @@ package linuxdataguard
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -13,6 +14,13 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jsimonetti/rtnetlink"
+	"github.com/mdlayher/netlink"
+	"github.com/mdlayher/netlink/nlenc"
+	"github.com/mdlayher/netlink/nltest"
+	"golang.org/x/sys/unix"
 )
 
 func TestGuardCommandsWorkWithoutUdevPATHWithoutChangingProcessEnvironment(t *testing.T) {
@@ -335,6 +343,7 @@ func TestDataRouteRevokesPermitBeforeNetworkCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard = newGuard(filepath.Join(root, "sys"), filepath.Join(root, "etc"), filepath.Join(root, "state"), run)
+	guard.netlinkDial = func(context.Context) (netlinkLinkConn, error) { return nil, unix.ENOSYS }
 	permit, err := guard.OpenDataPermit(context.Background(), "equipment\x00card")
 	if err != nil {
 		t.Fatal(err)
@@ -427,6 +436,7 @@ func TestRouteFailureKeepsIdentityForPermitRevocationRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard = newGuard(filepath.Join(root, "sys"), filepath.Join(root, "etc"), filepath.Join(root, "state"), run)
+	guard.netlinkDial = func(context.Context) (netlinkLinkConn, error) { return nil, unix.ENOSYS }
 	permit, err := guard.OpenDataPermit(context.Background(), "equipment\x00card")
 	if err != nil {
 		t.Fatal(err)
@@ -472,4 +482,333 @@ func stringReplaceOnce(value, old, replacement string) string {
 		return value
 	}
 	return value[:index] + replacement + value[index+len(old):]
+}
+
+type nltestLinkAdapter struct {
+	conn *netlink.Conn
+}
+
+func (a *nltestLinkAdapter) Execute(m rtnetlink.Message, family uint16, flags netlink.HeaderFlags) ([]rtnetlink.Message, error) {
+	data, err := m.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	replies, err := a.conn.Execute(netlink.Message{
+		Header: netlink.Header{Type: netlink.HeaderType(family), Flags: flags},
+		Data:   data,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]rtnetlink.Message, 0, len(replies))
+	for _, reply := range replies {
+		if uint16(reply.Header.Type) != unix.RTM_NEWLINK && uint16(reply.Header.Type) != unix.RTM_GETLINK {
+			continue
+		}
+		var lm rtnetlink.LinkMessage
+		if err := lm.UnmarshalBinary(reply.Data); err != nil {
+			return nil, err
+		}
+		out = append(out, &lm)
+	}
+	return out, nil
+}
+
+func (a *nltestLinkAdapter) Close() error { return a.conn.Close() }
+
+func encodeKernelLinkReply(req netlink.Message, index uint32, flags uint32, name string, group uint32) netlink.Message {
+	header := make([]byte, unix.SizeofIfInfomsg)
+	binary.NativeEndian.PutUint32(header[4:8], index)
+	binary.NativeEndian.PutUint32(header[8:12], flags)
+	attrs := nltest.MustMarshalAttributes([]netlink.Attribute{
+		{Type: unix.IFLA_IFNAME, Data: nlenc.Bytes(name)},
+		{Type: unix.IFLA_GROUP, Data: nlenc.Uint32Bytes(group)},
+	})
+	return netlink.Message{
+		Header: netlink.Header{
+			Type:     unix.RTM_NEWLINK,
+			Sequence: req.Header.Sequence,
+			PID:      nltest.PID,
+		},
+		Data: append(header, attrs...),
+	}
+}
+
+func TestProtectNetdevNetlinkDownGroupAndVerify(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sys", "class", "net", "wwan0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var subprocessCalls int
+	guard := newGuard(filepath.Join(root, "sys"), filepath.Join(root, "etc"), filepath.Join(root, "state"),
+		func(_ context.Context, _ []byte, name string, args ...string) ([]byte, error) {
+			subprocessCalls++
+			return nil, fmt.Errorf("unexpected subprocess %s %v", name, args)
+		})
+
+	type linkState struct {
+		index uint32
+		flags uint32
+		group uint32
+		name  string
+	}
+	state := linkState{index: 7, flags: unix.IFF_UP | unix.IFF_BROADCAST, group: 0, name: "wwan0"}
+	var ops []string
+	ignoreGroupMutation := false
+	keepLinkUp := false
+
+	guard.netlinkDial = func(context.Context) (netlinkLinkConn, error) {
+		conn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
+			req := reqs[0]
+			var lm rtnetlink.LinkMessage
+			if err := lm.UnmarshalBinary(req.Data); err != nil {
+				return nil, err
+			}
+			switch uint16(req.Header.Type) {
+			case unix.RTM_GETLINK:
+				ops = append(ops, fmt.Sprintf("GET:%d:%v", lm.Index, lm.Attributes != nil && lm.Attributes.Name == state.name))
+				return []netlink.Message{encodeKernelLinkReply(req, state.index, state.flags, state.name, state.group)}, nil
+			case unix.RTM_NEWLINK:
+				if lm.Change&unix.IFF_UP != 0 {
+					ops = append(ops, fmt.Sprintf("DOWN:%d:%d", lm.Index, lm.Flags&unix.IFF_UP))
+					if !keepLinkUp && lm.Flags&unix.IFF_UP == 0 {
+						state.flags &^= unix.IFF_UP
+					}
+				}
+				if lm.Attributes != nil && lm.Attributes.NetDevGroup != nil {
+					ops = append(ops, fmt.Sprintf("GROUP:%d:%d", lm.Index, *lm.Attributes.NetDevGroup))
+					if !ignoreGroupMutation {
+						state.group = *lm.Attributes.NetDevGroup
+					}
+				}
+				return []netlink.Message{{
+					Header: netlink.Header{Type: netlink.Error, Sequence: req.Header.Sequence, PID: nltest.PID},
+					Data:   append(nlenc.Int32Bytes(0), req.Data...),
+				}}, nil
+			default:
+				return nil, fmt.Errorf("unexpected netlink message type %d", req.Header.Type)
+			}
+		})
+		return &nltestLinkAdapter{conn: conn}, nil
+	}
+
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err != nil {
+		t.Fatalf("ProtectNetdev failed: %v", err)
+	}
+	if subprocessCalls != 0 {
+		t.Fatalf("ProtectNetdev spawned %d subprocesses on netlink path", subprocessCalls)
+	}
+	wantOps := []string{
+		"GET:0:true",
+		"DOWN:7:0",
+		fmt.Sprintf("GROUP:7:%d", InterfaceGroup),
+		"GET:7:false",
+	}
+	if !reflect.DeepEqual(ops, wantOps) {
+		t.Fatalf("ops=%v, want %v", ops, wantOps)
+	}
+
+	// Second call when already down and in InterfaceGroup uses a single GETLINK.
+	ops = nil
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err != nil {
+		t.Fatalf("idempotent ProtectNetdev failed: %v", err)
+	}
+	if !reflect.DeepEqual(ops, []string{"GET:0:true"}) {
+		t.Fatalf("already-quarantined ops=%v, want [GET:0:true]", ops)
+	}
+
+	// Readback group drift must fail closed.
+	state.group = 0
+	ignoreGroupMutation = true
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err == nil {
+		t.Fatal("ProtectNetdev accepted unverified devgroup")
+	}
+	ignoreGroupMutation = false
+
+	// Readback interface still UP must fail closed.
+	state.flags |= unix.IFF_UP
+	state.group = InterfaceGroup
+	keepLinkUp = true
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err == nil {
+		t.Fatal("ProtectNetdev accepted interface remaining UP")
+	}
+	keepLinkUp = false
+
+	// Non-ENOSYS netlink error (EPERM) must fail closed without subprocess fallback.
+	guard.netlinkDial = func(context.Context) (netlinkLinkConn, error) {
+		conn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
+			return nltest.Error(int(unix.EPERM), reqs)
+		})
+		return &nltestLinkAdapter{conn: conn}, nil
+	}
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err == nil || subprocessCalls != 0 {
+		t.Fatalf("EPERM did not fail closed without fallback: err=%v subprocesses=%d", err, subprocessCalls)
+	}
+}
+
+func TestProtectNetdevENOSYSFallback(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sys", "class", "net", "wwan0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	flagsJSON := `["BROADCAST","MULTICAST"]`
+	guard := newGuard(filepath.Join(root, "sys"), filepath.Join(root, "etc"), filepath.Join(root, "state"),
+		func(_ context.Context, _ []byte, name string, args ...string) ([]byte, error) {
+			joined := name + " " + strings.Join(args, " ")
+			calls = append(calls, joined)
+			if joined == "ip -j link show dev wwan0" {
+				return []byte(fmt.Sprintf(`[{"ifname":"wwan0","flags":%s,"group":%d}]`, flagsJSON, InterfaceGroup)), nil
+			}
+			return nil, nil
+		})
+	guard.netlinkDial = func(context.Context) (netlinkLinkConn, error) {
+		conn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
+			return nltest.Error(int(unix.ENOSYS), reqs)
+		})
+		return &nltestLinkAdapter{conn: conn}, nil
+	}
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err != nil {
+		t.Fatalf("ENOSYS fallback failed: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("fallback ip calls=%v, want 3 calls", calls)
+	}
+
+	flagsJSON = `["BROADCAST","UP"]`
+	if err := guard.ProtectNetdev(context.Background(), "wwan0"); err == nil {
+		t.Fatal("ENOSYS fallback accepted interface with UP flag")
+	}
+}
+
+func TestVerifyContractStaticCacheAndLiveChecks(t *testing.T) {
+	root := t.TempDir()
+	sysRoot := filepath.Join(root, "sys")
+	etcRoot := filepath.Join(root, "etc")
+	stateRoot := filepath.Join(root, "state")
+
+	vhciDir := filepath.Join(sysRoot, "devices", "platform", "vhci_hcd.0", "usb1")
+	busDir := filepath.Join(sysRoot, "bus", "usb", "devices")
+	if err := os.MkdirAll(vhciDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(busDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(vhciDir, filepath.Join(busDir, "usb1")); err != nil {
+		t.Fatal(err)
+	}
+	vhciAuthFile := filepath.Join(vhciDir, "interface_authorized_default")
+	if err := os.WriteFile(vhciAuthFile, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	counts := map[string]int{}
+	nmMainPID := "1234"
+	nmInvocationID := "inv-1"
+	nmPrintConfigErr := error(nil)
+	nmPrintConfigPayload := []byte("[keyfile]\nunmanaged-devices=type:gsm\n")
+	nftShouldFail := false
+
+	var guard *Guard
+	guard = newGuard(sysRoot, etcRoot, stateRoot, func(_ context.Context, _ []byte, name string, args ...string) ([]byte, error) {
+		key := name
+		if len(args) > 0 {
+			key += " " + args[0]
+		}
+		counts[key]++
+		switch name {
+		case "udevadm":
+			if len(args) > 0 && args[0] == "--version" {
+				return []byte("255\n"), nil
+			}
+			return nil, nil
+		case "systemctl":
+			return []byte(fmt.Sprintf("LoadState=loaded\nMainPID=%s\nInvocationID=%s\n", nmMainPID, nmInvocationID)), nil
+		case "NetworkManager":
+			if nmPrintConfigErr != nil {
+				return nil, nmPrintConfigErr
+			}
+			return nmPrintConfigPayload, nil
+		case "nft":
+			if nftShouldFail {
+				return nil, errors.New("nft table missing")
+			}
+			return nftJSONForGuard(guard), nil
+		default:
+			return nil, fmt.Errorf("unexpected command %s %v", name, args)
+		}
+	})
+	if err := guard.armPersistence(); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.writePolicyFiles(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := guard.VerifyContract(context.Background()); err != nil {
+		t.Fatalf("first VerifyContract failed: %v", err)
+	}
+	if err := guard.VerifyContract(context.Background()); err != nil {
+		t.Fatalf("second VerifyContract failed: %v", err)
+	}
+	if counts["udevadm verify"] != 1 || counts["NetworkManager --print-config"] != 1 || counts["nft --numeric"] != 2 {
+		t.Fatalf("unexpected cache behavior: %+v", counts)
+	}
+
+	// Touching udev rule mtime invalidates only the udevadm cache.
+	udevPath := filepath.Join(etcRoot, "udev", "rules.d", udevRulesName)
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(udevPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.VerifyContract(context.Background()); err != nil {
+		t.Fatalf("VerifyContract after udev chtimes failed: %v", err)
+	}
+	if counts["udevadm verify"] != 2 || counts["NetworkManager --print-config"] != 1 || counts["nft --numeric"] != 3 {
+		t.Fatalf("udev mtime change did not invalidate cleanly: %+v", counts)
+	}
+
+	// Changing NetworkManager MainPID or InvocationID invalidates NM cache.
+	nmMainPID = "5678"
+	if err := guard.VerifyContract(context.Background()); err != nil {
+		t.Fatalf("VerifyContract after MainPID change failed: %v", err)
+	}
+	if counts["NetworkManager --print-config"] != 2 || counts["udevadm verify"] != 2 {
+		t.Fatalf("NM MainPID change did not invalidate cleanly: %+v", counts)
+	}
+	nmInvocationID = "inv-2"
+	if err := guard.VerifyContract(context.Background()); err != nil {
+		t.Fatalf("VerifyContract after InvocationID change failed: %v", err)
+	}
+	if counts["NetworkManager --print-config"] != 3 {
+		t.Fatalf("NM InvocationID change did not invalidate cleanly: %+v", counts)
+	}
+
+	// Check failure invalidates NM cache so subsequent recovery re-runs --print-config.
+	nmMainPID = "9999"
+	nmPrintConfigErr = errors.New("nm failed")
+	if err := guard.VerifyContract(context.Background()); err == nil {
+		t.Fatal("expected VerifyContract failure when NetworkManager --print-config failed")
+	}
+	nmPrintConfigErr = nil
+	if err := guard.VerifyContract(context.Background()); err != nil {
+		t.Fatalf("VerifyContract recovery failed: %v", err)
+	}
+	if counts["NetworkManager --print-config"] != 5 {
+		t.Fatalf("failed NM check cached stale pass: %+v", counts)
+	}
+
+	// Live checks (nft and vhci_hcd authorized=0) must remain uncached.
+	nftShouldFail = true
+	if err := guard.VerifyContract(context.Background()); err == nil {
+		t.Fatal("live nft check was cached")
+	}
+	nftShouldFail = false
+	if err := os.WriteFile(vhciAuthFile, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.VerifyContract(context.Background()); err == nil {
+		t.Fatal("live vhci_hcd authorized=0 check was cached")
+	}
 }

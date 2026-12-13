@@ -16,7 +16,6 @@ import android.os.Build;
 import android.os.SystemClock;
 
 import java.io.IOException;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -45,12 +44,20 @@ public final class VoiceAudioEngine implements AutoCloseable {
 
     private static final byte[] SILENCE_8K = new byte[320];
     private static final byte[] SILENCE_16K = new byte[640];
+    private static final int DEFAULT_SLOT_BYTES = 640;
+    private static final int MAX_DOWNLINK_FRAME_BYTES = 4096;
 
     private final boolean hardwareEnabled;
     private final AudioManager audioManager;
     private final AudioAttributes attributes;
     private final AudioFocusRequest focusRequest;
-    private final ArrayBlockingQueue<byte[]> downlinkQueue;
+    private final Object ringLock = new Object();
+    private final int ringCapacity;
+    private final byte[][] ringSlots;
+    private final int[] ringLengths;
+    private int ringHead;
+    private int ringTail;
+    private int ringCount;
     private final Callbacks callbacks;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object hwLock = new Object();
@@ -73,7 +80,9 @@ public final class VoiceAudioEngine implements AutoCloseable {
         Context appCtx = context == null ? null : context.getApplicationContext();
         this.hardwareEnabled = hardwareEnabled && appCtx != null;
         this.callbacks = callbacks;
-        this.downlinkQueue = new ArrayBlockingQueue<>(Math.max(8, queueCapacity));
+        this.ringCapacity = Math.max(8, queueCapacity);
+        this.ringSlots = new byte[this.ringCapacity][DEFAULT_SLOT_BYTES];
+        this.ringLengths = new int[this.ringCapacity];
         this.audioManager = appCtx == null ? null : appCtx.getSystemService(AudioManager.class);
         if (this.hardwareEnabled && this.audioManager != null) {
             this.attributes = new AudioAttributes.Builder()
@@ -178,7 +187,7 @@ public final class VoiceAudioEngine implements AutoCloseable {
         if (!active || !hardwareEnabled || closed.get()) return;
         synchronized (hwLock) {
             try {
-                downlinkQueue.clear();
+                clearDownlinkQueue();
                 initStreamsLocked(normalized);
             } catch (IOException ignored) {
             }
@@ -187,15 +196,64 @@ public final class VoiceAudioEngine implements AutoCloseable {
     }
 
     public void enqueueDownlink(byte[] pcm) {
-        if (closed.get() || !active || focusSuspended || pcm == null || pcm.length == 0) return;
-        if (!downlinkQueue.offer(pcm)) {
-            downlinkQueue.poll();
-            downlinkQueue.offer(pcm);
+        if (closed.get() || !active || focusSuspended || pcm == null || pcm.length == 0 || pcm.length > MAX_DOWNLINK_FRAME_BYTES) {
+            return;
+        }
+        synchronized (ringLock) {
+            if (closed.get() || !active || focusSuspended) {
+                return;
+            }
+            if (ringCount == ringCapacity) {
+                ringHead = (ringHead + 1) % ringCapacity;
+                ringCount--;
+            }
+            byte[] slot = ringSlots[ringTail];
+            if (slot.length < pcm.length) {
+                slot = new byte[pcm.length];
+                ringSlots[ringTail] = slot;
+            }
+            System.arraycopy(pcm, 0, slot, 0, pcm.length);
+            ringLengths[ringTail] = pcm.length;
+            ringTail = (ringTail + 1) % ringCapacity;
+            ringCount++;
+            ringLock.notifyAll();
         }
     }
 
     public void clearDownlinkQueue() {
-        downlinkQueue.clear();
+        synchronized (ringLock) {
+            ringHead = 0;
+            ringTail = 0;
+            ringCount = 0;
+            ringLock.notifyAll();
+        }
+    }
+
+    int pollDownlink(byte[] dst, long timeoutMs) throws InterruptedException {
+        if (dst == null || dst.length == 0) {
+            return 0;
+        }
+        long deadlineNs = timeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs) : 0L;
+        synchronized (ringLock) {
+            while (ringCount == 0) {
+                if (closed.get() || !active || focusSuspended || timeoutMs <= 0) {
+                    return 0;
+                }
+                long remainingNs = deadlineNs - System.nanoTime();
+                if (remainingNs <= 0) {
+                    return 0;
+                }
+                long waitMs = remainingNs / 1_000_000L;
+                int waitNanos = (int) (remainingNs % 1_000_000L);
+                ringLock.wait(waitMs, waitNanos);
+            }
+            int len = ringLengths[ringHead];
+            int copyLen = Math.min(len, dst.length);
+            System.arraycopy(ringSlots[ringHead], 0, dst, 0, copyLen);
+            ringHead = (ringHead + 1) % ringCapacity;
+            ringCount--;
+            return copyLen;
+        }
     }
 
     public boolean isClosed() {
@@ -341,6 +399,7 @@ public final class VoiceAudioEngine implements AutoCloseable {
     }
 
     private void playbackLoop() {
+        byte[] scratch = new byte[MAX_DOWNLINK_FRAME_BYTES];
         while (!closed.get() && active) {
             if (focusSuspended) {
                 SystemClock.sleep(20);
@@ -349,10 +408,18 @@ public final class VoiceAudioEngine implements AutoCloseable {
             long ownerEpoch = focusEpoch;
             try {
                 int rate = sampleRate;
-                byte[] pcm = downlinkQueue.poll(20, TimeUnit.MILLISECONDS);
+                int frameLen = pollDownlink(scratch, 20);
                 if (closed.get() || !active || focusSuspended || focusEpoch != ownerEpoch) continue;
-                boolean real = pcm != null;
-                if (!real) pcm = silenceForRate(rate);
+                boolean real = frameLen > 0;
+                byte[] pcm;
+                int pcmLen;
+                if (real) {
+                    pcm = scratch;
+                    pcmLen = frameLen;
+                } else {
+                    pcm = silenceForRate(rate);
+                    pcmLen = pcm.length;
+                }
                 AudioTrack t;
                 synchronized (hwLock) {
                     if (closed.get() || focusSuspended || focusEpoch != ownerEpoch) continue;
@@ -362,8 +429,8 @@ public final class VoiceAudioEngine implements AutoCloseable {
                     }
                 }
                 if (t != null) {
-                    int n = t.write(pcm, 0, pcm.length, AudioTrack.WRITE_BLOCKING);
-                    if (n != pcm.length) {
+                    int n = t.write(pcm, 0, pcmLen, AudioTrack.WRITE_BLOCKING);
+                    if (n != pcmLen) {
                         if (!closed.get() && active && !focusSuspended && focusEpoch == ownerEpoch) {
                             callbacks.onPlaybackError();
                             SystemClock.sleep(20);
@@ -399,7 +466,7 @@ public final class VoiceAudioEngine implements AutoCloseable {
                 if (closed.get() || focusSuspended) return;
                 focusSuspended = true;
                 focusEpoch++;
-                downlinkQueue.clear();
+                clearDownlinkQueue();
                 try {
                     if (record != null && record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) record.stop();
                     if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
@@ -421,7 +488,7 @@ public final class VoiceAudioEngine implements AutoCloseable {
             synchronized (hwLock) {
                 if (closed.get() || !focusSuspended) return;
                 focusEpoch++;
-                downlinkQueue.clear();
+                clearDownlinkQueue();
                 focusSuspended = false;
                 try {
                     if (record != null && record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) record.startRecording();
@@ -447,7 +514,7 @@ public final class VoiceAudioEngine implements AutoCloseable {
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
         active = false;
-        downlinkQueue.clear();
+        clearDownlinkQueue();
         synchronized (hwLock) {
             releaseStreamsLocked();
         }

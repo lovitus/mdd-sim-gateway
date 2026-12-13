@@ -29,9 +29,14 @@ const (
 )
 
 type Observation struct {
-	Condition MonitorCondition
-	Detail    string
-	Readers   []Reader
+	Condition  MonitorCondition
+	Detail     string
+	Diagnostic string
+	Readers    []Reader
+}
+
+type DiagnosticMonitor interface {
+	Diagnostic() string
 }
 
 type Monitor interface {
@@ -123,7 +128,7 @@ func (worker Worker) runMonitor(ctx context.Context, monitor Monitor, ready func
 	if err := worker.reconcile(ctx, current, active, &sessions); err != nil {
 		return err
 	}
-	worker.observe(Observation{Condition: MonitorReady, Readers: current})
+	worker.observe(Observation{Condition: MonitorReady, Diagnostic: monitorDiagnostic(monitor), Readers: current})
 	ready()
 	for {
 		if err := monitor.Wait(ctx, current, worker.ScanInterval); err != nil {
@@ -136,8 +141,15 @@ func (worker Worker) runMonitor(ctx context.Context, monitor Monitor, ready func
 		if err := worker.reconcile(ctx, current, active, &sessions); err != nil {
 			return err
 		}
-		worker.observe(Observation{Condition: MonitorReady, Readers: current})
+		worker.observe(Observation{Condition: MonitorReady, Diagnostic: monitorDiagnostic(monitor), Readers: current})
 	}
+}
+
+func monitorDiagnostic(monitor Monitor) string {
+	if diag, ok := monitor.(DiagnosticMonitor); ok {
+		return diag.Diagnostic()
+	}
+	return ""
 }
 
 func (worker Worker) observe(observation Observation) {

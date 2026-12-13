@@ -120,6 +120,7 @@ type Bridge struct {
 
 	mu              sync.Mutex
 	rtpWriteMu      sync.Mutex
+	txBuf           []byte
 	rtpReadMu       sync.Mutex
 	dtmfMu          sync.Mutex
 	sendEnabled     bool
@@ -219,6 +220,7 @@ func Open(ctx context.Context, stack *usernet.Stack, config Config) (*Bridge, er
 		peerReady:       make(chan struct{}),
 		previousSilence: true,
 		sendEnabled:     true, receiveEnabled: true,
+		txBuf: make([]byte, 1500),
 	}
 	if rtpPeer != nil {
 		bridge.peerReadyOnce.Do(func() { close(bridge.peerReady) })
@@ -466,9 +468,13 @@ func (bridge *Bridge) writeRTP(frame PCMFrame, silence bool) bool {
 		Version: 2, Marker: marker, PayloadType: bridge.payloadType, SequenceNumber: sequence,
 		Timestamp: timestamp, SSRC: bridge.ssrc,
 	}, Payload: payload}
-	wire, err := packet.Marshal()
+	needed := packet.MarshalSize()
+	if len(bridge.txBuf) < needed {
+		bridge.txBuf = make([]byte, max(needed, 1500))
+	}
+	wireLen, err := packet.MarshalTo(bridge.txBuf)
 	if err == nil {
-		_, err = bridge.rtpConn.WriteTo(wire, peer)
+		_, err = bridge.rtpConn.WriteTo(bridge.txBuf[:wireLen], peer)
 	}
 	if err != nil {
 		if bridge.ctx.Err() == nil {

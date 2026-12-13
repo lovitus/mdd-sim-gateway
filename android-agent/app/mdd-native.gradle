@@ -1,4 +1,5 @@
-def mddNativeOutDir = layout.buildDirectory.dir('generated/mdd-native').get().asFile
+def mddNativeDebugOutDir = layout.buildDirectory.dir('generated/mdd-native/debug').get().asFile
+def mddNativeReleaseOutDir = layout.buildDirectory.dir('generated/mdd-native/release').get().asFile
 def mddNativeCoreDir = file("${projectDir}/../native-core")
 
 def mddNativeAbis = [
@@ -7,56 +8,106 @@ def mddNativeAbis = [
     [abi: 'x86_64',      goarch: 'amd64', goarm: '',  cc: 'x86_64-linux-android28-clang'],
 ]
 
-def buildMddMobileSo = tasks.register('buildMddMobileSo') {
-    group = 'build'
-    description = 'Cross-compiles libmddmobile.so for arm64-v8a, armeabi-v7a, and x86_64.'
-    inputs.dir(mddNativeCoreDir)
-    inputs.dir(file("${projectDir}/../../providers/vowifi-go/mobilevowifi"))
-    inputs.dir(file("${projectDir}/../../providers/vowifi-go/internal"))
-    inputs.dir(file("${projectDir}/../../go-runtime/third_party/euicc-go"))
-    outputs.dir(mddNativeOutDir)
+def supportedAbiNames = mddNativeAbis.collect { it.abi }
+def resolvedDebugAbiNames = project.ext.has('mddDebugAbis') ? project.ext.mddDebugAbis : supportedAbiNames
+def unknownDebugAbis = resolvedDebugAbiNames.findAll { !(it in supportedAbiNames) }
+if (!unknownDebugAbis.isEmpty()) {
+    throw new GradleException("Unsupported ABI(s) in mdd-native.gradle: ${unknownDebugAbis.join(', ')}")
+}
+def debugTargets = mddNativeAbis.findAll { it.abi in resolvedDebugAbiNames }
+if (debugTargets.isEmpty()) {
+    throw new GradleException('No debug ABIs selected for buildMddMobileSoDebug')
+}
 
-    doLast {
-        def ndkDir = android.ndkDirectory
-        if (ndkDir == null || !ndkDir.exists()) {
-            def envNdk = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
-            if (envNdk) ndkDir = file(envNdk)
-        }
-        if (ndkDir == null || !ndkDir.exists()) {
-            throw new GradleException('Android NDK directory not found for buildMddMobileSo')
-        }
-        def prebuiltBase = new File(ndkDir, 'toolchains/llvm/prebuilt')
-        def hostDirs = prebuiltBase.listFiles()?.findAll { it.directory } ?: []
-        if (hostDirs.isEmpty()) {
-            throw new GradleException("NDK LLVM prebuilt directory missing under ${prebuiltBase}")
-        }
-        def llvmBin = new File(hostDirs[0], 'bin')
-        def goExe = System.getenv('MDD_GO_BIN') ?: 'go'
+def compileTargets = { List targets, File outDir ->
+    def ndkDir = android.ndkDirectory
+    if (ndkDir == null || !ndkDir.exists()) {
+        def envNdk = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
+        if (envNdk) ndkDir = file(envNdk)
+    }
+    if (ndkDir == null || !ndkDir.exists()) {
+        throw new GradleException('Android NDK directory not found for buildMddMobileSo')
+    }
+    def prebuiltBase = new File(ndkDir, 'toolchains/llvm/prebuilt')
+    def hostDirs = prebuiltBase.listFiles()?.findAll { it.directory } ?: []
+    if (hostDirs.isEmpty()) {
+        throw new GradleException("NDK LLVM prebuilt directory missing under ${prebuiltBase}")
+    }
+    def llvmBin = new File(hostDirs[0], 'bin')
+    def goExe = System.getenv('MDD_GO_BIN') ?: 'go'
 
-        mddNativeAbis.each { target ->
-            def abiOut = new File(mddNativeOutDir, target.abi)
-            abiOut.mkdirs()
-            def ccPath = new File(llvmBin, target.cc)
-            if (!ccPath.exists()) {
-                throw new GradleException("NDK C compiler not found: ${ccPath}")
+    def targetNames = targets.collect { it.abi } as Set
+    if (outDir.exists()) {
+        outDir.listFiles()?.each { child ->
+            if (child.directory && !(child.name in targetNames)) {
+                child.deleteDir()
             }
-            def soFile = new File(abiOut, 'libmddmobile.so')
-            project.exec {
-                workingDir mddNativeCoreDir
-                environment 'GOOS', 'android'
-                environment 'GOARCH', target.goarch
-                if (target.goarm) {
-                    environment 'GOARM', target.goarm
-                }
-                environment 'CGO_ENABLED', '1'
-                environment 'CC', ccPath.absolutePath
-                environment 'CGO_LDFLAGS', '-Wl,-soname,libmddmobile.so'
-                commandLine goExe, 'build', '-trimpath', '-buildmode=c-shared', '-ldflags', '-s -w', '-o', soFile.absolutePath, '.'
+        }
+    }
+
+    targets.each { target ->
+        def abiOut = new File(outDir, target.abi)
+        abiOut.mkdirs()
+        def ccPath = new File(llvmBin, target.cc)
+        if (!ccPath.exists()) {
+            throw new GradleException("NDK C compiler not found: ${ccPath}")
+        }
+        def soFile = new File(abiOut, 'libmddmobile.so')
+        project.exec {
+            workingDir mddNativeCoreDir
+            environment 'GOOS', 'android'
+            environment 'GOARCH', target.goarch
+            if (target.goarm) {
+                environment 'GOARM', target.goarm
             }
+            environment 'CGO_ENABLED', '1'
+            environment 'CC', ccPath.absolutePath
+            environment 'CGO_LDFLAGS', '-Wl,-soname,libmddmobile.so'
+            commandLine goExe, 'build', '-trimpath', '-buildmode=c-shared', '-ldflags', '-s -w', '-o', soFile.absolutePath, '.'
         }
     }
 }
 
+def registerNativeBuildTask = { String taskName, String desc, List targets, File outDir ->
+    tasks.register(taskName) {
+        group = 'build'
+        description = desc
+        inputs.property('abis', targets.collect { it.abi })
+        inputs.dir(mddNativeCoreDir)
+        inputs.dir(file("${projectDir}/../../providers/vowifi-go/mobilevowifi"))
+        inputs.dir(file("${projectDir}/../../providers/vowifi-go/internal"))
+        inputs.dir(file("${projectDir}/../../go-runtime/third_party/euicc-go"))
+        outputs.dir(outDir)
+        doLast {
+            compileTargets(targets, outDir)
+        }
+    }
+}
+
+def buildMddMobileSoDebug = registerNativeBuildTask(
+    'buildMddMobileSoDebug',
+    "Cross-compiles libmddmobile.so for debug ABIs (${debugTargets.collect { it.abi }.join(', ')}).",
+    debugTargets,
+    mddNativeDebugOutDir
+)
+
+def buildMddMobileSoRelease = registerNativeBuildTask(
+    'buildMddMobileSoRelease',
+    'Cross-compiles libmddmobile.so unconditionally for all release ABIs (arm64-v8a, armeabi-v7a, x86_64).',
+    mddNativeAbis,
+    mddNativeReleaseOutDir
+)
+
+tasks.register('buildMddMobileSo') {
+    group = 'build'
+    description = 'Cross-compiles libmddmobile.so for arm64-v8a, armeabi-v7a, and x86_64.'
+    dependsOn(buildMddMobileSoRelease)
+}
+
 tasks.matching { it.name.startsWith('configureNdkBuild') || it.name.startsWith('externalNativeBuild') }.configureEach {
-    dependsOn(buildMddMobileSo)
+    if (it.name.contains('Debug') && !it.name.contains('Release')) {
+        dependsOn(buildMddMobileSoDebug)
+    } else {
+        dependsOn(buildMddMobileSoRelease)
+    }
 }

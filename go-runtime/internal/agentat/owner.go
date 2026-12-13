@@ -46,6 +46,10 @@ type Owner struct {
 	equipmentID  string
 	simAPDU      bool
 	capabilities Capabilities
+	poisoned     bool
+	cachedCardID string
+	efDirCardID  string
+	efDirAIDs    []string
 }
 
 type DiscoveryError struct {
@@ -181,6 +185,26 @@ func (owner *Owner) Capabilities() Capabilities {
 	return owner.capabilities
 }
 
+func (owner *Owner) Poisoned() bool {
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	return owner.poisoned
+}
+
+func (owner *Owner) setCachedCardIDLocked(cardID string) {
+	if cardID == "" {
+		owner.cachedCardID = ""
+		owner.efDirCardID = ""
+		owner.efDirAIDs = nil
+		return
+	}
+	if owner.cachedCardID != cardID {
+		owner.cachedCardID = cardID
+		owner.efDirCardID = ""
+		owner.efDirAIDs = nil
+	}
+}
+
 func (owner *Owner) refreshCallSignalling(ctx context.Context) error {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
@@ -269,18 +293,27 @@ func (owner *Owner) exchangeLocked(ctx context.Context, command string, timeout 
 	if owner.port == nil {
 		return nil, errors.New("AT control port is closed")
 	}
+	if owner.poisoned {
+		return nil, errors.New("AT control port is poisoned")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if transaction, ok := owner.port.(interface {
 		Exchange(context.Context, string, time.Duration) ([]byte, error)
 	}); ok {
 		return transaction.Exchange(ctx, command, timeout)
 	}
 	if err := owner.port.ResetInputBuffer(); err != nil {
+		owner.poisoned = true
 		return nil, fmt.Errorf("reset AT input: %w", err)
 	}
 	if _, err := owner.port.Write([]byte(command + "\r")); err != nil {
+		owner.poisoned = true
 		return nil, fmt.Errorf("write AT command: %w", err)
 	}
 	if err := owner.port.Drain(); err != nil {
+		owner.poisoned = true
 		return nil, fmt.Errorf("drain AT command: %w", err)
 	}
 	deadline := time.Now().Add(timeout)
@@ -288,15 +321,18 @@ func (owner *Owner) exchangeLocked(ctx context.Context, command string, timeout 
 	buffer := make([]byte, 512)
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
+			owner.poisoned = true
 			return nil, err
 		}
 		count, err := owner.port.Read(buffer)
 		if err != nil {
+			owner.poisoned = true
 			return nil, fmt.Errorf("read AT response: %w", err)
 		}
 		if count > 0 {
 			response = append(response, buffer[:count]...)
 			if len(response) > 32*1024 {
+				owner.poisoned = true
 				return nil, errors.New("AT response exceeded 32 KiB")
 			}
 			terminal, accepted := terminalResponse(response)
@@ -308,6 +344,7 @@ func (owner *Owner) exchangeLocked(ctx context.Context, command string, timeout 
 			}
 		}
 	}
+	owner.poisoned = true
 	return nil, errors.New("AT command timed out")
 }
 

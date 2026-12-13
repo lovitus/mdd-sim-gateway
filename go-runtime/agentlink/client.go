@@ -160,6 +160,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 	policiesEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), modemPolicyFeature)
 	simAPDUPrepareEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), modemSIMAPDUPrepareFeature)
 	hostHealthEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), agentHostHealthFeature)
+	readerDiagnosticEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), readerDiagnosticFeature)
 	defaultsEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), deviceDefaultsFeature)
 	restartEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), AgentRestartFeature)
 	defer socket.CloseNow()
@@ -196,7 +197,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 	if client.Health != nil {
 		reportDone = make(chan error, 1)
 		go func() {
-			err := client.reportHealth(reportContext, socket, &writes, policiesEnabled, simAPDUPrepareEnabled, hostHealthEnabled, defaultsEnabled)
+			err := client.reportHealth(reportContext, socket, &writes, policiesEnabled, simAPDUPrepareEnabled, hostHealthEnabled, readerDiagnosticEnabled, defaultsEnabled)
 			if err != nil && reportContext.Err() == nil {
 				socket.CloseNow()
 			}
@@ -862,7 +863,7 @@ func rawUSBResponse(request RawUSBRequest) RawUSBResponse {
 }
 
 func (client Client) reportHealth(ctx context.Context, socket *websocket.Conn, writes *sync.Mutex,
-	policiesEnabled, simAPDUPrepareEnabled, hostHealthEnabled, defaultsEnabled bool) error {
+	policiesEnabled, simAPDUPrepareEnabled, hostHealthEnabled, readerDiagnosticEnabled, defaultsEnabled bool) error {
 	every := client.HealthEvery
 	if every == 0 {
 		every = defaultHealthEvery
@@ -875,6 +876,9 @@ func (client Client) reportHealth(ctx context.Context, socket *websocket.Conn, w
 		topology := NormalizeTopology(client.Health())
 		if !hostHealthEnabled {
 			topology.Host = nil
+		}
+		if !readerDiagnosticEnabled {
+			topology.ReaderDiagnostic = ""
 		}
 		if !policiesEnabled {
 			for index := range topology.Modems {

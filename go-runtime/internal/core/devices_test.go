@@ -388,6 +388,62 @@ func TestDevicesEndpointIsReadOnlyAndBrowserSnapshotRemainsAdditive(t *testing.T
 	}
 }
 
+func TestCurrentDevicesFromSnapshotReusesPresentationCacheAndInvalidatesOnHide(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	dir := t.TempDir()
+	catalog, err := linecatalog.Open(filepath.Join(dir, "lines.db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.Close()
+	line := deviceTestLine("line-1", "8944100000000000001", "862547055201716")
+	if _, err := catalog.Put(line); err != nil {
+		t.Fatal(err)
+	}
+	presentation, err := OpenDevicePresentation(filepath.Join(dir, "presentation.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer presentation.Close()
+
+	status := deviceModemStatus(now, "agent-a", "process-a", "attachment-a", line.SIM.IMEI, line.CardID)
+	agents := &wakeTestAgentFacts{statuses: []agentlink.ConnectionStatus{status}}
+	server := NewServer(testReplay(t, now), func() time.Time { return now },
+		WithAgentFacts(agents), WithLineCatalog(catalog, nil), WithDevicePresentation(presentation))
+
+	first, err := server.currentDevices()
+	if err != nil || len(first.Devices) != 1 || first.Devices[0].ObservedOnly {
+		t.Fatalf("first currentDevices = %+v err=%v", first, err)
+	}
+	// Second call with identical inputs hits deviceProjCache and matches buildBrowserSnapshot.Devices.
+	second, err := server.currentDevices()
+	if err != nil || len(second.Devices) != 1 || second.Devices[0].ObservationVersion != first.Devices[0].ObservationVersion {
+		t.Fatalf("second currentDevices = %+v err=%v", second, err)
+	}
+	browserSnap, err := server.buildBrowserSnapshot()
+	if err != nil || len(browserSnap.Devices) != 1 || browserSnap.Devices[0].ID != first.Devices[0].ID {
+		t.Fatalf("buildBrowserSnapshot = %+v err=%v", browserSnap, err)
+	}
+
+	// Take modem offline, observe offline record, then hide it and verify cache invalidates immediately.
+	agents.setStatuses(nil)
+	offline, err := server.currentDevices()
+	if err != nil || len(offline.Devices) != 1 || !offline.Devices[0].ObservedOnly {
+		t.Fatalf("offline currentDevices = %+v err=%v", offline, err)
+	}
+	hideBody, _ := json.Marshal(map[string]string{"expected_observation": offline.Devices[0].ObservationVersion})
+	hideReq := httptest.NewRequest(http.MethodPost, "/v1/devices/"+offline.Devices[0].ID+"/hide", bytes.NewReader(hideBody))
+	hideRec := httptest.NewRecorder()
+	server.ServeHTTP(hideRec, hideReq)
+	if hideRec.Code != http.StatusOK {
+		t.Fatalf("hide status=%d body=%s", hideRec.Code, hideRec.Body.String())
+	}
+	afterHide, err := server.currentDevices()
+	if err != nil || len(afterHide.Devices) != 0 {
+		t.Fatalf("afterHide currentDevices = %+v err=%v", afterHide, err)
+	}
+}
+
 func deviceTestLine(id, cardID, equipmentID string) linecatalog.Line {
 	return linecatalog.Line{SchemaVersion: 1, ID: id, Name: id, Enabled: true, CardID: cardID,
 		SIM: linecatalog.SIMConfig{IMSI: "234100000000001", MCC: "234", MNC: "10", IMEI: equipmentID}}

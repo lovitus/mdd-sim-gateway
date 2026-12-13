@@ -593,3 +593,88 @@ func TestClientSecondTransientDropAfterResumeWindowResumes(t *testing.T) {
 		t.Fatalf("expected resume epochs [2 3], got %v", gotEpochs)
 	}
 }
+
+func TestClientUplinkZeroAllocAndNoSlotOverwriteUnderBackpressure(t *testing.T) {
+	dev := newFakeAudioDevice()
+	client, err := NewClient(Config{
+		BaseURL:        "http://127.0.0.1:8080",
+		WSPath:         "/api/browser-media/sess-slot/ws",
+		SessionID:      "sess-slot",
+		Ticket:         "ticket-slot",
+		Device:         dev,
+		BufferDuration: 320 * time.Millisecond, // 16-frame uplink queue
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if cap(client.uplinkPool) < cap(client.uplink)+2 {
+		t.Fatalf("uplinkPool cap = %d, want >= %d", cap(client.uplinkPool), cap(client.uplink)+2)
+	}
+
+	client.started.Store(true)
+
+	// 1. Fill c.uplink completely with uniquely tagged frames, then push 200 more frames
+	//    under backpressure. None of the queued frames in c.uplink may be overwritten.
+	uplinkCap := cap(client.uplink)
+	if uplinkCap < 16 {
+		t.Fatalf("unexpected uplink cap %d", uplinkCap)
+	}
+	for i := 0; i < uplinkCap; i++ {
+		frame := bytes.Repeat([]byte{byte(i + 1)}, FrameBytes)
+		client.handleCapture(frame)
+	}
+	if len(client.uplink) != uplinkCap {
+		t.Fatalf("uplink len = %d, want full %d", len(client.uplink), uplinkCap)
+	}
+
+	overflowFrame := bytes.Repeat([]byte{0xee}, FrameBytes)
+	for i := 0; i < 200; i++ {
+		client.handleCapture(overflowFrame)
+	}
+
+	for i := 0; i < uplinkCap; i++ {
+		got := <-client.uplink
+		want := bytes.Repeat([]byte{byte(i + 1)}, FrameBytes)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("queued frame %d corrupted under backpressure: got[0]=0x%02x want[0]=0x%02x", i, got[0], want[0])
+		}
+		client.releaseUplinkSlot(got)
+	}
+
+	// 2. Steady-state unmuted handleCapture (with consumer returning slots) must allocate 0.
+	pcmChunk := bytes.Repeat([]byte{0x2a}, FrameBytes)
+	allocsUnmuted := testing.AllocsPerRun(100, func() {
+		client.handleCapture(pcmChunk)
+		frame := <-client.uplink
+		client.releaseUplinkSlot(frame)
+	})
+	if allocsUnmuted != 0 {
+		t.Fatalf("unmuted handleCapture allocated %.2f times per run, want 0", allocsUnmuted)
+	}
+
+	// 3. Steady-state muted handleCapture must allocate 0 and emit immutable all-zero silenceFrame.
+	client.SetMuted(true)
+	allocsMuted := testing.AllocsPerRun(100, func() {
+		client.handleCapture(pcmChunk)
+		frame := <-client.uplink
+		if len(frame) != FrameBytes {
+			t.Fatalf("muted frame len = %d, want %d", len(frame), FrameBytes)
+		}
+		for idx, b := range frame {
+			if b != 0 {
+				t.Fatalf("muted frame byte %d = 0x%02x, want 0", idx, b)
+			}
+		}
+		client.releaseUplinkSlot(frame)
+	})
+	if allocsMuted != 0 {
+		t.Fatalf("muted handleCapture allocated %.2f times per run, want 0", allocsMuted)
+	}
+	for idx, b := range silenceFrame {
+		if b != 0 {
+			t.Fatalf("silenceFrame mutated at byte %d: 0x%02x", idx, b)
+		}
+	}
+}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentreader"
 )
 
 type processWorker struct{}
@@ -503,4 +504,67 @@ func waitForState(t *testing.T, settings config, expected agentcontrol.State) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("Agent did not reach state %s", expected)
+}
+
+type stubBaseMonitor struct{}
+
+func (stubBaseMonitor) Scan(context.Context) ([]agentreader.Reader, error) { return nil, nil }
+func (stubBaseMonitor) Wait(context.Context, []agentreader.Reader, time.Duration) error {
+	return nil
+}
+func (stubBaseMonitor) Close() error { return nil }
+
+type stubDiagnosticMonitor struct {
+	stubBaseMonitor
+	diagnostic string
+}
+
+func (m *stubDiagnosticMonitor) Diagnostic() string { return m.diagnostic }
+
+type stubMonitorFactory struct{ monitor agentreader.Monitor }
+
+func (f stubMonitorFactory) Open(context.Context) (agentreader.Monitor, error) {
+	return f.monitor, nil
+}
+
+func TestRescanMonitorForwardsDiagnostic(t *testing.T) {
+	inner := &stubDiagnosticMonitor{diagnostic: agentlink.ReaderDiagnosticPCSCDriverMissing}
+	factory := newRescanMonitorFactory(stubMonitorFactory{monitor: inner})
+	wrapped, err := factory.Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagMon, ok := wrapped.(agentreader.DiagnosticMonitor)
+	if !ok {
+		t.Fatal("rescanMonitor does not implement agentreader.DiagnosticMonitor")
+	}
+	if got := diagMon.Diagnostic(); got != agentlink.ReaderDiagnosticPCSCDriverMissing {
+		t.Fatalf("Diagnostic() = %q, want %q", got, agentlink.ReaderDiagnosticPCSCDriverMissing)
+	}
+	inner.diagnostic = ""
+	if got := diagMon.Diagnostic(); got != "" {
+		t.Fatalf("Diagnostic() after clear = %q, want empty", got)
+	}
+
+	plainFactory := newRescanMonitorFactory(stubMonitorFactory{monitor: stubBaseMonitor{}})
+	plainWrapped, err := plainFactory.Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plainWrapped.(agentreader.DiagnosticMonitor).Diagnostic(); got != "" {
+		t.Fatalf("plain inner monitor Diagnostic() = %q, want empty", got)
+	}
+}
+
+func TestDoctorSummarySurfacesPCSCDriverMissing(t *testing.T) {
+	var out bytes.Buffer
+	writeRuntimeSummary(&out, agentcontrol.Snapshot{State: agentcontrol.StateRunning, Generation: 1}, &agentlink.TopologySnapshot{
+		ReaderCondition:  agentlink.ReaderReady,
+		ReaderDiagnostic: agentlink.ReaderDiagnosticPCSCDriverMissing,
+		Readers:          []agentlink.ReaderFact{},
+		ModemCondition:   agentlink.ModemDisabled,
+	})
+	if !strings.Contains(out.String(), agentlink.ReaderDiagnosticPCSCDriverMissing) {
+		t.Fatalf("doctor summary omitted pcsc_driver_missing: %s", out.String())
+	}
 }

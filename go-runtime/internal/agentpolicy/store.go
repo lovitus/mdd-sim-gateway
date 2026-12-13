@@ -9,6 +9,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
@@ -49,7 +50,27 @@ type Profile struct {
 	Password string `json:"password,omitempty"`
 }
 
-type Store struct{ db *bolt.DB }
+type cachedPolicy struct {
+	found  bool
+	policy Policy
+}
+
+type cachedProfile struct {
+	found   bool
+	profile Profile
+}
+
+type Store struct {
+	db            *bolt.DB
+	mu            sync.RWMutex
+	mutationRev   uint64
+	policies      map[string]cachedPolicy
+	profiles      map[string]cachedProfile
+	profilesList  map[string][]Profile
+	baselineKnown bool
+	baselineReady bool
+	afterObserve  func()
+}
 
 func Open(path string, timeout time.Duration) (*Store, error) {
 	db, err := boltstore.Open(path, timeout, boltstore.Spec{
@@ -63,7 +84,19 @@ func Open(path string, timeout time.Duration) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{
+		db:           db,
+		policies:     make(map[string]cachedPolicy),
+		profiles:     make(map[string]cachedProfile),
+		profilesList: make(map[string][]Profile),
+	}, nil
+}
+
+func (store *Store) currentMutationRev() uint64 {
+	store.mu.RLock()
+	rev := store.mutationRev
+	store.mu.RUnlock()
+	return rev
 }
 
 func (store *Store) Close() error {
@@ -82,6 +115,26 @@ func (store *Store) Get(equipmentID, cardID string) (Policy, bool, error) {
 	if !validPair(equipmentID, cardID) {
 		return Policy{}, false, errors.New("invalid modem policy identity")
 	}
+	cacheKey := string(pairKey(equipmentID, cardID))
+	store.mu.RLock()
+	if entry, ok := store.policies[cacheKey]; ok {
+		store.mu.RUnlock()
+		if entry.found {
+			return entry.policy, true, nil
+		}
+		return Default(equipmentID, cardID), false, nil
+	}
+	store.mu.RUnlock()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if entry, ok := store.policies[cacheKey]; ok {
+		if entry.found {
+			return entry.policy, true, nil
+		}
+		return Default(equipmentID, cardID), false, nil
+	}
+
 	result := Default(equipmentID, cardID)
 	found := false
 	err := store.db.View(func(tx *bolt.Tx) error {
@@ -96,6 +149,12 @@ func (store *Store) Get(equipmentID, cardID string) (Policy, bool, error) {
 		}
 		return nil
 	})
+	if err == nil {
+		if store.policies == nil {
+			store.policies = make(map[string]cachedPolicy)
+		}
+		store.policies[cacheKey] = cachedPolicy{found: found, policy: result}
+	}
 	return result, found, err
 }
 
@@ -107,6 +166,8 @@ func (store *Store) PutExpected(input Policy, expected uint64) (Policy, error) {
 	if err := policy.normalizeAndValidate(); err != nil {
 		return Policy{}, err
 	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketPolicies)
 		key := pairKey(policy.EquipmentID, policy.CardID)
@@ -129,6 +190,16 @@ func (store *Store) PutExpected(input Policy, expected uint64) (Policy, error) {
 		}
 		return bucket.Put(key, payload)
 	})
+	store.mutationRev++
+	cacheKey := string(pairKey(policy.EquipmentID, policy.CardID))
+	if store.policies == nil {
+		store.policies = make(map[string]cachedPolicy)
+	}
+	if err == nil {
+		store.policies[cacheKey] = cachedPolicy{found: true, policy: policy}
+	} else {
+		delete(store.policies, cacheKey)
+	}
 	return policy, err
 }
 
@@ -136,6 +207,20 @@ func (store *Store) Profiles(equipmentID, cardID string) ([]Profile, error) {
 	if !validPair(equipmentID, cardID) {
 		return nil, errors.New("invalid modem profile identity")
 	}
+	cacheKey := string(pairKey(equipmentID, cardID))
+	store.mu.RLock()
+	if list, ok := store.profilesList[cacheKey]; ok {
+		store.mu.RUnlock()
+		return append([]Profile(nil), list...), nil
+	}
+	store.mu.RUnlock()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if list, ok := store.profilesList[cacheKey]; ok {
+		return append([]Profile(nil), list...), nil
+	}
+
 	result := []Profile{}
 	err := store.db.View(func(tx *bolt.Tx) error {
 		prefix := append(pairKey(equipmentID, cardID), 0)
@@ -150,6 +235,12 @@ func (store *Store) Profiles(equipmentID, cardID string) ([]Profile, error) {
 		return nil
 	})
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	if err == nil {
+		if store.profilesList == nil {
+			store.profilesList = make(map[string][]Profile)
+		}
+		store.profilesList[cacheKey] = append([]Profile(nil), result...)
+	}
 	return result, err
 }
 
@@ -158,6 +249,20 @@ func (store *Store) Profile(equipmentID, cardID, name string) (Profile, bool, er
 	if !validPair(equipmentID, cardID) || !validText(name, 100) {
 		return Profile{}, false, errors.New("invalid modem profile identity")
 	}
+	cacheKey := string(profileKey(equipmentID, cardID, name))
+	store.mu.RLock()
+	if entry, ok := store.profiles[cacheKey]; ok {
+		store.mu.RUnlock()
+		return entry.profile, entry.found, nil
+	}
+	store.mu.RUnlock()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if entry, ok := store.profiles[cacheKey]; ok {
+		return entry.profile, entry.found, nil
+	}
+
 	var result Profile
 	found := false
 	err := store.db.View(func(tx *bolt.Tx) error {
@@ -171,6 +276,12 @@ func (store *Store) Profile(equipmentID, cardID, name string) (Profile, bool, er
 		}
 		return nil
 	})
+	if err == nil {
+		if store.profiles == nil {
+			store.profiles = make(map[string]cachedProfile)
+		}
+		store.profiles[cacheKey] = cachedProfile{found: found, profile: result}
+	}
 	return result, found, err
 }
 
@@ -185,6 +296,8 @@ func (store *Store) SaveProfileExpected(equipmentID, cardID string, input Profil
 	if !validPair(equipmentID, cardID) || profile.normalizeAndValidate() != nil {
 		return Policy{}, errors.New("invalid modem profile")
 	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	policy := Default(equipmentID, cardID)
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		policies, profiles := tx.Bucket(bucketPolicies), tx.Bucket(bucketProfiles)
@@ -224,6 +337,23 @@ func (store *Store) SaveProfileExpected(equipmentID, cardID string, input Profil
 		}
 		return policies.Put(key, policyPayload)
 	})
+	store.mutationRev++
+	pairCacheKey := string(pairKey(equipmentID, cardID))
+	profileCacheKey := string(profileKey(equipmentID, cardID, profile.Name))
+	delete(store.profilesList, pairCacheKey)
+	if store.policies == nil {
+		store.policies = make(map[string]cachedPolicy)
+	}
+	if store.profiles == nil {
+		store.profiles = make(map[string]cachedProfile)
+	}
+	if err == nil {
+		store.policies[pairCacheKey] = cachedPolicy{found: true, policy: policy}
+		store.profiles[profileCacheKey] = cachedProfile{found: true, profile: profile}
+	} else {
+		delete(store.policies, pairCacheKey)
+		delete(store.profiles, profileCacheKey)
+	}
 	return policy, err
 }
 

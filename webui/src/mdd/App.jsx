@@ -11,7 +11,7 @@ import { useI18n } from './i18n.jsx'
 import { GlobalGoCallOverlay, useGoCallCoordinator } from '../goCallCoordinator.jsx'
 import { liveStatusFromWsMessage, mergeLiveLineStatus } from './liveStatus.js'
 import { consumeUpdateCompletion, updateProgressOutcome, matchUpdateProgress } from './updateProgress.js'
-import { snapshotObservation, snapshotIsFresh } from './snapshotFreshness.js'
+import { snapshotObservation, snapshotIsFresh, refreshObservationFromHeartbeat, shouldSkipFallbackRefresh } from './snapshotFreshness.js'
 import { normalizeCoreAgentHealth } from './agentHealthPresentation.js'
 import { correlateAgentFleet } from './agentFleet.js'
 
@@ -63,12 +63,26 @@ export default function App() {
   const updateCompletionSeen = useRef('')
   const refreshInFlight = useRef(false)
   const [observation, setObservation] = useState(null)
+  const observationRef = useRef(null)
   const [snapshotClock, setSnapshotClock] = useState(Date.now)
   const [transports, setTransports] = useState({ rest: 'unknown', ws: 'unknown' })
+  const wsStateRef = useRef('unknown')
   const observeSnapshot = useCallback(snapshot => {
     const now = Date.now()
     const next = snapshotObservation(snapshot, now)
-    if (next) setObservation(next)
+    if (next) {
+      observationRef.current = next
+      setObservation(next)
+    }
+    setSnapshotClock(now)
+  }, [])
+  const observeHeartbeat = useCallback(at => {
+    const now = Date.now()
+    const next = refreshObservationFromHeartbeat(observationRef.current, at, now)
+    if (next) {
+      observationRef.current = next
+      setObservation(next)
+    }
     setSnapshotClock(now)
   }, [])
   useEffect(() => {
@@ -103,6 +117,9 @@ export default function App() {
   },[showToast,t])
   const expireAuth=useCallback(()=>{
     setCsrf('')
+    observationRef.current = null
+    wsStateRef.current = 'disconnected'
+    setObservation(null)
     setAuthState(s=>({...s,configured:true,authenticated:false,csrf:''}))
   },[])
 
@@ -149,31 +166,52 @@ export default function App() {
     if(outcome==='failed'&&age>=0&&age<1800)showToast(t('Update failed: {error}',{error:String(s.error_code||s.error||'').split('\n')[0].slice(0,160)}))
     else if(outcome==='complete'&&age>=0&&age<900)handleUpdateCompleted(s)
   }).catch(()=>{})},[authState?.authenticated,handleUpdateCompleted,showToast,t])
-  useEffect(()=>{ if(!authState?.authenticated)return; const timer=setInterval(refresh,30000); return()=>clearInterval(timer) },[refresh,authState?.authenticated])
+  useEffect(()=>{
+    if(!authState?.authenticated)return;
+    const timer=setInterval(()=>{
+      if(shouldSkipFallbackRefresh({wsState:wsStateRef.current,observation:observationRef.current,now:Date.now()}))return
+      refresh()
+    },30000);
+    return()=>clearInterval(timer)
+  },[refresh,authState?.authenticated])
 
-  useEffect(()=>{ if(!authState?.authenticated)return; return connectWs(msg=>{
-    if (msg.type === 'ws-lifecycle') setTransports(value => ({ ...value, ws: msg.event === 'open' ? 'connected' : 'disconnected' }))
-    if (msg.type === 'go.snapshot' && msg.snapshot) {
-      if (!snapshotObservation(msg.snapshot, Date.now())) return
-      observeSnapshot(msg.snapshot)
-      unifiedAvailable.current = true
-      ++snapshotEpoch.current
-      setInstances(msg.snapshot.instances || [])
-      setCards(msg.snapshot.cards || [])
-      setDevices(msg.snapshot.devices || [])
-      if (Array.isArray(msg.snapshot.agents)) setAgents(msg.snapshot.agents.map(a => normalizeCoreAgentHealth(a, msg.snapshot.at)))
-      setDiscovering(!!msg.snapshot.discovering)
+  useEffect(()=>{
+    if(!authState?.authenticated)return;
+    const cleanup = connectWs(msg=>{
+      if (msg.type === 'ws-lifecycle') {
+        const nextWs = msg.event === 'open' ? 'connected' : 'disconnected'
+        wsStateRef.current = nextWs
+        setTransports(value => ({ ...value, ws: nextWs }))
+      }
+      if (msg.type === 'go.snapshot' && msg.snapshot) {
+        if (!snapshotObservation(msg.snapshot, Date.now())) return
+        observeSnapshot(msg.snapshot)
+        unifiedAvailable.current = true
+        ++snapshotEpoch.current
+        setInstances(msg.snapshot.instances || [])
+        setCards(msg.snapshot.cards || [])
+        setDevices(msg.snapshot.devices || [])
+        if (Array.isArray(msg.snapshot.agents)) setAgents(msg.snapshot.agents.map(a => normalizeCoreAgentHealth(a, msg.snapshot.at)))
+        setDiscovering(!!msg.snapshot.discovering)
+      }
+      if (msg.type === 'go.heartbeat') {
+        observeHeartbeat(msg.at)
+      }
+      const liveStatus=liveStatusFromWsMessage(msg)
+      if(liveStatus){
+        const { facts, ...status } = liveStatus
+        setInstances(list=>list.map(i=>String(i.id)===String(msg.instance)
+          ? {...i, status, ...(facts ? { facts } : {})} : i))
+        setDevices(list=>list.map(d=>String(d.instance_id)===String(msg.instance)
+          ? mergeLiveLineStatus(d, status, facts) : d))
+      }
+      wsEvents.current.handlers.forEach(h=>h(msg))
+    },expireAuth)
+    return () => {
+      wsStateRef.current = 'disconnected'
+      cleanup()
     }
-    const liveStatus=liveStatusFromWsMessage(msg)
-    if(liveStatus){
-      const { facts, ...status } = liveStatus
-      setInstances(list=>list.map(i=>String(i.id)===String(msg.instance)
-        ? {...i, status, ...(facts ? { facts } : {})} : i))
-      setDevices(list=>list.map(d=>String(d.instance_id)===String(msg.instance)
-        ? mergeLiveLineStatus(d, status, facts) : d))
-    }
-    wsEvents.current.handlers.forEach(h=>h(msg))
-  },expireAuth)},[authState?.authenticated,expireAuth,observeSnapshot])
+  },[authState?.authenticated,expireAuth,observeSnapshot,observeHeartbeat])
   const subscribe=useCallback(h=>{wsEvents.current.handlers.add(h);return()=>wsEvents.current.handlers.delete(h)},[])
   const callCoordinator = useGoCallCoordinator({
     enabled: !!authState?.authenticated,
@@ -213,7 +251,7 @@ export default function App() {
     <aside className={`u-sidebar ${menuOpen?'open':''}`}>
       <div className="u-brand"><img src="/logo.svg" alt="" /><div>MDD Sim Gateway<small>{t('4G + VoWiFi unified')}</small></div></div>
       <nav>{NAV.map(([key,label,icon])=><button key={key} className={view===key?'active':''} onClick={()=>{setView(key);setMenuOpen(false)}}><span>{icon}</span>{t(label)}{key==='devices'&&devicesDot&&<i className={`u-nav-dot ${devicesDot}`} aria-hidden="true" title={t('Agent fleet needs attention')}/>}{key==='diagnostics'&&diagDot&&<i className={`u-nav-dot ${diagDot}`} aria-hidden="true" title={t('The gateway host needs attention')}/>}</button>)}</nav>
-      <div className="u-sidebar-foot"><div className="u-theme">{[['auto','◐'],['light','☀'],['dark','☾']].map(([k,x])=><button key={k} className={theme===k?'active':''} onClick={()=>setTheme(k)} title={t(k)}>{x}</button>)}</div><small>{discovering&&!devices.length?t('Detecting devices…'):`${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`}</small><a className="u-feedback-link" href={issueUrl} target="_blank" rel="noreferrer"><span>◉</span>{t('Issues and suggestions')}<b>↗</b></a><div className="u-project-meta">{systemMeta.update?.update_available&&systemMeta.update?.release_url?<a className="u-version has-update" href={systemMeta.update.release_url} onClick={e=>{e.preventDefault();openUpdateDialog(systemMeta.update)}} title={t('New version available: v{version}',{version:systemMeta.update.latest})}><i />v{systemMeta.version}</a>:<span className="u-version">{systemMeta.version ? `v${systemMeta.version}` : '—'}</span>}<span className="u-repo-actions">{systemMeta.repository_url&&<><a href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.29-1.69-1.29-1.69-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.4-1.27.74-1.56-2.57-.29-5.27-1.29-5.27-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.75 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.71 5.39-5.29 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></svg></a><a className="u-star-link" href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label={t('Star on GitHub')} title={t('Star on GitHub')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.7 2.75 5.58 6.16.9-4.46 4.34 1.05 6.13L12 16.76l-5.5 2.89 1.05-6.13-4.46-4.34 6.16-.9L12 2.7Z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/></svg><b>{starCount(systemMeta.update?.stars) || '—'}</b></a></>}</span></div><button className="btn btn-ghost" onClick={async()=>{try{await api.authLogout()}finally{setCsrf('');setAuthToken('');setAuthState(s=>({...s,configured:true,authenticated:false,csrf:'',token:''}))}}}>{t('Sign out')}</button></div>
+      <div className="u-sidebar-foot"><div className="u-theme">{[['auto','◐'],['light','☀'],['dark','☾']].map(([k,x])=><button key={k} className={theme===k?'active':''} onClick={()=>setTheme(k)} title={t(k)}>{x}</button>)}</div><small>{discovering&&!devices.length?t('Detecting devices…'):`${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`}</small><a className="u-feedback-link" href={issueUrl} target="_blank" rel="noreferrer"><span>◉</span>{t('Issues and suggestions')}<b>↗</b></a><div className="u-project-meta">{systemMeta.update?.update_available&&systemMeta.update?.release_url?<a className="u-version has-update" href={systemMeta.update.release_url} onClick={e=>{e.preventDefault();openUpdateDialog(systemMeta.update)}} title={t('New version available: v{version}',{version:systemMeta.update.latest})}><i />v{systemMeta.version}</a>:<span className="u-version">{systemMeta.version ? `v${systemMeta.version}` : '—'}</span>}<span className="u-repo-actions">{systemMeta.repository_url&&<><a href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.29-1.69-1.29-1.69-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.4-1.27.74-1.56-2.57-.29-5.27-1.29-5.27-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.75 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.71 5.39-5.29 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></svg></a><a className="u-star-link" href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label={t('Star on GitHub')} title={t('Star on GitHub')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.7 2.75 5.58 6.16.9-4.46 4.34 1.05 6.13L12 16.76l-5.5 2.89 1.05-6.13-4.46-4.34 6.16-.9L12 2.7Z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/></svg><b>{starCount(systemMeta.update?.stars) || '—'}</b></a></>}</span></div><button className="btn btn-ghost" onClick={async()=>{try{await api.authLogout()}finally{setCsrf('');setAuthToken('');observationRef.current=null;wsStateRef.current='disconnected';setObservation(null);setAuthState(s=>({...s,configured:true,authenticated:false,csrf:'',token:''}))}}}>{t('Sign out')}</button></div>
     </aside>
     <button className="u-menu" onClick={()=>setMenuOpen(!menuOpen)}>☰</button>
     {menuOpen&&<button className="u-scrim" aria-label={t('Close menu')} onClick={()=>setMenuOpen(false)}/>}

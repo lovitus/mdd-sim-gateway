@@ -112,6 +112,8 @@ const (
 	ReaderRecovering ReaderCondition = "recovering"
 )
 
+const ReaderDiagnosticPCSCDriverMissing = "pcsc_driver_missing"
+
 const (
 	ModemDisabled   ModemCondition = "disabled"
 	ModemStarting   ModemCondition = "starting"
@@ -277,10 +279,11 @@ type AgentHostFact struct {
 }
 
 type TopologySnapshot struct {
-	Host            *AgentHostFact  `json:"host,omitempty"`
-	ReaderCondition ReaderCondition `json:"reader_condition"`
-	ReaderDetail    string          `json:"reader_detail,omitempty"`
-	Readers         []ReaderFact    `json:"readers"`
+	Host             *AgentHostFact  `json:"host,omitempty"`
+	ReaderCondition  ReaderCondition `json:"reader_condition"`
+	ReaderDetail     string          `json:"reader_detail,omitempty"`
+	ReaderDiagnostic string          `json:"reader_diagnostic,omitempty"`
+	Readers          []ReaderFact    `json:"readers"`
 	// Empty ModemCondition is the legacy schema-1 representation and is valid
 	// only with no modem facts. This keeps already deployed PC/SC Agents wire
 	// compatible while new Agents explicitly report disabled/starting/ready.
@@ -2236,6 +2239,11 @@ func (topology TopologySnapshot) Validate() error {
 		topology.ReaderCondition != ReaderReady && len(topology.Readers) != 0 {
 		return errors.New("Agent topology reader condition has inconsistent detail or attachments")
 	}
+	if topology.ReaderDiagnostic != "" {
+		if topology.ReaderDiagnostic != ReaderDiagnosticPCSCDriverMissing || len(topology.Readers) != 0 {
+			return topologyInvalid("reader_diagnostic", "Agent topology has an invalid reader diagnostic")
+		}
+	}
 	if len(topology.Readers) > 64 {
 		return errors.New("Agent topology has too many reader attachments")
 	}
@@ -2554,10 +2562,12 @@ func (report HealthReport) Validate() error {
 
 func NormalizeTopology(topology TopologySnapshot) TopologySnapshot {
 	result := TopologySnapshot{
-		Host:            topology.Host,
-		ReaderCondition: topology.ReaderCondition, ReaderDetail: topology.ReaderDetail,
-		Readers:        make([]ReaderFact, len(topology.Readers)),
-		ModemCondition: topology.ModemCondition, ModemDetail: topology.ModemDetail,
+		Host:             topology.Host,
+		ReaderCondition:  topology.ReaderCondition,
+		ReaderDetail:     topology.ReaderDetail,
+		ReaderDiagnostic: topology.ReaderDiagnostic,
+		Readers:          make([]ReaderFact, len(topology.Readers)),
+		ModemCondition:   topology.ModemCondition, ModemDetail: topology.ModemDetail,
 		Modems:       make([]ModemFact, len(topology.Modems)),
 		RawUSBSource: topology.RawUSBSource, RawUSBImporter: topology.RawUSBImporter,
 		RawUSBRecoveries: make([]RawUSBRecoveryFact, len(topology.RawUSBRecoveries)),

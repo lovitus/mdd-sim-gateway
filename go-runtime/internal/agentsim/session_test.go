@@ -824,3 +824,185 @@ func waitForSession(t *testing.T, manager *Manager, generation string) {
 	}
 	t.Fatalf("session %s did not appear", generation)
 }
+
+func multiRecordEFDIRCard(cardID string, dummyRecords int) *fakeCard {
+	aid, _ := hex.DecodeString(usimAIDPrefix + "FFFFFFFF")
+	iccid := encodeICCID(cardID)
+	return &fakeCard{handler: func(command []byte) ([]byte, error) {
+		switch {
+		case bytes.Equal(command, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x3F, 0x00, 0x00}):
+			return []byte{0x90, 0x00}, nil
+		case bytes.Equal(command, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x2F, 0xE2, 0x00}):
+			return []byte{0x90, 0x00}, nil
+		case len(command) == 5 && command[1] == 0xB0:
+			return append(iccid, 0x90, 0x00), nil
+		case bytes.Equal(command, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x2F, 0x00, 0x00}):
+			return []byte{0x90, 0x00}, nil
+		case len(command) == 5 && command[1] == 0xB2:
+			rec := int(command[2])
+			if rec <= dummyRecords {
+				other, _ := hex.DecodeString("A0000000090001FFFFFFFF89")
+				record := append([]byte{0x61, byte(len(other) + 2), 0x4F, byte(len(other))}, other...)
+				return append(record, 0x90, 0x00), nil
+			}
+			if rec == dummyRecords+1 {
+				record := append([]byte{0x61, byte(len(aid) + 2), 0x4F, byte(len(aid))}, aid...)
+				return append(record, 0x90, 0x00), nil
+			}
+			return []byte{0x6A, 0x83}, nil
+		case len(command) >= 5 && command[1] == 0xA4 && command[2] == 0x04:
+			return []byte{0x90, 0x00}, nil
+		case len(command) == 5 && command[1] == 0x20:
+			return []byte{0x90, 0x00}, nil
+		case len(command) >= 5 && command[1] == 0x88:
+			return []byte{0xDB, 0x04, 1, 2, 3, 4, 0x90, 0x00}, nil
+		default:
+			return nil, fmt.Errorf("unexpected APDU %X", command)
+		}
+	}}
+}
+
+func countEFDIRSelects(commands [][]byte) int {
+	count := 0
+	for _, cmd := range commands {
+		if bytes.Equal(cmd, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x2F, 0x00, 0x00}) {
+			count++
+		}
+	}
+	return count
+}
+
+func TestAuthenticateAKACachesEFDIRWithinSessionGeneration(t *testing.T) {
+	const cardID = "8944000000000000001"
+	card := multiRecordEFDIRCard(cardID, 5)
+	manager, err := NewManager(fakeConnector{cards: map[string]*fakeCard{"reader-a": card}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.Run(ctx, agentreader.Reader{
+			Name: "reader-a", CardPresent: true, SessionGeneration: "session-cache-1", ATR: []byte{0x3B, 0x9F, 0x01},
+		})
+	}()
+	waitForSession(t, manager, "session-cache-1")
+
+	req := agentlink.AKARequest{
+		OperationID: "aka-1", SessionGeneration: "session-cache-1", CardID: cardID,
+		Application: agentlink.AKAApplicationUSIM, RAND: make([]byte, 16), AUTN: make([]byte, 16),
+	}
+	resp1 := manager.AuthenticateAKA(context.Background(), req)
+	if resp1.Failure != nil || resp1.SW1 != 0x90 {
+		t.Fatalf("first AuthenticateAKA failed: %+v", resp1)
+	}
+
+	card.mu.Lock()
+	card.commands = nil
+	card.mu.Unlock()
+
+	req.OperationID = "aka-2"
+	resp2 := manager.AuthenticateAKA(context.Background(), req)
+	if resp2.Failure != nil || resp2.SW1 != 0x90 || !bytes.Equal(resp2.Body, []byte{0xDB, 0x04, 1, 2, 3, 4}) {
+		t.Fatalf("second AuthenticateAKA failed: %+v", resp2)
+	}
+
+	card.mu.Lock()
+	cmds := append([][]byte(nil), card.commands...)
+	card.mu.Unlock()
+	if len(cmds) != 2 || countEFDIRSelects(cmds) != 0 {
+		t.Fatalf("expected 2 APDUs (SELECT AID + AUTHENTICATE) on cached AKA, got %d commands (efdir=%d)", len(cmds), countEFDIRSelects(cmds))
+	}
+
+	cancel()
+	<-done
+}
+
+func TestAuthenticateAKAInvalidatesEFDIRCacheOnGenerationChange(t *testing.T) {
+	const cardID = "8944000000000000001"
+	card := multiRecordEFDIRCard(cardID, 3)
+	manager, err := NewManager(fakeConnector{cards: map[string]*fakeCard{"reader-a": card}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- manager.Run(ctx1, agentreader.Reader{
+			Name: "reader-a", CardPresent: true, SessionGeneration: "session-gen-1", ATR: []byte{0x3B, 0x9F, 0x01},
+		})
+	}()
+	waitForSession(t, manager, "session-gen-1")
+	resp := manager.AuthenticateAKA(context.Background(), agentlink.AKARequest{
+		OperationID: "aka-gen1", SessionGeneration: "session-gen-1", CardID: cardID,
+		Application: agentlink.AKAApplicationUSIM, RAND: make([]byte, 16), AUTN: make([]byte, 16),
+	})
+	if resp.Failure != nil {
+		t.Fatalf("gen1 AKA failed: %+v", resp)
+	}
+	cancel1()
+	<-done1
+
+	card.mu.Lock()
+	card.commands = nil
+	card.mu.Unlock()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- manager.Run(ctx2, agentreader.Reader{
+			Name: "reader-a", CardPresent: true, SessionGeneration: "session-gen-2", ATR: []byte{0x3B, 0x9F, 0x02},
+		})
+	}()
+	waitForSession(t, manager, "session-gen-2")
+	resp2 := manager.AuthenticateAKA(context.Background(), agentlink.AKARequest{
+		OperationID: "aka-gen2", SessionGeneration: "session-gen-2", CardID: cardID,
+		Application: agentlink.AKAApplicationUSIM, RAND: make([]byte, 16), AUTN: make([]byte, 16),
+	})
+	if resp2.Failure != nil {
+		t.Fatalf("gen2 AKA failed: %+v", resp2)
+	}
+	card.mu.Lock()
+	cmds := append([][]byte(nil), card.commands...)
+	card.mu.Unlock()
+	if countEFDIRSelects(cmds) == 0 {
+		t.Fatal("expected EF.DIR re-read after SessionGeneration / ATR change")
+	}
+	cancel2()
+	<-done2
+}
+
+func TestDirAIDCacheInvalidatesOnATRorICCIDChangeAndRefresh(t *testing.T) {
+	var cache dirAIDCache
+	atr1 := []byte{0x3B, 0x9F, 0x01}
+	atr2 := []byte{0x3B, 0x9F, 0x02}
+	cache.set("gen-1", atr1, "8944000000000000001", []string{usimAIDPrefix + "FFFFFFFF"})
+
+	if got, ok := cache.get("gen-1", atr1, "8944000000000000001"); !ok || len(got) != 1 {
+		t.Fatalf("expected cache hit, got=%v ok=%t", got, ok)
+	}
+	if _, ok := cache.get("gen-2", atr1, "8944000000000000001"); ok {
+		t.Fatal("cache hit on mismatched generation")
+	}
+	if _, ok := cache.get("gen-1", atr2, "8944000000000000001"); ok {
+		t.Fatal("cache hit on mismatched ATR")
+	}
+	if _, ok := cache.get("gen-1", atr1, "8944000000000000002"); ok {
+		t.Fatal("cache hit on mismatched ICCID")
+	}
+	cache.invalidate()
+	if _, ok := cache.get("gen-1", atr1, "8944000000000000001"); ok {
+		t.Fatal("cache hit after explicit invalidation")
+	}
+
+	// Verify session.requestRefresh invalidates its EF.DIR cache.
+	current := &session{
+		generation: "gen-1", atr: atr1, cardID: "8944000000000000001", refresh: make(chan struct{}),
+	}
+	current.dirCache.set("gen-1", atr1, "8944000000000000001", []string{usimAIDPrefix + "FFFFFFFF"})
+	current.requestRefresh()
+	if _, ok := current.dirCache.get("gen-1", atr1, "8944000000000000001"); ok {
+		t.Fatal("session.requestRefresh did not invalidate EF.DIR cache")
+	}
+}

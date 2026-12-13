@@ -132,6 +132,10 @@ func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context) (authExpired 
 		if unmarshalErr := json.Unmarshal(payload, &snap); unmarshalErr != nil {
 			continue
 		}
+		if snap.Type == "browser.heartbeat" {
+			e.applyBrowserHeartbeat(snap, gotSnapshot)
+			continue
+		}
 		if snap.Type != "" && snap.Type != "browser.snapshot" {
 			continue
 		}
@@ -139,6 +143,21 @@ func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context) (authExpired 
 		e.applyBrowserSnapshot(snap)
 		e.triggerDeltaRefresh()
 	}
+}
+
+func (e *desktopCommsEngine) applyBrowserHeartbeat(snap browserSnapshot, gotSnapshot bool) {
+	e.mu.Lock()
+	if !gotSnapshot && e.lastSnapshotID == 0 && len(e.devices) == 0 && e.lastSnapshotAt.IsZero() {
+		e.mu.Unlock()
+		return
+	}
+	at := snap.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	e.lastSnapshotAt = at
+	e.mu.Unlock()
+	e.emitChange()
 }
 
 func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {

@@ -924,6 +924,13 @@ type rescanMonitor struct {
 	scanSignal      chan struct{}
 }
 
+func (m *rescanMonitor) Diagnostic() string {
+	if diag, ok := m.inner.(agentreader.DiagnosticMonitor); ok {
+		return diag.Diagnostic()
+	}
+	return ""
+}
+
 func (m *rescanMonitor) Scan(ctx context.Context) ([]agentreader.Reader, error) {
 	readers, err := m.inner.Scan(ctx)
 	m.mu.Lock()

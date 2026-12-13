@@ -59,6 +59,7 @@ struct pending_dns {
 struct companion_state {
     int ipc_fd;
     int watch_fd;
+    int signal_pipe[2];
     uint16_t vid;
     uint16_t pid;
     uint8_t bus;
@@ -104,6 +105,22 @@ u32_t lwip_port_rand(void) { return (u32_t)arc4random(); }
 static void request_stop(int number) {
     (void)number;
     signal_stop = 1;
+    int wfd = state.signal_pipe[1];
+    if (wfd >= 0) {
+        int saved_errno = errno;
+        unsigned char byte = 1;
+        ssize_t ignored = write(wfd, &byte, 1);
+        (void)ignored;
+        errno = saved_errno;
+    }
+}
+
+static int set_cloexec_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) return -1;
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+    return 0;
 }
 
 static int write_all(int fd, const void *data, size_t length) {
@@ -300,14 +317,18 @@ static int at_command(const struct at_channel *channel, const char *command,
 static int raw_exchange(const struct at_channel *channel, const unsigned char *wire,
                         size_t wire_length, char *response, size_t response_size,
                         unsigned int timeout_ms) {
-    if (usb_write_channel(channel, wire, (int)wire_length, 2000) < 0) return -1;
+    if (response_size < 1U) return -1;
+    const uint32_t deadline = sys_now() + timeout_ms;
+    if (usb_write_channel_until(channel, wire, (int)wire_length, deadline) < 0) return -1;
     response[0] = '\0';
     size_t used = 0;
-    for (unsigned int elapsed = 0; elapsed < timeout_ms; elapsed += 100) {
+    while ((int32_t)(deadline - sys_now()) > 0) {
         unsigned char buffer[2048];
         int transferred = 0;
+        unsigned int transfer_timeout = deadline_remaining(deadline, 100U);
+        if (!transfer_timeout) break;
         int rc = libusb_bulk_transfer(state.usb_handle, channel->input_endpoint,
-                                      buffer, sizeof(buffer), &transferred, 100);
+                                      buffer, sizeof(buffer), &transferred, transfer_timeout);
         if (rc == LIBUSB_ERROR_TIMEOUT) continue;
         if (rc != LIBUSB_SUCCESS) return -1;
         feed_sim_events(buffer, (size_t)transferred);
@@ -1152,6 +1173,11 @@ static void cleanup(void) {
     if (state.usb_context) libusb_exit(state.usb_context);
     if (state.ipc_fd >= 0) close(state.ipc_fd);
     if (state.watch_fd >= 0) close(state.watch_fd);
+    for (int i = 1; i >= 0; --i) {
+        int fd = state.signal_pipe[i];
+        state.signal_pipe[i] = -1;
+        if (fd >= 0) close(fd);
+    }
 }
 
 static int parse_number(const char *value, long minimum, long maximum, long *result) {
@@ -1235,6 +1261,8 @@ int main(int argc, char **argv) {
     memset(&state, 0, sizeof(state));
     state.ipc_fd = -1;
     state.watch_fd = -1;
+    state.signal_pipe[0] = -1;
+    state.signal_pipe[1] = -1;
     state.control_index = -1;
     state.data_index = -1;
     state.next_handle = 100;
@@ -1252,8 +1280,18 @@ int main(int argc, char **argv) {
         else return 2;
     }
     if (state.ipc_fd < 0 || state.watch_fd < 0 || !state.vid || !state.pid) return 2;
-    signal(SIGINT, request_stop);
-    signal(SIGTERM, request_stop);
+    if (pipe(state.signal_pipe) < 0 ||
+        set_cloexec_nonblock(state.signal_pipe[0]) < 0 ||
+        set_cloexec_nonblock(state.signal_pipe[1]) < 0) {
+        cleanup();
+        return 3;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = request_stop;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     lwip_init();
     if (libusb_init(&state.usb_context) != LIBUSB_SUCCESS) return 3;
@@ -1276,26 +1314,44 @@ int main(int argc, char **argv) {
         state.sim_events = 1;
     send_link_state("down");
 
+    uint32_t last_sim_poll = sys_now();
     while (!signal_stop && !state.stopping) {
-        struct pollfd descriptors[2] = {
+        struct pollfd descriptors[3] = {
             {.fd = state.ipc_fd, .events = POLLIN},
             {.fd = state.watch_fd, .events = POLLIN | POLLHUP},
+            {.fd = state.signal_pipe[0], .events = POLLIN},
         };
-        int polled = poll(descriptors, 2, 0);
-        if (polled < 0 && errno != EINTR) break;
-        if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) break;
-        if (descriptors[0].revents & (POLLIN | POLLHUP | POLLERR))
-            if (read_ipc() < 0) break;
-        if (state.sim_events && state.control_claimed && state.control_index >= 0) {
-            unsigned char sim_buffer[512];
-            int sim_transferred = 0;
-            int sim_rc = libusb_bulk_transfer(
-                state.usb_handle, state.channels[state.control_index].input_endpoint,
-                sim_buffer, sizeof(sim_buffer), &sim_transferred, 1);
-            if (sim_rc == LIBUSB_SUCCESS && sim_transferred > 0)
-                feed_sim_events(sim_buffer, (size_t)sim_transferred);
+        nfds_t nfds = (state.signal_pipe[0] >= 0) ? 3U : 2U;
+        int poll_timeout = state.ppp ? 0 : (state.sim_events ? 250 : -1);
+        int polled = poll(descriptors, nfds, poll_timeout);
+        if (polled < 0) {
+            if (errno == EINTR) continue;
+            break;
         }
-        pump_ppp(20);
+        if (signal_stop) break;
+        if (polled > 0) {
+            if (nfds == 3U && (descriptors[2].revents & (POLLIN | POLLHUP | POLLERR))) break;
+            if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) break;
+            if (descriptors[0].revents & (POLLIN | POLLHUP | POLLERR))
+                if (read_ipc() < 0) break;
+        }
+        if (signal_stop || state.stopping) break;
+        if (state.sim_events && state.control_claimed && state.control_index >= 0) {
+            uint32_t now = sys_now();
+            if ((uint32_t)(now - last_sim_poll) >= 250U) {
+                last_sim_poll = now;
+                unsigned char sim_buffer[512];
+                int sim_transferred = 0;
+                int sim_rc = libusb_bulk_transfer(
+                    state.usb_handle, state.channels[state.control_index].input_endpoint,
+                    sim_buffer, sizeof(sim_buffer), &sim_transferred, 1);
+                if (sim_rc == LIBUSB_SUCCESS && sim_transferred > 0)
+                    feed_sim_events(sim_buffer, (size_t)sim_transferred);
+            }
+        }
+        if (state.ppp) {
+            pump_ppp(20);
+        }
         if (state.enable_request && (int32_t)(sys_now() - state.enable_deadline) >= 0) {
             uint32_t request_id = state.enable_request;
             state.enable_request = 0;

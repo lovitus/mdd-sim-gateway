@@ -53,25 +53,31 @@ func (owner *Owner) SIMPINStatusFull(ctx context.Context) (SIMPINStatus, error) 
 func (owner *Owner) simPINStatusLocked(ctx context.Context, includeReadyCounter bool) (SIMPINStatus, error) {
 	response, err := owner.exchangeLocked(ctx, "AT+CPIN?", 3*time.Second)
 	if err != nil {
+		owner.setCachedCardIDLocked("")
 		return SIMPINStatus{}, fmt.Errorf("read SIM PIN state: %w", err)
 	}
 	match := cpinPattern.FindSubmatch(response)
 	if len(match) != 2 {
+		owner.setCachedCardIDLocked("")
 		return SIMPINStatus{}, errors.New("SIM PIN state response was not recognized")
 	}
 	status := SIMPINStatus{State: parseSIMPINState(string(match[1]))}
 	if status.State == SIMPINUnknown {
+		owner.setCachedCardIDLocked("")
 		return SIMPINStatus{}, errors.New("SIM PIN state response was empty")
 	}
 	identity, err := owner.exchangeLocked(ctx, "AT+QCCID", 3*time.Second)
 	if err != nil {
+		owner.setCachedCardIDLocked("")
 		return SIMPINStatus{}, fmt.Errorf("read locked SIM identity: %w", err)
 	}
 	identityMatch := qccidPattern.FindSubmatch(identity)
 	if len(identityMatch) != 2 {
+		owner.setCachedCardIDLocked("")
 		return SIMPINStatus{}, errors.New("SIM ICCID response was not recognized")
 	}
 	status.CardID = string(identityMatch[1])
+	owner.setCachedCardIDLocked(status.CardID)
 	if status.State != SIMPINRequired && status.State != SIMPINPUKRequired &&
 		!(includeReadyCounter && status.State == SIMPINNotRequired) {
 		return status, nil

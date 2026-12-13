@@ -95,6 +95,8 @@ type Manager struct {
 	discoveryErr     error
 	initialDefaults  *InitialDefaults
 	defaultsReceived bool
+	obsDigest        [32]byte
+	obsValid         bool
 }
 
 func New(config Config) (*Manager, error) {
@@ -454,6 +456,15 @@ func (manager *Manager) setPersistentConnection(ctx context.Context, target Targ
 	return connection.SetPersistent(ctx, dataTargetFor(target), profile, enabled)
 }
 
+func dataProfileFromPolicy(policy Policy, stored Profile) agentdata.Profile {
+	profile := agentdata.Profile{AllowRoaming: policy.Desired.RoamingEnabled}
+	if strings.TrimSpace(policy.Desired.SelectedProfile) != "" {
+		profile.Name, profile.APN, profile.Auth = stored.Name, stored.APN, stored.Auth
+		profile.Username, profile.Password = stored.Username, stored.Password
+	}
+	return profile
+}
+
 func (manager *Manager) connectionProfile(policy Policy) (agentdata.Profile, error) {
 	profile := agentdata.Profile{AllowRoaming: policy.Desired.RoamingEnabled}
 	if name := strings.TrimSpace(policy.Desired.SelectedProfile); name != "" {
@@ -718,6 +729,7 @@ func (manager *Manager) ReconcilePolicies(ctx context.Context, facts []agentmode
 		target := Target{AttachmentID: fact.AttachmentID, EquipmentID: fact.EquipmentID, CardID: fact.SIM.ICCID,
 			SIMSessionGeneration: fact.SIM.SessionGeneration}
 		coordinator := manager.coordinatorNow()
+		var loadedProfile Profile
 		if policy.Desired.SelectedProfile != "" {
 			profile, profileFound, profileErr := manager.config.Store.Profile(
 				fact.EquipmentID, fact.SIM.ICCID, policy.Desired.SelectedProfile)
@@ -725,6 +737,7 @@ func (manager *Manager) ReconcilePolicies(ctx context.Context, facts []agentmode
 				manager.setFailure(fact.EquipmentID, fact.SIM.ICCID, "profile_store_unavailable")
 				continue
 			}
+			loadedProfile = profile
 			if !manager.profileApplied(fact.EquipmentID, fact.SIM.ICCID, profile) {
 				err = coordinator.DoAuxiliary(ctx, fact.EquipmentID, func(operationContext context.Context) error {
 					return manager.config.Runtime.SavePolicyProfile(operationContext, target, profile)
@@ -742,7 +755,7 @@ func (manager *Manager) ReconcilePolicies(ctx context.Context, facts []agentmode
 			manager.setFailure(fact.EquipmentID, fact.SIM.ICCID, "radio_state_unavailable")
 			continue
 		}
-		converged, observationErr := manager.connectionConverged(ctx, target, policy, status, facts)
+		converged, observationErr := manager.connectionConverged(ctx, target, policy, dataProfileFromPolicy(policy, loadedProfile), status, facts)
 		if converged || errors.Is(observationErr, ErrRevision) {
 			continue
 		}
@@ -794,7 +807,7 @@ func (manager *Manager) ReconcilePolicies(ctx context.Context, facts []agentmode
 // A healthy shared bearer needs no auxiliary mutation. Fresh facts, the exact
 // persistent owner and the complete desired profile must agree. A revision
 // fence keeps this observation from acknowledging a concurrently saved policy.
-func (manager *Manager) connectionConverged(ctx context.Context, target Target, policy Policy, observed reconcileStatus, facts []agentmodem.Fact) (bool, error) {
+func (manager *Manager) connectionConverged(ctx context.Context, target Target, policy Policy, profile agentdata.Profile, observed reconcileStatus, facts []agentmodem.Fact) (bool, error) {
 	if !policy.Desired.ConnectionEnabled || policy.Desired.FlightMode {
 		return false, nil
 	}
@@ -804,9 +817,8 @@ func (manager *Manager) connectionConverged(ctx context.Context, target Target, 
 	if connection == nil {
 		return false, nil
 	}
-	profile, err := manager.connectionProfile(policy)
-	if err != nil || !connection.PersistentMatches(dataTargetFor(target), profile) {
-		return false, err
+	if !connection.PersistentMatches(dataTargetFor(target), profile) {
+		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err

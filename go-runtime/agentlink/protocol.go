@@ -25,6 +25,7 @@ const (
 	simPINConfigFeature        = "sim-pin-config-v1"
 	readerReadbackFeature      = "reader-readback-v1"
 	readerSIMIdentityFeature   = "reader-sim-identity-v1"
+	readerDiagnosticFeature    = "reader-diagnostic-v1"
 	agentHostHealthFeature     = "agent-host-health-v1"
 )
 

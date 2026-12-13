@@ -339,6 +339,9 @@ func TestRuntimeInitialStatusAndCleanup(t *testing.T) {
 	if _, err := rt.VoWiFiDial(context.Canceled.Error(), "123"); err == nil {
 		t.Fatal("expected dial when stopped to fail")
 	}
+	if err := rt.PushUplinkPCM(8000, make([]byte, 320)); err == nil {
+		t.Fatal("expected PushUplinkPCM when stopped to fail")
+	}
 }
 
 func TestRuntimeCloseClearsDnsBridgeAndGlobalDnsBridge(t *testing.T) {

@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentat"
 	"go.bug.st/serial"
+	"golang.org/x/sys/unix"
 )
 
 type usbGeneration struct {
@@ -126,7 +128,65 @@ func openLinuxAT(candidate agentat.Candidate) (agentat.Port, error) {
 		_ = port.Close()
 		return nil, err
 	}
-	return port, nil
+	return wrapLinuxSerialPort(port), nil
+}
+
+const defaultLinuxDrainTimeout = 2 * time.Second
+
+type linuxSerialPort struct {
+	serial.Port
+	drainDeadline time.Duration
+	now           func() time.Time
+}
+
+func wrapLinuxSerialPort(port serial.Port) agentat.Port {
+	return &linuxSerialPort{
+		Port:          port,
+		drainDeadline: defaultLinuxDrainTimeout,
+		now:           time.Now,
+	}
+}
+
+func (port *linuxSerialPort) Drain() error {
+	timeout := port.drainDeadline
+	if timeout <= 0 {
+		timeout = defaultLinuxDrainTimeout
+	}
+	nowFn := port.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	deadline := nowFn().Add(timeout)
+	done := make(chan error, 1)
+	go func() {
+		for {
+			err := port.Port.Drain()
+			if err == nil {
+				done <- nil
+				return
+			}
+			if !errors.Is(err, unix.EINTR) && !errors.Is(err, syscall.EINTR) {
+				done <- err
+				return
+			}
+			if !nowFn().Before(deadline) {
+				done <- fmt.Errorf("serial drain timed out after EINTR: %w", err)
+				return
+			}
+		}
+	}()
+	remaining := deadline.Sub(nowFn())
+	if remaining <= 0 {
+		remaining = time.Nanosecond
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errors.New("serial drain timed out")
+	}
 }
 
 type linuxSerialOpenError struct {

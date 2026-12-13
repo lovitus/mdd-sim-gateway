@@ -32,3 +32,30 @@ func TestTopologyDiagnosticIdentifiesInvalidReaderFieldWithoutValues(t *testing.
 		t.Fatal("untyped error leaked into field diagnostic")
 	}
 }
+
+func TestTopologyReaderDiagnosticValidationAndNormalization(t *testing.T) {
+	valid := TopologySnapshot{
+		ReaderCondition:  ReaderReady,
+		ReaderDiagnostic: ReaderDiagnosticPCSCDriverMissing,
+		Readers:          []ReaderFact{},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid pcsc_driver_missing topology rejected: %v", err)
+	}
+	cloned := NormalizeTopology(valid)
+	if cloned.ReaderDiagnostic != ReaderDiagnosticPCSCDriverMissing {
+		t.Fatalf("NormalizeTopology dropped ReaderDiagnostic: %+v", cloned)
+	}
+
+	unknown := valid
+	unknown.ReaderDiagnostic = "unknown_diag"
+	if err := unknown.Validate(); err == nil || TopologyValidationField(err) != "reader_diagnostic" {
+		t.Fatalf("unknown diagnostic accepted or wrong field: err=%v field=%s", err, TopologyValidationField(err))
+	}
+
+	withReader := valid
+	withReader.Readers = []ReaderFact{{ReaderName: "reader-a", IdentityState: CardAbsent}}
+	if err := withReader.Validate(); err == nil || TopologyValidationField(err) != "reader_diagnostic" {
+		t.Fatalf("diagnostic with non-empty readers accepted: err=%v field=%s", err, TopologyValidationField(err))
+	}
+}

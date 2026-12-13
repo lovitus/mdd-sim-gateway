@@ -41,6 +41,7 @@ var clsidMbnInterfaceManager = win32.GUID{
 type Prober struct {
 	homePLMN           map[string]homePLMNObservation
 	mu                 sync.Mutex
+	com                *comWorker
 	at                 *agentat.Manager
 	guard              *windowsdataguard.Guard
 	data               map[string]*dataBorrow
@@ -92,7 +93,8 @@ func NewProber(simAPDU, protectData bool, sourceAgentID string,
 		return nil, fmt.Errorf("initialize modem SIM insertion tracker: %w", err)
 	}
 	prober := &Prober{
-		at: manager, guard: guard, data: map[string]*dataBorrow{},
+		com: newCOMWorker(defaultCOMOps()),
+		at:  manager, guard: guard, data: map[string]*dataBorrow{},
 		localCapture: map[string]bool{},
 		rawRecovery:  rawRecovery, rawRecoveryOnly: recoveryOnly, sourceAgentID: strings.TrimSpace(sourceAgentID),
 		recovery: map[string]rawRecoveryAttempt{}, sessions: sessions, simEvents: newSIMEventEpochs(),
@@ -143,6 +145,16 @@ func (prober *Prober) ProbeSIMPINStatus(ctx context.Context) ([]agentmodem.Fact,
 	return facts, nil
 }
 
+func (prober *Prober) comWorker() *comWorker {
+	if prober == nil {
+		return nil
+	}
+	if prober.com == nil {
+		prober.com = newCOMWorker(defaultCOMOps())
+	}
+	return prober.com
+}
+
 func (prober *Prober) probeLocked(ctx context.Context) (facts []agentmodem.Fact, err error) {
 	defer func() {
 		if err != nil {
@@ -152,79 +164,73 @@ func (prober *Prober) probeLocked(ctx context.Context) (facts []agentmodem.Fact,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if _, err := com.CoInitializeEx(uint32(com.COINIT_MULTITHREADED)); err != nil {
-		return nil, fmt.Errorf("initialize Windows MBN COM apartment: %w", err)
-	}
-	defer com.CoUninitialize()
-
-	var root *win32.IUnknown
-	if err := com.CoCreateInstance(
-		&clsidMbnInterfaceManager, nil, com.CLSCTX_INPROC_SERVER,
-		&mbn.IID_IMbnInterfaceManager, &root,
-	); err != nil {
-		if root != nil {
-			root.Release()
+	var observed []agentmodem.Fact
+	var notFound bool
+	err = prober.comWorker().doMBN(ctx, func(manager *mbn.IMbnInterfaceManager) (bool, error) {
+		var interfaces *com.SAFEARRAY
+		if err := manager.GetInterfaces(&interfaces); err != nil {
+			if interfaces != nil {
+				ole.SafeArrayDestroy(interfaces)
+			}
+			// Windows 7-11 return HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when no
+			// Mobile Broadband interface exists, despite the older API table not
+			// documenting that result. No attachment is a successful empty probe.
+			if errors.Is(err, syscall.Errno(foundation.ERROR_NOT_FOUND)) {
+				notFound = true
+				return false, nil
+			}
+			return true, fmt.Errorf("enumerate Windows MBN interfaces: %w", err)
 		}
-		return nil, fmt.Errorf("create Windows MBN interface manager: %w", err)
-	}
-	manager := win32.Cast[mbn.IMbnInterfaceManager](root)
-	defer manager.Release()
-
-	var interfaces *com.SAFEARRAY
-	if err := manager.GetInterfaces(&interfaces); err != nil {
-		if interfaces != nil {
-			ole.SafeArrayDestroy(interfaces)
+		if interfaces == nil {
+			notFound = true
+			return false, nil
 		}
-		// Windows 7-11 return HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when no
-		// Mobile Broadband interface exists, despite the older API table not
-		// documenting that result. No attachment is a successful empty probe.
-		if errors.Is(err, syscall.Errno(foundation.ERROR_NOT_FOUND)) {
-			return prober.finalizeFacts(ctx, nil)
-		}
-		return nil, fmt.Errorf("enumerate Windows MBN interfaces: %w", err)
-	}
-	if interfaces == nil {
-		return prober.finalizeFacts(ctx, nil)
-	}
-	defer ole.SafeArrayDestroy(interfaces)
+		defer ole.SafeArrayDestroy(interfaces)
 
-	lower, upper, err := bounds(interfaces)
+		lower, upper, err := bounds(interfaces)
+		if err != nil {
+			return true, err
+		}
+		list := make([]agentmodem.Fact, 0, max(0, int(upper-lower+1)))
+		for index := lower; index <= upper; index++ {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			var current *mbn.IMbnInterface
+			if err := ole.SafeArrayGetElement(interfaces, &index, unsafe.Pointer(&current)); err != nil {
+				if current != nil {
+					current.Release()
+				}
+				return true, fmt.Errorf("read Windows MBN interface array: %w", err)
+			}
+			if current == nil {
+				continue
+			}
+			fact := probeInterface(current, index)
+			current.Release()
+			if fact.ContinuityEpoch != "" {
+				if epoch, available := prober.simEvents.Epoch(fact.AttachmentID); available {
+					fact.ContinuityEpoch = fmt.Sprintf("%s:mbn-sim-event:%d", fact.ContinuityEpoch, epoch)
+				} else if fact.SIM.State == agentmodem.SIMReady || fact.SIM.State == agentmodem.SIMLocked {
+					fact.ContinuityEpoch = ""
+					fact.Condition = agentmodem.DeviceDegraded
+					fact.LastContinuityIssue = "sim_event_source_failed"
+					fact.Detail = bounded(strings.Trim(strings.Join([]string{fact.Detail,
+						"Windows MBN SIM event subscription is unavailable"}, "; "), "; "))
+				}
+			}
+			list = append(list, fact)
+		}
+		observed = list
+		return false, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	facts = make([]agentmodem.Fact, 0, max(0, int(upper-lower+1)))
-	for index := lower; index <= upper; index++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var current *mbn.IMbnInterface
-		if err := ole.SafeArrayGetElement(interfaces, &index, unsafe.Pointer(&current)); err != nil {
-			if current != nil {
-				current.Release()
-			}
-			return nil, fmt.Errorf("read Windows MBN interface array: %w", err)
-		}
-		if current == nil {
-			continue
-		}
-		fact := probeInterface(current, index)
-		current.Release()
-		if fact.ContinuityEpoch != "" {
-			if epoch, available := prober.simEvents.Epoch(fact.AttachmentID); available {
-				fact.ContinuityEpoch = fmt.Sprintf("%s:mbn-sim-event:%d", fact.ContinuityEpoch, epoch)
-			} else if fact.SIM.State == agentmodem.SIMReady || fact.SIM.State == agentmodem.SIMLocked {
-				fact.ContinuityEpoch = ""
-				fact.Condition = agentmodem.DeviceDegraded
-				fact.LastContinuityIssue = "sim_event_source_failed"
-				fact.Detail = bounded(strings.Trim(strings.Join([]string{fact.Detail,
-					"Windows MBN SIM event subscription is unavailable"}, "; "), "; "))
-			}
-		}
-		facts = append(facts, fact)
+	if notFound {
+		return prober.finalizeFacts(ctx, nil)
 	}
-	return prober.finalizeFacts(ctx, facts)
+	return prober.finalizeFacts(ctx, observed)
 }
 
 func (prober *Prober) finalizeFacts(ctx context.Context, observed []agentmodem.Fact) ([]agentmodem.Fact, error) {
@@ -289,11 +295,15 @@ func (prober *Prober) Close() error {
 	for _, current := range prober.data {
 		errs = append(errs, current.borrow.Close())
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		errs = append(errs, disconnectData(ctx, current.target.AttachmentID))
+		errs = append(errs, prober.disconnectData(ctx, current.target.AttachmentID))
 		cancel()
 	}
 	prober.data = map[string]*dataBorrow{}
 	prober.rawSources.Reset()
+	if prober.com != nil {
+		errs = append(errs, prober.com.Close())
+		prober.com = nil
+	}
 	if prober.at != nil {
 		errs = append(errs, prober.at.Close())
 	}
@@ -307,6 +317,167 @@ func (prober *Prober) Close() error {
 		errs = append(errs, prober.simEvents.Close())
 	}
 	return errors.Join(errs...)
+}
+
+var errCOMWorkerClosed = errors.New("Windows MBN COM worker is closed")
+
+type comOps struct {
+	init    func() error
+	uninit  func()
+	create  func() (any, error)
+	release func(any)
+}
+
+func defaultCOMOps() comOps {
+	return comOps{
+		init: func() error {
+			_, err := com.CoInitializeEx(uint32(com.COINIT_MULTITHREADED))
+			return err
+		},
+		uninit: func() {
+			com.CoUninitialize()
+		},
+		create: func() (any, error) {
+			var root *win32.IUnknown
+			if err := com.CoCreateInstance(
+				&clsidMbnInterfaceManager, nil, com.CLSCTX_INPROC_SERVER,
+				&mbn.IID_IMbnInterfaceManager, &root,
+			); err != nil {
+				if root != nil {
+					root.Release()
+				}
+				return nil, fmt.Errorf("create Windows MBN interface manager: %w", err)
+			}
+			return win32.Cast[mbn.IMbnInterfaceManager](root), nil
+		},
+		release: func(value any) {
+			if value != nil {
+				value.(*mbn.IMbnInterfaceManager).Release()
+			}
+		},
+	}
+}
+
+type comRequest struct {
+	ctx  context.Context
+	fn   func(manager any) (reset bool, err error)
+	done chan error
+}
+
+type comWorker struct {
+	ops       comOps
+	requests  chan comRequest
+	closeCh   chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newCOMWorker(ops comOps) *comWorker {
+	worker := &comWorker{
+		ops:      ops,
+		requests: make(chan comRequest),
+		closeCh:  make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	go worker.run()
+	return worker
+}
+
+func (worker *comWorker) run() {
+	defer close(worker.done)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	initialized := false
+	var manager any
+	defer func() {
+		if manager != nil {
+			worker.ops.release(manager)
+			manager = nil
+		}
+		if initialized {
+			worker.ops.uninit()
+		}
+	}()
+
+	for {
+		select {
+		case <-worker.closeCh:
+			return
+		case req := <-worker.requests:
+			if err := req.ctx.Err(); err != nil {
+				req.done <- err
+				continue
+			}
+			if !initialized {
+				if err := worker.ops.init(); err != nil {
+					req.done <- fmt.Errorf("initialize Windows MBN COM apartment: %w", err)
+					continue
+				}
+				initialized = true
+			}
+			if manager == nil {
+				created, err := worker.ops.create()
+				if err != nil {
+					req.done <- err
+					continue
+				}
+				manager = created
+			}
+			reset, err := req.fn(manager)
+			if reset && manager != nil {
+				worker.ops.release(manager)
+				manager = nil
+			}
+			req.done <- err
+		}
+	}
+}
+
+func (worker *comWorker) Do(ctx context.Context, fn func(manager any) (reset bool, err error)) error {
+	if worker == nil {
+		return errCOMWorkerClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req := comRequest{
+		ctx:  ctx,
+		fn:   fn,
+		done: make(chan error, 1),
+	}
+	select {
+	case <-worker.closeCh:
+		return errCOMWorkerClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	case worker.requests <- req:
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-worker.done:
+		return errCOMWorkerClosed
+	}
+}
+
+func (worker *comWorker) doMBN(ctx context.Context, fn func(*mbn.IMbnInterfaceManager) (bool, error)) error {
+	return worker.Do(ctx, func(manager any) (bool, error) {
+		return fn(manager.(*mbn.IMbnInterfaceManager))
+	})
+}
+
+func (worker *comWorker) Close() error {
+	if worker == nil {
+		return nil
+	}
+	worker.closeOnce.Do(func() {
+		close(worker.closeCh)
+	})
+	<-worker.done
+	return nil
 }
 
 func (prober *Prober) recoverRawHandoff(ctx context.Context, facts []agentmodem.Fact,

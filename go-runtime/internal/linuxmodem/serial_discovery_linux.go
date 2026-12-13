@@ -106,7 +106,7 @@ func discoverSerialModems(sysRoot string, profiles []serialModemProfile) ([]seri
 		}
 		serial, _ := os.ReadFile(filepath.Join(path, "serial"))
 		identity := strings.TrimSpace(string(serial))
-		if identity == "" {
+		if identity == "" || isPlaceholderUSBSerial(identity) {
 			identity = node.Name()
 		}
 		id := strings.Trim(legacyModemSlug.ReplaceAllString(vid+"-"+pid+"-"+identity, "-"), "-")
@@ -118,4 +118,8 @@ func discoverSerialModems(sysRoot string, profiles []serialModemProfile) ([]seri
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result, nil
+}
+
+func isPlaceholderUSBSerial(serial string) bool {
+	return strings.EqualFold(strings.TrimSpace(serial), "Android")
 }

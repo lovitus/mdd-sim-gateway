@@ -356,9 +356,8 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	if featureEnabled(request.Header.Get(agentCapabilitiesHeader), AgentRestartFeature) {
 		features = append(features, AgentRestartFeature)
 	}
-	if len(features) != 0 {
-		response.Header().Set(agentFeaturesHeader, strings.Join(features, ","))
-	}
+	wireFeatures := append(append([]string(nil), features...), readerDiagnosticFeature)
+	response.Header().Set(agentFeaturesHeader, strings.Join(wireFeatures, ","))
 	socket, err := websocket.Accept(response, request, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
 	})

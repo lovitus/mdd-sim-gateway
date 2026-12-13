@@ -732,6 +732,170 @@ func TestBrowserStateSupportsMultiplePeersAndClosesRevokedSessions(t *testing.T)
 	}
 }
 
+func TestBrowserStateDeduplicatesUnchangedSnapshotsAndDeliversChanges(t *testing.T) {
+	receivedAt := time.Unix(1_800_000_000, 0).UTC()
+	var clock atomic.Int64
+	clock.Store(receivedAt.Add(time.Second).UnixNano())
+	replay := testReplay(t, receivedAt)
+	verifier := &toggleBrowserVerifier{}
+	verifier.allowed.Store(true)
+	server := NewServer(replay, func() time.Time { return time.Unix(0, clock.Load()).UTC() }, WithBrowserControl(verifier))
+	server.browserEvery = 15 * time.Millisecond
+	httpServer := httptest.NewServer(server)
+	defer httpServer.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	socket, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http")+"/v1/browser/ws",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {httpServer.URL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.CloseNow()
+
+	var first BrowserSnapshot
+	if err := wsjson.Read(ctx, socket, &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Type != "browser.snapshot" || first.Sequence != 1 {
+		t.Fatalf("unexpected first frame: %+v", first)
+	}
+
+	type frameResult struct {
+		raw map[string]json.RawMessage
+		err error
+	}
+	frames := make(chan frameResult, 8)
+	go func() {
+		for {
+			var raw map[string]json.RawMessage
+			err := wsjson.Read(ctx, socket, &raw)
+			frames <- frameResult{raw: raw, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// Several browserEvery ticks with unchanged state must not emit redundant snapshots.
+	select {
+	case got := <-frames:
+		t.Fatalf("expected no frame on unchanged state between heartbeats, got frame=%v err=%v", got.raw, got.err)
+	case <-time.After(90 * time.Millisecond):
+	}
+
+	// State mutation must immediately emit a full browser.snapshot with sequence == 2.
+	if _, err := replay.Apply(events.Record{
+		ReceivedAt: receivedAt.Add(2 * time.Second),
+		Epoch:      1,
+		Event: events.Event{
+			SchemaVersion: events.SchemaVersion,
+			EventID:       "intent-2",
+			LineID:        "line-1",
+			ProducerRole:  events.RoleCore,
+			ProducerID:    "core-1",
+			Layer:         state.LayerIntent,
+			Condition:     state.ConditionFailed,
+			Available:     false,
+			Code:          "line_disabled",
+			Generation:    "config-2",
+			Sequence:      2,
+			ObservedAt:    receivedAt.Add(2 * time.Second),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-frames:
+		if got.err != nil {
+			t.Fatalf("read changed frame: %v", got.err)
+		}
+		var typ string
+		if err := json.Unmarshal(got.raw["type"], &typ); err != nil || typ != "browser.snapshot" {
+			t.Fatalf("expected browser.snapshot on change, got type=%q raw=%v", typ, got.raw)
+		}
+		var seq uint64
+		if err := json.Unmarshal(got.raw["sequence"], &seq); err != nil || seq != 2 {
+			t.Fatalf("expected contiguous sequence=2, got %d", seq)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for changed browser.snapshot")
+	}
+}
+
+func TestBrowserStateEmitsMinimalHeartbeatEnvelopeAtIntervalAndIgnoresClockOnlyChanges(t *testing.T) {
+	receivedAt := time.Unix(1_800_000_000, 0).UTC()
+	var clock atomic.Int64
+	clock.Store(receivedAt.Add(time.Second).UnixNano())
+	replay := testReplay(t, receivedAt)
+	verifier := &toggleBrowserVerifier{}
+	verifier.allowed.Store(true)
+
+	server := NewServer(replay, func() time.Time { return time.Unix(0, clock.Load()).UTC() }, WithBrowserControl(verifier))
+	server.browserEvery = 10 * time.Millisecond
+	server.browserHeartbeatEvery = 45 * time.Millisecond
+	httpServer := httptest.NewServer(server)
+	defer httpServer.Close()
+
+	// Verify browserDigest ignores At and Sequence while detecting business changes.
+	base := BrowserSnapshot{
+		Type: "browser.snapshot", SchemaVersion: 1, Sequence: 1, At: receivedAt,
+		Lines: []events.LineProjection{{LineID: "line-1"}},
+	}
+	altTimeSeq := base
+	altTimeSeq.Sequence = 99
+	altTimeSeq.At = receivedAt.Add(time.Minute)
+	d1, err := browserDigest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := browserDigest(altTimeSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1 != d2 {
+		t.Fatal("browserDigest differed when only At and Sequence changed")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	socket, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http")+"/v1/browser/ws",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {httpServer.URL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.CloseNow()
+
+	var first map[string]json.RawMessage
+	if err := wsjson.Read(ctx, socket, &first); err != nil {
+		t.Fatal(err)
+	}
+	if string(first["type"]) != `"browser.snapshot"` || string(first["sequence"]) != "1" {
+		t.Fatalf("unexpected first frame: %v", first)
+	}
+	for _, key := range []string{"lines", "agents", "catalog"} {
+		if _, ok := first[key]; !ok {
+			t.Fatalf("browser.snapshot missing required field %q", key)
+		}
+	}
+
+	// Advance clock slightly (within TTL) so At changes without any business state change.
+	clock.Store(receivedAt.Add(2 * time.Second).UnixNano())
+	var second map[string]json.RawMessage
+	if err := wsjson.Read(ctx, socket, &second); err != nil {
+		t.Fatal(err)
+	}
+	if string(second["type"]) != `"browser.heartbeat"` || string(second["sequence"]) != "2" || string(second["schema_version"]) != "1" {
+		t.Fatalf("expected browser.heartbeat seq=2, got %v", second)
+	}
+	for _, forbidden := range []string{"lines", "agents", "messages", "catalog", "devices", "cellular_calls", "cellular_call_error"} {
+		if _, exists := second[forbidden]; exists {
+			t.Fatalf("browser.heartbeat unexpectedly included field %q", forbidden)
+		}
+	}
+}
+
 func fact(t *testing.T, projection events.LineProjection, layer state.Layer) state.FactView {
 	t.Helper()
 	for _, item := range projection.Facts {

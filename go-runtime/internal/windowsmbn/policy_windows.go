@@ -73,7 +73,7 @@ func (prober *Prober) SetPolicyRadio(ctx context.Context, target agentpolicy.Tar
 	if err != nil || !exactPolicyTarget(facts, target) {
 		return agentpolicyTargetError(err)
 	}
-	_, err = withMBNInterface(ctx, target.AttachmentID, func(value *mbn.IMbnInterface) (string, error) {
+	_, err = prober.withMBNInterface(ctx, target.AttachmentID, func(value *mbn.IMbnInterface) (string, error) {
 		radio, err := query[mbn.IMbnRadio](value, &mbn.IID_IMbnRadio)
 		if err != nil {
 			return "", err
@@ -105,7 +105,9 @@ func (prober *Prober) SetPolicyRadio(ctx context.Context, target agentpolicy.Tar
 			if !time.Now().Before(deadline) {
 				return "", errors.New("Windows MBN radio state did not converge")
 			}
-			time.Sleep(200 * time.Millisecond)
+			if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+				return "", err
+			}
 		}
 	})
 	return err
@@ -119,7 +121,7 @@ func (prober *Prober) ListPolicyProfiles(ctx context.Context, target agentpolicy
 		return nil, agentpolicyTargetError(err)
 	}
 	var result []agentpolicy.ProfileView
-	_, err = withMBNInterface(ctx, target.AttachmentID, func(value *mbn.IMbnInterface) (string, error) {
+	_, err = prober.withMBNInterface(ctx, target.AttachmentID, func(value *mbn.IMbnInterface) (string, error) {
 		profiles, err := connectionProfiles(value)
 		if err != nil {
 			return "", err
@@ -167,7 +169,7 @@ func (prober *Prober) SavePolicyProfile(ctx context.Context, target agentpolicy.
 	if err != nil {
 		return err
 	}
-	_, err = withMBNInterface(ctx, target.AttachmentID, func(value *mbn.IMbnInterface) (string, error) {
+	_, err = prober.withMBNInterface(ctx, target.AttachmentID, func(value *mbn.IMbnInterface) (string, error) {
 		manager, err := openProfileManager()
 		if err != nil {
 			return "", err
@@ -217,11 +219,26 @@ func waitPolicyProfile(ctx context.Context, value *mbn.IMbnInterface, desired ag
 		if !time.Now().Before(deadline) {
 			return errors.Join(errors.New("Windows MBN profile postcondition was not observed"), last)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+			return err
 		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

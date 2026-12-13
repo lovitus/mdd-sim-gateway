@@ -3,6 +3,8 @@ package agentpolicy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -44,6 +46,7 @@ func (manager *Manager) BindInitialDefaults(defaults *InitialDefaults) error {
 	}
 	manager.initialDefaults = copy
 	manager.defaultsReceived = true
+	manager.obsValid = false
 	return nil
 }
 
@@ -51,10 +54,24 @@ func (manager *Manager) ClearInitialDefaults() {
 	manager.mu.Lock()
 	manager.initialDefaults = nil
 	manager.defaultsReceived = false
+	manager.obsValid = false
 	manager.mu.Unlock()
 }
 
 func (store *Store) discoveryBaselineEstablished() (bool, error) {
+	store.mu.RLock()
+	if store.baselineKnown {
+		ready := store.baselineReady
+		store.mu.RUnlock()
+		return ready, nil
+	}
+	store.mu.RUnlock()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.baselineKnown {
+		return store.baselineReady, nil
+	}
 	found := false
 	err := store.db.View(func(tx *bolt.Tx) error {
 		marker := tx.Bucket(bucketMeta).Get(discoveryBaselineKey)
@@ -67,7 +84,74 @@ func (store *Store) discoveryBaselineEstablished() (bool, error) {
 		found = true
 		return nil
 	})
+	if err == nil {
+		store.baselineKnown = true
+		store.baselineReady = found
+	}
 	return found, err
+}
+
+func observationDigest(mutationRev uint64, initialDefaults bool, defaults *InitialDefaults, equipment, protected []string) [32]byte {
+	hasher := sha256.New()
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], mutationRev)
+	hasher.Write(buf[:])
+	if initialDefaults {
+		hasher.Write([]byte{1})
+	} else {
+		hasher.Write([]byte{0})
+	}
+	if defaults == nil {
+		hasher.Write([]byte{0})
+	} else {
+		hasher.Write([]byte{1})
+		binary.BigEndian.PutUint64(buf[:], uint64(len(defaults.Authority)))
+		hasher.Write(buf[:])
+		hasher.Write([]byte(defaults.Authority))
+		binary.BigEndian.PutUint64(buf[:], defaults.Revision)
+		hasher.Write(buf[:])
+		var flags byte
+		if defaults.ConnectionEnabled {
+			flags |= 1 << 0
+		}
+		if defaults.FlightMode {
+			flags |= 1 << 1
+		}
+		if defaults.RoamingEnabled {
+			flags |= 1 << 2
+		}
+		if defaults.VoWiFiEnabled {
+			flags |= 1 << 3
+		}
+		hasher.Write([]byte{flags})
+	}
+	writeSortedUnique := func(tag byte, values []string) {
+		hasher.Write([]byte{tag})
+		sorted := append([]string(nil), values...)
+		sort.Strings(sorted)
+		prev := ""
+		for i, value := range sorted {
+			if i > 0 && value == prev {
+				continue
+			}
+			prev = value
+			binary.BigEndian.PutUint64(buf[:], uint64(len(value)))
+			hasher.Write(buf[:])
+			hasher.Write([]byte(value))
+		}
+	}
+	writeSortedUnique('e', equipment)
+	writeSortedUnique('p', protected)
+	var sum [32]byte
+	copy(sum[:], hasher.Sum(nil))
+	return sum
+}
+
+func equalInitialDefaults(a, b *InitialDefaults) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (manager *Manager) observeDiscovery(facts []agentmodem.Fact) {
@@ -82,6 +166,7 @@ func (manager *Manager) observeDiscovery(facts []agentmodem.Fact) {
 		}
 	}
 	var records []Discovery
+	var observedRev uint64
 	manager.mu.RLock()
 	received := manager.defaultsReceived
 	var defaults *InitialDefaults
@@ -98,17 +183,31 @@ func (manager *Manager) observeDiscovery(facts []agentmodem.Fact) {
 			err = errors.New("initial Agent enrollment awaits Core defaults")
 		}
 	}
+	useDefaults := manager.config.InitialInventoryDefaults && received
 	if err == nil {
-		records, err = manager.config.Store.observeEquipmentForEnrollment(equipment, protected, manager.config.Now(), defaults, manager.config.InitialInventoryDefaults && received)
+		rev := manager.config.Store.currentMutationRev()
+		digest := observationDigest(rev, useDefaults, defaults, equipment, protected)
+		manager.mu.RLock()
+		if manager.discoveryErr == nil && manager.obsValid && manager.obsDigest == digest {
+			manager.mu.RUnlock()
+			return
+		}
+		manager.mu.RUnlock()
+		records, observedRev, err = manager.config.Store.observeEquipmentForEnrollmentWithRev(equipment, protected, manager.config.Now(), defaults, useDefaults)
 	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	manager.discoveryErr = err
 	manager.discovery = nil
+	manager.obsValid = false
 	if err == nil {
 		manager.discovery = make(map[string]Discovery, len(records))
 		for _, record := range records {
 			manager.discovery[record.EquipmentID] = record
+		}
+		if manager.defaultsReceived == received && equalInitialDefaults(manager.initialDefaults, defaults) {
+			manager.obsDigest = observationDigest(observedRev, useDefaults, defaults, equipment, protected)
+			manager.obsValid = true
 		}
 	}
 }
@@ -157,6 +256,8 @@ func (store *Store) initializeDiscoveredPolicy(equipmentID, cardID string, expec
 	if !validPair(equipmentID, cardID) || expected.Validate() != nil {
 		return Policy{}, false, errors.New("invalid default initialization identity")
 	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	var result Policy
 	created := false
 	canInitialize := false
@@ -238,6 +339,17 @@ func (store *Store) initializeDiscoveredPolicy(equipmentID, cardID string, expec
 	if errors.Is(err, errNoPolicyStoreMutation) {
 		err = nil
 	}
+	cacheKey := string(pairKey(equipmentID, cardID))
+	if store.policies == nil {
+		store.policies = make(map[string]cachedPolicy)
+	}
+	if err == nil && created {
+		store.policies[cacheKey] = cachedPolicy{found: true, policy: result}
+		store.mutationRev++
+	} else if err != nil {
+		delete(store.policies, cacheKey)
+		store.mutationRev++
+	}
 	return result, created, err
 }
 
@@ -289,13 +401,18 @@ func (store *Store) observeEquipment(equipment, protected []string, observedAt t
 }
 
 func (store *Store) observeEquipmentForEnrollment(equipment, protected []string, observedAt time.Time, defaults *InitialDefaults, initialDefaults bool) ([]Discovery, error) {
+	records, _, err := store.observeEquipmentForEnrollmentWithRev(equipment, protected, observedAt, defaults, initialDefaults)
+	return records, err
+}
+
+func (store *Store) observeEquipmentForEnrollmentWithRev(equipment, protected []string, observedAt time.Time, defaults *InitialDefaults, initialDefaults bool) ([]Discovery, uint64, error) {
 	if defaults != nil {
 		if err := defaults.Validate(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if observedAt.IsZero() {
-		return nil, errors.New("equipment observation time is required")
+		return nil, 0, errors.New("equipment observation time is required")
 	}
 	validID := func(id string) bool {
 		return len(id) >= 14 && len(id) <= 16 && strings.IndexFunc(id, func(r rune) bool { return r < '0' || r > '9' }) < 0
@@ -303,19 +420,21 @@ func (store *Store) observeEquipmentForEnrollment(equipment, protected []string,
 	current, protect := map[string]bool{}, map[string]bool{}
 	for _, id := range equipment {
 		if !validID(id) {
-			return nil, errors.New("invalid discovered equipment identity")
+			return nil, 0, errors.New("invalid discovered equipment identity")
 		}
 		current[id] = true
 	}
 	for _, id := range protected {
 		if !validID(id) {
-			return nil, errors.New("invalid protected equipment identity")
+			return nil, 0, errors.New("invalid protected equipment identity")
 		}
 		protect[id] = true
 	}
 	var result []Discovery
+	var observedRev uint64
 	needsUpdate := false
-	if err := store.db.View(func(tx *bolt.Tx) error {
+	store.mu.RLock()
+	viewErr := store.db.View(func(tx *bolt.Tx) error {
 		records, updates, createBucket, writeBaseline, err := planEquipmentDiscovery(
 			tx, current, protect, observedAt, defaults, initialDefaults)
 		if err != nil {
@@ -327,10 +446,19 @@ func (store *Store) observeEquipmentForEnrollment(equipment, protected []string,
 		}
 		result = records
 		return nil
-	}); err != nil {
-		return nil, err
+	})
+	if viewErr == nil && !needsUpdate {
+		observedRev = store.mutationRev
+	}
+	hook := store.afterObserve
+	store.mu.RUnlock()
+	if viewErr != nil {
+		return nil, 0, viewErr
 	}
 	if needsUpdate {
+		store.mu.Lock()
+		mutated := false
+		wroteBaseline := false
 		err := store.db.Update(func(tx *bolt.Tx) error {
 			records, updates, createBucket, writeBaseline, err := planEquipmentDiscovery(
 				tx, current, protect, observedAt, defaults, initialDefaults)
@@ -359,15 +487,31 @@ func (store *Store) observeEquipmentForEnrollment(equipment, protected []string,
 				if err := tx.Bucket(bucketMeta).Put(discoveryBaselineKey, []byte{1}); err != nil {
 					return err
 				}
+				wroteBaseline = true
 			}
+			mutated = true
 			return nil
 		})
-		if err != nil && !errors.Is(err, errNoPolicyStoreMutation) {
-			return nil, err
+		if mutated {
+			store.mutationRev++
 		}
+		if err == nil && wroteBaseline {
+			store.baselineKnown = true
+			store.baselineReady = true
+		} else if err != nil && !errors.Is(err, errNoPolicyStoreMutation) {
+			store.baselineKnown = false
+			store.mu.Unlock()
+			return nil, 0, err
+		}
+		observedRev = store.mutationRev
+		hook = store.afterObserve
+		store.mu.Unlock()
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].EquipmentID < result[j].EquipmentID })
-	return result, nil
+	if hook != nil {
+		hook()
+	}
+	return result, observedRev, nil
 }
 
 func planEquipmentDiscovery(tx *bolt.Tx, current, baseProtect map[string]bool, observedAt time.Time,

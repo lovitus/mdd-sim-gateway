@@ -43,14 +43,22 @@ type AudioDevice interface {
 // Rechunker is a deterministic FIFO that accumulates arbitrary-sized capture
 // buffers and emits exact 320-byte (160-sample @ 8 kHz S16LE mono) frames.
 // Non-320-byte frames are never emitted.
+//
+// The frame slice passed to emit is backed by an internal scratch buffer valid
+// only for the duration of the emit call; callers that retain frames
+// asynchronously must copy them.
 type Rechunker struct {
-	mu  sync.Mutex
-	buf []byte
+	emitMu   sync.Mutex
+	mu       sync.Mutex
+	buf      []byte
+	head     int
+	count    int
+	frameBuf [FrameBytes]byte
 }
 
 // NewRechunker constructs a capture FIFO pre-sized for low-churn frame extraction.
 func NewRechunker() *Rechunker {
-	return &Rechunker{buf: make([]byte, 0, FrameBytes*4)}
+	return &Rechunker{buf: make([]byte, FrameBytes*8)}
 }
 
 // Push appends pcm bytes and emits zero or more exact 320-byte frames via emit.
@@ -58,19 +66,57 @@ func (r *Rechunker) Push(pcm []byte, emit func(frame []byte)) {
 	if len(pcm) == 0 || emit == nil {
 		return
 	}
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+
 	r.mu.Lock()
-	r.buf = append(r.buf, pcm...)
-	var ready [][]byte
-	for len(r.buf) >= FrameBytes {
-		frame := make([]byte, FrameBytes)
-		copy(frame, r.buf[:FrameBytes])
-		remaining := copy(r.buf, r.buf[FrameBytes:])
-		r.buf = r.buf[:remaining]
-		ready = append(ready, frame)
+	if len(r.buf) == 0 {
+		r.buf = make([]byte, FrameBytes*8)
 	}
+	if len(pcm) > len(r.buf)-r.count {
+		needed := r.count + len(pcm)
+		newCap := len(r.buf) * 2
+		for newCap < needed {
+			newCap *= 2
+		}
+		newBuf := make([]byte, newCap)
+		if r.count > 0 {
+			first := min(r.count, len(r.buf)-r.head)
+			copy(newBuf, r.buf[r.head:r.head+first])
+			if first < r.count {
+				copy(newBuf[first:], r.buf[:r.count-first])
+			}
+		}
+		r.buf = newBuf
+		r.head = 0
+	}
+	capacity := len(r.buf)
+	tail := (r.head + r.count) % capacity
+	first := min(len(pcm), capacity-tail)
+	copy(r.buf[tail:], pcm[:first])
+	if first < len(pcm) {
+		copy(r.buf, pcm[first:])
+	}
+	r.count += len(pcm)
 	r.mu.Unlock()
-	for _, frame := range ready {
-		emit(frame)
+
+	for {
+		r.mu.Lock()
+		if r.count < FrameBytes {
+			r.mu.Unlock()
+			return
+		}
+		capBuf := len(r.buf)
+		first := min(FrameBytes, capBuf-r.head)
+		copy(r.frameBuf[:first], r.buf[r.head:r.head+first])
+		if first < FrameBytes {
+			copy(r.frameBuf[first:], r.buf[:FrameBytes-first])
+		}
+		r.head = (r.head + FrameBytes) % capBuf
+		r.count -= FrameBytes
+		r.mu.Unlock()
+
+		emit(r.frameBuf[:])
 	}
 }
 
@@ -78,13 +124,14 @@ func (r *Rechunker) Push(pcm []byte, emit func(frame []byte)) {
 func (r *Rechunker) Buffered() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.buf)
+	return r.count
 }
 
 // Reset discards any buffered partial frame.
 func (r *Rechunker) Reset() {
 	r.mu.Lock()
-	r.buf = r.buf[:0]
+	r.head = 0
+	r.count = 0
 	r.mu.Unlock()
 }
 

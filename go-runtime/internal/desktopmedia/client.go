@@ -123,6 +123,13 @@ func NormalizePin(value string) (string, error) {
 	return pintls.NormalizePin(value)
 }
 
+// silenceFrame is an immutable, shared 320-byte zero PCM frame emitted while muted.
+var silenceFrame = make([]byte, FrameBytes)
+
+func isSilenceFrame(frame []byte) bool {
+	return len(frame) == FrameBytes && &frame[0] == &silenceFrame[0]
+}
+
 // Client manages one authenticated browser-media or cellular-browser-media WebSocket session.
 type Client struct {
 	cfg        Config
@@ -130,9 +137,10 @@ type Client struct {
 	origin     string
 	httpClient *http.Client
 
-	rechunker *Rechunker
-	downlink  *RingBuffer
-	uplink    chan []byte
+	rechunker  *Rechunker
+	downlink   *RingBuffer
+	uplink     chan []byte
+	uplinkPool chan []byte
 
 	captureCallbacks  atomic.Uint64
 	playbackCallbacks atomic.Uint64
@@ -196,6 +204,15 @@ func NewClient(cfg Config) (*Client, error) {
 	if ringBytes <= 0 {
 		ringBytes = MaxRingBytes
 	}
+	uplinkCap := max(16, ringBytes/FrameBytes)
+	slotCount := uplinkCap + 2
+	slotBacking := make([]byte, slotCount*FrameBytes)
+	uplinkPool := make(chan []byte, slotCount)
+	for i := 0; i < slotCount; i++ {
+		start := i * FrameBytes
+		end := start + FrameBytes
+		uplinkPool <- slotBacking[start:end:end]
+	}
 	return &Client{
 		cfg:        cfg,
 		wsURL:      wsURL,
@@ -203,7 +220,8 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient: httpClient,
 		rechunker:  NewRechunker(),
 		downlink:   NewRingBuffer(ringBytes),
-		uplink:     make(chan []byte, max(16, ringBytes/FrameBytes)),
+		uplink:     make(chan []byte, uplinkCap),
+		uplinkPool: uplinkPool,
 		readyCh:    make(chan struct{}),
 		doneCh:     make(chan struct{}),
 	}, nil
@@ -318,14 +336,37 @@ func (c *Client) handleCapture(pcm []byte) {
 			return
 		}
 		if c.muted.Load() {
-			frame = make([]byte, FrameBytes)
+			select {
+			case c.uplink <- silenceFrame:
+			default:
+				// Never block a real-time audio capture callback on network backpressure.
+			}
+			return
 		}
+		var slot []byte
 		select {
-		case c.uplink <- frame:
+		case slot = <-c.uplinkPool:
 		default:
-			// Never block a real-time audio capture callback on network backpressure.
+			// All uplink slots are in flight; never block or overwrite queued frames.
+			return
+		}
+		copy(slot, frame)
+		select {
+		case c.uplink <- slot:
+		default:
+			c.releaseUplinkSlot(slot)
 		}
 	})
+}
+
+func (c *Client) releaseUplinkSlot(frame []byte) {
+	if len(frame) != FrameBytes || isSilenceFrame(frame) {
+		return
+	}
+	select {
+	case c.uplinkPool <- frame:
+	default:
+	}
 }
 
 func (c *Client) handlePlayback(out []byte) int {
@@ -579,9 +620,12 @@ func (c *Client) runOnce(ctx context.Context, resume bool) error {
 				return
 			case frame := <-c.uplink:
 				if !c.started.Load() {
+					c.releaseUplinkSlot(frame)
 					continue
 				}
-				if err := writeBinary(frame); err != nil {
+				err := writeBinary(frame)
+				c.releaseUplinkSlot(frame)
+				if err != nil {
 					errCh <- err
 					return
 				}

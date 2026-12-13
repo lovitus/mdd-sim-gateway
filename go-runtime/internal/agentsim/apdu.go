@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 )
@@ -88,14 +89,79 @@ func readICCID(ctx context.Context, card Card) (string, error) {
 	return cardID, nil
 }
 
+type dirAIDCache struct {
+	mu         sync.Mutex
+	generation string
+	atr        []byte
+	cardID     string
+	aids       []string
+	loaded     bool
+}
+
+func (cache *dirAIDCache) get(generation string, atr []byte, cardID string) ([]string, bool) {
+	if cache == nil {
+		return nil, false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if !cache.loaded || generation == "" || cache.generation != generation ||
+		cache.cardID != cardID || !bytes.Equal(cache.atr, atr) {
+		return nil, false
+	}
+	return append([]string(nil), cache.aids...), true
+}
+
+func (cache *dirAIDCache) set(generation string, atr []byte, cardID string, aids []string) {
+	if cache == nil || generation == "" {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.generation = generation
+	cache.atr = append([]byte(nil), atr...)
+	cache.cardID = cardID
+	cache.aids = append([]string(nil), aids...)
+	cache.loaded = true
+}
+
+func (cache *dirAIDCache) invalidate() {
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.generation = ""
+	cache.atr = nil
+	cache.cardID = ""
+	cache.aids = nil
+	cache.loaded = false
+}
+
 func selectApplication(ctx context.Context, card Card, application agentlink.AKAApplication) error {
+	return selectApplicationWithCache(ctx, card, application, nil, "", nil, "")
+}
+
+func selectApplicationWithCache(ctx context.Context, card Card, application agentlink.AKAApplication,
+	cache *dirAIDCache, generation string, atr []byte, cardID string) error {
 	prefix := usimAIDPrefix
 	if application == agentlink.AKAApplicationISIM {
 		prefix = isimAIDPrefix
 	}
-	aids, directoryErr := readDirectoryAIDs(ctx, card)
-	if directoryErr != nil && !isAPDUStatus(directoryErr) {
-		return directoryErr
+	var aids []string
+	fromCache := false
+	if cached, ok := cache.get(generation, atr, cardID); ok {
+		aids = cached
+		fromCache = true
+	} else {
+		var directoryErr error
+		aids, directoryErr = readDirectoryAIDs(ctx, card)
+		if directoryErr != nil && !isAPDUStatus(directoryErr) {
+			cache.invalidate()
+			return directoryErr
+		}
+		if directoryErr == nil {
+			cache.set(generation, atr, cardID, aids)
+		}
 	}
 	for _, aid := range appendMatchingAIDs(aids, prefix) {
 		decoded, err := hex.DecodeString(aid)
@@ -106,12 +172,16 @@ func selectApplication(ctx context.Context, card Card, application agentlink.AKA
 			command := append([]byte{0x00, 0xA4, 0x04, p2, byte(len(decoded))}, decoded...)
 			response, err := exchange(ctx, card, command)
 			if err != nil {
+				cache.invalidate()
 				return err
 			}
 			if response.success() || response.sw1 == 0x62 || response.sw1 == 0x63 {
 				return nil
 			}
 		}
+	}
+	if fromCache {
+		cache.invalidate()
 	}
 	return fmt.Errorf("%w: %s", errApplicationUnavailable, application)
 }

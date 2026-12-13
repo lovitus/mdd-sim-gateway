@@ -20,35 +20,89 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const pcmBufferCapacity = 8000 * 2 * 2 // two seconds of 8 kHz S16 mono
+
 type pcmBuffer struct {
-	mu   sync.Mutex
-	data []byte
+	mu       sync.Mutex
+	buf      []byte
+	head     int
+	tail     int
+	count    int
+	capacity int
+}
+
+func newPCMBuffer() *pcmBuffer {
+	return &pcmBuffer{
+		buf:      make([]byte, pcmBufferCapacity),
+		capacity: pcmBufferCapacity,
+	}
+}
+
+func (b *pcmBuffer) ensureInitLocked() {
+	if b.capacity <= 0 {
+		b.capacity = pcmBufferCapacity
+	}
+	if len(b.buf) != b.capacity {
+		b.buf = make([]byte, b.capacity)
+		b.head = 0
+		b.tail = 0
+		b.count = 0
+	}
+}
+
+func (b *pcmBuffer) len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.count
 }
 
 func (b *pcmBuffer) append(value []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	// Bound latency instead of accumulating old speech after a slow network interval.
-	const maximum = 8000 * 2 * 2 // two seconds of 8 kHz S16 mono
-	if len(value) >= maximum {
-		b.data = append(b.data[:0], value[len(value)-maximum:]...)
+	if len(value) == 0 {
 		return
 	}
-	if overflow := len(b.data) + len(value) - maximum; overflow > 0 {
-		copy(b.data, b.data[overflow:])
-		b.data = b.data[:len(b.data)-overflow]
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureInitLocked()
+	// Bound latency instead of accumulating old speech after a slow network interval.
+	if len(value) >= b.capacity {
+		copy(b.buf, value[len(value)-b.capacity:])
+		b.head = 0
+		b.tail = 0
+		b.count = b.capacity
+		return
 	}
-	b.data = append(b.data, value...)
+	if overflow := b.count + len(value) - b.capacity; overflow > 0 {
+		b.head = (b.head + overflow) % b.capacity
+		b.count -= overflow
+	}
+	first := min(len(value), b.capacity-b.tail)
+	copy(b.buf[b.tail:], value[:first])
+	if first < len(value) {
+		copy(b.buf, value[first:])
+	}
+	b.tail = (b.tail + len(value)) % b.capacity
+	b.count += len(value)
 }
 
 func (b *pcmBuffer) read(output []byte) int {
 	clear(output)
+	if len(output) == 0 {
+		return 0
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	count := copy(output, b.data)
-	copy(b.data, b.data[count:])
-	b.data = b.data[:len(b.data)-count]
-	return count
+	if b.count == 0 {
+		return 0
+	}
+	n := min(len(output), b.count)
+	first := min(n, b.capacity-b.head)
+	copy(output[:first], b.buf[b.head:b.head+first])
+	if first < n {
+		copy(output[first:n], b.buf[:n-first])
+	}
+	b.head = (b.head + n) % b.capacity
+	b.count -= n
+	return n
 }
 
 type audioTelemetry struct {
@@ -163,7 +217,7 @@ func bridge(ctx *malgo.AllocatedContext, playbackID, captureID, mediaURL, token,
 	config.Capture.Format = malgo.FormatS16
 	config.Capture.Channels = 1
 
-	downlink := &pcmBuffer{}
+	downlink := newPCMBuffer()
 	uplink := make(chan []byte, 32)
 	stopped := make(chan struct{}, 1)
 	var captureCallbacks atomic.Uint64

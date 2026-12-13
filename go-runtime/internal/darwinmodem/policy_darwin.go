@@ -43,11 +43,26 @@ func (prober *Prober) SetPolicyRadio(ctx context.Context, target agentpolicy.Tar
 		if !time.Now().Before(deadline) {
 			return errors.New("modem software radio did not converge")
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		if err := sleepContext(ctx, 250*time.Millisecond); err != nil {
+			return err
 		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

@@ -7,7 +7,11 @@ import "github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 func reportTopology(source agentlink.TopologySnapshot) agentlink.TopologySnapshot {
 	result := agentlink.NormalizeTopology(source)
 	if result.ReaderCondition != agentlink.ReaderReady {
+		result.ReaderDiagnostic = ""
 		return result
+	}
+	if len(result.Readers) != 0 {
+		result.ReaderDiagnostic = ""
 	}
 	for index, reader := range result.Readers {
 		probe := agentlink.TopologySnapshot{ReaderCondition: agentlink.ReaderReady, Readers: []agentlink.ReaderFact{reader}}
@@ -23,6 +27,7 @@ func reportTopology(source agentlink.TopologySnapshot) agentlink.TopologySnapsho
 				// Without a valid attachment fence, no per-card recovery claim is safe.
 				result.ReaderCondition = agentlink.ReaderRecovering
 				result.ReaderDetail = "topology_invalid: reader attachment identity is unavailable"
+				result.ReaderDiagnostic = ""
 				result.Readers = nil
 				return result
 			}

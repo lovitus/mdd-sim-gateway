@@ -454,7 +454,10 @@ func mdd_push_uplink_pcm(handle C.int64_t, sampleRate C.int, pcm *C.uint8_t, pcm
 		return -1
 	}
 	defer releaseRuntime(entry)
-	buf := C.GoBytes(unsafe.Pointer(pcm), pcmLen)
+	var buf []byte
+	if pcmLen > 0 {
+		buf = unsafe.Slice((*byte)(unsafe.Pointer(pcm)), int(pcmLen))
+	}
 	if err := rt.PushUplinkPCM(int(sampleRate), buf); err != nil {
 		return -2
 	}

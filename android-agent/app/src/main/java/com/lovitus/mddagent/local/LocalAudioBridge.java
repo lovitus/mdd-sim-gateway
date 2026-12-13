@@ -40,6 +40,7 @@ public final class LocalAudioBridge implements MddCoreBridge.AudioCallbacks, Aut
         this.engine = new VoiceAudioEngine(context, hardwareEnabled, 32, new VoiceAudioEngine.Callbacks() {
             @Override
             public void onUplinkFrame(byte[] pcm, int length, int sampleRate, boolean muted) {
+                if (pcm == null || length <= 0) return;
                 LocalAudioBridge.this.bridge.pushUplinkPcm(LocalAudioBridge.this.runtimeHandle, sampleRate, pcm, length);
             }
 

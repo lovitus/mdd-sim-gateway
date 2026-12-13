@@ -102,6 +102,9 @@ typedef struct {
     jmethodID mid_audio_pcm;
     jmethodID mid_on_event;
     jmethodID mid_dns_resolve;
+    pthread_mutex_t audio_buf_mu;
+    jbyteArray downlink_buf;
+    jsize downlink_buf_len;
 } mdd_jni_ctx_t;
 
 static char *extract_java_exception(JNIEnv *env) {
@@ -205,25 +208,48 @@ static void jni_audio_format(void *ctx_ptr, int sample_rate, int channels) {
 
 static void jni_audio_pcm(void *ctx_ptr, const uint8_t *pcm, int pcm_len) {
     mdd_jni_ctx_t *ctx = (mdd_jni_ctx_t *)ctx_ptr;
-    if (ctx == NULL || ctx->audio == NULL || ctx->mid_audio_pcm == NULL || pcm == NULL || pcm_len <= 0) {
+    if (ctx == NULL || ctx->audio == NULL || ctx->mid_audio_pcm == NULL ||
+            pcm == NULL || pcm_len <= 0 || pcm_len > 65536) {
         return;
     }
     JNIEnv *env = acquire_jni_env();
     if (env == NULL) {
         return;
     }
-    if ((*env)->PushLocalFrame(env, 8) < 0) {
+    pthread_mutex_lock(&ctx->audio_buf_mu);
+    if (ctx->downlink_buf == NULL || ctx->downlink_buf_len != (jsize)pcm_len) {
+        if (ctx->downlink_buf != NULL) {
+            (*env)->DeleteGlobalRef(env, ctx->downlink_buf);
+            ctx->downlink_buf = NULL;
+            ctx->downlink_buf_len = 0;
+        }
+        jbyteArray local_arr = (*env)->NewByteArray(env, (jsize)pcm_len);
+        if (local_arr == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            pthread_mutex_unlock(&ctx->audio_buf_mu);
+            return;
+        }
+        ctx->downlink_buf = (jbyteArray)(*env)->NewGlobalRef(env, local_arr);
+        (*env)->DeleteLocalRef(env, local_arr);
+        if (ctx->downlink_buf == NULL) {
+            pthread_mutex_unlock(&ctx->audio_buf_mu);
+            return;
+        }
+        ctx->downlink_buf_len = (jsize)pcm_len;
+    }
+    (*env)->SetByteArrayRegion(env, ctx->downlink_buf, 0, (jsize)pcm_len, (const jbyte *)pcm);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        pthread_mutex_unlock(&ctx->audio_buf_mu);
         return;
     }
-    jbyteArray arr = (*env)->NewByteArray(env, pcm_len);
-    if (arr != NULL) {
-        (*env)->SetByteArrayRegion(env, arr, 0, pcm_len, (const jbyte *)pcm);
-        (*env)->CallVoidMethod(env, ctx->audio, ctx->mid_audio_pcm, arr);
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-        }
+    (*env)->CallVoidMethod(env, ctx->audio, ctx->mid_audio_pcm, ctx->downlink_buf);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
     }
-    (*env)->PopLocalFrame(env, NULL);
+    pthread_mutex_unlock(&ctx->audio_buf_mu);
 }
 
 static void jni_on_event(void *ctx_ptr, const char *event_json) {
@@ -386,7 +412,9 @@ static void jni_free_ctx(void *ctx_ptr, void *unused) {
         if (ctx->audio) (*env)->DeleteGlobalRef(env, ctx->audio);
         if (ctx->events) (*env)->DeleteGlobalRef(env, ctx->events);
         if (ctx->dns) (*env)->DeleteGlobalRef(env, ctx->dns);
+        if (ctx->downlink_buf) (*env)->DeleteGlobalRef(env, ctx->downlink_buf);
     }
+    pthread_mutex_destroy(&ctx->audio_buf_mu);
     free(ctx);
 }
 
@@ -414,6 +442,10 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeInitRuntime(
     if (ctx == NULL) {
         return -1;
     }
+    if (pthread_mutex_init(&ctx->audio_buf_mu, NULL) != 0) {
+        free(ctx);
+        return -1;
+    }
     if (apdu != NULL) {
         ctx->apdu = (*env)->NewGlobalRef(env, apdu);
         jclass cls = (*env)->GetObjectClass(env, apdu);
@@ -437,6 +469,16 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeInitRuntime(
             clear_pending_exception(env);
             jni_free_ctx(ctx, NULL);
             return -3;
+        }
+        jbyteArray init_buf = (*env)->NewByteArray(env, 320);
+        if (init_buf != NULL) {
+            ctx->downlink_buf = (jbyteArray)(*env)->NewGlobalRef(env, init_buf);
+            (*env)->DeleteLocalRef(env, init_buf);
+            if (ctx->downlink_buf != NULL) {
+                ctx->downlink_buf_len = 320;
+            }
+        } else {
+            clear_pending_exception(env);
         }
     }
     if (events != NULL) {
@@ -643,18 +685,30 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiSendSms(JNIEnv 
 JNIEXPORT jint JNICALL
 Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativePushUplinkPcm(JNIEnv *env, jclass clazz, jlong handle, jint sampleRate, jbyteArray pcm, jint length) {
     (void)clazz;
-    if (pcm == NULL || length <= 0) {
+    if (pcm == NULL || length <= 0 || length > 65536) {
         return -1;
     }
     jsize capacity = (*env)->GetArrayLength(env, pcm);
     if (length > capacity) {
         return -1;
     }
-    jbyte *bytes = (*env)->GetByteArrayElements(env, pcm, NULL);
-    if (bytes == NULL) {
+    uint8_t stack_buf[4096];
+    uint8_t *buf = stack_buf;
+    uint8_t *heap_buf = NULL;
+    if ((size_t)length > sizeof(stack_buf)) {
+        heap_buf = (uint8_t *)malloc((size_t)length);
+        if (heap_buf == NULL) {
+            return -1;
+        }
+        buf = heap_buf;
+    }
+    (*env)->GetByteArrayRegion(env, pcm, 0, (jsize)length, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        free(heap_buf);
         return -1;
     }
-    int rc = mdd_push_uplink_pcm((int64_t)handle, (int)sampleRate, (uint8_t *)bytes, (int)length);
-    (*env)->ReleaseByteArrayElements(env, pcm, bytes, JNI_ABORT);
+    int rc = mdd_push_uplink_pcm((int64_t)handle, (int)sampleRate, buf, (int)length);
+    free(heap_buf);
     return (jint)rc;
 }

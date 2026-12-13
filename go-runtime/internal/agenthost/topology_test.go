@@ -122,3 +122,35 @@ func TestTopologyMarksAStuckReaderObservationRecovering(t *testing.T) {
 		t.Fatalf("stale topology=%+v", topology)
 	}
 }
+
+func TestTopologyPropagatesAndClearsReaderDiagnostic(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	state := &topologyState{now: func() time.Time { return now }}
+	state.observe(agentreader.Observation{
+		Condition:  agentreader.MonitorReady,
+		Diagnostic: agentlink.ReaderDiagnosticPCSCDriverMissing,
+	})
+	topology := state.snapshot(nil, time.Minute)
+	if err := topology.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if topology.ReaderDiagnostic != agentlink.ReaderDiagnosticPCSCDriverMissing {
+		t.Fatalf("expected pcsc_driver_missing, got %+v", topology)
+	}
+	// Stale observation clears ReaderDiagnostic.
+	now = now.Add(2 * time.Minute)
+	stale := state.snapshot(nil, time.Minute)
+	if stale.ReaderDiagnostic != "" {
+		t.Fatalf("stale snapshot kept diagnostic: %+v", stale)
+	}
+	// Present reader clears ReaderDiagnostic even if diagnostic string was stale.
+	now = now.Add(-2 * time.Minute)
+	state.observe(agentreader.Observation{
+		Condition: agentreader.MonitorReady,
+		Readers:   []agentreader.Reader{{Name: "reader-a", CardPresent: false}},
+	})
+	withReader := state.snapshot(nil, time.Minute)
+	if withReader.ReaderDiagnostic != "" {
+		t.Fatalf("reader present kept diagnostic: %+v", withReader)
+	}
+}

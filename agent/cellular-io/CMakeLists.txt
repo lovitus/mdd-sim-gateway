@@ -24,6 +24,25 @@ if(BUILD_TESTING)
   add_executable(mdd-at-response-test at_response.c at_response_test.c)
   target_compile_options(mdd-at-response-test PRIVATE -O2 -Wall -Wextra -Werror)
   add_test(NAME mdd-at-response-test COMMAND mdd-at-response-test)
+
+  add_executable(mdd-cellular-io-test
+    cellular_io_test.c
+    at_response.c
+    ${lwipcore_SRCS}
+    ${lwipcore4_SRCS}
+    ${lwipppp_SRCS}
+    "${LWIP_DIR}/src/netif/ethernet.c"
+  )
+  target_include_directories(mdd-cellular-io-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${LWIP_DIR}/src/include"
+    "${LWIP_DIR}/contrib/ports/unix/port/include"
+    "${LIBUSB_ROOT}/include/libusb-1.0"
+  )
+  target_compile_options(mdd-cellular-io-test PRIVATE
+    -O2 -Wall -Wextra -Werror -Wno-unused-parameter
+  )
+  add_test(NAME mdd-cellular-io-test COMMAND mdd-cellular-io-test)
 endif()
 target_include_directories(mdd-cellular-io PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"

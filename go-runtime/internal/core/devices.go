@@ -104,8 +104,6 @@ func (s *Server) devices(response http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) currentDevices() (DeviceSnapshot, error) {
-	s.deviceProjectionMu.Lock()
-	defer s.deviceProjectionMu.Unlock()
 	at := s.now().UTC()
 	statuses := []agentlink.ConnectionStatus{}
 	if s.agents != nil {
@@ -126,11 +124,37 @@ func (s *Server) currentDevices() (DeviceSnapshot, error) {
 			return DeviceSnapshot{}, err
 		}
 	}
-	snapshot := s.buildDeviceSnapshot(at, statuses, catalog, s.replay.Projections(at), rawBindings)
-	if s.devicePresentation != nil {
-		return s.devicePresentation.project(snapshot)
+	return s.currentDevicesFromSnapshot(at, statuses, catalog, s.replay.Projections(at), rawBindings)
+}
+
+func (s *Server) currentDevicesFromSnapshot(at time.Time, statuses []agentlink.ConnectionStatus,
+	catalog linecatalog.Snapshot, lines []events.LineProjection, rawBindings linecatalog.RawModemSnapshot) (DeviceSnapshot, error) {
+	rawSnapshot := s.buildDeviceSnapshot(at, statuses, catalog, lines, rawBindings)
+	if s.devicePresentation == nil {
+		return rawSnapshot, nil
 	}
-	return snapshot, nil
+	projected, hash, ok, err := s.cachedBrowserDevices(rawSnapshot.Devices)
+	if err != nil {
+		return DeviceSnapshot{}, err
+	}
+	if ok {
+		rawSnapshot.Devices = projected
+		return rawSnapshot, nil
+	}
+	s.deviceProjectionMu.Lock()
+	rev := s.devicePresentation.Revision()
+	if projected, ok := s.cachedBrowserDevicesWithHash(rev, hash); ok {
+		s.deviceProjectionMu.Unlock()
+		rawSnapshot.Devices = projected
+		return rawSnapshot, nil
+	}
+	result, projErr := s.devicePresentation.project(rawSnapshot)
+	s.deviceProjectionMu.Unlock()
+	if projErr != nil {
+		return DeviceSnapshot{}, projErr
+	}
+	s.rememberBrowserDevicesWithHash(rev, hash, result.Devices)
+	return result, nil
 }
 
 func (s *Server) buildDeviceSnapshot(at time.Time, statuses []agentlink.ConnectionStatus,
