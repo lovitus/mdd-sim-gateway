@@ -2,12 +2,10 @@ package egressprofiletest
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +14,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressconfig"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressexec"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressprobe"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 type Store interface {
@@ -86,7 +85,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.mu.Unlock()
 	}()
 	snapshot, err := handler.store.Snapshot()
-	expected, revisionErr := parseRevision(request.Header.Get("If-Match"))
+	expected, revisionErr := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if revisionErr != nil {
 		writeJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "egress_profile_test_revision_required"})
 		return
@@ -99,13 +98,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	var input struct {
 		Profile *egressconfig.Profile `json:"profile,omitempty"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 64<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil && err != io.EOF {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_egress_profile_test"})
-		return
-	}
-	if decoder.Decode(&struct{}{}) != io.EOF {
+	if decodeErr := httpx.DecodeStrictJSON(response, request, 64<<10, &input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_egress_profile_test"})
 		return
 	}
@@ -154,14 +147,6 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	writeJSON(response, http.StatusOK, map[string]any{"profile_id": profileID, "config_revision": snapshot.Revision, "result": result})
 }
 
-func parseRevision(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
-		return 0, errors.New("invalid revision")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
-}
-
 func bounded(value string) string {
 	value = strings.ToValidUTF8(value, "?")
 	if len(value) > 512 {
@@ -171,6 +156,5 @@ func bounded(value string) string {
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

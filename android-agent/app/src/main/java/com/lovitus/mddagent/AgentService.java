@@ -803,10 +803,10 @@ public final class AgentService extends Service {
             });
         });
     }
-    long accountEpoch(){return configurationEpoch;}
-    boolean canQueryMessages(){return available&&!destroyed&&api!=null;}
-    boolean messageChecking(String scope,String operation){return messageChecks.contains(scope+"\n"+operation);}
-    void reconcileMessage(String scope,String operation){
+    public long accountEpoch(){return configurationEpoch;}
+    public boolean canQueryMessages(){return available&&!destroyed&&api!=null;}
+    public boolean messageChecking(String scope,String operation){return messageChecks.contains(scope+"\n"+operation);}
+    public void reconcileMessage(String scope,String operation){
         final GatewayApi owner=api;if(!canQueryMessages()||owner==null)return;
         final String key=scope+"\n"+operation;if(!messageChecks.add(key))return;
         io.execute(()->{try{

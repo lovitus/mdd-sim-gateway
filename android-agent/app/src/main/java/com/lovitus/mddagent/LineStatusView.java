@@ -15,11 +15,11 @@ import com.lovitus.mddagent.ui.common.ThemeTokens;
 import org.json.JSONObject;
 
 /** Rich 2-line SIM / line presentation with color-coded readiness pill and middle-ellipsized ICCID. */
-final class LineStatusView extends LinearLayout {
+public final class LineStatusView extends LinearLayout {
     private final ImageView icon,chevron;
     private final RadioButton radio;
     private final TextView name,phone,summary,iccid,wifi,cell;
-    LineStatusView(Context context){
+    public LineStatusView(Context context){
         super(context);
         setOrientation(HORIZONTAL);
         setGravity(Gravity.CENTER_VERTICAL);
@@ -113,12 +113,12 @@ final class LineStatusView extends LinearLayout {
         addView(radio,radioParams);
     }
 
-    void setSelectorChrome(boolean showChevron){
+    public void setSelectorChrome(boolean showChevron){
         chevron.setVisibility(showChevron?View.VISIBLE:View.GONE);
         radio.setVisibility(View.GONE);
     }
 
-    void setPickerSelection(boolean selected){
+    public void setPickerSelection(boolean selected){
         chevron.setVisibility(View.GONE);
         radio.setVisibility(View.VISIBLE);
         radio.setChecked(selected);
@@ -135,7 +135,7 @@ final class LineStatusView extends LinearLayout {
         setBackground(bg);
     }
 
-    void bind(JSONObject line,boolean online,boolean sms){
+    public void bind(JSONObject line,boolean online,boolean sms){
         Context ctx=getContext();
         String rawName=line.optString("name",line.optString("id"));
         if(rawName.isEmpty())rawName=line.optString("id");

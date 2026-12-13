@@ -134,7 +134,8 @@ func (f *livenessSimulatorFactory) Start(ctx context.Context) (Runtime, error) {
 		_ = stack.Close(ctx)
 		return nil, err
 	}
-	run := &upstreamRuntime{packetSession: session, stack: stack, registration: registration, closeTimeout: time.Second}
+	run := &upstreamRuntime{packetSession: session, stack: stack, closeTimeout: time.Second}
+	run.core.SetRegistration(registration)
 	go run.observeStack()
 	if os.Getenv("MDD_LIVENESS_INCIDENT_COUNTERS") == "1" {
 		return &incidentCounterRuntime{run}, nil

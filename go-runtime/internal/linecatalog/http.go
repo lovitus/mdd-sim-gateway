@@ -1,13 +1,11 @@
 package linecatalog
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumLineRequestBytes = 32 << 10
@@ -142,20 +140,13 @@ func (handler *Handler) put(response http.ResponseWriter, request *http.Request,
 		writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "line_id_required"})
 		return
 	}
-	expected, err := parseIfMatch(request.Header.Get("If-Match"))
+	expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if err != nil {
 		writeCatalogJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "catalog_revision_required"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumLineRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumLineRequestBytes {
-		writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_line"})
-		return
-	}
 	var line Line
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&line) != nil || decoder.Decode(&struct{}{}) != io.EOF || strings.TrimSpace(line.ID) != id {
+	if httpx.DecodeStrictJSON(response, request, maximumLineRequestBytes, &line) != nil || strings.TrimSpace(line.ID) != id {
 		writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_line"})
 		return
 	}
@@ -191,17 +182,12 @@ func (handler *Handler) put(response http.ResponseWriter, request *http.Request,
 	})
 }
 
-func revisionETag(revision uint64) string { return `"` + strconv.FormatUint(revision, 10) + `"` }
+func revisionETag(revision uint64) string { return httpx.FormatETag(revision) }
 
 func parseIfMatch(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' || strings.Contains(value[1:len(value)-1], `"`) {
-		return 0, errors.New("invalid If-Match")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
+	return httpx.ParseETagRevision(value)
 }
 
 func writeCatalogJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

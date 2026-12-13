@@ -6,8 +6,6 @@ package mediaauth
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -15,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaproxy"
 )
 
@@ -204,21 +203,12 @@ func randomID() (string, error) {
 }
 
 func validID(value string) bool {
-	if len(value) < 1 || len(value) > 128 {
+	if strings.TrimSpace(value) != value {
 		return false
 	}
-	for _, character := range value {
-		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
-			character >= '0' && character <= '9' || strings.ContainsRune("-_.:", character) {
-			continue
-		}
-		return false
-	}
-	return true
+	return httpx.ValidSafeID(value, 128)
 }
 
 func secureEqual(left, right string) bool {
-	leftHash := sha256.Sum256([]byte(left))
-	rightHash := sha256.Sum256([]byte(right))
-	return subtle.ConstantTimeCompare(leftHash[:], rightHash[:]) == 1
+	return httpx.SecureEqual(left, right)
 }

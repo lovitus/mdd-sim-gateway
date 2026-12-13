@@ -1,0 +1,532 @@
+//go:build gui && windows
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"github.com/coder/websocket"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
+)
+
+const (
+	browserAuthCloseCode        = websocket.StatusCode(4401)
+	maxHistoricalSeenMessageIDs = 500
+)
+
+// --- WebSocket Snapshot & Delta Sync ---
+
+func (e *desktopCommsEngine) runBrowserWSLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		authExpired, gotSnapshot, err := e.runBrowserWSOnce(ctx)
+		if authExpired {
+			e.handleAuthExpired()
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if gotSnapshot {
+			attempt = 0
+		}
+		e.mu.Lock()
+		if ctx.Err() != nil || !e.authenticated {
+			e.mu.Unlock()
+			return
+		}
+		e.wssReconnects++
+		e.wsState = "connecting"
+		if err != nil {
+			e.lastRefreshErr = err.Error()
+		}
+		delays := e.reconnectDelays
+		e.mu.Unlock()
+		e.emitChange()
+
+		delay := 30 * time.Second
+		if len(delays) > 0 {
+			idx := min(attempt, len(delays)-1)
+			delay = delays[idx]
+		}
+		attempt++
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context) (authExpired bool, gotSnapshot bool, err error) {
+	e.mu.Lock()
+	baseURL := e.baseURL
+	origin := e.origin
+	client := e.httpClient
+	tok := e.sessionToken
+	e.mu.Unlock()
+	if baseURL == "" || client == nil || tok == "" {
+		return true, false, errors.New("missing authenticated session")
+	}
+
+	wsURL := strings.Replace(strings.Replace(baseURL, "https://", "wss://", 1), "http://", "ws://", 1) + "/v1/browser/ws?auth_close=1"
+	headers := http.Header{
+		"Origin": []string{origin},
+		"Cookie": []string{"mdd_session=" + tok},
+	}
+	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
+	sock, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPClient:      client,
+		HTTPHeader:      headers,
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	cancelDial()
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return true, false, err
+		}
+		return false, false, err
+	}
+	defer sock.CloseNow()
+	sock.SetReadLimit(4 << 20)
+
+	e.mu.Lock()
+	e.wsState = "connected"
+	e.lastRefreshErr = ""
+	e.mu.Unlock()
+	e.emitChange()
+
+	for {
+		kind, payload, readErr := sock.Read(ctx)
+		if readErr != nil {
+			var closeErr websocket.CloseError
+			if errors.As(readErr, &closeErr) && closeErr.Code == browserAuthCloseCode {
+				return true, gotSnapshot, readErr
+			}
+			return false, gotSnapshot, readErr
+		}
+		if kind != websocket.MessageText || len(payload) == 0 {
+			continue
+		}
+		var snap browserSnapshot
+		if unmarshalErr := json.Unmarshal(payload, &snap); unmarshalErr != nil {
+			continue
+		}
+		if snap.Type != "" && snap.Type != "browser.snapshot" {
+			continue
+		}
+		gotSnapshot = true
+		e.applyBrowserSnapshot(snap)
+		e.triggerDeltaRefresh()
+	}
+}
+
+func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
+	var newSMS []providermessages.Record
+	var newIncoming []incomingCallItem
+
+	e.mu.Lock()
+	e.lastSnapshotAt = snap.At
+	if e.lastSnapshotAt.IsZero() {
+		e.lastSnapshotAt = time.Now().UTC()
+	}
+	e.lastSnapshotID++
+	if !sameLineProjections(e.lineProjections, snap.Lines) {
+		e.lineProjections = append([]browserLineProjection(nil), snap.Lines...)
+	}
+	if !sameCatalog(e.catalog, snap.Catalog) {
+		e.catalog = snap.Catalog
+	}
+	if snap.Devices != nil && !sameDevices(e.devices, snap.Devices) {
+		e.devices = append([]coreDeviceProjection(nil), snap.Devices...)
+	}
+	if !sameCellularIncoming(e.cellularCalls, snap.CellularCalls) {
+		e.cellularCalls = append([]cellularmedia.IncomingCallView(nil), snap.CellularCalls...)
+	}
+	if snap.Messages != nil {
+		newSMS = e.mergeMessagesLocked(snap.Messages)
+	}
+	newIncoming = e.detectIncomingCallsLocked()
+	e.mu.Unlock()
+
+	for _, msg := range newSMS {
+		e.notifyIncomingSMS(msg)
+	}
+	for _, call := range newIncoming {
+		e.notifyIncomingCall(call)
+	}
+	e.emitChange()
+}
+
+func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Record) []providermessages.Record {
+	var newlyReceived []providermessages.Record
+	if !e.seededMessages {
+		for _, m := range incoming {
+			if _, seen := e.seenMessageIDs[m.EventID]; !seen {
+				e.seenMessageIDs[m.EventID] = struct{}{}
+				e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
+			}
+		}
+		e.seededMessages = true
+		if !sameMessages(e.messages, incoming) {
+			e.messages = sortMessagesDesc(incoming)
+		}
+		e.pruneSeenMessageIDsLocked()
+		e.pruneSMSJournalLocked()
+		return nil
+	}
+
+	byID := make(map[string]providermessages.Record, len(e.messages)+len(incoming))
+	for _, m := range e.messages {
+		byID[m.EventID] = m
+	}
+	for _, m := range incoming {
+		if _, seen := e.seenMessageIDs[m.EventID]; !seen {
+			e.seenMessageIDs[m.EventID] = struct{}{}
+			e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
+			if m.Kind == providermessages.KindReceived {
+				newlyReceived = append(newlyReceived, m)
+				e.unreadSMSCount++
+			}
+		}
+		byID[m.EventID] = m
+	}
+	merged := make([]providermessages.Record, 0, len(byID))
+	for _, m := range byID {
+		merged = append(merged, m)
+	}
+	merged = sortMessagesDesc(merged)
+	if !sameMessages(e.messages, merged) {
+		e.messages = merged
+	}
+	e.pruneSeenMessageIDsLocked()
+	e.pruneSMSJournalLocked()
+	return newlyReceived
+}
+
+func (e *desktopCommsEngine) pruneSeenMessageIDsLocked() {
+	if len(e.seenMessageIDs) <= maxHistoricalSeenMessageIDs {
+		return
+	}
+	active := make(map[string]struct{}, len(e.messages))
+	for _, m := range e.messages {
+		active[m.EventID] = struct{}{}
+	}
+	historicalCount := 0
+	for _, id := range e.seenMessageOrder {
+		if _, isActive := active[id]; !isActive {
+			historicalCount++
+		}
+	}
+	if historicalCount <= maxHistoricalSeenMessageIDs {
+		return
+	}
+	toDrop := historicalCount - maxHistoricalSeenMessageIDs
+	kept := e.seenMessageOrder[:0]
+	for _, id := range e.seenMessageOrder {
+		if _, isActive := active[id]; !isActive && toDrop > 0 {
+			delete(e.seenMessageIDs, id)
+			toDrop--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	e.seenMessageOrder = kept
+}
+
+func (e *desktopCommsEngine) detectIncomingCallsLocked() []incomingCallItem {
+	current := e.collectIncomingCallsLocked()
+	activeKeys := make(map[string]struct{}, len(current))
+	var fresh []incomingCallItem
+	for _, item := range current {
+		activeKeys[item.EventKey] = struct{}{}
+		if _, seen := e.seenIncomingCalls[item.EventKey]; !seen {
+			e.seenIncomingCalls[item.EventKey] = struct{}{}
+			fresh = append(fresh, item)
+		}
+	}
+	// Prune cleared incoming keys so future calls with different event IDs trigger cleanly.
+	for key := range e.seenIncomingCalls {
+		if _, stillActive := activeKeys[key]; !stillActive {
+			delete(e.seenIncomingCalls, key)
+		}
+	}
+	return fresh
+}
+
+func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
+	lineByID := make(map[string]linecatalog.Line, len(e.catalog.Lines))
+	for _, l := range e.catalog.Lines {
+		lineByID[l.ID] = l
+	}
+	var out []incomingCallItem
+	seenVoWiFi := make(map[string]struct{})
+	for _, lp := range e.lineProjections {
+		if lp.Incoming != nil && lp.Incoming.CallID != "" {
+			line := lineByID[lp.LineID]
+			key := "vowifi:" + lp.LineID + ":" + lp.Incoming.CallID
+			seenVoWiFi[key] = struct{}{}
+			out = append(out, incomingCallItem{
+				EventKey:       key,
+				Mode:           "vowifi",
+				LineID:         lp.LineID,
+				LineName:       firstNonEmpty(line.Name, lp.LineID),
+				ExpectedCardID: line.CardID,
+				CallID:         lp.Incoming.CallID,
+				Caller:         firstNonEmpty(lp.Incoming.Caller, "未知号码"),
+				Actionable:     true,
+			})
+		}
+	}
+	for lineID, st := range e.vowifiStatuses {
+		if st.PendingIncomingCall != nil && st.PendingIncomingCall.CallID != "" {
+			key := "vowifi:" + lineID + ":" + st.PendingIncomingCall.CallID
+			if _, dup := seenVoWiFi[key]; dup {
+				continue
+			}
+			line := lineByID[lineID]
+			out = append(out, incomingCallItem{
+				EventKey:       key,
+				Mode:           "vowifi",
+				LineID:         lineID,
+				LineName:       firstNonEmpty(line.Name, lineID),
+				ExpectedCardID: line.CardID,
+				CallID:         st.PendingIncomingCall.CallID,
+				Caller:         firstNonEmpty(st.PendingIncomingCall.Caller, "未知号码"),
+				Actionable:     true,
+			})
+		}
+	}
+	for _, cc := range e.cellularCalls {
+		if cc.State != "ringing_in" {
+			continue
+		}
+		line := lineByID[cc.LineID]
+		out = append(out, incomingCallItem{
+			EventKey:             "cellular:" + cc.IncomingEventID,
+			Mode:                 "cellular",
+			LineID:               cc.LineID,
+			LineName:             firstNonEmpty(line.Name, cc.LineID),
+			ExpectedCardID:       firstNonEmpty(cc.CardID, line.CardID),
+			CallID:               cc.IncomingEventID,
+			Caller:               firstNonEmpty(cc.Number, "未知号码"),
+			Actionable:           cc.Actionable,
+			Blocked:              cc.Blocked,
+			SIMSessionGeneration: cc.SIMSessionGeneration,
+			NativeCallIndex:      cc.NativeCallIndex,
+			CallOccurrence:       cc.Occurrence,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].EventKey < out[j].EventKey })
+	return out
+}
+
+func (e *desktopCommsEngine) triggerDeltaRefresh() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	select {
+	case e.deltaRefreshSem <- struct{}{}:
+		e.bgWG.Add(1)
+		e.mu.Unlock()
+		go func() {
+			defer e.bgWG.Done()
+			defer func() { <-e.deltaRefreshSem }()
+			ctx, cancel := context.WithTimeout(e.bgCtx, 10*time.Second)
+			defer cancel()
+			_ = e.refreshDeltas(ctx)
+		}()
+	default:
+		e.mu.Unlock()
+	}
+}
+
+func (e *desktopCommsEngine) refreshDeltas(ctx context.Context) error {
+	e.mu.Lock()
+	auth := e.authenticated
+	lines := append([]linecatalog.Line(nil), e.catalog.Lines...)
+	e.mu.Unlock()
+	if !auth {
+		return nil
+	}
+
+	var msgOut struct {
+		Messages []providermessages.Record `json:"messages"`
+	}
+	var callsOut struct {
+		Calls []callhistory.Record `json:"calls"`
+	}
+	var devOut struct {
+		Devices []coreDeviceProjection `json:"devices"`
+	}
+
+	var errs []error
+	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/messages?limit=50", nil, &msgOut, nil); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/calls?limit=50", nil, &callsOut, nil); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/devices", nil, &devOut, nil); err != nil {
+		errs = append(errs, err)
+	}
+
+	vowifiUpdated := make(map[string]vowifiipc.Snapshot)
+	for _, line := range lines {
+		if !line.Enabled || line.Deleted {
+			continue
+		}
+		var st vowifiipc.Snapshot
+		if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/lines/"+url.PathEscape(line.ID)+"/vowifi/status", nil, &st, nil); err == nil {
+			vowifiUpdated[line.ID] = st
+		}
+	}
+
+	var newSMS []providermessages.Record
+	var newIncoming []incomingCallItem
+	changed := false
+
+	e.mu.Lock()
+	if !e.authenticated {
+		e.mu.Unlock()
+		return nil
+	}
+	e.lastRefreshAt = time.Now().UTC()
+	if len(errs) > 0 {
+		e.lastRefreshErr = errs[0].Error()
+	} else {
+		e.lastRefreshErr = ""
+	}
+	if msgOut.Messages != nil {
+		beforeLen := len(e.messages)
+		newSMS = e.mergeMessagesLocked(msgOut.Messages)
+		if len(e.messages) != beforeLen || len(newSMS) > 0 {
+			changed = true
+		}
+	}
+	if callsOut.Calls != nil && !sameCalls(e.calls, callsOut.Calls) {
+		e.calls = append([]callhistory.Record(nil), callsOut.Calls...)
+		changed = true
+	}
+	if devOut.Devices != nil && !sameDevices(e.devices, devOut.Devices) {
+		e.devices = append([]coreDeviceProjection(nil), devOut.Devices...)
+		changed = true
+	}
+	for lineID, st := range vowifiUpdated {
+		prev, ok := e.vowifiStatuses[lineID]
+		if !ok || !sameVoWiFiStatus(prev, st) {
+			e.vowifiStatuses[lineID] = st
+			changed = true
+		}
+	}
+	newIncoming = e.detectIncomingCallsLocked()
+	e.mu.Unlock()
+
+	for _, msg := range newSMS {
+		e.notifyIncomingSMS(msg)
+	}
+	for _, call := range newIncoming {
+		e.notifyIncomingCall(call)
+	}
+	if changed || len(newSMS) > 0 || len(newIncoming) > 0 || len(errs) > 0 {
+		e.emitChange()
+	}
+	if len(errs) > 0 {
+		return errs[0]
+	}
+	return nil
+}
+
+func (e *desktopCommsEngine) notifyIncomingCall(call incomingCallItem) {
+	if e.app == nil {
+		return
+	}
+	modeLabel := "VoWiFi"
+	if call.Mode == "cellular" {
+		modeLabel = "蜂窝"
+	}
+	e.app.SendNotification(fyne.NewNotification("来电 · "+modeLabel, fmt.Sprintf("%s (%s)", call.Caller, call.LineName)))
+}
+
+// --- sameRows Equality Checks (zero idle scroll thrashing / zero idle disk writes) ---
+
+func sameLineProjections(a, b []browserLineProjection) bool {
+	return len(a) == len(b) && reflect.DeepEqual(a, b)
+}
+
+func sameCatalog(a, b linecatalog.Snapshot) bool {
+	return a.Revision == b.Revision && len(a.Lines) == len(b.Lines) && reflect.DeepEqual(a, b)
+}
+
+func sameDevices(a, b []coreDeviceProjection) bool {
+	return len(a) == len(b) && reflect.DeepEqual(a, b)
+}
+
+func sameCellularIncoming(a, b []cellularmedia.IncomingCallView) bool {
+	return len(a) == len(b) && reflect.DeepEqual(a, b)
+}
+
+func sameMessages(a, b []providermessages.Record) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].EventID != b[i].EventID || a[i].State != b[i].State || a[i].Body != b[i].Body {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCalls(a, b []callhistory.Record) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Status != b[i].Status || a[i].CallID != b[i].CallID {
+			return false
+		}
+	}
+	return true
+}
+
+func sameVoWiFiStatus(a, b vowifiipc.Snapshot) bool {
+	if a.LineID != b.LineID || a.Sequence != b.Sequence || a.IMS.Condition != b.IMS.Condition {
+		return false
+	}
+	if (a.PendingIncomingCall == nil) != (b.PendingIncomingCall == nil) {
+		return false
+	}
+	if a.PendingIncomingCall != nil && a.PendingIncomingCall.CallID != b.PendingIncomingCall.CallID {
+		return false
+	}
+	if (a.ActiveCall == nil) != (b.ActiveCall == nil) {
+		return false
+	}
+	if a.ActiveCall != nil && (a.ActiveCall.CallID != b.ActiveCall.CallID || a.ActiveCall.Condition != b.ActiveCall.Condition) {
+		return false
+	}
+	return true
+}

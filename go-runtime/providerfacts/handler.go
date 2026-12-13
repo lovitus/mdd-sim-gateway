@@ -3,21 +3,16 @@
 package providerfacts
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
@@ -77,19 +72,14 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		writeFailure(response, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	contentType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		writeFailure(response, http.StatusBadRequest, "invalid_snapshot")
-		return
-	}
 	var snapshot vowifiipc.Snapshot
-	if err := decodeSnapshot(request.Body, &snapshot); err != nil || snapshot.Validate() != nil {
+	if err := httpx.DecodeStrictJSONContentType(response, request, maximumSnapshotBytes, &snapshot); err != nil || snapshot.Validate() != nil {
 		writeFailure(response, http.StatusBadRequest, "invalid_snapshot")
 		return
 	}
 
 	receivedAt := handler.now().UTC()
-	err = handler.providers.UseCurrent(request.Context(), snapshot.LineID, func(provider mediaauth.Provider) error {
+	err := handler.providers.UseCurrent(request.Context(), snapshot.LineID, func(provider mediaauth.Provider) error {
 		if provider.ProviderID != snapshot.ProviderID || provider.Generation != snapshot.ProcessGeneration {
 			return mediaauth.ErrProviderUnavailable
 		}
@@ -264,42 +254,13 @@ func currentFacts(projections []events.LineProjection, lineID string) map[state.
 }
 
 func (handler *Handler) authorized(header string) bool {
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
-		return false
-	}
-	presented := sha256.Sum256([]byte(strings.TrimPrefix(header, prefix)))
-	return subtle.ConstantTimeCompare(presented[:], handler.tokenHash[:]) == 1
-}
-
-func decodeSnapshot(body io.Reader, target *vowifiipc.Snapshot) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumSnapshotBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumSnapshotBytes {
-		return errors.New("invalid provider snapshot size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("provider snapshot has trailing JSON")
-	}
-	return nil
+	return httpx.ConstantTimeBearerHashMatch(header, handler.tokenHash)
 }
 
 func literalLoopbackRemote(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return false
-	}
-	address := net.ParseIP(host)
-	return address != nil && address.IsLoopback()
+	return httpx.IsLoopbackRemote(remote)
 }
 
 func writeFailure(response http.ResponseWriter, status int, code string) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("Cache-Control", "no-store")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }

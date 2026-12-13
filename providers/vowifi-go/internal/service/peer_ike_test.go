@@ -15,9 +15,10 @@ import (
 	"github.com/boa-z/vowifi-go/runtimehost/identity"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/outerudp"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swupeer"
 )
 
-func peerFixture(t *testing.T) (*peerIKEResponder, ikev2.InitResult) {
+func peerFixture(t *testing.T) (*swupeer.Responder, ikev2.InitResult) {
 	t.Helper()
 	profile, err := ikev2.KeyMaterialProfileFromSA(ikev2.DefaultIKEProposal())
 	if err != nil {
@@ -32,8 +33,12 @@ func peerFixture(t *testing.T) (*peerIKEResponder, ikev2.InitResult) {
 		t.Fatal(err)
 	}
 	init := ikev2.InitResult{InitiatorSPI: 0x0102030405060708, ResponderSPI: 0x1112131415161718, Keys: keys}
-	peer := newPeerIKEResponder(init, identity.Profile{IMEI: "123456789012345"}, nil)
-	peer.setChild([]byte{1, 2, 3, 4}, []byte{5, 6, 7, 8})
+	peer := swupeer.New(swupeer.Config{
+		Init:    init,
+		Profile: identity.Profile{IMEI: "123456789012345"},
+		OnAbort: peerTunnelFailure,
+	})
+	peer.SetChild([]byte{1, 2, 3, 4}, []byte{5, 6, 7, 8})
 	return peer, init
 }
 
@@ -58,19 +63,19 @@ func decodePeerReply(t *testing.T, init ikev2.InitResult, id uint32, reply outer
 func TestPeerDPDUsesAuthenticatedResponseAndExactReplay(t *testing.T) {
 	peer, init := peerFixture(t)
 	request := peerRequest(t, init, 0)
-	reply, err := peer.handle(request)
+	reply, err := peer.Handle(request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if inner := decodePeerReply(t, init, 0, reply); len(inner) != 0 || reply.Abort != nil {
 		t.Fatal("DPD response was not empty and non-terminal")
 	}
-	duplicate, err := peer.handle(request)
+	duplicate, err := peer.Handle(request)
 	if err != nil || !bytes.Equal(reply.Packet, duplicate.Packet) {
 		t.Fatal("duplicate regenerated encrypted response")
 	}
 	duplicate.Packet[0] ^= 1
-	again, err := peer.handle(request)
+	again, err := peer.Handle(request)
 	if err != nil || !bytes.Equal(reply.Packet, again.Packet) {
 		t.Fatal("caller mutated cached response")
 	}
@@ -79,37 +84,37 @@ func TestPeerDPDUsesAuthenticatedResponseAndExactReplay(t *testing.T) {
 	} {
 		bad := append([]byte(nil), request...)
 		mutate(bad)
-		if reply, err := peer.handle(bad); err == nil || len(reply.Packet) > 0 || reply.Abort != nil {
+		if reply, err := peer.Handle(bad); err == nil || len(reply.Packet) > 0 || reply.Abort != nil {
 			t.Fatal("forged request caused a response or action")
 		}
 	}
-	for id := uint32(1); id <= peerResponseCacheSize; id++ {
-		if _, err := peer.handle(peerRequest(t, init, id)); err != nil {
+	for id := uint32(1); id <= swupeer.ResponseCacheMax; id++ {
+		if _, err := peer.Handle(peerRequest(t, init, id)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(peer.cache) != peerResponseCacheSize {
+	if peer.CacheLen() != swupeer.ResponseCacheMax {
 		t.Fatal("unbounded replay cache")
 	}
-	if _, err := peer.handle(request); err == nil {
+	if _, err := peer.Handle(request); err == nil {
 		t.Fatal("evicted stale request was applied again")
 	}
 }
 
 func TestPeerInformationalCarriesLegacyEquipmentAndConfigurationReplies(t *testing.T) {
 	peer, init := peerFixture(t)
-	request := peerRequest(t, init, 0, ikev2.NotifyWithZeroSPI(deviceIdentityNotify, []byte{0, 1, 1}))
-	reply, err := peer.handle(request)
+	request := peerRequest(t, init, 0, ikev2.NotifyWithZeroSPI(swupeer.DeviceIdentityNotify, []byte{0, 1, 1}))
+	reply, err := peer.Handle(request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	inner := decodePeerReply(t, init, 0, reply)
 	notify, err := ikev2.ParseNotify(inner[0].Body)
-	if err != nil || notify.NotifyType != deviceIdentityNotify || hex.EncodeToString(notify.NotificationData) != "00090121436587092143f5" {
+	if err != nil || notify.NotifyType != swupeer.DeviceIdentityNotify || hex.EncodeToString(notify.NotificationData) != "00090121436587092143f5" {
 		t.Fatalf("equipment response=%x err=%v", notify.NotificationData, err)
 	}
-	request = peerRequest(t, init, 1, ikev2.NotifyWithZeroSPI(deviceIdentityNotify, nil))
-	reply, err = peer.handle(request)
+	request = peerRequest(t, init, 1, ikev2.NotifyWithZeroSPI(swupeer.DeviceIdentityNotify, nil))
+	reply, err = peer.Handle(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +124,7 @@ func TestPeerInformationalCarriesLegacyEquipmentAndConfigurationReplies(t *testi
 	}
 	var applied []string
 	var updates int
-	peer.updatePCSCF = func(addresses []string) { applied = addresses; updates++ }
+	peer.SetUpdatePCSCF(func(addresses []string) { applied = addresses; updates++ })
 	cp, err := ikev2.ConfigurationPayload(ikev2.Configuration{Type: ikev2.CFGRequest, Attributes: []ikev2.ConfigurationAttribute{
 		{Type: ikev2.ConfigPCSCFIPv4Address, Value: []byte{10, 0, 0, 2}}, {Type: ikev2.ConfigPCSCFIPv6Address},
 	}})
@@ -127,7 +132,7 @@ func TestPeerInformationalCarriesLegacyEquipmentAndConfigurationReplies(t *testi
 		t.Fatal(err)
 	}
 	request = peerRequest(t, init, 2, cp)
-	reply, err = peer.handle(request)
+	reply, err = peer.Handle(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,11 +145,11 @@ func TestPeerInformationalCarriesLegacyEquipmentAndConfigurationReplies(t *testi
 			t.Fatal("CFG reply copied requested values")
 		}
 	}
-	if len(applied) > 0 || reply.Abort != nil || reply.AfterSend == nil || peer.needsRebind() {
+	if len(applied) > 0 || reply.Abort != nil || reply.AfterSend == nil || peer.NeedsRebind() {
 		t.Fatal("restoration applied before acknowledgement")
 	}
 	reply.AfterSend()
-	duplicate, err := peer.handle(request)
+	duplicate, err := peer.Handle(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,8 +169,8 @@ func TestPeerDeleteUsesCurrentCommittedChildAndKeepsReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer.setChild([]byte{9, 10, 11, 12}, []byte{13, 14, 15, 16})
-	oldReply, err := peer.handle(peerRequest(t, init, 0, oldDelete))
+	peer.SetChild([]byte{9, 10, 11, 12}, []byte{13, 14, 15, 16})
+	oldReply, err := peer.Handle(peerRequest(t, init, 0, oldDelete))
 	if err != nil || oldReply.Abort != nil {
 		t.Fatal("retired child delete tore down the current child")
 	}
@@ -173,7 +178,7 @@ func TestPeerDeleteUsesCurrentCommittedChildAndKeepsReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err := peer.handle(peerRequest(t, init, 1, currentDelete))
+	reply, err := peer.Handle(peerRequest(t, init, 1, currentDelete))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,12 +190,13 @@ func TestPeerDeleteUsesCurrentCommittedChildAndKeepsReason(t *testing.T) {
 	if !errors.As(reply.Abort, &stage) || stage.Code != "peer_child_deleted" {
 		t.Fatal("peer deletion lost its fault layer")
 	}
-	runtime := &upstreamRuntime{fault: reply.Abort}
+	runtime := &upstreamRuntime{}
+	runtime.core.SetFault(reply.Abort)
 	layers := runtime.Layers()
 	if layers.Tunnel.Available || layers.Voice.Available || layers.Tunnel.Code != "peer_child_deleted" {
 		t.Fatal("peer deletion reported healthy or blamed generic stack")
 	}
-	reply, err = peer.handle(peerRequest(t, init, 2, ikev2.IKEDeletePayload()))
+	reply, err = peer.Handle(peerRequest(t, init, 2, ikev2.IKEDeletePayload()))
 	if err != nil || len(decodePeerReply(t, init, 2, reply)) != 0 || reply.Abort == nil {
 		t.Fatal("IKE deletion did not return terminal empty response")
 	}
@@ -203,7 +209,7 @@ func TestPeerCookieEchoAndExplicitRekeyRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err := peer.handle(peerRequest(t, init, 0, payload))
+	reply, err := peer.Handle(peerRequest(t, init, 0, payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +225,7 @@ func TestPeerCookieEchoAndExplicitRekeyRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err = peer.handle(raw)
+	reply, err = peer.Handle(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +246,7 @@ func TestPeerConfigurationRejectsUnsafeAddressWithoutAction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reply, err := peer.handle(peerRequest(t, init, 0, cp)); err == nil || len(reply.Packet) != 0 || reply.Abort != nil || reply.AfterSend != nil {
+		if reply, err := peer.Handle(peerRequest(t, init, 0, cp)); err == nil || len(reply.Packet) != 0 || reply.Abort != nil || reply.AfterSend != nil {
 			t.Fatal("invalid restoration had side effects")
 		}
 	}
@@ -258,7 +264,7 @@ func TestPeerRestorationCannotRewriteDesiredOrNewerSessionObservation(t *testing
 func TestPeerIKECutoverResetsCountersAndOldDeleteCannotCloseNewSA(t *testing.T) {
 	peer, old := peerFixture(t)
 	oldDPD := peerRequest(t, old, 0)
-	oldReply, err := peer.handle(oldDPD)
+	oldReply, err := peer.Handle(oldDPD)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,20 +275,20 @@ func TestPeerIKECutoverResetsCountersAndOldDeleteCannotCloseNewSA(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := append([]byte(nil), peer.child.RemoteSPI...)
-	if err := peer.installIKE(old, next); err != nil {
+	child := append([]byte(nil), peer.Child().RemoteSPI...)
+	if err := peer.InstallIKE(old, next); err != nil {
 		t.Fatal(err)
 	}
-	reply, err := peer.handle(peerRequest(t, next, 0))
+	reply, err := peer.Handle(peerRequest(t, next, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	decodePeerReply(t, next, 0, reply)
-	if bytes.Equal(reply.Packet, oldReply.Packet) || !bytes.Equal(child, peer.child.RemoteSPI) {
+	if bytes.Equal(reply.Packet, oldReply.Packet) || !bytes.Equal(child, peer.Child().RemoteSPI) {
 		t.Fatal("old response cache or changed CHILD inherited")
 	}
 	oldDelete := peerRequest(t, old, 1, ikev2.IKEDeletePayload())
-	reply, err = peer.handle(oldDelete)
+	reply, err = peer.Handle(oldDelete)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,14 +296,12 @@ func TestPeerIKECutoverResetsCountersAndOldDeleteCannotCloseNewSA(t *testing.T) 
 		t.Fatal("old IKE teardown affected new SA")
 	}
 	decodePeerReply(t, old, 1, reply)
-	peer.retireIKE(old)
-	peer.mu.Lock()
-	peer.previousUntil = time.Now().Add(-time.Second)
-	peer.mu.Unlock()
-	if _, err := peer.handle(oldDelete); err == nil {
+	peer.RetireIKE(old)
+	peer.ExpirePreviousForTest()
+	if _, err := peer.Handle(oldDelete); err == nil {
 		t.Fatal("expired IKE keys remain usable")
 	}
-	if _, err := peer.handle(peerRequest(t, next, 1)); err != nil {
+	if _, err := peer.Handle(peerRequest(t, next, 1)); err != nil {
 		t.Fatal("new SA lost after old retirement", err)
 	}
 }
@@ -339,7 +343,7 @@ func TestPeerIKEAndOutboundExchangeShareSocketWithoutBlockingEachOther(t *testin
 	if err := transport.Bind("192.0.2.10:4500", time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if err := transport.ServePeerIKE(peer.handle); err != nil {
+	if err := transport.ServePeerIKE(peer.Handle); err != nil {
 		t.Fatal(err)
 	}
 	if err := transport.SendNATTKeepalive(t.Context()); err != nil {

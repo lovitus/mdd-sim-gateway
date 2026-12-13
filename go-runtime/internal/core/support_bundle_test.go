@@ -44,8 +44,11 @@ func TestSupportBundleContainsOnlyRedactedProjections(t *testing.T) {
 		Generation: "generation-private", Sequence: 1, ObservedAt: now}, now); err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{now: time.Now, replay: replay, catalog: catalog, eventStore: eventStore,
-		runtimeInfo: &RuntimeInfo{Public: PublicRuntimeInfo{TLSFingerprintSHA256: "fingerprint-private", Certificate: &PublicCertificate{DNSNames: []string{"private-host.example"}}}}}
+	server := &Server{
+		now:        time.Now,
+		LineDeps:   LineDeps{replay: replay, catalog: catalog, eventStore: eventStore},
+		SystemDeps: SystemDeps{runtimeInfo: &RuntimeInfo{Public: PublicRuntimeInfo{TLSFingerprintSHA256: "fingerprint-private", Certificate: &PublicCertificate{DNSNames: []string{"private-host.example"}}}}},
+	}
 	request := httptest.NewRequest(http.MethodGet, "/v1/diagnostics/support-bundle", nil)
 	response := httptest.NewRecorder()
 	server.supportBundle(response, request)

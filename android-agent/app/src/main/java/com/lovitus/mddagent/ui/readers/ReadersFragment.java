@@ -20,10 +20,12 @@ import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.R;
+import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentReadersBinding;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.EmptyStateView;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
+import com.lovitus.mddagent.ui.common.ReaderModeSwitcher;
 import com.lovitus.mddagent.ui.common.StatusBadgeView;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
 import com.lovitus.mddagent.usb.UsbPreferences;
@@ -345,26 +347,9 @@ public final class ReadersFragment extends Fragment {
                 UsbReaderArbiter.OwnerMode target = id == remoteBtn.getId()
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
                 if (snap != null && snap.ownerMode == target) return;
-                svc.switchReaderMode(key, target, false,
-                    s -> {
-                        if (!isAdded()) return;
-                        lastSnapshotSignature = "";
-                        refreshState();
-                    },
-                    err -> {
-                        if (!isAdded()) return;
-                        if (err instanceof UsbReaderArbiter.BusyException
-                                && "local_call_active".equals(((UsbReaderArbiter.BusyException) err).reasonCode)) {
-                            bridge.showConfirm(getString(R.string.usb_switch_confirm_call),
-                                () -> svc.switchReaderMode(key, target, true,
-                                    s2 -> { if (!isAdded()) return; lastSnapshotSignature = ""; refreshState(); },
-                                    err2 -> { if (!isAdded()) return; bridge.showError(err2.getMessage()); lastSnapshotSignature = ""; refreshState(); }));
-                        } else {
-                            bridge.showError(err.getMessage());
-                            lastSnapshotSignature = "";
-                            refreshState();
-                        }
-                    });
+                ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, target,
+                    () -> { lastSnapshotSignature = ""; refreshState(); },
+                    () -> { lastSnapshotSignature = ""; refreshState(); });
             });
             LinearLayout.LayoutParams mglp = new LinearLayout.LayoutParams(-1, -2);
             mglp.topMargin = ThemeTokens.dp(c, 4);
@@ -439,7 +424,7 @@ public final class ReadersFragment extends Fragment {
             String cardId = r.optString("card_id");
             JSONObject sim = r.optJSONObject("sim");
             String st = sim == null ? "unavailable" : sim.optString("identity_state");
-            TextView tv = ThemeTokens.text(c, name + " · " + bridge.middleIccid(cardId) + " · " + st, 13f);
+            TextView tv = ThemeTokens.text(c, name + " · " + UiLabels.middleIccid(cardId) + " · " + st, 13f);
             section.addView(tv);
         }
         if (omapiCount > 0) {

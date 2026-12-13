@@ -9,11 +9,14 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
 /**
  * Adaptive Material 3 Light & Dark color palette (>=4.5:1 contrast) and spacing rhythm helpers.
@@ -298,6 +301,34 @@ public final class ThemeTokens {
         }
         if (action != null) b.setOnClickListener(v -> action.run());
         return b;
+    }
+
+    public static void styleStatusPill(Context c, TextView view, int textColor) {
+        int alphaBg = (textColor & 0x00FFFFFF) | 0x1C000000;
+        int alphaStroke = (textColor & 0x00FFFFFF) | 0x44000000;
+        view.setTextColor(textColor);
+        view.setBackground(rounded(c, alphaBg, alphaStroke, 999, 1));
+        view.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 4));
+    }
+
+    public static TextInputEditText outlinedInput(Context c, ViewGroup parent, int id, int hintRes,
+                                                  int inputType, boolean singleLine, String initialValue) {
+        TextInputLayout layout = new TextInputLayout(c);
+        layout.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        layout.setHint(c.getString(hintRes));
+        layout.setBoxCornerRadii(dp(c, 12), dp(c, 12), dp(c, 12), dp(c, 12));
+        TextInputEditText edit = new TextInputEditText(layout.getContext());
+        if (id != 0) edit.setId(id);
+        edit.setSingleLine(singleLine);
+        edit.setTextSize(15f);
+        edit.setInputType(inputType);
+        edit.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        if (initialValue != null) edit.setText(initialValue);
+        layout.addView(edit, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(c, 8);
+        parent.addView(layout, lp);
+        return edit;
     }
 
     public static ImageButton toolButton(Context c, int iconRes, String title, Runnable action) {

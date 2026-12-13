@@ -130,12 +130,13 @@ func TestCallCleanupRetainsEstablishedDialogAcrossWrappers(t *testing.T) {
 			var release sync.Once
 			unblock := func() { release.Do(func() { close(peer.allowCleanup) }) }
 			t.Cleanup(unblock)
-			runtime := &cleanupRuntime{fakeRuntime: &fakeRuntime{}, actual: &upstreamRuntime{
+			actualRT := &upstreamRuntime{
 				stack: stack, localIP: "192.0.2.10", deviceID: "cleanup-device",
-				registration: runtimehost.IMSRegistrationResult{Registered: true, VoiceTransport: peer,
-					Profile: voiceclient.IMSProfile{IMPU: "sip:self@ims.test", Domain: "ims.test"},
-					Binding: voiceclient.RegistrationBinding{ContactURI: "sip:self@192.0.2.10:5060", PublicIdentity: "sip:self@ims.test"}},
-			}}
+			}
+			actualRT.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true, VoiceTransport: peer,
+				Profile: voiceclient.IMSProfile{IMPU: "sip:self@ims.test", Domain: "ims.test"},
+				Binding: voiceclient.RegistrationBinding{ContactURI: "sip:self@192.0.2.10:5060", PublicIdentity: "sip:self@ims.test"}})
+			runtime := &cleanupRuntime{fakeRuntime: &fakeRuntime{}, actual: actualRT}
 			backend := newCleanupBackend(t, runtime)
 			if _, err := backend.StartCall(t.Context(), vowifiipc.StartCallRequest{OperationID: "original-start", CallID: "call-1", Callee: "+100", MediaBufferMS: 500}); err == nil {
 				t.Fatal("invalid media unexpectedly started")

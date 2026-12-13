@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -200,10 +202,7 @@ func (client *ApplyClient) requestAt(ctx context.Context, method, path string, i
 }
 
 func decodeApplyRequest(response http.ResponseWriter, request *http.Request, output any) error {
-	request.Body = http.MaxBytesReader(response, request.Body, maximumRequestBytes)
-	decoder := json.NewDecoder(request.Body)
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(output) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if httpx.DecodeStrictJSON(response, request, maximumRequestBytes, output) != nil {
 		return &ApplyError{Status: http.StatusBadRequest, Code: "invalid_egress_apply_request"}
 	}
 	return nil

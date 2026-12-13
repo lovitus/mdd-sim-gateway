@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package service
+package imsinbound
 
 import (
 	"crypto/rand"
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -18,20 +19,51 @@ import (
 	"github.com/emiago/sipgo/sip"
 )
 
-func isSMSReport(request voiceclient.SIPIncomingRequest, response voicehost.IMSInboundWireResponse) bool {
+func ResponseNetworkHeaders(profile voiceclient.IMSProfile) map[string]string {
+	headers := make(map[string]string, 2)
+	if access := strings.TrimSpace(profile.AccessNetworkInfo); access != "" {
+		headers["P-Access-Network-Info"] = access
+	}
+	if visited := voiceclient.FormatVisitedNetworkIDHeader(profile.VisitedNetworkID); visited != "" {
+		headers["P-Visited-Network-ID"] = visited
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
+}
+
+func IsSMSReport(request voiceclient.SIPIncomingRequest, response voicehost.IMSInboundWireResponse) bool {
 	if !strings.EqualFold(request.Method, "MESSAGE") || len(response.Body) == 0 {
 		return false
 	}
 	for name, value := range response.Headers {
 		if strings.EqualFold(name, "Content-Type") {
 			kind, _, _ := strings.Cut(value, ";")
-			return strings.EqualFold(strings.TrimSpace(kind), messaging.IMS3GPPSMSContentType) || strings.EqualFold(strings.TrimSpace(kind), "message/cpim")
+			return strings.EqualFold(strings.TrimSpace(kind), messaging.IMS3GPPSMSContentType) ||
+				strings.EqualFold(strings.TrimSpace(kind), "message/cpim")
 		}
 	}
 	return false
 }
 
-func (inbound *inboundMessaging) buildSMSReport(request voiceclient.SIPIncomingRequest, response voicehost.IMSInboundWireResponse, registration runtimehost.IMSRegistrationResult) (*voiceclient.SIPRequestMessage, error) {
+func WithoutSMSReport(response voicehost.IMSInboundWireResponse) voicehost.IMSInboundWireResponse {
+	response.Body = nil
+	response.Headers = maps.Clone(response.Headers)
+	for name := range response.Headers {
+		if strings.EqualFold(name, "Content-Type") || strings.EqualFold(name, "Content-Length") {
+			delete(response.Headers, name)
+		}
+	}
+	return response
+}
+
+func BuildSMSReport(
+	request voiceclient.SIPIncomingRequest,
+	response voicehost.IMSInboundWireResponse,
+	registration runtimehost.IMSRegistrationResult,
+	localTag, userAgent string,
+) (*voiceclient.SIPRequestMessage, error) {
 	if !registration.Registered || registration.VoiceTransport == nil {
 		return nil, errors.New("SMS report registration or transport unavailable")
 	}
@@ -72,9 +104,9 @@ func (inbound *inboundMessaging) buildSMSReport(request voiceclient.SIPIncomingR
 	}
 	report, err := voiceclient.BuildMessageRequest(voiceclient.DialogRequestConfig{
 		Profile: registration.Profile, Registration: registration.Binding,
-		ContactURI: registration.Binding.ContactURI, LocalTag: inbound.server.LocalTag,
+		ContactURI: registration.Binding.ContactURI, LocalTag: localTag,
 		RemoteURI: gateway, CallID: "sms-report-" + rand.Text(), CSeq: 1,
-		UserAgent:         inbound.server.UserAgent,
+		UserAgent:         userAgent,
 		AccessNetworkInfo: registration.Profile.AccessNetworkInfo,
 		VisitedNetworkID:  registration.Profile.VisitedNetworkID,
 	}, response.Headers["Content-Type"], response.Body)
@@ -85,7 +117,7 @@ func (inbound *inboundMessaging) buildSMSReport(request voiceclient.SIPIncomingR
 	return &report, nil
 }
 
-func incomingSMSIdentity(incoming *messaging.IncomingSMS) (string, error) {
+func IncomingSMSIdentity(incoming *messaging.IncomingSMS) (string, error) {
 	// Content alone is not identity. Preserve SCTS and protocol/UDH metadata,
 	// but exclude transient transport identifiers and delivery-state flags.
 	identity, err := json.Marshal(struct {
@@ -93,8 +125,10 @@ func incomingSMSIdentity(incoming *messaging.IncomingSMS) (string, error) {
 		ProtocolID, DataCodingScheme          byte
 		UserDataHeader                        bool
 		Header                                []byte
-	}{incoming.Sender, incoming.Recipient, incoming.Content, incoming.Timestamp.UTC().Format(time.RFC3339Nano),
-		incoming.ProtocolID, incoming.DataCodingScheme, incoming.UserDataHeader, incoming.UserDataHeaderInfo.Raw})
+	}{
+		incoming.Sender, incoming.Recipient, incoming.Content, incoming.Timestamp.UTC().Format(time.RFC3339Nano),
+		incoming.ProtocolID, incoming.DataCodingScheme, incoming.UserDataHeader, incoming.UserDataHeaderInfo.Raw,
+	})
 	if err != nil {
 		return "", err
 	}

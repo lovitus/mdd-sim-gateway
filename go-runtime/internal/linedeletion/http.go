@@ -1,15 +1,13 @@
 package linedeletion
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmessages"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -67,16 +65,13 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		return
 	}
 	lineID := strings.TrimSpace(request.PathValue("lineID"))
-	expected, err := parseRevision(request.Header.Get("If-Match"))
+	expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if err != nil {
 		writeJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "catalog_revision_required"})
 		return
 	}
 	var input requestBody
-	decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 4<<10))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || input.SchemaVersion != 1 || !linecatalog.ValidOperationID(input.OperationID) ||
-		decoder.Decode(&struct{}{}) != io.EOF {
+	if httpx.DecodeStrictJSON(response, request, 4<<10, &input) != nil || input.SchemaVersion != 1 || !linecatalog.ValidOperationID(input.OperationID) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_deletion_request"})
 		return
 	}
@@ -185,7 +180,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 }
 
 func (handler *Handler) writeSuccess(response http.ResponseWriter, receipt linecatalog.DeletionReceipt) {
-	response.Header().Set("ETag", `"`+strconv.FormatUint(receipt.CatalogRevision, 10)+`"`)
+	response.Header().Set("ETag", httpx.FormatETag(receipt.CatalogRevision))
 	writeJSON(response, http.StatusOK, map[string]any{"schema_version": 1, "operation": receipt})
 }
 
@@ -193,7 +188,7 @@ func (handler *Handler) writeStoreError(response http.ResponseWriter, err error,
 	switch {
 	case errors.Is(err, linecatalog.ErrRevision):
 		if revision > 0 {
-			response.Header().Set("ETag", `"`+strconv.FormatUint(revision, 10)+`"`)
+			response.Header().Set("ETag", httpx.FormatETag(revision))
 		}
 		writeJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "catalog_revision_changed"})
 	case errors.Is(err, linecatalog.ErrNotFound):
@@ -209,15 +204,6 @@ func (handler *Handler) writeStoreError(response http.ResponseWriter, err error,
 	}
 }
 
-func parseRevision(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
-		return 0, errors.New("missing revision")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
-}
-
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

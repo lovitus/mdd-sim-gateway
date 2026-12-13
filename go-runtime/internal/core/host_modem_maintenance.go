@@ -1,9 +1,9 @@
 package core
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const HostModemMaintenancePath = "/v1/host-modem/maintenance"
@@ -26,9 +26,7 @@ func HostModemMaintenanceHandler(agentID string, agents hostAgentMaintenance) ht
 			LeaseID    string `json:"lease_id"`
 			Generation string `json:"process_generation"`
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		if httpx.DecodeStrictJSON(w, r, 4096, &input) != nil {
 			writeJSON(w, 400, map[string]string{"code": "invalid_host_maintenance_request"})
 			return
 		}

@@ -13,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
 	"github.com/boa-z/vowifi-go/runtimehost"
 	"github.com/boa-z/vowifi-go/runtimehost/messaging"
 	"github.com/boa-z/vowifi-go/runtimehost/voiceclient"
 	"github.com/boa-z/vowifi-go/runtimehost/voicehost"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swupeer"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 )
 
@@ -150,7 +152,7 @@ func TestMobileInboundHandlerEmitsSMSReceived(t *testing.T) {
 		t.Fatal(err)
 	}
 	rpData := append([]byte{0x01, 0x21, 0x00, 0x00, byte(len(tpdu))}, tpdu...)
-	res, err := inbound.handleMessage(context.Background(), voicehost.IMSMessageRequest{
+	res, err := inbound.HandleMessage(context.Background(), voicehost.IMSMessageRequest{
 		FromURI:     "sip:ipsmgw@uk.ims.example",
 		ToURI:       "sip:234100000000001@uk.ims.example",
 		CallID:      "mt-sms-1",
@@ -216,15 +218,15 @@ func TestClientStatusConsumesTunnelFaultAndDialRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := &mobileRuntime{
-		stack:       stack,
-		localIP:     "10.0.0.2",
-		pdnFamily:   "v4",
-		epdgAddress: "epdg.example.org",
-		registration: runtimehost.IMSRegistrationResult{
-			Registered: true,
-		},
+		stack:        stack,
+		localIP:      "10.0.0.2",
+		pdnFamily:    "v4",
+		epdgAddress:  "epdg.example.org",
 		closeTimeout: time.Second,
 	}
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+		Registered: true,
+	})
 	client.mu.Lock()
 	client.runtime = rt
 	client.state = "running"
@@ -300,4 +302,263 @@ func TestRegisterUnregisterRaceCancelsStartup(t *testing.T) {
 	if st.State != "stopped" || st.TunnelReady {
 		t.Fatalf("expected stopped status after concurrent Unregister, got %+v", st)
 	}
+}
+
+func TestRegisterRejectsPartialIMSIdentityAndInvalidAKAPreference(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "partial_impi_only",
+			cfg: Config{
+				IMSI: "234100000000001", MCC: "234", MNC: "10", SIMAuth: fakeSIMAuth{},
+				IMPI: "234100000000001@ims.mnc010.mcc234.3gppnetwork.org",
+			},
+		},
+		{
+			name: "partial_impu_and_domain_without_impi",
+			cfg: Config{
+				IMSI: "234100000000001", MCC: "234", MNC: "10", SIMAuth: fakeSIMAuth{},
+				IMPU: "sip:234100000000001@ims.mnc010.mcc234.3gppnetwork.org", IMSDomain: "ims.mnc010.mcc234.3gppnetwork.org",
+			},
+		},
+		{
+			name: "invalid_aka_preference",
+			cfg: Config{
+				IMSI: "234100000000001", MCC: "234", MNC: "10", SIMAuth: fakeSIMAuth{},
+				AKAAppPreference: "invalid_pref",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := NewClient(tc.cfg)
+			if err != nil {
+				t.Fatalf("NewClient failed unexpectedly: %v", err)
+			}
+			if err := client.Register(context.Background()); err == nil {
+				t.Fatalf("Register(%s) succeeded, expected identity validation error", tc.name)
+			}
+			st := client.Status()
+			if st.State != "failed" || st.Code != "identity_invalid" || st.FailedLayer != "sim" {
+				t.Fatalf("unexpected failure status for %s: %+v", tc.name, st)
+			}
+		})
+	}
+}
+
+func TestClientStatusClearsIMSRegisteredAndDialRejectsOnPeerPCSCFRebind(t *testing.T) {
+	// Build a real swupeer.Responder that receives a P-CSCF change CP request.
+	ikeProf := newTestIKEInit(t)
+	peer := swupeer.New(swupeer.Config{Init: ikeProf})
+	peer.SetChild([]byte{1, 2, 3, 4}, []byte{5, 6, 7, 8})
+	cp, err := buildTestPCSCFChangeRequest(t, ikeProf, []byte{10, 0, 0, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := peer.Handle(cp)
+	if err != nil || reply.AfterSend == nil {
+		t.Fatalf("Handle(CP) failed: reply=%+v err=%v", reply, err)
+	}
+	reply.AfterSend()
+	if !peer.NeedsRebind() {
+		t.Fatal("expected peer.NeedsRebind() == true after CP AfterSend")
+	}
+
+	sess := newBlockingPacketSession()
+	stack, err := usernet.Open(context.Background(), sess, usernet.Config{
+		Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stack.Close(context.Background()) }()
+
+	client, err := NewClient(Config{
+		IMSI: "234100000000001", MCC: "234", MNC: "10", SIMAuth: fakeSIMAuth{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := newMobileMessageTracker(nil)
+	msgSvc := messaging.NewService("dev-1", "234100000000001", tracker, nil)
+	inbound, err := newMobileInboundHandler(msgSvc, tracker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &mobileRuntime{
+		peer:         peer,
+		stack:        stack,
+		localIP:      "10.0.0.2",
+		pdnFamily:    "v4",
+		epdgAddress:  "epdg.example.org",
+		inbound:      inbound,
+		closeTimeout: time.Second,
+	}
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+		Registered: true,
+	})
+	client.mu.Lock()
+	client.runtime = rt
+	client.state = "running"
+	client.code = "ready"
+	client.mu.Unlock()
+
+	st := client.Status()
+	if !st.TunnelReady || st.IMSRegistered || st.VoiceAvailable || st.MessagingAvailable || st.Code != swupeer.PeerPCSCFChangedCode {
+		t.Fatalf("Bug 4 failed: expected IMSRegistered=false on NeedsRebind, got %+v", st)
+	}
+	if rh := client.RuntimeHealth(); rh == nil || rh.IMSRegistered {
+		t.Fatalf("expected RuntimeHealth.IMSRegistered=false on rebind, got %+v", rh)
+	}
+	if _, err := client.Dial(context.Background(), "c-rebind", "+447700900123"); !errors.Is(err, ErrNotRegistered) {
+		t.Fatalf("expected ErrNotRegistered on Dial during rebind, got %v", err)
+	}
+}
+
+func TestClientDialUsesSharedRecoveryAndSurfacesHealthAndFaults(t *testing.T) {
+	sess := newBlockingPacketSession()
+	stack, err := usernet.Open(context.Background(), sess, usernet.Config{
+		Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stack.Close(context.Background()) }()
+
+	var mu sync.Mutex
+	var events []Event
+	client, err := NewClient(Config{
+		IMSI: "234100000000001", MCC: "234", MNC: "10", Codec: "PCMU", SIMAuth: fakeSIMAuth{},
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Bug 5: Fault(), RekeyStatus(), RuntimeHealth(), and inbound OnFault -> EventError.
+	tracker := newMobileMessageTracker(client.emitEvent)
+	msgSvc := messaging.NewService("dev-1", "234100000000001", tracker, nil)
+	inbound, err := newMobileInboundHandler(msgSvc, tracker, client.emitEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &mobileRuntime{
+		stack:        stack,
+		localIP:      "10.0.0.2",
+		pdnFamily:    "v4",
+		epdgAddress:  "epdg.example.org",
+		inbound:      inbound,
+		closeTimeout: time.Second,
+	}
+	recoverCalled := 0
+	recoveryErr := errors.New("recovered failed intentionally")
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+		Registered: true,
+		StatusCode: 200,
+		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
+			recoverCalled++
+			return runtimehost.IMSRegistrationResult{}, recoveryErr
+		},
+	})
+	client.mu.Lock()
+	client.runtime = rt
+	client.state = "running"
+	client.code = "ready"
+	client.mu.Unlock()
+
+	if rh := client.RuntimeHealth(); rh == nil || !rh.IMSRegistered || rh.IMSStatusCode != 200 {
+		t.Fatalf("unexpected RuntimeHealth: %+v", rh)
+	}
+	if client.RekeyStatus() != nil {
+		t.Fatalf("expected nil RekeyStatus without packetSession, got %+v", client.RekeyStatus())
+	}
+
+	// Trigger inbound Finish with a receive-loop error -> OnFault emits EventError and Fault() surfaces it.
+	loopErr := errors.New("sip flow broken")
+	inbound.Finish(loopErr)
+	if !errors.Is(client.Fault(), loopErr) {
+		t.Fatalf("expected client.Fault() to include %v, got %v", loopErr, client.Fault())
+	}
+	st := client.Status()
+	if st.MessagingAvailable || st.Code != "inbound_messaging_failed" || st.Health == nil {
+		t.Fatalf("expected inbound fault reflected in Status(), got %+v", st)
+	}
+	mu.Lock()
+	sawFaultEvent := false
+	for _, ev := range events {
+		if ev.Kind == EventError && ev.Code == "inbound_messaging_failed" {
+			sawFaultEvent = true
+		}
+	}
+	mu.Unlock()
+	if !sawFaultEvent {
+		t.Fatalf("expected EventError for inbound fault, got %+v", events)
+	}
+
+	// Verify Bug 3: Dial when VoiceTransport is missing hits Recover via StartCallWithRecovery?
+	// Note: ims.NewOutboundAgent fails before StartMediaCall when VoiceTransport==nil (RegistrationRecoveryNeeded=false),
+	// so test with a failing VoiceTransport that returns RegistrationRecoveryNeeded or direct StartCallWithRecovery test;
+	// here let's provide a transport returning 503 + Retry-After? Actually RoundTripInvite error triggers RegistrationRecoveryNeeded
+	// when Recover!=nil; let's test with a failing SIP transport on Dial().
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+		Registered: true,
+		Profile:    voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"},
+		Binding:    voiceclient.RegistrationBinding{PublicIdentity: "sip:user@ims.example", ContactURI: "sip:user@10.0.0.2:5060"},
+		VoiceTransport: failingDialTransport{},
+		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
+			recoverCalled++
+			return runtimehost.IMSRegistrationResult{}, recoveryErr
+		},
+	})
+	_, dialErr := client.Dial(context.Background(), "c-rec", "+447700900123")
+	if !errors.Is(dialErr, recoveryErr) || recoverCalled != 1 {
+		t.Fatalf("Bug 3 failed: expected Dial() to invoke registration recovery once, got err=%v recoverCalled=%d", dialErr, recoverCalled)
+	}
+}
+
+type failingDialTransport struct{}
+
+func (failingDialTransport) RoundTripInvite(context.Context, voiceclient.SIPRequestMessage, voiceclient.ProvisionalResponseHandler) (voiceclient.SIPResponse, error) {
+	return voiceclient.SIPResponse{}, errors.New("stale transport")
+}
+func (failingDialTransport) RoundTripRequest(context.Context, voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
+	return voiceclient.SIPResponse{}, errors.New("stale transport")
+}
+func (failingDialTransport) WriteRequest(context.Context, voiceclient.SIPRequestMessage) error {
+	return errors.New("stale transport")
+}
+
+func newTestIKEInit(t *testing.T) ikev2.InitResult {
+	t.Helper()
+	profile, err := ikev2.KeyMaterialProfileFromSA(ikev2.DefaultIKEProposal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	material := make([]byte, profile.RequiredLength())
+	for i := range material {
+		material[i] = byte(i + 1)
+	}
+	keys, err := ikev2.SplitIKEKeys(profile, material)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ikev2.InitResult{InitiatorSPI: 0x0102030405060708, ResponderSPI: 0x1112131415161718, Keys: keys}
+}
+
+func buildTestPCSCFChangeRequest(t *testing.T, init ikev2.InitResult, ipv4 []byte) ([]byte, error) {
+	t.Helper()
+	cp, err := ikev2.ConfigurationPayload(ikev2.Configuration{
+		Type:       ikev2.CFGRequest,
+		Attributes: []ikev2.ConfigurationAttribute{{Type: ikev2.ConfigPCSCFIPv4Address, Value: ipv4}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, raw, err := ikev2.BuildInformationalRequestFrom(init, init.Keys, 0, false, []ikev2.Payload{cp}, nil)
+	return raw, err
 }

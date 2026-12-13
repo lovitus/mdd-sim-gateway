@@ -44,7 +44,7 @@ type Prober struct {
 	at                 *agentat.Manager
 	guard              *windowsdataguard.Guard
 	data               map[string]*dataBorrow
-	raw                map[string]rawClaim
+	rawSources         *agentrawusb.SourceManager
 	localCapture       map[string]bool
 	rawRecovery        *agentrawusb.RecoveryStore
 	rawRecoveryOnly    bool
@@ -59,13 +59,6 @@ type Prober struct {
 	rawVerifiedHangup  func(context.Context, string) (agentat.CallState, error)
 	rawReleaseAT       func(string) (string, error)
 	releaseCapturedRaw func(context.Context, rawusb.Device) error
-}
-
-type rawClaim struct {
-	target         agentrawusb.SourceTarget
-	claim          agentrawusb.SourceClaim
-	exporter       agentrawusb.Exporter
-	transportOwned bool
 }
 
 type rawRecoveryAttempt struct {
@@ -99,11 +92,12 @@ func NewProber(simAPDU, protectData bool, sourceAgentID string,
 		return nil, fmt.Errorf("initialize modem SIM insertion tracker: %w", err)
 	}
 	prober := &Prober{
-		at: manager, guard: guard, data: map[string]*dataBorrow{}, raw: map[string]rawClaim{},
+		at: manager, guard: guard, data: map[string]*dataBorrow{},
 		localCapture: map[string]bool{},
 		rawRecovery:  rawRecovery, rawRecoveryOnly: recoveryOnly, sourceAgentID: strings.TrimSpace(sourceAgentID),
 		recovery: map[string]rawRecoveryAttempt{}, sessions: sessions, simEvents: newSIMEventEpochs(),
 	}
+	prober.rawSources = agentrawusb.NewSourceManager(prober.sourceAgentID, prober.rawRecovery, prober)
 	prober.rawProbe = func(ctx context.Context) ([]agentmodem.Fact, error) { return prober.probeLocked(ctx) }
 	prober.rawCallStatus = manager.CallStatus
 	prober.freshSIMPINStatus = manager.SIMPINStatusFresh
@@ -246,7 +240,7 @@ func (prober *Prober) finalizeFacts(ctx context.Context, observed []agentmodem.F
 	managed := make([]agentmodem.Fact, 0, len(observed))
 	for _, fact := range observed {
 		_, locallyCaptured := prober.localCapture[fact.EquipmentID]
-		if _, exported := prober.raw[fact.EquipmentID]; !exported && !locallyCaptured {
+		if !prober.rawSources.IsExported(fact.EquipmentID) && !locallyCaptured {
 			managed = append(managed, fact)
 		}
 	}
@@ -299,7 +293,7 @@ func (prober *Prober) Close() error {
 		cancel()
 	}
 	prober.data = map[string]*dataBorrow{}
-	prober.raw = map[string]rawClaim{}
+	prober.rawSources.Reset()
 	if prober.at != nil {
 		errs = append(errs, prober.at.Close())
 	}
@@ -317,8 +311,7 @@ func (prober *Prober) Close() error {
 
 func (prober *Prober) recoverRawHandoff(ctx context.Context, facts []agentmodem.Fact,
 	record agentrawusb.RecoveryRecord) {
-	if current := prober.raw[record.EquipmentID]; prober.rawRecovery == nil ||
-		current.claim.PhysicalID != "" || current.claim.Device != nil {
+	if prober.rawRecovery == nil || prober.rawSources.HasClaim(record.EquipmentID) {
 		return
 	}
 	if !record.ReleaseRequested {

@@ -3,12 +3,8 @@
 package providercontrol
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
@@ -651,16 +648,7 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 }
 
 func validCardID(value string) bool {
-	value = strings.TrimSpace(value)
-	if len(value) < 4 || len(value) > 32 {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidCardID(value, 4, 32)
 }
 
 func knownOperation(operation string) bool {
@@ -710,20 +698,7 @@ func validateIdentity(result any, lineID, providerID, generation string) error {
 }
 
 func decodeRequest(request *http.Request, target any) error {
-	contentType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		return errInvalidRequest
-	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumRequestBytes {
-		return errInvalidRequest
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return errInvalidRequest
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if httpx.DecodeStrictJSONContentType(nil, request, maximumRequestBytes, target) != nil {
 		return errInvalidRequest
 	}
 	return nil
@@ -781,9 +756,5 @@ func writeFailure(response http.ResponseWriter, status int, failure vowifiipc.Op
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("Cache-Control", "no-store")
-	response.Header().Set("X-Content-Type-Options", "nosniff")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

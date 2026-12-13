@@ -1,15 +1,12 @@
 package linebootstrap
 
 import (
-	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -66,20 +63,13 @@ func (handler *Handler) claim(response http.ResponseWriter, request *http.Reques
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_line_candidate"})
 		return
 	}
-	expected, err := parseIfMatch(request.Header.Get("If-Match"))
+	expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if err != nil {
 		writeJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "catalog_revision_required"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumClaimBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumClaimBytes {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_line_claim"})
-		return
-	}
 	var input claimRequest
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || input.SchemaVersion != SchemaVersion {
+	if httpx.DecodeStrictJSON(response, request, maximumClaimBytes, &input) != nil || input.SchemaVersion != SchemaVersion {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_line_claim"})
 		return
 	}
@@ -130,17 +120,8 @@ func (handler *Handler) claim(response http.ResponseWriter, request *http.Reques
 	writeJSON(response, status, result)
 }
 
-func revisionETag(revision uint64) string { return `"` + strconv.FormatUint(revision, 10) + `"` }
-
-func parseIfMatch(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' || strings.Contains(value[1:len(value)-1], `"`) {
-		return 0, errors.New("invalid If-Match")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
-}
+func revisionETag(revision uint64) string { return httpx.FormatETag(revision) }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

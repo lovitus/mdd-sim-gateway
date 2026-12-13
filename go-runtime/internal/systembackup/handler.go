@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltsnapshot"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -185,7 +186,5 @@ func (handler *Handler) build() ([]byte, error) {
 }
 
 func writeError(response http.ResponseWriter, status int, code string) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }

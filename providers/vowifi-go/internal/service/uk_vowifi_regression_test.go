@@ -157,19 +157,19 @@ func TestUKVoWiFiRegressionInboundSIPMessageAlphanumericBinaryAndRPError(t *test
 		Timeout: 2 * time.Second, DialContext: clientStack.DialContext, DialContextLocal: clientStack.DialContextLocal,
 		IncomingHandler: inbound,
 	}
-	inbound.server.Profile = voiceclient.IMSProfile{
+	inbound.Server.Profile = voiceclient.IMSProfile{
 		IMPU: "sip:234100000000001@uk.ims.example", Domain: "uk.ims.example",
 		AccessNetworkInfo: ukPANI,
 	}
-	inbound.server.Registration = voiceclient.RegistrationBinding{
+	inbound.Server.Registration = voiceclient.RegistrationBinding{
 		PublicIdentity: "sip:234100000000001@uk.ims.example", ContactURI: "sip:ue@10.0.0.1:5060",
 	}
-	inbound.server.CarrierTransport = flow
-	inbound.registrationSnapshot = func() (runtimehost.IMSRegistrationResult, uint64) {
+	inbound.Server.CarrierTransport = flow
+	inbound.RegistrationSnapshot = func() runtimehost.IMSRegistrationResult {
 		return runtimehost.IMSRegistrationResult{
-			Registered: true, Profile: inbound.server.Profile,
-			Binding: inbound.server.Registration, VoiceTransport: flow,
-		}, 0
+			Registered: true, Profile: inbound.Server.Profile,
+			Binding: inbound.Server.Registration, VoiceTransport: flow,
+		}
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -398,12 +398,12 @@ func TestUKVoWiFiRegressionInboundInviteOverWireSIPFlowUASAndByeHeaders(t *testi
 
 	var regMu sync.Mutex
 	activeProfile := initialProfile
-	inbound.registrationSnapshot = func() (runtimehost.IMSRegistrationResult, uint64) {
+	inbound.RegistrationSnapshot = func() runtimehost.IMSRegistrationResult {
 		regMu.Lock()
 		defer regMu.Unlock()
 		return runtimehost.IMSRegistrationResult{
 			Registered: true, Profile: activeProfile, Binding: initialBinding, VoiceTransport: flow,
-		}, 0
+		}
 	}
 	if err := inbound.ConfigureVoice(clientStack, "10.0.0.1", initialBinding.ContactURI, "local-mt-tag", "vowifi-go", initialProfile, initialBinding, flow); err != nil {
 		t.Fatal(err)
@@ -562,7 +562,7 @@ func TestUKVoWiFiRegressionInboundInviteOverWireSIPFlowUASAndByeHeaders(t *testi
 	optResp := readSIPResponse()
 	if optResp.StatusCode != 200 ||
 		len(optResp.Headers["P-Access-Network-Info"]) != 1 || optResp.Headers["P-Access-Network-Info"][0] != recoveredPANI ||
-		inbound.server.Registration.ServiceRoutes[0] != "<sip:orig-scscf.uk.ims.example;lr>" {
-		t.Fatalf("post-recovery UAS response lost refreshed PANI or mutated call binding: resp=%+v reg=%+v", optResp, inbound.server.Registration)
+		inbound.Server.Registration.ServiceRoutes[0] != "<sip:orig-scscf.uk.ims.example;lr>" {
+		t.Fatalf("post-recovery UAS response lost refreshed PANI or mutated call binding: resp=%+v reg=%+v", optResp, inbound.Server.Registration)
 	}
 }

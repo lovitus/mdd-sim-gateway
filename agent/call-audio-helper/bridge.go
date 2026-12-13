@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -87,7 +88,11 @@ func mediaDialer(rawURL, pin string) (*websocket.Dialer, error) {
 	}
 	dialer := *websocket.DefaultDialer
 	if parsed.Scheme == "wss" {
-		expected, pinErr := normalizePin(pin)
+		expectedHex, pinErr := normalizePin(pin)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		expectedBytes, pinErr := hex.DecodeString(expectedHex)
 		if pinErr != nil {
 			return nil, pinErr
 		}
@@ -98,8 +103,8 @@ func mediaDialer(rawURL, pin string) (*websocket.Dialer, error) {
 				if len(rawCerts) == 0 {
 					return errors.New("media WSS server supplied no certificate")
 				}
-				actual := fmt.Sprintf("%x", sha256.Sum256(rawCerts[0]))
-				if actual != expected {
+				actual := sha256.Sum256(rawCerts[0])
+				if subtle.ConstantTimeCompare(actual[:], expectedBytes) != 1 {
 					return errors.New("media WSS certificate fingerprint mismatch")
 				}
 				return nil

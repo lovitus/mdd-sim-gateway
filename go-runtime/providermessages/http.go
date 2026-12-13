@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 )
 
@@ -53,17 +52,12 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		messageFailure(response, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	contentType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		messageFailure(response, http.StatusBadRequest, "invalid_message_event")
-		return
-	}
 	var event Event
-	if err := decodeMessageEvent(request.Body, &event); err != nil || event.Validate() != nil {
+	if err := httpx.DecodeStrictJSONContentType(response, request, maximumEventBytes, &event); err != nil || event.Validate() != nil {
 		messageFailure(response, http.StatusBadRequest, "invalid_message_event")
 		return
 	}
-	err = handler.providers.UseCurrent(request.Context(), event.LineID, func(provider mediaauth.Provider) error {
+	err := handler.providers.UseCurrent(request.Context(), event.LineID, func(provider mediaauth.Provider) error {
 		if provider.ProviderID != event.ProviderID || provider.Generation != event.ProcessGeneration {
 			return mediaauth.ErrProviderUnavailable
 		}
@@ -90,12 +84,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 }
 
 func (handler *Handler) authorized(header string) bool {
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
-		return false
-	}
-	presented := sha256.Sum256([]byte(strings.TrimPrefix(header, prefix)))
-	return subtle.ConstantTimeCompare(presented[:], handler.tokenHash[:]) == 1
+	return httpx.ConstantTimeBearerHashMatch(header, handler.tokenHash)
 }
 
 var defaultHTTPClient = &http.Client{
@@ -290,46 +279,13 @@ func (handler *PublicHandler) delete(response http.ResponseWriter, request *http
 }
 
 func decodeMessageRequest(body io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumEventBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumEventBytes {
-		return errors.New("invalid message request")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(target) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-		return errors.New("invalid message request")
-	}
-	return nil
-}
-
-func decodeMessageEvent(body io.Reader, target *Event) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumEventBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumEventBytes {
-		return errors.New("invalid provider message size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("provider message has trailing JSON")
-	}
-	return nil
+	return httpx.DecodeStrictJSON(nil, &http.Request{Body: io.NopCloser(body)}, maximumEventBytes, target)
 }
 
 func messageLoopbackRemote(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return false
-	}
-	address := net.ParseIP(host)
-	return address != nil && address.IsLoopback()
+	return httpx.IsLoopbackRemote(remote)
 }
 
 func messageFailure(response http.ResponseWriter, status int, code string) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("Cache-Control", "no-store")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }

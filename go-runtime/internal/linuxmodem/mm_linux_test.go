@@ -275,7 +275,7 @@ func TestInventoryFailureInvalidatesSIMInsertionGeneration(t *testing.T) {
 	}}
 	first := tracker.Observe(ready)
 	prober := &Prober{manager: &testModemManager{inventoryErr: errors.New("ModemManager unavailable")},
-		sessions: tracker, devices: map[string]*ownedDevice{}, raw: map[string]rawClaim{},
+		sessions: tracker, devices: map[string]*ownedDevice{},
 		localCapture: map[string]bool{}, data: map[string]*dataClaim{}, recovery: map[string]rawRecoveryAttempt{}}
 	if _, err := prober.probeLocked(context.Background(), false); err == nil {
 		t.Fatal("non-authoritative inventory failure was accepted")

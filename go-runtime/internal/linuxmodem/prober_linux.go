@@ -40,7 +40,7 @@ type Prober struct {
 	simAPDU       bool
 	devices       map[string]*ownedDevice
 	guard         cellularGuard
-	raw           map[string]rawClaim
+	rawSources    *agentrawusb.SourceManager
 	localCapture  map[string]bool
 	data          map[string]*dataClaim
 	rawRecovery   *agentrawusb.RecoveryStore
@@ -64,13 +64,6 @@ type ownedDevice struct {
 	probeError     string
 	releasePending bool
 	ownershipIssue *agentmodem.Fact
-}
-
-type rawClaim struct {
-	target         agentrawusb.SourceTarget
-	claim          agentrawusb.SourceClaim
-	exporter       agentrawusb.Exporter
-	transportOwned bool
 }
 
 type rawRecoveryAttempt struct {
@@ -104,6 +97,7 @@ func NewManagedProber(simAPDU bool, guard *linuxdataguard.Guard, sourceAgentID s
 	prober.rawRecovery = rawRecovery
 	prober.recoveryOnly = recoveryOnly
 	prober.sourceAgentID = strings.TrimSpace(sourceAgentID)
+	prober.rawSources = agentrawusb.NewSourceManager(prober.sourceAgentID, prober.rawRecovery, prober)
 	return prober, nil
 }
 
@@ -118,7 +112,7 @@ func newProber(manager modemManager, simAPDU bool, audioHelper, sysRoot string, 
 	}
 	prober := &Prober{
 		manager: manager, audioHelper: audioHelper, sysRoot: sysRoot, simAPDU: simAPDU,
-		devices: make(map[string]*ownedDevice), raw: make(map[string]rawClaim),
+		devices: make(map[string]*ownedDevice),
 		localCapture: make(map[string]bool), data: make(map[string]*dataClaim),
 		recovery: make(map[string]rawRecoveryAttempt), sessions: sessions,
 	}
@@ -197,7 +191,7 @@ func (prober *Prober) probeLocked(ctx context.Context, fresh bool) (facts []agen
 	reset := make(map[string]struct{})
 	releaseUIDs := make([]string, 0)
 	for uid, current := range prober.devices {
-		if _, exported := prober.raw[current.snapshot.EquipmentID]; exported {
+		if prober.rawSources.IsExported(current.snapshot.EquipmentID) {
 			continue
 		}
 		if prober.data[current.snapshot.EquipmentID] != nil {
@@ -252,7 +246,7 @@ func (prober *Prober) probeLocked(ctx context.Context, fresh bool) (facts []agen
 	prober.atSnapshot = snapshots
 	facts = make([]agentmodem.Fact, 0, len(prober.devices)+len(blocked))
 	for _, current := range prober.devices {
-		if _, exported := prober.raw[current.snapshot.EquipmentID]; exported {
+		if prober.rawSources.IsExported(current.snapshot.EquipmentID) {
 			continue
 		}
 		if claim := prober.data[current.snapshot.EquipmentID]; claim != nil {
@@ -329,7 +323,7 @@ func (prober *Prober) acquire(ctx context.Context, inventory []modemSnapshot) []
 	// An inhibited owner may be absent from MM inventory. Identity ambiguity
 	// must also revoke that retained owner's qualification, not only reject B.
 	for _, current := range prober.devices {
-		if _, exported := prober.raw[current.snapshot.EquipmentID]; exported {
+		if prober.rawSources.IsExported(current.snapshot.EquipmentID) {
 			continue
 		}
 		if prober.data[current.snapshot.EquipmentID] != nil || current.releasePending || !hasKey(duplicates, current.snapshot.EquipmentID) {
@@ -344,7 +338,7 @@ func (prober *Prober) acquire(ctx context.Context, inventory []modemSnapshot) []
 	for _, snapshot := range inventory {
 		current := prober.devices[snapshot.UID]
 		if current != nil {
-			if _, exported := prober.raw[current.snapshot.EquipmentID]; exported {
+			if prober.rawSources.IsExported(current.snapshot.EquipmentID) {
 				continue
 			}
 			if prober.data[current.snapshot.EquipmentID] != nil || current.releasePending {
@@ -434,7 +428,7 @@ func (prober *Prober) enumerateAT() ([]agentat.Candidate, error) {
 		if current.releasePending || current.ownershipIssue != nil {
 			continue
 		}
-		if _, exported := prober.raw[current.snapshot.EquipmentID]; exported {
+		if prober.rawSources.IsExported(current.snapshot.EquipmentID) {
 			continue
 		}
 		// Cleanup retains its claim until AT recovery. Once every data-side
@@ -458,7 +452,7 @@ func (prober *Prober) targetsExcept(excluded map[string]struct{}) []agentat.Targ
 		if current.releasePending || current.ownershipIssue != nil {
 			continue
 		}
-		if _, exported := prober.raw[current.snapshot.EquipmentID]; exported {
+		if prober.rawSources.IsExported(current.snapshot.EquipmentID) {
 			continue
 		}
 		if _, skip := excluded[current.snapshot.EquipmentID]; skip {
@@ -774,8 +768,7 @@ func (prober *Prober) Close() error {
 }
 
 func (prober *Prober) recoverRawHandoff(ctx context.Context, facts []agentmodem.Fact, record agentrawusb.RecoveryRecord) {
-	if current := prober.raw[record.EquipmentID]; prober.rawRecovery == nil ||
-		current.claim.PhysicalID != "" || current.claim.Device != nil {
+	if prober.rawRecovery == nil || prober.rawSources.HasClaim(record.EquipmentID) {
 		return
 	}
 	if !record.ReleaseRequested {

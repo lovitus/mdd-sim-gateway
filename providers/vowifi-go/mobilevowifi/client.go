@@ -5,19 +5,14 @@ package mobilevowifi
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	swusim "github.com/boa-z/vowifi-go/engine/sim"
-	upstreamswu "github.com/boa-z/vowifi-go/engine/swu"
-	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
 	"github.com/boa-z/vowifi-go/runtimehost"
 	"github.com/boa-z/vowifi-go/runtimehost/carrier"
 	"github.com/boa-z/vowifi-go/runtimehost/identity"
@@ -25,9 +20,12 @@ import (
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
 	"github.com/boa-z/vowifi-go/runtimehost/voicehost"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/ims"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/imsinbound"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/outerudp"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/provider"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swupeer"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swuruntime"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 	_ "github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/wgnetstack"
 )
@@ -63,20 +61,6 @@ func (a simAuthAdapter) AuthenticateAKA(req swusim.AKAAuthRequest) (swusim.AKARe
 	}, nil
 }
 
-type knownSIM struct {
-	provider *simauth.AKAHostProvider
-	imsi     string
-}
-
-func (s *knownSIM) GetIMSI() (string, error) { return s.imsi, nil }
-func (s *knownSIM) CalculateAKA(rand16, autn16 []byte) (simauth.AKAResult, error) {
-	return s.provider.CalculateAKA(rand16, autn16)
-}
-func (s *knownSIM) CalculateAKAWithPreference(rand16, autn16 []byte, preference string) (simauth.AKAResult, error) {
-	return s.provider.CalculateAKAWithPreference(rand16, autn16, preference)
-}
-func (*knownSIM) Close() error { return nil }
-
 type Client struct {
 	cfg Config
 
@@ -99,31 +83,26 @@ type Client struct {
 }
 
 type activeCallState struct {
-	callID     string
-	stream     callStream
-	stopPump   context.CancelFunc
-	pumpDone   chan struct{}
+	callID   string
+	stream   callStream
+	stopPump context.CancelFunc
+	pumpDone chan struct{}
 }
 
 type mobileRuntime struct {
-	peer                 *peerIKEResponder
-	outer                *outerudp.Transport
-	packetSession        *provider.Session
-	stack                *usernet.Stack
-	registration         runtimehost.IMSRegistrationResult
-	registrationMu       sync.RWMutex
-	registrationRevision uint64
-	recoveryMu           sync.Mutex
-	closeTimeout         time.Duration
-	deviceID             string
-	imsi                 string
-	localIP              string
-	pdnFamily            string
-	epdgAddress          string
-	messaging            *messaging.Service
-	inbound              *mobileInboundHandler
-	faultMu              sync.Mutex
-	fault                error
+	core          swuruntime.Core
+	peer          *swupeer.Responder
+	outer         *outerudp.Transport
+	packetSession *provider.Session
+	stack         *usernet.Stack
+	closeTimeout  time.Duration
+	deviceID      string
+	imsi          string
+	localIP       string
+	pdnFamily     string
+	epdgAddress   string
+	messaging     *messaging.Service
+	inbound       *imsinbound.Handler
 }
 
 // NewClient validates Config and constructs an idle local VoWiFi client.
@@ -202,16 +181,11 @@ func NewClient(cfg Config) (*Client, error) {
 }
 
 func parseCodec(value string) (media.Codec, error) {
-	switch strings.ToUpper(strings.TrimSpace(value)) {
-	case "", "AMR", "AMR-NB":
-		return media.CodecAMR, nil
-	case "PCMU":
-		return media.CodecPCMU, nil
-	case "PCMA":
-		return media.CodecPCMA, nil
-	default:
-		return "", fmt.Errorf("%w: unsupported codec %q", ErrInvalidConfig, value)
+	name, err := swuruntime.ParseCodec(value)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
+	return media.Codec(name), nil
 }
 
 func (c *Client) emitEvent(ev Event) {
@@ -221,6 +195,85 @@ func (c *Client) emitEvent(ev Event) {
 	if c.cfg.OnEvent != nil {
 		c.cfg.OnEvent(ev)
 	}
+}
+
+func tunnelFaultCode(fault error) string {
+	var abort *swupeer.AbortError
+	if errors.As(fault, &abort) && abort.Code != "" {
+		return abort.Code
+	}
+	return "tunnel_fault"
+}
+
+func convertRekeyStatus(status *swuruntime.ChildSARekeyStatus) *RekeyStatus {
+	if status == nil {
+		return nil
+	}
+	return &RekeyStatus{
+		Enabled:       status.Enabled,
+		PeriodMinutes: status.PeriodMinutes,
+		Code:          status.Code,
+		RetryAt:       status.RetryAt,
+	}
+}
+
+func convertRuntimeHealth(health *swuruntime.RuntimeHealth) *RuntimeHealth {
+	if health == nil {
+		return nil
+	}
+	return &RuntimeHealth{
+		LastInboundAt:      health.LastInboundAt,
+		LastDPDSuccessAt:   health.LastDPDSuccessAt,
+		DPDEnabled:         health.DPDEnabled,
+		DPDDead:            health.DPDDead,
+		MissedDPDProbes:    health.MissedDPDProbes,
+		IMSRegistered:      health.IMSRegistered,
+		IMSExpiresAt:       health.IMSExpiresAt,
+		IMSStatusCode:      health.IMSStatusCode,
+		IMSFailureCode:     health.IMSFailureCode,
+		IMSFailures:        health.IMSFailures,
+		IMSRecovering:      health.IMSRecovering,
+		IMSNextAttemptAt:   health.IMSNextAttemptAt,
+		IMSRetryAfterUntil: health.IMSRetryAfterUntil,
+	}
+}
+
+func (c *Client) Fault() error {
+	c.mu.Lock()
+	rt := c.runtime
+	c.mu.Unlock()
+	if rt == nil {
+		return nil
+	}
+	var inboundFault error
+	if rt.inbound != nil {
+		inboundFault = rt.inbound.Fault()
+	}
+	return errors.Join(rt.core.Fault(), inboundFault)
+}
+
+func (c *Client) RekeyStatus() *RekeyStatus {
+	c.mu.Lock()
+	rt := c.runtime
+	state := c.state
+	c.mu.Unlock()
+	if rt == nil || state != "running" {
+		return nil
+	}
+	return convertRekeyStatus(swuruntime.ComputeRekeyStatus(rt.packetSession))
+}
+
+func (c *Client) RuntimeHealth() *RuntimeHealth {
+	c.mu.Lock()
+	rt := c.runtime
+	state := c.state
+	c.mu.Unlock()
+	if rt == nil || state != "running" {
+		return nil
+	}
+	reg, _ := rt.core.RegistrationSnapshot()
+	rebindPending := rt.peer != nil && rt.peer.NeedsRebind()
+	return convertRuntimeHealth(swuruntime.ComputeRuntimeHealth(rt.packetSession, reg, rebindPending))
 }
 
 func (c *Client) Status() Status {
@@ -236,27 +289,39 @@ func (c *Client) Status() Status {
 		status.ActiveCallID = c.activeCall.callID
 	}
 	if c.runtime != nil && (c.state == "running" || c.state == "failed") {
-		if fault := c.runtime.getFault(); fault != nil {
+		if fault := c.runtime.core.Fault(); fault != nil {
 			status.State = "failed"
-			status.Code = "tunnel_fault"
+			status.Code = tunnelFaultCode(fault)
 			status.FailedLayer = "tunnel"
 			status.FailureDetail = fault.Error()
 			return status
 		}
 	}
 	if c.runtime != nil && c.state == "running" {
-		reg, _ := c.runtime.registrationSnapshot()
+		reg, _ := c.runtime.core.RegistrationSnapshot()
+		rebindPending := c.runtime.peer != nil && c.runtime.peer.NeedsRebind()
 		status.TunnelReady = true
-		status.IMSRegistered = reg.Registered
+		status.IMSRegistered = reg.Registered && !rebindPending
 		status.LocalIP = c.runtime.localIP
 		status.PDNFamily = c.runtime.pdnFamily
 		status.EPDGAddress = c.runtime.epdgAddress
-		if reg.Registered {
+		status.Rekey = convertRekeyStatus(swuruntime.ComputeRekeyStatus(c.runtime.packetSession))
+		status.Health = convertRuntimeHealth(swuruntime.ComputeRuntimeHealth(c.runtime.packetSession, reg, rebindPending))
+		if rebindPending {
+			status.Code = swupeer.PeerPCSCFChangedCode
+		}
+		if status.IMSRegistered {
 			if _, err := ims.NewOutboundAgent(reg); err == nil {
 				status.VoiceAvailable = true
 			}
-			if reg.SMSTransport != nil && c.runtime.inbound != nil {
-				status.MessagingAvailable = true
+			if c.runtime.inbound != nil {
+				if fault := c.runtime.inbound.Fault(); fault != nil {
+					if !rebindPending {
+						status.Code = "inbound_messaging_failed"
+					}
+				} else if reg.SMSTransport != nil {
+					status.MessagingAvailable = true
+				}
 			}
 		}
 		if c.runtime.inbound != nil {
@@ -280,9 +345,9 @@ func (c *Client) Register(ctx context.Context) error {
 	}
 	if c.state == "running" && c.runtime != nil {
 		rt := c.runtime
-		if fault := rt.getFault(); fault == nil {
+		if fault := rt.core.Fault(); fault == nil {
 			c.mu.Unlock()
-			_, err := rt.recoverRegistration(ctx)
+			_, err := rt.core.RecoverRegistration(ctx)
 			return err
 		}
 		// Faulted userspace stack cannot be recovered in place; tear down and rebuild.
@@ -351,201 +416,64 @@ func (c *Client) Register(ctx context.Context) error {
 	}()
 
 	simProvider := simauth.NewAKAHostProvider(simAuthAdapter{auth: cfg.SIMAuth}, nil)
-	prepared, err := prepareIdentity(cfg, observedPCSCF)
+	prepared, err := swuruntime.PrepareIdentity(swuruntime.IdentityConfig{
+		DeviceID: cfg.DeviceID,
+		Profile: identity.Profile{
+			IMSI: cfg.IMSI, MCC: cfg.MCC, MNC: cfg.MNC, IMEI: cfg.IMEI, SMSC: cfg.SMSC,
+		},
+		EPDGAddress: cfg.EPDGAddress, PCSCF: cfg.PCSCF, ObservedPCSCF: observedPCSCF,
+		IMPI: cfg.IMPI, IMPU: cfg.IMPU, IMSDomain: cfg.IMSDomain, AKAAppPreference: cfg.AKAAppPreference,
+	})
 	if err != nil {
 		return c.failStart(regCtx, "sim", "identity_invalid", err)
 	}
-	outerCfg := outerudp.Config{CandidateOffset: candidateOffset}
-	if cfg.ResolveContext != nil {
-		outerCfg.ResolveContext = outerudp.ResolveContextFunc(cfg.ResolveContext)
-	}
-	outer, err := outerudp.New(outerCfg)
-	if err != nil {
-		return c.failStart(regCtx, "tunnel", "outer_transport_invalid", err)
-	}
-
-	configuration, selectors := swuPDNConfiguration(effectiveFamily)
-	responderID := responderIdentity(cfg.IMSAPN, cfg.IDRMode, cfg.MCC, cfg.MNC)
-	var peer *peerIKEResponder
-	swuProvider, err := provider.NewUpstream(upstreamswu.IKEPacketTunnelManagerConfig{
-		SIM:                     simProvider,
-		Timeout:                 cfg.IKETimeout,
-		ChildSARekey:            upstreamswu.ChildSARekeyPolicy{Lifetime: time.Duration(cfg.RekeyMinutes) * time.Minute, Disabled: cfg.RekeyMinutes == 0},
-		TransactionalChildRekey: true,
-		IKERekeyLifetime:        time.Duration(cfg.IKERekeyMinutes) * time.Minute,
-		IKESAInstalled: func(old, next ikev2.InitResult) error {
-			if peer == nil {
-				return errors.New("peer IKE state unavailable")
-			}
-			return peer.installIKE(old, next)
-		},
-		IKESARetired: func(old ikev2.InitResult) {
-			if peer != nil {
-				peer.retireIKE(old)
-			}
-		},
-		ChildSARekeyDHGroup: ikev2.DHGroup2048BitMODP,
-		ResponderID:         ikev2.Identity{Type: ikev2.IDFQDN, Data: []byte(responderID)},
-		InitialContact:      true,
-		EAPOnlyAuth:         true,
-		SA:                  swuIKEProposalForDH(ikev2.DHGroup2048BitMODP),
-		InitRunner:          runSWUIKEInit,
-		AuthRunner: func(authCtx context.Context, authCfg ikev2.FullAuthConfig) (ikev2.FullAuthResult, error) {
-			authCfg.Transport = ikev2.RetransmitTransport{Transport: authCfg.Transport}
-			result, authErr := ikev2.RunIKE_AUTH_Full(authCtx, authCfg)
-			if authErr == nil {
-				peer = newPeerIKEResponder(authCfg.Init, prepared.Profile, func(addresses []string) {
-					c.observePeerPCSCF(peerEpoch, addresses)
-				})
-			}
-			return result, authErr
-		},
-		PacketSessionFactory: func(pktCfg upstreamswu.PacketSessionConfig) (upstreamswu.TunnelSession, error) {
-			if peer == nil {
-				return nil, errors.New("authenticated peer IKE state unavailable")
-			}
-			peer.setChild(pktCfg.ChildSA.LocalSPI, pktCfg.ChildSA.RemoteSPI)
-			pktCfg.ChildSAInstalled = peer.setChild
-			session, sessErr := upstreamswu.NewPacketSession(pktCfg)
-			if sessErr != nil {
-				return nil, sessErr
-			}
-			peer.onAuthenticated = session.RecordIKELivenessInbound
-			if serveErr := outer.ServePeerIKE(peer.handle); serveErr != nil {
-				_ = session.Close(context.Background())
-				return nil, serveErr
-			}
-			return session, nil
-		},
-		Configuration: configuration, TSi: selectors, TSr: selectors,
-		IKETransportFactory: func(_ upstreamswu.TunnelConfig, transport upstreamswu.IKETransportConfig) (ikev2.InitTransport, error) {
-			if bindErr := outer.Bind(transport.RemoteAddr, transport.Timeout); bindErr != nil {
-				return nil, bindErr
-			}
-			return outer, nil
-		},
-		ESPTransportFactory: func(_ upstreamswu.TunnelConfig, transport upstreamswu.ESPTransportConfig) (upstreamswu.ESPPacketTransport, error) {
-			if bindErr := outer.Bind(transport.RemoteAddr, transport.Timeout); bindErr != nil {
-				return nil, bindErr
-			}
-			return outer, nil
-		},
-	})
-	if err != nil {
-		_ = outer.Close(context.Background())
-		return c.failStart(regCtx, "tunnel", "swu_provider_invalid", err)
-	}
-
-	packetSession, err := swuProvider.Open(regCtx, provider.Config{
-		LineID: cfg.LineID, DeviceID: cfg.DeviceID, TraceID: cfg.TraceID,
-		IMSI: prepared.Profile.IMSI, MCC: prepared.Profile.MCC, MNC: prepared.Profile.MNC,
-		EPDGAddress: prepared.EPDGAddr, CloseTimeout: cfg.CloseTimeout,
-	})
-	if err != nil {
-		_ = closeBounded(cfg.CloseTimeout, outer.Close)
-		return c.failStart(regCtx, "tunnel", "swu_open_failed", err)
-	}
-	info := packetSession.Info()
-	if len(cfg.PCSCF) == 0 && len(observedPCSCF) == 0 && len(info.PCSCFServers) > 0 {
-		prepared.PCSCFFQDNs = cleanStrings(info.PCSCFServers)
-	}
-	localIP, err := netip.ParseAddr(strings.TrimSpace(info.LocalInnerIP))
-	if err != nil || !localIP.IsGlobalUnicast() {
-		_ = closeBounded(cfg.CloseTimeout, packetSession.Close)
-		return c.failStart(regCtx, "tunnel", "inner_address_invalid", fmt.Errorf("invalid local inner IP %q", info.LocalInnerIP))
-	}
-	dns, err := parseDNS(info.DNSServers)
-	if err != nil {
-		_ = closeBounded(cfg.CloseTimeout, packetSession.Close)
-		return c.failStart(regCtx, "tunnel", "inner_dns_invalid", err)
-	}
-	stack, err := usernet.Open(regCtx, packetSession, usernet.Config{
-		Addresses: []netip.Addr{localIP}, DNS: dns, MTU: cfg.MTU, CloseTimeout: cfg.CloseTimeout,
-	})
-	if err != nil {
-		_ = closeBounded(cfg.CloseTimeout, packetSession.Close)
-		return c.failStart(regCtx, "tunnel", "userspace_stack_failed", err)
-	}
-
-	tracker := newMobileMessageTracker(c.emitEvent)
-	msgService := messaging.NewService(cfg.DeviceID, prepared.Profile.IMSI, tracker, nil)
-	inbound, err := newMobileInboundHandler(msgService, tracker, c.emitEvent)
-	if err != nil {
-		_ = closeBounded(cfg.CloseTimeout, stack.Close)
-		return c.failStart(regCtx, "messaging", "inbound_handler_failed", err)
-	}
-
-	registrar, err := ims.NewRegistrar(stack, runtimehost.WireIMSRegistrar{
-		Network: cfg.SIPNetwork, ServerAddr: cfg.SIPServer, ContactHost: localIP.String(),
-		ContactPort: 5060, Timeout: cfg.SIPTimeout, Expires: cfg.SIPExpires, IncomingHandler: inbound,
-		UserAgent: cfg.UserAgent, AccessNetworkInfo: cfg.AccessNetworkInfo,
-		VisitedNetworkID: cfg.VisitedNetworkID, AccessType: cfg.AccessType,
-		UserEqualsPhone: cfg.UserEqualsPhone, DisableDerivedVisitedNetworkID: true,
-		ContactUser: contactUser(cfg.LineID, cfg.DeviceID, cfg.TraceID), SMSEnabled: true,
-	})
-	if err != nil {
-		_ = closeBounded(cfg.CloseTimeout, inbound.Close)
-		_ = closeBounded(cfg.CloseTimeout, stack.Close)
-		return c.failStart(regCtx, "ims", "ims_config_invalid", err)
-	}
-
-	tunnel := upstreamswu.TunnelResult{
-		Ready: true, Mode: upstreamswu.DataplaneModeUserspace,
-		EPDGAddress: info.EPDGAddress, LocalInnerIP: info.LocalInnerIP, RemoteInnerIP: info.RemoteInnerIP,
-		DNSServers: append([]string(nil), info.DNSServers...), IKEEstablished: true, IPsecEstablished: true,
-	}
-	registration, err := registrar.RegisterIMS(regCtx, runtimehost.IMSRegistrationConfig{
-		DeviceID: cfg.DeviceID, TraceID: cfg.TraceID,
-		Profile: prepared.Profile, Prepared: &prepared, SIM: &knownSIM{provider: simProvider, imsi: prepared.Profile.IMSI},
-		NetworkMode: "vowifi", Dataplane: runtimehost.DataplanePolicy{Mode: upstreamswu.DataplaneModeUserspace},
-		Tunnel: tunnel,
-	})
-	if err != nil || !registration.Registered {
-		_ = closeBounded(cfg.CloseTimeout, inbound.Close)
-		_ = closeBounded(cfg.CloseTimeout, stack.Close)
-		if err == nil {
-			err = fmt.Errorf("IMS registration rejected: %d %s", registration.StatusCode, strings.TrimSpace(registration.Reason))
-		}
-		return c.failStart(regCtx, "ims", "ims_register_failed", err)
-	}
-
 	rt := &mobileRuntime{
-		peer:          peer,
-		outer:         outer,
-		packetSession: packetSession,
-		stack:         stack,
-		registration:  registration,
-		closeTimeout:  cfg.CloseTimeout,
-		deviceID:      cfg.DeviceID,
-		imsi:          prepared.Profile.IMSI,
-		localIP:       localIP.String(),
-		pdnFamily:     effectiveFamily,
-		epdgAddress:   prepared.EPDGAddr,
-		messaging:     msgService,
-		inbound:       inbound,
+		closeTimeout: cfg.CloseTimeout,
+		deviceID:     cfg.DeviceID,
+		imsi:         prepared.Profile.IMSI,
+		pdnFamily:    effectiveFamily,
+		epdgAddress:  prepared.EPDGAddr,
 	}
-	inbound.registrationSnapshot = func() runtimehost.IMSRegistrationResult {
-		reg, _ := rt.registrationSnapshot()
-		return reg
+	var resolveCtx outerudp.ResolveContextFunc
+	if cfg.ResolveContext != nil {
+		resolveCtx = outerudp.ResolveContextFunc(cfg.ResolveContext)
 	}
-	localTag := contactUser(cfg.LineID, cfg.DeviceID, cfg.TraceID) + "-inbound"
-	if err := inbound.ConfigureVoice(stack, localIP.String(), registration.Binding.ContactURI, localTag, cfg.UserAgent,
-		registration.Profile, registration.Binding, registration.VoiceTransport); err != nil {
-		_ = rt.Close(context.Background())
-		return c.failStart(regCtx, "voice", "inbound_voice_unavailable", err)
-	}
-	inbound.SetCallAvailability(func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.state == "running" && c.runtime == rt && c.activeCall == nil && rt.getFault() == nil && !peer.needsRebind()
+	res, sessErr := swuruntime.StartSession(regCtx, swuruntime.SessionConfig{
+		LineID: cfg.LineID, DeviceID: cfg.DeviceID, TraceID: cfg.TraceID,
+		SIMProvider: simProvider, Prepared: prepared, HasExplicitPCSCF: len(cfg.PCSCF) > 0 || len(observedPCSCF) > 0,
+		Profile: prepared.Profile, CandidateOffset: candidateOffset, ResolveContext: resolveCtx,
+		EffectiveFamily: effectiveFamily, IMSAPN: cfg.IMSAPN, IDRMode: cfg.IDRMode,
+		IKETimeout: cfg.IKETimeout, SIPTimeout: cfg.SIPTimeout, CloseTimeout: cfg.CloseTimeout,
+		RekeyMinutes: cfg.RekeyMinutes, IKERekeyMinutes: cfg.IKERekeyMinutes, MTU: cfg.MTU,
+		SIPNetwork: cfg.SIPNetwork, SIPServer: cfg.SIPServer, SIPExpires: cfg.SIPExpires,
+		UserAgent: cfg.UserAgent, AccessNetworkInfo: cfg.AccessNetworkInfo,
+		VisitedNetworkID: cfg.VisitedNetworkID, AccessType: cfg.AccessType, UserEqualsPhone: cfg.UserEqualsPhone,
+		UpdatePCSCF: func(addresses []string) { c.observePeerPCSCF(peerEpoch, addresses) },
+		CreateMessaging: func(imsi string) (*messaging.Service, *imsinbound.MessageTracker, *imsinbound.Handler, error) {
+			tracker := newMobileMessageTracker(c.emitEvent)
+			msgService := messaging.NewService(cfg.DeviceID, imsi, tracker, nil)
+			inbound, inboundErr := newMobileInboundHandler(msgService, tracker, c.emitEvent)
+			return msgService, tracker, inbound, inboundErr
+		},
+		SetupInbound: func(r *swuruntime.SessionResult) {
+			rt.core.SetRegistration(r.Registration)
+			rt.core.SetMessaging(r.Messaging)
+			r.Inbound.RegistrationSnapshot = func() runtimehost.IMSRegistrationResult {
+				reg, _ := rt.core.RegistrationSnapshot()
+				return reg
+			}
+			r.Inbound.SetCallAvailability(func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return c.state == "running" && c.runtime == rt && c.activeCall == nil && rt.core.Fault() == nil && !r.Peer.NeedsRebind()
+			})
+		},
 	})
-	if flow, ok := registration.VoiceTransport.(inboundSIPFlow); ok {
-		if err := inbound.Start(flow); err != nil {
-			_ = rt.Close(context.Background())
-			return c.failStart(regCtx, "messaging", "inbound_flow_failed", err)
-		}
+	if sessErr != nil {
+		return c.failStart(regCtx, sessErr.Layer, sessErr.Code, sessErr.Err)
 	}
-	msgService.SetSMSTransport(registration.SMSTransport)
+	rt.peer, rt.outer, rt.packetSession, rt.stack = res.Peer, res.Outer, res.PacketSession, res.Stack
+	rt.localIP, rt.messaging, rt.inbound = res.LocalIP, res.Messaging, res.Inbound
 
 	c.mu.Lock()
 	if regCtx.Err() != nil || c.state != "starting" {
@@ -640,7 +568,8 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 	}
 
 	c.mu.Lock()
-	if c.state != "running" || c.runtime == nil || c.runtime.getFault() != nil {
+	if c.state != "running" || c.runtime == nil || c.runtime.core.Fault() != nil ||
+		(c.runtime.peer != nil && c.runtime.peer.NeedsRebind()) {
 		c.mu.Unlock()
 		return "", ErrNotRegistered
 	}
@@ -651,24 +580,29 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 	rt := c.runtime
 	c.mu.Unlock()
 
-	reg, _ := rt.registrationSnapshot()
-	agent, err := ims.NewOutboundAgent(reg)
-	if err != nil {
-		return "", err
-	}
 	codec, err := parseCodec(c.cfg.Codec)
 	if err != nil {
 		return "", err
 	}
-	mediaCall, result, err := ims.StartMediaCall(ctx, agent, rt.stack, ims.MediaCallConfig{
-		LocalRTP:  net.JoinHostPort(rt.localIP, "0"),
-		LocalRTCP: net.JoinHostPort(rt.localIP, "0"),
-		Codec:     codec,
-		BufferMS:  c.cfg.MediaBufferMS,
-	}, voicehost.OutboundCallRequest{
-		DeviceID: rt.deviceID,
-		CallID:   callID,
-		Callee:   callee,
+	mediaCall, result, err := swuruntime.StartCallWithRecovery(&rt.core, ctx, func(reg runtimehost.IMSRegistrationResult) (callStream, bool, voicehost.OutboundCallResult, error) {
+		agent, agentErr := ims.NewOutboundAgent(reg)
+		if agentErr != nil {
+			return nil, false, voicehost.OutboundCallResult{}, agentErr
+		}
+		started, res, callErr := ims.StartMediaCall(ctx, agent, rt.stack, ims.MediaCallConfig{
+			LocalRTP:  net.JoinHostPort(rt.localIP, "0"),
+			LocalRTCP: net.JoinHostPort(rt.localIP, "0"),
+			Codec:     codec,
+			BufferMS:  c.cfg.MediaBufferMS,
+		}, voicehost.OutboundCallRequest{
+			DeviceID: rt.deviceID,
+			CallID:   callID,
+			Callee:   callee,
+		})
+		if started == nil {
+			return nil, false, res, callErr
+		}
+		return started, true, res, callErr
 	})
 	if err != nil {
 		return "", err
@@ -691,7 +625,7 @@ func (c *Client) Answer(ctx context.Context, callID string) error {
 	}
 	callID = strings.TrimSpace(callID)
 	c.mu.Lock()
-	if c.state != "running" || c.runtime == nil || c.runtime.inbound == nil || c.runtime.getFault() != nil {
+	if c.state != "running" || c.runtime == nil || c.runtime.inbound == nil || c.runtime.core.Fault() != nil {
 		c.mu.Unlock()
 		return ErrNotRegistered
 	}
@@ -797,14 +731,15 @@ func (c *Client) SendSMS(ctx context.Context, messageID, recipient, body string)
 		messageID = "mdd-sms-" + rand.Text()
 	}
 	c.mu.Lock()
-	if c.state != "running" || c.runtime == nil || c.runtime.getFault() != nil {
+	if c.state != "running" || c.runtime == nil || c.runtime.core.Fault() != nil ||
+		(c.runtime.peer != nil && c.runtime.peer.NeedsRebind()) {
 		c.mu.Unlock()
 		return ErrNotRegistered
 	}
 	rt := c.runtime
 	c.mu.Unlock()
 
-	reg, _ := rt.registrationSnapshot()
+	reg, _ := rt.core.RegistrationSnapshot()
 	if !reg.Registered || reg.SMSTransport == nil {
 		return ErrNotRegistered
 	}
@@ -849,7 +784,8 @@ func (c *Client) PushUplinkPCM(sampleRate int, pcm []byte) error {
 	for len(c.uplinkFIFO) >= DefaultPCMFrameBytes {
 		frame := make([]byte, DefaultPCMFrameBytes)
 		copy(frame, c.uplinkFIFO[:DefaultPCMFrameBytes])
-		c.uplinkFIFO = c.uplinkFIFO[DefaultPCMFrameBytes:]
+		rem := copy(c.uplinkFIFO, c.uplinkFIFO[DefaultPCMFrameBytes:])
+		c.uplinkFIFO = c.uplinkFIFO[:rem]
 		if _, err := active.stream.WritePCM(frame, time.Now()); err != nil {
 			return err
 		}
@@ -926,20 +862,18 @@ func (c *Client) handleRemoteCallEnd(active *activeCallState, reason string) {
 }
 
 func (c *Client) observeStack(rt *mobileRuntime) {
-	if err, ok := <-rt.stack.Errors(); ok && err != nil {
-		rt.faultMu.Lock()
-		rt.fault = err
-		rt.faultMu.Unlock()
+	rt.core.ObserveStack(rt.stack, func(err error) {
+		code := tunnelFaultCode(err)
 		c.mu.Lock()
 		if c.runtime == rt && c.state == "running" {
 			c.state = "failed"
-			c.code = "tunnel_fault"
+			c.code = code
 			c.failedLayer = "tunnel"
 			c.failureDetail = err.Error()
 		}
 		c.mu.Unlock()
-		c.emitEvent(Event{Kind: EventError, Code: "tunnel_fault", Detail: err.Error()})
-	}
+		c.emitEvent(Event{Kind: EventError, Code: code, Detail: err.Error()})
+	})
 }
 
 func (c *Client) failStart(regCtx context.Context, layer, code string, err error) error {
@@ -957,15 +891,6 @@ func (c *Client) failStart(regCtx context.Context, layer, code string, err error
 	return err
 }
 
-func (rt *mobileRuntime) getFault() error {
-	if rt == nil {
-		return nil
-	}
-	rt.faultMu.Lock()
-	defer rt.faultMu.Unlock()
-	return rt.fault
-}
-
 func (c *Client) observePeerPCSCF(epoch uint64, addresses []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -978,47 +903,8 @@ func (c *Client) selectFamilyLocked(attempt uint64) (family string, candidateOff
 	if c.selectedFamily != "" {
 		return c.selectedFamily, attempt, true
 	}
-	order := pdnFamilyOrder(c.cfg.PDNFamily, c.cfg.MCC, c.cfg.MNC)
+	order := swuruntime.PDNFamilyOrder(c.cfg.PDNFamily, c.cfg.MCC, c.cfg.MNC)
 	return order[attempt%uint64(len(order))], attempt / uint64(len(order)), false
-}
-
-func (rt *mobileRuntime) registrationSnapshot() (runtimehost.IMSRegistrationResult, uint64) {
-	rt.registrationMu.RLock()
-	reg := rt.registration
-	rev := rt.registrationRevision
-	rt.registrationMu.RUnlock()
-	if reg.Snapshot != nil {
-		reg = reg.Snapshot()
-	}
-	return reg, rev
-}
-
-func (rt *mobileRuntime) recoverRegistration(ctx context.Context) (bool, error) {
-	if !rt.recoveryMu.TryLock() {
-		return false, runtimehost.ErrIMSRegistrationInProgress
-	}
-	defer rt.recoveryMu.Unlock()
-	reg, rev := rt.registrationSnapshot()
-	if reg.Recover == nil {
-		return false, nil
-	}
-	recovered, err := reg.Recover(ctx)
-	if err != nil {
-		return false, err
-	}
-	if !recovered.Registered {
-		return false, fmt.Errorf("IMS recovery rejected: %d %s", recovered.StatusCode, strings.TrimSpace(recovered.Reason))
-	}
-	rt.registrationMu.Lock()
-	if rt.registrationRevision == rev {
-		rt.registration = recovered
-		rt.registrationRevision++
-	}
-	rt.registrationMu.Unlock()
-	if rt.messaging != nil && recovered.SMSTransport != nil {
-		rt.messaging.SetSMSTransport(recovered.SMSTransport)
-	}
-	return true, nil
 }
 
 func (rt *mobileRuntime) Close(ctx context.Context) error {
@@ -1033,7 +919,7 @@ func (rt *mobileRuntime) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	reg, _ := rt.registrationSnapshot()
+	reg, _ := rt.core.RegistrationSnapshot()
 	if reg.Close != nil {
 		if err := reg.Close(ctx); err != nil {
 			errs = append(errs, err)
@@ -1046,165 +932,3 @@ func (rt *mobileRuntime) Close(ctx context.Context) error {
 	}
 	return errors.Join(errs...)
 }
-
-func prepareIdentity(cfg Config, observedPCSCF []string) (identity.PreparedSession, error) {
-	prepared, err := identity.PrepareStart(identity.PrepareStartInput{
-		DeviceID: cfg.DeviceID,
-		Profile: identity.Profile{
-			IMSI: cfg.IMSI, MCC: cfg.MCC, MNC: cfg.MNC, IMEI: cfg.IMEI, SMSC: cfg.SMSC,
-		},
-		RuntimeEPDGOverride: cfg.EPDGAddress,
-	})
-	if err != nil {
-		return identity.PreparedSession{}, err
-	}
-	if len(cfg.PCSCF) > 0 {
-		prepared.PCSCFFQDNs = cleanStrings(cfg.PCSCF)
-	} else if len(observedPCSCF) > 0 {
-		prepared.PCSCFFQDNs = cleanStrings(observedPCSCF)
-	}
-	if cfg.IMPI != "" && cfg.IMPU != "" && cfg.IMSDomain != "" {
-		prepared.IMSIdentity = identity.IMSIdentityResolution{
-			RequestedSource:  identity.IMSIdentitySourceProfile,
-			ActualSource:     identity.IMSIdentitySourceProfile,
-			AKAAppPreference: firstNonEmpty(cfg.AKAAppPreference, identity.AKAAppPreferenceUSIM),
-			Applied:          true,
-			IMPI:             strings.TrimSpace(cfg.IMPI),
-			IMPU:             strings.TrimSpace(cfg.IMPU),
-			Domain:           strings.TrimSpace(cfg.IMSDomain),
-		}
-	}
-	if pref := strings.TrimSpace(cfg.AKAAppPreference); pref != "" {
-		prepared.IMSIdentity.AKAAppPreference = pref
-	}
-	return prepared, nil
-}
-
-func pdnFamilyOrder(mode, mcc, mnc string) []string {
-	if mode != "auto" {
-		return []string{mode}
-	}
-	preferred := map[string]string{
-		"302-220": "v6",
-		"234-15":  "dual",
-		"234-30":  "v6",
-		"234-33":  "v6",
-	}
-	keys := []string{mcc + "-" + mnc, leftPadDigits(mcc, 3) + "-" + leftPadDigits(mnc, 3), mcc + "-" + strings.TrimLeft(mnc, "0")}
-	order := make([]string, 0, 3)
-	for _, key := range keys {
-		if value := preferred[key]; value != "" {
-			order = append(order, value)
-			break
-		}
-	}
-	for _, value := range []string{"v6", "dual", "v4"} {
-		found := false
-		for _, existing := range order {
-			found = found || existing == value
-		}
-		if !found {
-			order = append(order, value)
-		}
-	}
-	return order
-}
-
-func responderIdentity(apn, mode, mcc, mnc string) string {
-	apn = strings.ToLower(strings.TrimSpace(apn))
-	if mode != "fqdn" {
-		return apn
-	}
-	return fmt.Sprintf("%s.apn.epc.mnc%s.mcc%s.pub.3gppnetwork.org", apn, leftPadDigits(mnc, 3), leftPadDigits(mcc, 3))
-}
-
-func swuPDNConfiguration(family string) (ikev2.Configuration, ikev2.TrafficSelectors) {
-	switch family {
-	case "v4":
-		return ikev2.SWuIPv4ConfigurationRequest(), ikev2.IPv4AnyTrafficSelectors()
-	case "dual":
-		return ikev2.SWuDualStackConfigurationRequest(), ikev2.DualStackAnyTrafficSelectors()
-	default:
-		return ikev2.SWuIPv6ConfigurationRequest(), ikev2.IPv6AnyTrafficSelectors()
-	}
-}
-
-func swuIKEProposalForDH(group uint16) ikev2.SecurityAssociation {
-	proposal := func(number uint8, bits, prf, integrity uint16) ikev2.Proposal {
-		return ikev2.Proposal{
-			Number:     number,
-			ProtocolID: ikev2.ProtocolIKE,
-			Transforms: []ikev2.Transform{
-				{Type: ikev2.TransformENCR, ID: ikev2.ENCR_AES_CBC, Attributes: []ikev2.TransformAttribute{ikev2.KeyLengthAttribute(bits)}},
-				{Type: ikev2.TransformPRF, ID: prf},
-				{Type: ikev2.TransformINTEG, ID: integrity},
-				{Type: ikev2.TransformDHRGroup, ID: group},
-			},
-		}
-	}
-	return ikev2.SecurityAssociation{Proposals: []ikev2.Proposal{
-		proposal(1, 256, ikev2.PRF_HMAC_SHA2_256, ikev2.INTEG_HMAC_SHA2_256_128),
-		proposal(2, 128, ikev2.PRF_HMAC_SHA2_256, ikev2.INTEG_HMAC_SHA2_256_128),
-		proposal(3, 256, ikev2.PRF_HMAC_SHA1, ikev2.INTEG_HMAC_SHA1_96),
-		proposal(4, 128, ikev2.PRF_HMAC_SHA1, ikev2.INTEG_HMAC_SHA1_96),
-	}}
-}
-
-func runSWUIKEInit(ctx context.Context, config ikev2.InitConfig) (ikev2.InitResult, error) {
-	result, err := ikev2.RunIKE_SA_INIT(ctx, config)
-	if err == nil || !shouldFallbackLegacyIKE(err) {
-		return result, err
-	}
-	legacy := config
-	legacy.SA = swuIKEProposalForDH(ikev2.DHGroup1024BitMODP)
-	legacy.InitiatorSPI = 0
-	legacy.NonceI = nil
-	legacy.X25519PrivateKey = nil
-	return ikev2.RunIKE_SA_INIT(ctx, legacy)
-}
-
-func shouldFallbackLegacyIKE(err error) bool {
-	if errors.Is(err, ikev2.ErrNotifyNoProposalChosen) {
-		return true
-	}
-	group, ok, parseErr := ikev2.InvalidKEPayloadAlternativeGroupFromError(err)
-	return parseErr == nil && ok && group == ikev2.DHGroup1024BitMODP
-}
-
-func contactUser(lineID, deviceID, traceID string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(lineID) + "\x00" + strings.TrimSpace(deviceID) + "\x00" + strings.TrimSpace(traceID)))
-	sum[6] = (sum[6] & 0x0f) | 0x40
-	sum[8] = (sum[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
-}
-
-func parseDNS(values []string) ([]netip.Addr, error) {
-	out := make([]netip.Addr, 0, len(values))
-	for _, value := range values {
-		address, err := netip.ParseAddr(strings.TrimSpace(value))
-		if err != nil || address.IsUnspecified() {
-			return nil, fmt.Errorf("invalid inner DNS address %q", value)
-		}
-		out = append(out, address)
-	}
-	return out, nil
-}
-
-func cleanStrings(values []string) []string {
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			out = append(out, value)
-		}
-	}
-	return out
-}
-
-func closeBounded(timeout time.Duration, fn func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return fn(ctx)
-}
-
-// Keep binary imported for future codec/helper needs without unused warnings.
-var _ = binary.LittleEndian

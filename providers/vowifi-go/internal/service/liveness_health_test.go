@@ -63,8 +63,8 @@ func TestLivenessReviewProviderReturnsProgressNotSuccessClaim(t *testing.T) {
 
 func TestLivenessReviewManualRuntimeRecoveryCannotQueue(t *testing.T) {
 	runtime := &upstreamRuntime{}
-	runtime.recoveryMu.Lock()
-	defer runtime.recoveryMu.Unlock()
+	runtime.core.TryLockRecoveryForTest()
+	defer runtime.core.UnlockRecoveryForTest()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	_, _, err := runtime.recoverCallRegistration(ctx, 0, 0)
@@ -81,17 +81,17 @@ func TestLivenessReviewManualRuntimeRecoveryCannotQueue(t *testing.T) {
 func TestLivenessReviewPeerInboundDoesNotRefreshOnReplay(t *testing.T) {
 	peer, init := peerFixture(t)
 	calls := 0
-	peer.onAuthenticated = func(time.Time) { calls++ }
+	peer.SetOnAuthenticated(func(time.Time) { calls++ })
 	request := peerRequest(t, init, 1)
-	if _, err := peer.handle(request); err != nil {
+	if _, err := peer.Handle(request); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := peer.handle(request); err != nil {
+	if _, err := peer.Handle(request); err != nil {
 		t.Fatal(err)
 	}
 	bad := append([]byte(nil), peerRequest(t, init, 2)...)
 	bad[len(bad)-1] ^= 1
-	if _, err := peer.handle(bad); err == nil {
+	if _, err := peer.Handle(bad); err == nil {
 		t.Fatal("forged request authenticated")
 	}
 	if calls != 1 {

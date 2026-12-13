@@ -1,10 +1,11 @@
 package linecatalog
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 // OperationHandler exposes only the redacted durable operation projection.
@@ -44,6 +45,5 @@ func (handler *OperationHandler) ServeHTTP(response http.ResponseWriter, request
 }
 
 func writeOperationJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

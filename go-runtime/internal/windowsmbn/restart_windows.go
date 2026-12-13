@@ -16,7 +16,7 @@ func (prober *Prober) SoftRestart(ctx context.Context, target agentmodem.Recover
 	if prober.restartPending {
 		return agentmodem.ErrRecoveryPending
 	}
-	_, rawOwned := prober.raw[target.EquipmentID]
+	rawOwned := prober.rawSources.IsExported(target.EquipmentID)
 	if prober.data[target.EquipmentID] != nil || rawOwned {
 		return agentmodem.ErrOperationUnavailable
 	}

@@ -6,15 +6,10 @@ package desktopmedia
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/pintls"
 )
 
 const (
@@ -124,18 +120,7 @@ type serverMessage struct {
 // NormalizePin validates and canonicalizes a SHA-256 TLS certificate fingerprint
 // into lowercase 64-character hexadecimal.
 func NormalizePin(value string) (string, error) {
-	clean := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(value), ":", ""))
-	if len(clean) != sha256.Size*2 {
-		return "", errors.New("a SHA-256 TLS pin is required for a pinned WSS endpoint")
-	}
-	if _, err := hex.DecodeString(clean); err != nil {
-		return "", errors.New("the TLS pin is not valid hexadecimal")
-	}
-	return clean, nil
-}
-
-func normalizePin(value string) (string, error) {
-	return NormalizePin(value)
+	return pintls.NormalizePin(value)
 }
 
 // Client manages one authenticated browser-media or cellular-browser-media WebSocket session.
@@ -252,58 +237,12 @@ func resolveMediaEndpoint(rawBase, wsPath string) (wsURL, origin string, secure 
 }
 
 func buildMediaHTTPClient(secure bool, mode, pin string) (*http.Client, error) {
-	if !secure {
-		return &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("media WebSocket redirect refused")
-			},
-		}, nil
+	rawURL := "http://localhost"
+	if secure {
+		rawURL = "https://localhost"
 	}
-	tlsConfig := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
-	}
-	switch strings.TrimSpace(mode) {
-	case "system":
-		if strings.TrimSpace(pin) != "" {
-			return nil, errors.New("system TLS mode cannot also specify a certificate pin")
-		}
-	case "", "pin":
-		normalized, err := normalizePin(pin)
-		if err != nil {
-			return nil, err
-		}
-		expectedBytes, err := hex.DecodeString(normalized)
-		if err != nil {
-			return nil, err
-		}
-		tlsConfig.InsecureSkipVerify = true // #nosec G402 -- verified via exact SHA-256 pin below.
-		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				return errors.New("media WSS server supplied no certificate")
-			}
-			actual := sha256.Sum256(state.PeerCertificates[0].Raw)
-			if subtle.ConstantTimeCompare(actual[:], expectedBytes) != 1 {
-				return errors.New("media WSS certificate fingerprint mismatch")
-			}
-			return nil
-		}
-	default:
-		return nil, errors.New("TLS mode must be system or pin")
-	}
-	transport := &http.Transport{
-		TLSClientConfig:     tlsConfig,
-		DialContext:         (&net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout: defaultDialTimeout,
-		ForceAttemptHTTP2:   false,
-		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
-	}
-	return &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("media WebSocket redirect refused")
-		},
-	}, nil
+	client, _, _, _, err := pintls.NewOriginHTTPClient(rawURL, mode, pin, defaultDialTimeout)
+	return client, err
 }
 
 // Start opens the local AudioDevice, establishes the authenticated WebSocket

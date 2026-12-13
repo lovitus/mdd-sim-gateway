@@ -3,7 +3,7 @@ package com.lovitus.mddagent;
 import org.json.*;
 
 /** Bounded encrypted submission receipts and unresolved work, never an automatic send queue. */
-final class MessageJournal {
+public final class MessageJournal {
     static final int CAPACITY = 128;
     static final int BODY_BUDGET = 256 * 1024;
     private static JSONArray rows(JSONObject config) throws JSONException {
@@ -102,7 +102,7 @@ final class MessageJournal {
     }
 
     /** Adapted from this repository's webui/src/mdd/historyAdapter.js messageRows. */
-    static JSONArray history(JSONArray events) {
+    public static JSONArray history(JSONArray events) {
         java.util.Map<String,JSONObject> reports=new java.util.HashMap<>();
         java.util.Set<String> submitted=new java.util.HashSet<>();
         for(int i=0;i<events.length();i++){
@@ -152,7 +152,7 @@ final class MessageJournal {
         }
         return row.optString("state").equals("submitted")?"confirmed":row.optString("state").equals("not_dispatched")?"not_dispatched":"unknown";
     }
-    static boolean resolved(JSONObject row){String state=submissionState(row);return state.equals("confirmed")||state.equals("not_dispatched");}
+    public static boolean resolved(JSONObject row){String state=submissionState(row);return state.equals("confirmed")||state.equals("not_dispatched");}
     static boolean confirmed(JSONObject row,JSONObject result){return row.optString("message_id").equals(result.optString("message_id"))&&(row.optString("transport").equals("cellular")?result.optString("code").equals("cellular_sms_submitted"):row.optString("operation_id").equals(result.optString("operation_id"))&&result.optBoolean("accepted")&&result.optString("code").equals("sent"));}
     static JSONObject find(JSONObject config,String scope,String id)throws JSONException{JSONArray records=rows(config);for(int i=0;i<records.length();i++){JSONObject row=records.getJSONObject(i);if(scope.equals(row.optString("scope"))&&id.equals(row.optString("operation_id")))return new JSONObject(row.toString());}throw new IllegalStateException("原短信记录不属于当前登录");}
     static void adoptConfirmedTrustChange(JSONObject config,String origin,String pin,String authenticatedUser)throws JSONException{

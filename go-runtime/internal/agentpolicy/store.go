@@ -7,13 +7,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -54,49 +52,18 @@ type Profile struct {
 type Store struct{ db *bolt.DB }
 
 func Open(path string, timeout time.Duration) (*Store, error) {
-	path = filepath.Clean(strings.TrimSpace(path))
-	if !filepath.IsAbs(path) || path == string(filepath.Separator) || timeout <= 0 {
-		return nil, errors.New("invalid modem policy store configuration")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
-		}
-	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
+	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+		Name:          "modem policy",
+		SchemaVersion: SchemaVersion,
+		MetaBucket:    bucketMeta,
+		SchemaKey:     keySchema,
+		Buckets:       [][]byte{bucketPolicies, bucketProfiles},
+		RequireAbs:    true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{db: db}
-	if err := db.Update(func(tx *bolt.Tx) error {
-		meta, err := tx.CreateBucketIfNotExists(bucketMeta)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateBucketIfNotExists(bucketPolicies); err != nil {
-			return err
-		}
-		if _, err := tx.CreateBucketIfNotExists(bucketProfiles); err != nil {
-			return err
-		}
-		stored := meta.Get(keySchema)
-		if stored == nil {
-			return meta.Put(keySchema, uint64Bytes(SchemaVersion))
-		}
-		if bytesUint64(stored) != SchemaVersion {
-			return errors.New("unsupported modem policy store schema")
-		}
-		return nil
-	}); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	return store, nil
+	return &Store{db: db}, nil
 }
 
 func (store *Store) Close() error {

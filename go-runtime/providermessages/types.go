@@ -10,6 +10,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 func CellularEventID(cardID, fingerprint string) (string, error) {
@@ -95,16 +97,7 @@ func (source NotificationSource) Validate() error {
 }
 
 func validCardID(value string) bool {
-	value = strings.TrimSpace(value)
-	if len(value) < 4 || len(value) > 32 {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidCardID(value, 4, 32)
 }
 
 func (event Event) Validate() error {

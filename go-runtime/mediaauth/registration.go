@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumRegistrationBytes = 16 << 10
@@ -102,12 +103,7 @@ func (handler *RegistrationHandler) ServeHTTP(response http.ResponseWriter, requ
 }
 
 func (handler *RegistrationHandler) authorized(header string) bool {
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
-		return false
-	}
-	presented := sha256.Sum256([]byte(strings.TrimPrefix(header, prefix)))
-	return subtle.ConstantTimeCompare(presented[:], handler.tokenHash[:]) == 1
+	return httpx.ConstantTimeBearerHashMatch(header, handler.tokenHash)
 }
 
 type RegistrationClient struct {
@@ -176,33 +172,13 @@ func (client RegistrationClient) Validate() error {
 }
 
 func decodeRegistration(body io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumRegistrationBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumRegistrationBytes {
-		return errors.New("invalid registration request size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("registration request has trailing JSON")
-	}
-	return nil
+	return httpx.DecodeStrictJSON(nil, &http.Request{Body: io.NopCloser(body)}, maximumRegistrationBytes, target)
 }
 
 func literalLoopbackRemote(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return false
-	}
-	address := net.ParseIP(host)
-	return address != nil && address.IsLoopback()
+	return httpx.IsLoopbackRemote(remote)
 }
 
 func writeRegistration(response http.ResponseWriter, status int, code string) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("Cache-Control", "no-store")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }

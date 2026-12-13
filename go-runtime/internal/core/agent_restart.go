@@ -2,15 +2,14 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 type AgentRestartRuntime interface {
@@ -56,9 +55,7 @@ func (handler *AgentRestartHandler) ServeHTTP(response http.ResponseWriter, requ
 		return
 	}
 	var input agentlink.AgentRestartRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 4096))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || input.Validate() != nil {
+	if httpx.DecodeStrictJSON(response, request, 4096, &input) != nil || input.Validate() != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_agent_restart"})
 		return
 	}

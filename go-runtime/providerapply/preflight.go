@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
@@ -166,25 +166,15 @@ func (handler *Handler) lineStatus(ctx context.Context, lineID string) LineStatu
 }
 
 func (handler *Handler) authorized(header string) bool {
-	if !strings.HasPrefix(header, "Bearer ") {
-		return false
-	}
-	presented := sha256.Sum256([]byte(strings.TrimPrefix(header, "Bearer ")))
-	return subtle.ConstantTimeCompare(presented[:], handler.tokenHash[:]) == 1
+	return httpx.ConstantTimeBearerHashMatch(header, handler.tokenHash)
 }
 
 func loopbackRemote(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return false
-	}
-	address := net.ParseIP(host)
-	return address != nil && address.IsLoopback()
+	return httpx.IsLoopbackRemote(remote)
 }
 
 func write(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }
 
 func Fetch(ctx context.Context, endpoint, token string, client *http.Client) (Snapshot, error) {

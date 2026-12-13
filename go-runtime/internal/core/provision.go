@@ -1,17 +1,16 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -61,15 +60,8 @@ func (handler *ProvisionHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(r.Body, maximumProvisionRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumProvisionRequestBytes {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_provision_request"})
-		return
-	}
 	var input provisionAPIRequest
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || input.ProvisionCommand.Validate() != nil {
+	if httpx.DecodeStrictJSON(w, r, maximumProvisionRequestBytes, &input) != nil || input.ProvisionCommand.Validate() != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_provision_request"})
 		return
 	}

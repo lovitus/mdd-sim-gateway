@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltsnapshot"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
 	bolt "go.etcd.io/bbolt"
 )
@@ -395,9 +395,7 @@ func (s *Server) hideDevice(response http.ResponseWriter, request *http.Request)
 	var input struct {
 		ExpectedObservation string `json:"expected_observation"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 1024))
-	decoder.DisallowUnknownFields()
-	if request.URL.RawQuery != "" || decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || len(input.ExpectedObservation) != 64 {
+	if request.URL.RawQuery != "" || httpx.DecodeStrictJSON(response, request, 1024, &input) != nil || len(input.ExpectedObservation) != 64 {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_device_hide_request"})
 		return
 	}

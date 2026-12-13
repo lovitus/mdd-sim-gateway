@@ -2,7 +2,6 @@ package egressprobe
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressstatus"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const defaultTimeout = 8 * time.Second
@@ -126,6 +126,5 @@ func (handler *Handler) test(response http.ResponseWriter, request *http.Request
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

@@ -108,13 +108,13 @@ func testInboundSIPMessageSharesRegisteredUserspaceFlow(t *testing.T, binarySMS 
 		Timeout: 2 * time.Second, DialContext: clientStack.DialContext, DialContextLocal: clientStack.DialContextLocal,
 		IncomingHandler: inbound,
 	}
-	inbound.server.Profile = voiceclient.IMSProfile{IMPU: "sip:user@example", Domain: "example",
+	inbound.Server.Profile = voiceclient.IMSProfile{IMPU: "sip:user@example", Domain: "example",
 		AccessNetworkInfo: "IEEE-802.11;i-wlan-node-id=020000000001;country=GB", VisitedNetworkID: "visited.example"}
-	inbound.server.Registration = voiceclient.RegistrationBinding{PublicIdentity: "sip:user@example", ContactURI: "sip:user@10.0.0.1:5060"}
-	inbound.server.CarrierTransport = flow
-	inbound.registrationSnapshot = func() (runtimehost.IMSRegistrationResult, uint64) {
-		return runtimehost.IMSRegistrationResult{Registered: true, Profile: inbound.server.Profile,
-			Binding: inbound.server.Registration, VoiceTransport: flow}, 0
+	inbound.Server.Registration = voiceclient.RegistrationBinding{PublicIdentity: "sip:user@example", ContactURI: "sip:user@10.0.0.1:5060"}
+	inbound.Server.CarrierTransport = flow
+	inbound.RegistrationSnapshot = func() runtimehost.IMSRegistrationResult {
+		return runtimehost.IMSRegistrationResult{Registered: true, Profile: inbound.Server.Profile,
+			Binding: inbound.Server.Registration, VoiceTransport: flow}
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -188,7 +188,7 @@ func testInboundSIPMessageSharesRegisteredUserspaceFlow(t *testing.T, binarySMS 
 					err = errors.New("incorrect SMS report on registered flow")
 					break
 				}
-				if values := duplicate.Headers["P-Access-Network-Info"]; len(values) != 1 || values[0] != inbound.server.Profile.AccessNetworkInfo {
+				if values := duplicate.Headers["P-Access-Network-Info"]; len(values) != 1 || values[0] != inbound.Server.Profile.AccessNetworkInfo {
 					err = errors.New("wire SMS report lost registered access network")
 					break
 				}

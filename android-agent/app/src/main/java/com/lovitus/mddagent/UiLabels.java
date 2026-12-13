@@ -6,14 +6,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Presentation of existing machine fields; never permission or routing logic. */
-final class UiLabels {
-    static final int OK=0xff0c6b64, WARNING=0xff8a5100, ERROR=0xffb3261e, NEUTRAL=0xff52616b;
+public final class UiLabels {
+    public static final int OK=0xff0c6b64, WARNING=0xff8a5100, ERROR=0xffb3261e, NEUTRAL=0xff52616b;
     private static final Pattern OTP_PREFIX = Pattern.compile(
         "(?i)(?:验证码|校验码|动态码|确认码|安全码|认证码|verification\\s*code|security\\s*code|auth(?:entication)?\\s*code|login\\s*code|passcode|otp|\\bcode\\b|\\bG-)[^0-9+]{0,14}(?<![0-9+])([0-9]{4,8})(?![0-9])");
     private static final Pattern OTP_SUFFIX = Pattern.compile(
         "(?i)(?<![0-9+-])([0-9]{4,8})(?![0-9-])[^\\n]{0,20}(?:验证码|校验码|动态码|确认码|安全码|is\\s+your\\s+[a-z0-9 _-]{0,24}(?:code|otp|passcode)|for\\s+verification)");
     private UiLabels(){}
-    static int routeState(JSONObject line,String mode,boolean sms,boolean online){
+    public static int routeState(JSONObject line,String mode,boolean sms,boolean online){
         if(!online)return R.string.route_offline;
         if(!line.optBoolean("enabled"))return R.string.route_disabled;
         JSONObject readiness=Json.object(Json.object(line,"operations"),mode+(sms?"_sms":"_call"));
@@ -29,31 +29,31 @@ final class UiLabels {
         }
         return R.string.route_unavailable;
     }
-    static int routeColor(int state){
+    public static int routeColor(int state){
         if(state==R.string.route_ready)return 0xff137333;
         if(state==R.string.route_unavailable)return ERROR;
         if(state==R.string.route_busy||state==R.string.route_unknown||state==R.string.route_connecting)return WARNING;
         return 0xff616161;
     }
-    static int routePillBg(int state){
+    public static int routePillBg(int state){
         if(state==R.string.route_ready)return 0xffe6f4ea;
         if(state==R.string.route_unavailable)return 0xfffce8e6;
         if(state==R.string.route_busy||state==R.string.route_unknown||state==R.string.route_connecting)return 0xfffef3dc;
         return 0xffeceff1;
     }
-    static int routePillStroke(int state){
+    public static int routePillStroke(int state){
         if(state==R.string.route_ready)return 0xffa8dab5;
         if(state==R.string.route_unavailable)return 0xfff4b8b4;
         if(state==R.string.route_busy||state==R.string.route_unknown||state==R.string.route_connecting)return 0xfff3cf8a;
         return 0xffcfd8dc;
     }
-    static String middleIccid(String card){
+    public static String middleIccid(String card){
         if(card==null)return "";
         String clean=card.trim();
         if(clean.length()<=11)return clean;
         return clean.substring(0,6)+"…"+clean.substring(clean.length()-4);
     }
-    static String extractVerificationCode(String body){
+    public static String extractVerificationCode(String body){
         if(body==null||body.isEmpty())return "";
         Matcher prefix=OTP_PREFIX.matcher(body);
         if(prefix.find())return prefix.group(1);
@@ -61,13 +61,13 @@ final class UiLabels {
         if(suffix.find())return suffix.group(1);
         return "";
     }
-    static String messageTime(Context context,JSONObject event){
+    public static String messageTime(Context context,JSONObject event){
         String value=event.optString("received_at",event.optString("observed_at"));
         try{return android.text.format.DateFormat.getDateFormat(context).format(java.util.Date.from(java.time.Instant.parse(value)))+" "+
             android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date.from(java.time.Instant.parse(value)));}
         catch(java.time.format.DateTimeParseException ignored){return value;}
     }
-    static int statusColor(UiText text){
+    public static int statusColor(UiText text){
         if(text.resource==R.string.call_not_admitted)return ERROR;
         if(text.resource==R.string.call_admission_unknown)return WARNING;
         if(text.resource==R.string.reader_usb_recovering)return WARNING;
@@ -82,16 +82,16 @@ final class UiLabels {
         if(id==R.string.link_connecting||id==R.string.link_interrupted||id==R.string.link_wait_network||id==R.string.link_handshake_timeout||id==R.string.link_network_changed||id==R.string.link_heartbeat_missed||id==R.string.link_backpressure||id==R.string.call_preparing||id==R.string.call_result_unknown||id==R.string.call_dispatching||id==R.string.call_end_unconfirmed||id==R.string.call_no_evidence||id==R.string.call_no_active_evidence||id==R.string.audio_checking||id==R.string.audio_reconnecting||id==R.string.audio_focus_suspended||id==R.string.reader_scan_details||id==R.string.reader_identity_pin||id==R.string.reader_identity_partial||id==R.string.reader_link_pending||id==R.string.message_unknown_id||id==R.string.message_saving||id==R.string.activity_reader_disconnected)return WARNING;
         return NEUTRAL;
     }
-    static int messageColor(JSONObject message){
+    public static int messageColor(JSONObject message){
         if(message.optString("state").equals("failed"))return ERROR;
         String code=message.optString("kind").equals("delivery")||message.has("delivery_state")?message.optString("state"):message.optString("kind");
         return code.equals("failed")||code.equals("failure_observed")||code.equals("not_dispatched")?ERROR:code.equals("received")||code.equals("delivered")||code.equals("sent")||code.equals("submitted")?OK:WARNING;
     }
-    static String messagePeer(JSONObject message){
+    public static String messagePeer(JSONObject message){
         for(String key:new String[]{"sender","recipient","peer"}){String value=message.optString(key).trim();if(!value.isEmpty())return value;}
         return "";
     }
-    static String callState(Context context,String code){
+    public static String callState(Context context,String code){
         int label;
         switch(code){
             case "dialing":label=R.string.call_history_dialing;break;
@@ -106,7 +106,7 @@ final class UiLabels {
         }
         return context.getString(label);
     }
-    static int callColor(String code){
+    public static int callColor(String code){
         switch(code){
             case "answered":case "ended":return OK;
             case "missed":case "failed":case "interrupted":return ERROR;
@@ -114,19 +114,19 @@ final class UiLabels {
             default:return WARNING;
         }
     }
-    static String transport(Context context,String mode){return mode.equals("cellular")?context.getString(R.string.cellular):mode.equals("vowifi")?"VoWiFi":context.getString(R.string.unknown);}
-    static String cardSuffix(Context context,String card){
+    public static String transport(Context context,String mode){return mode.equals("cellular")?context.getString(R.string.cellular):mode.equals("vowifi")?"VoWiFi":context.getString(R.string.unknown);}
+    public static String cardSuffix(Context context,String card){
         if(card==null||card.trim().isEmpty())return "";
         if(card.trim().length()>11)return middleIccid(card);
         return context.getString(R.string.card_suffix,card.substring(Math.max(0,card.length()-4)));
     }
-    static String line(Context context,JSONObject line){
+    public static String line(Context context,JSONObject line){
         String name=line.optString("name"),number=line.optString("number"),card=line.optString("card_id");
         if(name.isEmpty())name=line.optString("id");
         return name+"\n"+(number.isEmpty()?context.getString(R.string.number_unavailable):number)+
             (card.isEmpty()?"":" · "+cardSuffix(context,card))+(line.optBoolean("enabled")?"":"\n"+context.getString(R.string.line_disabled));
     }
-    static UiText unconfirmedCallState(String code){
+    public static UiText unconfirmedCallState(String code){
         int label;
         switch(code){
             case "active":label=R.string.state_active;break;
@@ -138,7 +138,7 @@ final class UiLabels {
         }
         return UiText.of(label);
     }
-    static String messageState(Context context,String code){
+    public static String messageState(Context context,String code){
         int label;
         switch(code){
             case "submitted":case "sent":label=R.string.message_submitted;break;
@@ -152,14 +152,14 @@ final class UiLabels {
         }
         return context.getString(label);
     }
-    static String messageEvent(Context context,JSONObject event){
+    public static String messageEvent(Context context,JSONObject event){
         String kind=event.optString("kind"),state=event.optString("state"),label;
         if(state.equals("failed"))label=context.getString(R.string.message_failed);
         else if(kind.equals("delivery")||event.has("delivery_state"))label=context.getString(state.equals("delivered")?R.string.message_delivered:state.equals("pending")?R.string.message_delivery_pending:R.string.message_delivery_unknown);
         else label=messageState(context,kind);
         return event.optInt("part")>0?context.getString(R.string.message_part,event.optInt("part"),label):label;
     }
-    static String readinessReason(Context context,JSONObject reason){
+    public static String readinessReason(Context context,JSONObject reason){
         String layer=reason.optString("layer"),code=reason.optString("code");int label;
         switch(layer){
             case "intent":case "vowifi_intent":label=R.string.layer_intent;break;

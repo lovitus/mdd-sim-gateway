@@ -1,12 +1,11 @@
 package linecatalog
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumIMEIPoolRequestBytes = 16 << 10
@@ -69,7 +68,7 @@ func (handler *IMEIPoolHandler) putEntry(response http.ResponseWriter, request *
 		return
 	}
 	var input IMEIPoolEntry
-	if decodeIMEIPoolRequest(request.Body, &input) != nil || strings.TrimSpace(input.ID) != entryID ||
+	if httpx.DecodeStrictJSON(response, request, maximumIMEIPoolRequestBytes, &input) != nil || strings.TrimSpace(input.ID) != entryID ||
 		input.normalizeAndValidate() != nil {
 		writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_imei_pool_entry"})
 		return
@@ -97,7 +96,7 @@ func (handler *IMEIPoolHandler) deleteEntry(response http.ResponseWriter, reques
 	}
 	if request.Body != nil && request.Body != http.NoBody && request.ContentLength != 0 {
 		var empty struct{}
-		if decodeIMEIPoolRequest(request.Body, &empty) != nil {
+		if httpx.DecodeStrictJSON(response, request, maximumIMEIPoolRequestBytes, &empty) != nil {
 			writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_imei_pool_request"})
 			return
 		}
@@ -122,7 +121,7 @@ func (handler *IMEIPoolHandler) changeBinding(response http.ResponseWriter, requ
 		ExpectedCatalogRevision uint64 `json:"expected_catalog_revision"`
 		ExpectedCardID          string `json:"expected_card_id"`
 	}
-	if decodeIMEIPoolRequest(request.Body, &input) != nil || input.ExpectedCatalogRevision == 0 {
+	if httpx.DecodeStrictJSON(response, request, maximumIMEIPoolRequestBytes, &input) != nil || input.ExpectedCatalogRevision == 0 {
 		writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_imei_binding"})
 		return
 	}
@@ -204,17 +203,4 @@ func (handler *IMEIPoolHandler) writeBindingError(response http.ResponseWriter, 
 	default:
 		writeCatalogJSON(response, http.StatusInternalServerError, map[string]string{"code": "imei_binding_failed"})
 	}
-}
-
-func decodeIMEIPoolRequest(body io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumIMEIPoolRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumIMEIPoolRequestBytes {
-		return errors.New("invalid IMEI pool request")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(target) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-		return errors.New("invalid IMEI pool request")
-	}
-	return nil
 }

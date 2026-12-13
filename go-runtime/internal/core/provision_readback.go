@@ -1,15 +1,13 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -39,15 +37,8 @@ func (handler *ProvisionReadbackHandler) ServeHTTP(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(r.Body, maximumProvisionRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumProvisionRequestBytes {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_provision_readback_request"})
-		return
-	}
 	var command agentlink.ProvisionCommand
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&command) != nil || decoder.Decode(&struct{}{}) != io.EOF || command.Validate() != nil {
+	if httpx.DecodeStrictJSON(w, r, maximumProvisionRequestBytes, &command) != nil || command.Validate() != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_provision_readback_request"})
 		return
 	}

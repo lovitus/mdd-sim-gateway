@@ -1,14 +1,13 @@
 package adminauth
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 type Handler struct {
@@ -330,19 +329,7 @@ func (handler *Handler) logout(response http.ResponseWriter, request *http.Reque
 }
 
 func decodeStrict(request *http.Request, target any, limit int64) error {
-	payload, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
-	if err != nil || len(payload) > int(limit) {
-		return errors.New("request body is too large")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("request has trailing data")
-	}
-	return nil
+	return httpx.DecodeStrictJSON(nil, request, limit, target)
 }
 
 func remoteHost(remote string) string {
@@ -354,7 +341,5 @@ func remoteHost(remote string) string {
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
@@ -30,50 +31,34 @@ const (
 	browserAuthClose     = websocket.StatusCode(4401)
 )
 
-type Server struct {
-	mobileMu           sync.Mutex
-	mobileAt           time.Time
-	mobileCached       mobileData
-	audit              *adminAudit
-	replay             *events.Replay
-	eventStore         *events.BoltStore
-	now                func() time.Time
-	mux                *http.ServeMux
-	auth               func(http.Handler) http.Handler
+// AuthDeps groups operator session verification and admin audit dependencies.
+type AuthDeps struct {
+	audit   *adminAudit
+	auth    func(http.Handler) http.Handler
+	browser BrowserSessionVerifier
+}
+
+// LineDeps groups line catalog, event replay, allowance, and provider lifecycle dependencies.
+type LineDeps struct {
+	replay        *events.Replay
+	eventStore    *events.BoltStore
+	catalog       *linecatalog.Store
+	catalogAPI    http.Handler
+	lineDeletion  http.Handler
+	imeiPool      http.Handler
+	lineBootstrap http.Handler
+	operationAPI  http.Handler
+	providerApply http.Handler
+	providers     ProviderFacts
+	allowance     http.Handler
+}
+
+// DeviceDeps groups Agent inventory, policy, SIM PIN, provisioning, and eUICC dependencies.
+type DeviceDeps struct {
 	agents             AgentFacts
 	agentMetadata      AgentMetadataSource
 	modemPolicies      ModemPolicyRuntime
-	browser            BrowserSessionVerifier
-	control            http.Handler
-	messages           *providermessages.Store
-	messageAPI         http.Handler
-	catalog            *linecatalog.Store
-	catalogAPI         http.Handler
-	lineDeletion       http.Handler
-	exitRecovery       http.Handler
-	imeiPool           http.Handler
-	lineBootstrap      http.Handler
-	operationAPI       http.Handler
-	providerApply      http.Handler
-	egressProbe        http.Handler
-	egressProfileTest  http.Handler
-	egressConfig       http.Handler
-	egressApply        http.Handler
-	cellularSMS        http.Handler
-	allowance          http.Handler
-	callHistory        http.Handler
-	cellularData       http.Handler
-	cellularCalls      CellularCallFacts
-	rawModem           http.Handler
-	euiccProfiles      http.Handler
-	browserEvery       time.Duration
-	runtimeInfo        *RuntimeInfo
-	systemStatus       http.Handler
-	preferences        http.Handler
-	webSettings        http.Handler
-	hostModemSettings  http.Handler
 	devicePresentation *DevicePresentation
-	deviceProjectionMu sync.Mutex
 	simPIN             http.Handler
 	provision          http.Handler
 	reprovision        http.Handler
@@ -82,13 +67,60 @@ type Server struct {
 	readerReadback     http.Handler
 	readerProvision    http.Handler
 	modemRecovery      http.Handler
-	systemBackup       http.Handler
-	systemMaintenance  http.Handler
+	rawModem           http.Handler
+	euiccProfiles      http.Handler
 	agentRestart       http.Handler
 	agentRestartBusy   func(string) (bool, error)
-	systemUpdate       http.Handler
-	notifications      http.Handler
-	providers          ProviderFacts
+}
+
+// MediaDeps groups call, SMS, cellular data, and media control dependencies.
+type MediaDeps struct {
+	control       http.Handler
+	messages      *providermessages.Store
+	messageAPI    http.Handler
+	cellularSMS   http.Handler
+	callHistory   http.Handler
+	cellularData  http.Handler
+	cellularCalls CellularCallFacts
+}
+
+// SystemDeps groups host status, preferences, backup, update, and notification dependencies.
+type SystemDeps struct {
+	runtimeInfo       *RuntimeInfo
+	systemStatus      http.Handler
+	preferences       http.Handler
+	webSettings       http.Handler
+	hostModemSettings http.Handler
+	systemBackup      http.Handler
+	systemMaintenance http.Handler
+	systemUpdate      http.Handler
+	notifications     http.Handler
+}
+
+// EgressDeps groups country-exit config, apply, probe, and recovery dependencies.
+type EgressDeps struct {
+	exitRecovery      http.Handler
+	egressProbe       http.Handler
+	egressProfileTest http.Handler
+	egressConfig      http.Handler
+	egressApply       http.Handler
+}
+
+type Server struct {
+	AuthDeps
+	LineDeps
+	DeviceDeps
+	MediaDeps
+	SystemDeps
+	EgressDeps
+
+	mobileMu           sync.Mutex
+	mobileAt           time.Time
+	mobileCached       mobileData
+	now                func() time.Time
+	mux                *http.ServeMux
+	browserEvery       time.Duration
+	deviceProjectionMu sync.Mutex
 	policyCacheMu      sync.RWMutex
 	policyCache        map[string]policyCacheEntry
 	policyVersion      atomic.Uint64
@@ -500,7 +532,7 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 	if now == nil {
 		now = time.Now
 	}
-	server := &Server{replay: replay, now: now, mux: http.NewServeMux(), browserEvery: defaultBrowserEvery,
+	server := &Server{LineDeps: LineDeps{replay: replay}, now: now, mux: http.NewServeMux(), browserEvery: defaultBrowserEvery,
 		policyCache: make(map[string]policyCacheEntry)}
 	server.wake = newWSSWakeHub(server)
 	for _, option := range options {
@@ -967,10 +999,7 @@ func (s *Server) line(response http.ResponseWriter, request *http.Request) {
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("Cache-Control", "no-store")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }
 
 func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjection, bool) {

@@ -28,8 +28,9 @@ func TestAcquireRawUSBArmsDebtBeforeATRelease(t *testing.T) {
 		return `USB\VID_2C7C&PID_0125\MODEM`, nil
 	}
 	claim, err := prober.AcquireRawUSB(context.Background(), target)
-	if err != nil || !releaseCalled || claim.PhysicalID == "" || prober.raw[target.EquipmentID].claim != claim {
-		t.Fatalf("claim=%+v release=%t raw=%+v err=%v", claim, releaseCalled, prober.raw, err)
+	gotClaim, hasClaim := prober.rawSources.Claim(target.EquipmentID)
+	if err != nil || !releaseCalled || claim.PhysicalID == "" || !hasClaim || gotClaim != claim {
+		t.Fatalf("claim=%+v release=%t hasClaim=%t gotClaim=%+v err=%v", claim, releaseCalled, hasClaim, gotClaim, err)
 	}
 }
 
@@ -54,8 +55,8 @@ func TestAcquireRawUSBRetainsDebtWhenATReleaseFails(t *testing.T) {
 		t.Fatal("AT release failure was accepted")
 	}
 	records, err := store.Records()
-	if err != nil || len(records) != 1 || records[0].EquipmentID != target.EquipmentID || len(prober.raw) != 0 {
-		t.Fatalf("records=%+v raw=%+v err=%v", records, prober.raw, err)
+	if err != nil || len(records) != 1 || records[0].EquipmentID != target.EquipmentID || prober.rawSources.Count() != 0 {
+		t.Fatalf("records=%+v count=%d err=%v", records, prober.rawSources.Count(), err)
 	}
 }
 
@@ -78,7 +79,7 @@ func TestRawUSBDeviceIdentityIsDurableBeforeTransportStarts(t *testing.T) {
 
 func TestMissingRawDeviceStaysCapturedUntilExplicitRelease(t *testing.T) {
 	prober, store, target := rawWindowsTestProber(t)
-	record := recoveryRecord(target, time.Now().UTC())
+	record := agentrawusb.RecoveryRecordForTarget(target, time.Now().UTC())
 	if _, _, err := store.Arm(record); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +135,7 @@ func TestFreshPaidActionCardProofRejectsChangedOrLockedSIM(t *testing.T) {
 func TestReleasedRawDebtRequiresExactCardAndTerminalHangup(t *testing.T) {
 	t.Run("changed attachment exact card clears", func(t *testing.T) {
 		prober, store, target := rawWindowsTestProber(t)
-		record := recoveryRecord(target, time.Now().UTC())
+		record := agentrawusb.RecoveryRecordForTarget(target, time.Now().UTC())
 		_, _, err := store.Arm(record)
 		if err != nil {
 			t.Fatal(err)
@@ -159,7 +160,7 @@ func TestReleasedRawDebtRequiresExactCardAndTerminalHangup(t *testing.T) {
 
 	t.Run("wrong card never hangs up or clears", func(t *testing.T) {
 		prober, store, target := rawWindowsTestProber(t)
-		record := recoveryRecord(target, time.Now().UTC())
+		record := agentrawusb.RecoveryRecordForTarget(target, time.Now().UTC())
 		_, _, err := store.Arm(record)
 		if err != nil {
 			t.Fatal(err)
@@ -185,7 +186,7 @@ func TestReleasedRawDebtRequiresExactCardAndTerminalHangup(t *testing.T) {
 
 	t.Run("nonterminal hangup proof remains armed", func(t *testing.T) {
 		prober, store, target := rawWindowsTestProber(t)
-		record := recoveryRecord(target, time.Now().UTC())
+		record := agentrawusb.RecoveryRecordForTarget(target, time.Now().UTC())
 		_, _, err := store.Arm(record)
 		if err != nil {
 			t.Fatal(err)
@@ -206,7 +207,7 @@ func TestReleasedRawDebtRequiresExactCardAndTerminalHangup(t *testing.T) {
 
 	t.Run("active export does not recover early", func(t *testing.T) {
 		prober, store, target := rawWindowsTestProber(t)
-		record := recoveryRecord(target, time.Now().UTC())
+		record := agentrawusb.RecoveryRecordForTarget(target, time.Now().UTC())
 		_, _, err := store.Arm(record)
 		if err != nil {
 			t.Fatal(err)
@@ -215,7 +216,7 @@ func TestReleasedRawDebtRequiresExactCardAndTerminalHangup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prober.raw[target.EquipmentID] = rawClaim{target: target, claim: agentrawusb.SourceClaim{PhysicalID: "physical"}}
+		prober.rawSources.SeedClaim(target, agentrawusb.SourceClaim{PhysicalID: "physical"}, false)
 		called := false
 		prober.freshSIMPINStatus = func(context.Context, string) (agentat.SIMPINStatus, error) {
 			called = true
@@ -242,9 +243,10 @@ func rawWindowsTestProber(t *testing.T) (*Prober, *agentrawusb.RecoveryStore, ag
 		EquipmentID: "867530900000001", CardID: "8944100000000000001", USBSessionID: "usb-session",
 	}
 	prober := &Prober{
-		guard: new(windowsdataguard.Guard), data: map[string]*dataBorrow{}, raw: map[string]rawClaim{},
+		guard: new(windowsdataguard.Guard), data: map[string]*dataBorrow{},
 		rawRecovery: store, sourceAgentID: target.SourceAgentID, recovery: map[string]rawRecoveryAttempt{},
 	}
+	prober.rawSources = agentrawusb.NewSourceManager(prober.sourceAgentID, prober.rawRecovery, prober)
 	prober.rawProbe = func(context.Context) ([]agentmodem.Fact, error) {
 		return []agentmodem.Fact{rawWindowsFact(target)}, nil
 	}

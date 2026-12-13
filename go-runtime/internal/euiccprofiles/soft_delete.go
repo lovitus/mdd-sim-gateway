@@ -2,12 +2,12 @@ package euiccprofiles
 
 import (
 	"errors"
-	"mime"
 	"net/http"
 	"strings"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 func WithDeletionStore(store *events.BoltStore) Option {
@@ -44,7 +44,6 @@ func (service *Service) softDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var input struct {
 		OperationID      string `json:"operation_id"`
 		ExpectedNickname string `json:"expected_nickname"`
@@ -52,7 +51,7 @@ func (service *Service) softDelete(w http.ResponseWriter, r *http.Request) {
 		KeepProfile      bool   `json:"confirm_keep_profile"`
 		BlockEnable      bool   `json:"confirm_block_enable"`
 	}
-	if err != nil || media != "application/json" || decodeStrict(r, &input) != nil || !input.KeepProfile || !input.BlockEnable || input.ConfirmICCID != iccid {
+	if httpx.DecodeStrictJSONContentType(w, r, maximumRequestBytes, &input) != nil || !input.KeepProfile || !input.BlockEnable || input.ConfirmICCID != iccid {
 		writeJSON(w, 400, map[string]string{"code": "euicc_soft_delete_confirmation_required"})
 		return
 	}

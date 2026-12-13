@@ -1,13 +1,12 @@
 package callhistory
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 type Handler struct{ store *Store }
@@ -56,7 +55,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 			Transport string   `json:"transport,omitempty"`
 			All       bool     `json:"all,omitempty"`
 		}
-		if request.URL.RawQuery != "" || decodeHTTP(request.Body, &input) != nil {
+		if request.URL.RawQuery != "" || httpx.DecodeStrictJSON(response, request, 64<<10, &input) != nil {
 			writeHTTP(response, http.StatusBadRequest, map[string]string{"code": "invalid_call_history_deletion"})
 			return
 		}
@@ -81,24 +80,6 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	}
 }
 
-func decodeHTTP(body io.Reader, target any) error {
-	wire, err := io.ReadAll(io.LimitReader(body, 64<<10))
-	if err != nil || len(wire) == 0 {
-		return errors.New("invalid request")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(wire))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("trailing request data")
-	}
-	return nil
-}
-
 func writeHTTP(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

@@ -1,16 +1,12 @@
 package agentsim
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -33,50 +29,18 @@ type DownloadRecord struct {
 type DownloadStore struct{ db *bolt.DB }
 
 func OpenDownloadStore(path string, timeout time.Duration) (*DownloadStore, error) {
-	path = strings.TrimSpace(path)
-	if !filepath.IsAbs(path) || timeout <= 0 {
-		return nil, errors.New("invalid eUICC download store configuration")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
+	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+		Name:          "eUICC download",
+		SchemaVersion: downloadStoreSchema,
+		MetaBucket:    downloadMetadataBucket,
+		SchemaKey:     downloadSchemaKey,
+		Buckets:       [][]byte{downloadRecordsBucket},
+		RequireAbs:    true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	store := &DownloadStore{db: db}
-	if err := store.initialize(); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	return store, nil
-}
-
-func (store *DownloadStore) initialize() error {
-	return store.db.Update(func(tx *bolt.Tx) error {
-		metadata, err := tx.CreateBucketIfNotExists(downloadMetadataBucket)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateBucketIfNotExists(downloadRecordsBucket); err != nil {
-			return err
-		}
-		var wire [8]byte
-		binary.BigEndian.PutUint64(wire[:], downloadStoreSchema)
-		stored := metadata.Get(downloadSchemaKey)
-		if stored == nil {
-			return metadata.Put(downloadSchemaKey, wire[:])
-		}
-		if !bytes.Equal(stored, wire[:]) {
-			return errors.New("unsupported eUICC download store schema")
-		}
-		return nil
-	})
+	return &DownloadStore{db: db}, nil
 }
 
 func (store *DownloadStore) Begin(record DownloadRecord) (DownloadRecord, bool, error) {

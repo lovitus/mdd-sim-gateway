@@ -22,6 +22,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/browsermedia"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/ims"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/imsinbound"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 	"github.com/pion/rtp"
@@ -126,7 +127,7 @@ func TestIncomingHoldKeepsWebSocketAliveWithoutForgingClientHeartbeat(t *testing
 	if !found || !session.Ready() {
 		t.Fatal("missing proven media session")
 	}
-	runtime := &holdRuntime{&upstreamRuntime{inbound: &inboundMessaging{calls: controller}}}
+	runtime := &holdRuntime{&upstreamRuntime{inbound: imsinbound.NewTestHandlerWithCalls(controller)}}
 	backend, err := NewBackendWithMediaStore("line-1", "native", "process-1", cleanupFactory{runtime},
 		NewMemoryOperationStore(), holdMediaDirectory{registry}, defaultCallGuardTimeout)
 	if err != nil {

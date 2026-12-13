@@ -113,55 +113,242 @@ type envelope struct {
 	ModemEventAck         *ModemEventAck             `json:"modem_event_ack,omitempty"`
 }
 
-func (message envelope) emptyModemEvent() bool {
-	return message.ModemEvent == nil && message.ModemEventAck == nil
+type kindPayloadSpec struct {
+	requireRequestID bool
+	allowZeroPayload bool
+	present          func(envelope) bool
+	validate         func(envelope) error
+	invalidMessage   string
 }
 
-func (message envelope) emptyPolicy() bool {
-	return message.PolicyRequest == nil && message.PolicyResult == nil
+var kindPayloadSpecs = map[string]kindPayloadSpec{
+	kindHello: {
+		present:        func(m envelope) bool { return m.Hello != nil },
+		validate:       func(m envelope) error { return m.Hello.Validate() },
+		invalidMessage: "invalid Agent hello envelope",
+	},
+	kindHelloAck: {
+		allowZeroPayload: true,
+		invalidMessage:   "invalid Agent hello acknowledgement envelope",
+	},
+	kindAKARequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.AKARequest != nil },
+		validate:         func(m envelope) error { return m.AKARequest.Validate() },
+		invalidMessage:   "invalid AKA request envelope",
+	},
+	kindAKAResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.AKAResult != nil },
+		invalidMessage:   "invalid AKA response envelope",
+	},
+	kindModemRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ModemRequest != nil },
+		validate:         func(m envelope) error { return m.ModemRequest.Validate() },
+		invalidMessage:   "invalid modem request envelope",
+	},
+	kindModemResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ModemResult != nil },
+		invalidMessage:   "invalid modem response envelope",
+	},
+	kindSIMPINRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.SIMPINRequest != nil },
+		validate:         func(m envelope) error { return m.SIMPINRequest.Validate() },
+		invalidMessage:   "invalid SIM PIN request envelope",
+	},
+	kindSIMPINResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.SIMPINResult != nil },
+		validate:         func(m envelope) error { return m.SIMPINResult.Validate() },
+		invalidMessage:   "invalid SIM PIN response envelope",
+	},
+	kindModemRecoveryRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ModemRecoveryRequest != nil },
+		validate:         func(m envelope) error { return m.ModemRecoveryRequest.Validate() },
+		invalidMessage:   "invalid modem recovery request envelope",
+	},
+	kindModemRecoveryResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ModemRecoveryResult != nil },
+		invalidMessage:   "invalid modem recovery response envelope",
+	},
+	kindMediaRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.MediaRequest != nil },
+		validate:         func(m envelope) error { return m.MediaRequest.Validate() },
+		invalidMessage:   "invalid modem media request envelope",
+	},
+	kindMediaResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.MediaResult != nil },
+		invalidMessage:   "invalid modem media response envelope",
+	},
+	kindDataRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.DataRequest != nil },
+		validate:         func(m envelope) error { return m.DataRequest.Validate() },
+		invalidMessage:   "invalid modem data request envelope",
+	},
+	kindDataResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.DataResult != nil },
+		invalidMessage:   "invalid modem data response envelope",
+	},
+	kindPolicyRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.PolicyRequest != nil },
+		validate:         func(m envelope) error { return m.PolicyRequest.Validate() },
+		invalidMessage:   "invalid modem policy request envelope",
+	},
+	kindPolicyResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.PolicyResult != nil },
+		invalidMessage:   "invalid modem policy response envelope",
+	},
+	kindRawUSBRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.RawUSBRequest != nil },
+		validate:         func(m envelope) error { return m.RawUSBRequest.Validate() },
+		invalidMessage:   "invalid raw USB request envelope",
+	},
+	kindRawUSBResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.RawUSBResult != nil },
+		invalidMessage:   "invalid raw USB response envelope",
+	},
+	kindEUICCRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.EUICCRequest != nil },
+		validate:         func(m envelope) error { return m.EUICCRequest.Validate() },
+		invalidMessage:   "invalid eUICC profile request envelope",
+	},
+	kindEUICCResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.EUICCResult != nil },
+		invalidMessage:   "invalid eUICC profile response envelope",
+	},
+	kindDownloadRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.DownloadRequest != nil },
+		validate:         func(m envelope) error { return m.DownloadRequest.Validate() },
+		invalidMessage:   "invalid eUICC download request envelope",
+	},
+	kindDownloadResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.DownloadResult != nil },
+		invalidMessage:   "invalid eUICC download response envelope",
+	},
+	kindDiscoveryRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.DiscoveryRequest != nil },
+		validate:         func(m envelope) error { return m.DiscoveryRequest.Validate() },
+		invalidMessage:   "invalid eUICC discovery request envelope",
+	},
+	kindDiscoveryResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.DiscoveryResult != nil },
+		invalidMessage:   "invalid eUICC discovery response envelope",
+	},
+	kindNotificationRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.NotificationRequest != nil },
+		validate:         func(m envelope) error { return m.NotificationRequest.Validate() },
+		invalidMessage:   "invalid eUICC notification request envelope",
+	},
+	kindNotificationResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.NotificationResult != nil },
+		invalidMessage:   "invalid eUICC notification response envelope",
+	},
+	kindProvisionRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ProvisionRequest != nil },
+		validate:         func(m envelope) error { return m.ProvisionRequest.Validate() },
+		invalidMessage:   "invalid provision request envelope",
+	},
+	kindProvisionResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ProvisionResult != nil },
+		validate:         func(m envelope) error { return m.ProvisionResult.Validate() },
+		invalidMessage:   "invalid provision response envelope",
+	},
+	kindReaderReadbackRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ReaderReadbackRequest != nil },
+		validate:         func(m envelope) error { return m.ReaderReadbackRequest.Validate() },
+		invalidMessage:   "invalid reader readback request envelope",
+	},
+	kindReaderReadbackResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.ReaderReadbackResult != nil },
+		invalidMessage:   "invalid reader readback response envelope",
+	},
+	kindHealth: {
+		present:        func(m envelope) bool { return m.Health != nil },
+		validate:       func(m envelope) error { return m.Health.Validate() },
+		invalidMessage: "invalid Agent health envelope",
+	},
+	kindModemEvent: {
+		present:        func(m envelope) bool { return m.ModemEvent != nil },
+		validate:       func(m envelope) error { return m.ModemEvent.Validate() },
+		invalidMessage: "invalid modem event envelope",
+	},
+	kindModemEventAck: {
+		present:        func(m envelope) bool { return m.ModemEventAck != nil },
+		validate:       func(m envelope) error { return m.ModemEventAck.Validate() },
+		invalidMessage: "invalid modem event acknowledgement envelope",
+	},
 }
 
-func (message envelope) emptyLegacy() bool {
-	return message.RequestID == "" && message.Hello == nil && message.AKARequest == nil && message.AKAResult == nil &&
-		message.ModemRequest == nil && message.ModemResult == nil && message.MediaRequest == nil && message.MediaResult == nil &&
-		message.SIMPINRequest == nil && message.SIMPINResult == nil && message.emptyEUICC() && message.emptyDownload() && message.emptyDiscovery() && message.emptyNotification() &&
-		message.emptyData() && message.emptyPolicy() && message.emptyRawUSB() && message.Health == nil
-}
-
-func (message envelope) emptySIMPIN() bool {
-	return message.SIMPINRequest == nil && message.SIMPINResult == nil
-}
-
-func (message envelope) emptyModemRecovery() bool {
-	return message.ModemRecoveryRequest == nil && message.ModemRecoveryResult == nil
-}
-
-func (message envelope) emptyEUICC() bool {
-	return message.EUICCRequest == nil && message.EUICCResult == nil
-}
-
-func (message envelope) emptyDownload() bool {
-	return message.DownloadRequest == nil && message.DownloadResult == nil
-}
-
-func (message envelope) emptyDiscovery() bool {
-	return message.DiscoveryRequest == nil && message.DiscoveryResult == nil
-}
-
-func (message envelope) emptyNotification() bool {
-	return message.NotificationRequest == nil && message.NotificationResult == nil
-}
-
-func (message envelope) emptyData() bool {
-	return message.DataRequest == nil && message.DataResult == nil
-}
-
-func (message envelope) emptyRawUSB() bool {
-	return message.RawUSBRequest == nil && message.RawUSBResult == nil
-}
-
-func (message envelope) emptyReaderReadback() bool {
-	return message.ReaderReadbackRequest == nil && message.ReaderReadbackResult == nil
+func countPresentPayloads(message envelope) int {
+	present := []bool{
+		message.AgentRestartRequest != nil,
+		message.AgentRestartResult != nil,
+		message.DeviceDefaults != nil,
+		message.Hello != nil,
+		message.AKARequest != nil,
+		message.AKAResult != nil,
+		message.ModemRequest != nil,
+		message.ModemResult != nil,
+		message.SIMPINRequest != nil,
+		message.SIMPINResult != nil,
+		message.ModemRecoveryRequest != nil,
+		message.ModemRecoveryResult != nil,
+		message.MediaRequest != nil,
+		message.MediaResult != nil,
+		message.DataRequest != nil,
+		message.DataResult != nil,
+		message.PolicyRequest != nil,
+		message.PolicyResult != nil,
+		message.RawUSBRequest != nil,
+		message.RawUSBResult != nil,
+		message.EUICCRequest != nil,
+		message.EUICCResult != nil,
+		message.DownloadRequest != nil,
+		message.DownloadResult != nil,
+		message.DiscoveryRequest != nil,
+		message.DiscoveryResult != nil,
+		message.NotificationRequest != nil,
+		message.NotificationResult != nil,
+		message.ProvisionRequest != nil,
+		message.ProvisionResult != nil,
+		message.ReaderReadbackRequest != nil,
+		message.ReaderReadbackResult != nil,
+		message.Health != nil,
+		message.ModemEvent != nil,
+		message.ModemEventAck != nil,
+	}
+	count := 0
+	for _, isSet := range present {
+		if isSet {
+			count++
+		}
+	}
+	return count
 }
 
 func readEnvelope(ctx context.Context, socket *websocket.Conn) (envelope, error) {
@@ -200,9 +387,6 @@ func (message envelope) validate() error {
 	if message.Kind == kindAgentRestartRequest || message.Kind == kindAgentRestartResponse {
 		return validateAgentRestartEnvelope(message)
 	}
-	if message.AgentRestartRequest != nil || message.AgentRestartResult != nil {
-		return errors.New("unexpected Agent restart fields")
-	}
 	if message.Kind == kindDeviceDefaults {
 		if message.DeviceDefaults == nil {
 			return errors.New("missing device defaults payload")
@@ -216,240 +400,28 @@ func (message envelope) validate() error {
 		message.Kind = kindHelloAck
 		return message.validate()
 	}
-	if message.DeviceDefaults != nil {
-		return errors.New("unexpected device defaults payload")
-	}
-	if message.Kind != kindProvisionRequest && message.Kind != kindProvisionResponse &&
-		(message.ProvisionRequest != nil || message.ProvisionResult != nil) {
-		return errors.New("unexpected provision fields")
-	}
-	if message.Kind != kindReaderReadbackRequest && message.Kind != kindReaderReadbackResponse &&
-		!message.emptyReaderReadback() {
-		return errors.New("unexpected reader readback fields")
-	}
-	if message.Kind != kindSIMPINRequest && message.Kind != kindSIMPINResponse && !message.emptySIMPIN() {
-		return errors.New("unexpected SIM PIN fields")
-	}
-	if message.Kind != kindModemRecoveryRequest && message.Kind != kindModemRecoveryResponse && !message.emptyModemRecovery() {
-		return errors.New("unexpected modem recovery fields")
-	}
-	if message.Kind != kindModemEvent && message.Kind != kindModemEventAck && !message.emptyModemEvent() {
-		return errors.New("unexpected modem event fields")
-	}
-	if message.Kind != kindPolicyRequest && message.Kind != kindPolicyResponse && !message.emptyPolicy() {
-		return errors.New("unexpected modem policy fields")
-	}
-	switch message.Kind {
-	case kindReaderReadbackRequest:
-		if !validIdentifier(message.RequestID) || message.ReaderReadbackRequest == nil ||
-			message.ReaderReadbackResult != nil || message.Hello != nil || message.AKARequest != nil ||
-			message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil ||
-			message.MediaRequest != nil || message.MediaResult != nil || message.SIMPINRequest != nil ||
-			message.SIMPINResult != nil || message.PolicyRequest != nil || message.PolicyResult != nil ||
-			!message.emptyData() || !message.emptyRawUSB() || !message.emptyEUICC() ||
-			!message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() ||
-			message.ProvisionRequest != nil || message.ProvisionResult != nil || message.Health != nil {
-			return errors.New("invalid reader readback request envelope")
-		}
-		return message.ReaderReadbackRequest.Validate()
-	case kindReaderReadbackResponse:
-		if !validIdentifier(message.RequestID) || message.ReaderReadbackRequest != nil ||
-			message.ReaderReadbackResult == nil || message.Hello != nil || message.AKARequest != nil ||
-			message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil ||
-			message.MediaRequest != nil || message.MediaResult != nil || message.SIMPINRequest != nil ||
-			message.SIMPINResult != nil || message.PolicyRequest != nil || message.PolicyResult != nil ||
-			!message.emptyData() || !message.emptyRawUSB() || !message.emptyEUICC() ||
-			!message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() ||
-			message.ProvisionRequest != nil || message.ProvisionResult != nil || message.Health != nil {
-			return errors.New("invalid reader readback response envelope")
-		}
-		return nil
-	case kindSIMPINRequest:
-		if !validIdentifier(message.RequestID) || message.SIMPINRequest == nil || message.SIMPINResult != nil || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || message.DataRequest != nil || message.DataResult != nil || message.PolicyRequest != nil || message.PolicyResult != nil || message.RawUSBRequest != nil || message.RawUSBResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid SIM PIN request envelope")
-		}
-		return message.SIMPINRequest.Validate()
-	case kindSIMPINResponse:
-		if !validIdentifier(message.RequestID) || message.SIMPINRequest != nil || message.SIMPINResult == nil || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || message.DataRequest != nil || message.DataResult != nil || message.PolicyRequest != nil || message.PolicyResult != nil || message.RawUSBRequest != nil || message.RawUSBResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid SIM PIN response envelope")
-		}
-		return message.SIMPINResult.Validate()
-	case kindModemRecoveryRequest:
-		if !validIdentifier(message.RequestID) || message.ModemRecoveryRequest == nil || message.ModemRecoveryResult != nil ||
-			message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil ||
-			message.ModemRequest != nil || message.ModemResult != nil || message.SIMPINRequest != nil || message.SIMPINResult != nil ||
-			message.MediaRequest != nil || message.MediaResult != nil || !message.emptyData() || !message.emptyPolicy() ||
-			!message.emptyRawUSB() || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() ||
-			!message.emptyNotification() || !message.emptyReaderReadback() || message.ProvisionRequest != nil ||
-			message.ProvisionResult != nil || !message.emptyModemEvent() || message.Health != nil {
-			return errors.New("invalid modem recovery request envelope")
-		}
-		return message.ModemRecoveryRequest.Validate()
-	case kindModemRecoveryResponse:
-		if !validIdentifier(message.RequestID) || message.ModemRecoveryRequest != nil || message.ModemRecoveryResult == nil ||
-			message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil ||
-			message.ModemRequest != nil || message.ModemResult != nil || message.SIMPINRequest != nil || message.SIMPINResult != nil ||
-			message.MediaRequest != nil || message.MediaResult != nil || !message.emptyData() || !message.emptyPolicy() ||
-			!message.emptyRawUSB() || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() ||
-			!message.emptyNotification() || !message.emptyReaderReadback() || message.ProvisionRequest != nil ||
-			message.ProvisionResult != nil || !message.emptyModemEvent() || message.Health != nil {
-			return errors.New("invalid modem recovery response envelope")
-		}
-		return nil
-	case kindHello:
-		if message.RequestID != "" || message.Hello == nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid Agent hello envelope")
-		}
-		return message.Hello.Validate()
-	case kindHelloAck:
-		if message.RequestID != "" || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid Agent hello acknowledgement envelope")
-		}
-		return nil
-	case kindAKARequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest == nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid AKA request envelope")
-		}
-		return message.AKARequest.Validate()
-	case kindAKAResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult == nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid AKA response envelope")
-		}
-		return nil
-	case kindModemRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest == nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid modem request envelope")
-		}
-		return message.ModemRequest.Validate()
-	case kindModemResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult == nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid modem response envelope")
-		}
-		return nil
-	case kindMediaRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest == nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid modem media request envelope")
-		}
-		return message.MediaRequest.Validate()
-	case kindMediaResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult == nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid modem media response envelope")
-		}
-		return nil
-	case kindDataRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || message.DataRequest == nil || message.DataResult != nil || !message.emptyRawUSB() || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid modem data request envelope")
-		}
-		return message.DataRequest.Validate()
-	case kindDataResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || message.DataRequest != nil || message.DataResult == nil || !message.emptyRawUSB() || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid modem data response envelope")
-		}
-		return nil
-	case kindPolicyRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil ||
-			message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil ||
-			!message.emptyData() || message.PolicyRequest == nil || message.PolicyResult != nil || !message.emptyRawUSB() ||
-			!message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid modem policy request envelope")
-		}
-		return message.PolicyRequest.Validate()
-	case kindPolicyResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil ||
-			message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil ||
-			!message.emptyData() || message.PolicyRequest != nil || message.PolicyResult == nil || !message.emptyRawUSB() ||
-			!message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid modem policy response envelope")
-		}
-		return nil
-	case kindRawUSBRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyData() || message.RawUSBRequest == nil || message.RawUSBResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid raw USB request envelope")
-		}
-		return message.RawUSBRequest.Validate()
-	case kindRawUSBResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyData() || message.RawUSBRequest != nil || message.RawUSBResult == nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || message.Health != nil {
-			return errors.New("invalid raw USB response envelope")
-		}
-		return nil
-	case kindEUICCRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || message.EUICCRequest == nil || message.EUICCResult != nil || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid eUICC profile request envelope")
-		}
-		return message.EUICCRequest.Validate()
-	case kindEUICCResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || message.EUICCRequest != nil || message.EUICCResult == nil || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid eUICC profile response envelope")
-		}
-		return nil
-	case kindDownloadRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || message.DownloadRequest == nil || message.DownloadResult != nil || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid eUICC download request envelope")
-		}
-		return message.DownloadRequest.Validate()
-	case kindDownloadResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || message.DownloadRequest != nil || message.DownloadResult == nil || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid eUICC download response envelope")
-		}
-		return nil
-	case kindDiscoveryRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || message.DiscoveryRequest == nil || message.DiscoveryResult != nil || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid eUICC discovery request envelope")
-		}
-		return message.DiscoveryRequest.Validate()
-	case kindDiscoveryResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || message.DiscoveryRequest != nil || message.DiscoveryResult == nil || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid eUICC discovery response envelope")
-		}
-		return nil
-	case kindNotificationRequest:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyData() || !message.emptyRawUSB() || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || message.NotificationRequest == nil || message.NotificationResult != nil || message.Health != nil {
-			return errors.New("invalid eUICC notification request envelope")
-		}
-		return message.NotificationRequest.Validate()
-	case kindNotificationResponse:
-		if !validIdentifier(message.RequestID) || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyData() || !message.emptyRawUSB() || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || message.NotificationRequest != nil || message.NotificationResult == nil || message.Health != nil {
-			return errors.New("invalid eUICC notification response envelope")
-		}
-		return nil
-	case kindProvisionRequest:
-		if !validIdentifier(message.RequestID) || message.ProvisionRequest == nil ||
-			message.ProvisionResult != nil || message.Hello != nil || message.AKARequest != nil ||
-			message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil ||
-			message.MediaRequest != nil || message.MediaResult != nil || message.SIMPINRequest != nil ||
-			message.SIMPINResult != nil || !message.emptyEUICC() || !message.emptyDownload() ||
-			!message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() ||
-			!message.emptyPolicy() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid provision request envelope")
-		}
-		return message.ProvisionRequest.Validate()
-	case kindProvisionResponse:
-		if !validIdentifier(message.RequestID) || message.ProvisionRequest != nil ||
-			message.ProvisionResult == nil || message.Hello != nil || message.AKARequest != nil ||
-			message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil ||
-			message.MediaRequest != nil || message.MediaResult != nil || message.SIMPINRequest != nil ||
-			message.SIMPINResult != nil || !message.emptyEUICC() || !message.emptyDownload() ||
-			!message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() ||
-			!message.emptyPolicy() || !message.emptyRawUSB() || message.Health != nil {
-			return errors.New("invalid provision response envelope")
-		}
-		return message.ProvisionResult.Validate()
-	case kindHealth:
-		if message.RequestID != "" || message.Hello != nil || message.AKARequest != nil || message.AKAResult != nil || message.ModemRequest != nil || message.ModemResult != nil || message.MediaRequest != nil || message.MediaResult != nil || !message.emptyEUICC() || !message.emptyDownload() || !message.emptyDiscovery() || !message.emptyNotification() || !message.emptyData() || !message.emptyRawUSB() || message.Health == nil {
-			return errors.New("invalid Agent health envelope")
-		}
-		return message.Health.Validate()
-	case kindModemEvent:
-		if !message.emptyLegacy() || message.ModemEvent == nil || message.ModemEventAck != nil {
-			return errors.New("invalid modem event envelope")
-		}
-		return message.ModemEvent.Validate()
-	case kindModemEventAck:
-		if !message.emptyLegacy() || message.ModemEvent != nil || message.ModemEventAck == nil {
-			return errors.New("invalid modem event acknowledgement envelope")
-		}
-		return message.ModemEventAck.Validate()
-	default:
+	spec, ok := kindPayloadSpecs[message.Kind]
+	if !ok {
 		return errors.New("unknown Agent link message kind")
 	}
+	if spec.requireRequestID && !validIdentifier(message.RequestID) {
+		return errors.New(spec.invalidMessage)
+	}
+	if !spec.requireRequestID && message.RequestID != "" {
+		return errors.New(spec.invalidMessage)
+	}
+	presentCount := countPresentPayloads(message)
+	if spec.allowZeroPayload {
+		if presentCount != 0 {
+			return errors.New(spec.invalidMessage)
+		}
+		return nil
+	}
+	if presentCount != 1 || spec.present == nil || !spec.present(message) {
+		return errors.New(spec.invalidMessage)
+	}
+	if spec.validate != nil {
+		return spec.validate(message)
+	}
+	return nil
 }

@@ -1,17 +1,16 @@
 package core
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -56,15 +55,8 @@ func (handler *ReaderProvisionHandler) ServeHTTP(w http.ResponseWriter, r *http.
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(r.Body, maximumReaderReadbackRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumReaderReadbackRequestBytes {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_reader_provision_request"})
-		return
-	}
 	var input readerProvisionRequest
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if httpx.DecodeStrictJSON(w, r, maximumReaderReadbackRequestBytes, &input) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_reader_provision_request"})
 		return
 	}

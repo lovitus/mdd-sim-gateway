@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumDatagram = 65535
@@ -270,9 +271,7 @@ func (broker *Broker) purgeLocked(now time.Time) {
 }
 
 func bearerEqual(header, token string) bool {
-	const prefix = "Bearer "
-	return len(token) >= 32 && strings.HasPrefix(header, prefix) &&
-		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(header[len(prefix):])), []byte(token)) == 1
+	return len(token) >= 32 && httpx.ConstantTimeBearerMatch(strings.TrimSpace(header), token)
 }
 
 func hashEqual(expected [sha256.Size]byte, value string) bool {

@@ -1,18 +1,17 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -40,11 +39,7 @@ func (handler *ModemRecoveryHandler) ServeHTTP(response http.ResponseWriter, req
 		EquipmentID    string                          `json:"equipment_id"`
 		ExpectedTarget *agentlink.ModemControlIdentity `json:"expected_target"`
 	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, 4097))
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if request.Method != http.MethodPost || request.URL.RawQuery != "" || lineID == "" || err != nil || len(payload) == 0 ||
-		len(payload) > 4096 || decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if request.Method != http.MethodPost || request.URL.RawQuery != "" || lineID == "" || httpx.DecodeStrictJSON(response, request, 4096, &input) != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_modem_recovery_request"})
 		return
 	}

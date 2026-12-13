@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package service
+// Package swupeer handles authenticated peer-initiated IKEv2 requests
+// (INFORMATIONAL DPD, P-CSCF restoration, DEVICE_IDENTITY, SA teardown, and
+// CREATE_CHILD_SA refusal) for both the VoWiFi daemon and mobilevowifi.
+package swupeer
 
 import (
 	"bytes"
@@ -14,21 +17,48 @@ import (
 
 	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
 	"github.com/boa-z/vowifi-go/runtimehost/identity"
-	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/outerudp"
 )
 
-const deviceIdentityNotify uint16 = 41101
-const peerResponseCacheSize = 16 // ec620942 swu_ike.py:_response_cache_max
+const (
+	// PeerPCSCFChangedCode matches vowifiipc.PeerPCSCFChanged without
+	// introducing a reverse dependency from mobilevowifi on go-runtime/vowifiipc.
+	PeerPCSCFChangedCode = "peer_pcscf_changed"
 
-type peerIKECache struct {
+	DeviceIdentityNotify uint16 = 41101
+	ResponseCacheMax            = 16
+)
+
+// AbortError is returned by default when Config.OnAbort is nil.
+type AbortError struct {
+	Code   string
+	Detail string
+}
+
+func (e *AbortError) Error() string {
+	if e.Detail != "" {
+		return e.Code + ": " + e.Detail
+	}
+	return e.Code
+}
+
+type Config struct {
+	Init            ikev2.InitResult
+	Profile         identity.Profile
+	UpdatePCSCF     func([]string)
+	OnAuthenticated func(time.Time)
+	OnAbort         func(code, detail string) error
+}
+
+type cacheEntry struct {
 	fingerprint [32]byte
 	reply       outerudp.PeerReply
 }
 
-type peerIKEResponder struct {
+type Responder struct {
 	onAuthenticated   func(time.Time)
-	previous          *peerIKEResponder
+	onAbort           func(code, detail string) error
+	previous          *Responder
 	previousUntil     time.Time
 	retired           bool
 	mu                sync.Mutex
@@ -37,18 +67,37 @@ type peerIKEResponder struct {
 	child             ikev2.ChildSAResult
 	previousRemoteSPI []byte
 	updatePCSCF       func([]string)
-	cache             map[uint32]peerIKECache
+	cache             map[uint32]cacheEntry
 	order             []uint32
 	last              uint32
 	seen              bool
 	recoveryPending   bool
 }
 
-func newPeerIKEResponder(init ikev2.InitResult, profile identity.Profile, updatePCSCF func([]string)) *peerIKEResponder {
-	return &peerIKEResponder{init: init, profile: profile, updatePCSCF: updatePCSCF, cache: make(map[uint32]peerIKECache)}
+func New(cfg Config) *Responder {
+	return &Responder{
+		init:            cfg.Init,
+		profile:         cfg.Profile,
+		updatePCSCF:     cfg.UpdatePCSCF,
+		onAuthenticated: cfg.OnAuthenticated,
+		onAbort:         cfg.OnAbort,
+		cache:           make(map[uint32]cacheEntry),
+	}
 }
 
-func (peer *peerIKEResponder) setChild(local, remote []byte) {
+func (peer *Responder) SetOnAuthenticated(fn func(time.Time)) {
+	peer.mu.Lock()
+	peer.onAuthenticated = fn
+	peer.mu.Unlock()
+}
+
+func (peer *Responder) SetUpdatePCSCF(fn func([]string)) {
+	peer.mu.Lock()
+	peer.updatePCSCF = fn
+	peer.mu.Unlock()
+}
+
+func (peer *Responder) SetChild(local, remote []byte) {
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
 	if len(peer.child.RemoteSPI) > 0 && !bytes.Equal(peer.child.RemoteSPI, remote) {
@@ -58,9 +107,38 @@ func (peer *peerIKEResponder) setChild(local, remote []byte) {
 	peer.child.RemoteSPI = append([]byte(nil), remote...)
 }
 
-// Adapted from ec620942 swu_ike.py's INFORMATIONAL and response-cache flow.
-// All crypto, payload parsing and recovery classification use the upstream API.
-func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
+func (peer *Responder) Child() ikev2.ChildSAResult {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return ikev2.ChildSAResult{
+		LocalSPI:  append([]byte(nil), peer.child.LocalSPI...),
+		RemoteSPI: append([]byte(nil), peer.child.RemoteSPI...),
+	}
+}
+
+func (peer *Responder) CacheLen() int {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return len(peer.cache)
+}
+
+func (peer *Responder) ClearPrevious() {
+	peer.mu.Lock()
+	peer.previous = nil
+	peer.previousUntil = time.Time{}
+	peer.mu.Unlock()
+}
+
+// ExpirePreviousForTest marks any retired previous IKE SA as expired immediately.
+func (peer *Responder) ExpirePreviousForTest() {
+	peer.mu.Lock()
+	if peer.previous != nil {
+		peer.previousUntil = time.Now().Add(-time.Second)
+	}
+	peer.mu.Unlock()
+}
+
+func (peer *Responder) Handle(raw []byte) (outerudp.PeerReply, error) {
 	peer.mu.Lock()
 	header, err := ikev2.ParseHeader(raw)
 	if peer.previous != nil && !peer.previousUntil.IsZero() && !time.Now().Before(peer.previousUntil) {
@@ -69,7 +147,7 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 	if err == nil && peer.previous != nil && header.InitiatorSPI == peer.previous.init.InitiatorSPI && header.ResponderSPI == peer.previous.init.ResponderSPI {
 		previous := peer.previous
 		peer.mu.Unlock()
-		return previous.handle(raw)
+		return previous.Handle(raw)
 	}
 	fresh := false
 	defer func() {
@@ -91,8 +169,8 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 		}
 		reply := clonePeerReply(prior.reply)
 		if peer.retired {
-			_, inner, err := ikev2.UnprotectMessage(raw, peer.init.Keys, false)
-			if err != nil || header.ExchangeType != ikev2.ExchangeINFORMATIONAL {
+			_, inner, unprotectErr := ikev2.UnprotectMessage(raw, peer.init.Keys, false)
+			if unprotectErr != nil || header.ExchangeType != ikev2.ExchangeINFORMATIONAL {
 				return outerudp.PeerReply{}, errors.New("retired IKE request is not teardown")
 			}
 			for _, p := range inner {
@@ -115,6 +193,7 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 	var payloads []ikev2.Payload
 	var abort error
 	var addresses []string
+	var rebind bool
 	if peer.retired {
 		if header.ExchangeType != ikev2.ExchangeINFORMATIONAL {
 			return outerudp.PeerReply{}, errors.New("retired IKE SA only accepts teardown")
@@ -128,7 +207,7 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 	switch header.ExchangeType {
 	case ikev2.ExchangeINFORMATIONAL:
 		if !peer.retired {
-			payloads, addresses, abort, err = peer.informational(inner)
+			payloads, addresses, abort, rebind, err = peer.informational(inner)
 		}
 	case ikev2.ExchangeCREATE_CHILD_SA:
 		payloads = []ikev2.Payload{ikev2.NotifyWithZeroSPI(peer.classifyCreateChild(inner), nil)}
@@ -144,8 +223,6 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 		return outerudp.PeerReply{}, err
 	}
 	reply := outerudp.PeerReply{Packet: packet, Abort: abort}
-	var stage *StageError
-	rebind := errors.As(abort, &stage) && stage.Code == vowifiipc.PeerPCSCFChanged
 	if rebind {
 		reply.Abort = nil
 	}
@@ -167,9 +244,9 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 			})
 		}
 	}
-	peer.cache[header.MessageID] = peerIKECache{fingerprint: digest, reply: reply}
+	peer.cache[header.MessageID] = cacheEntry{fingerprint: digest, reply: reply}
 	peer.order = append(peer.order, header.MessageID)
-	if len(peer.order) > peerResponseCacheSize {
+	if len(peer.order) > ResponseCacheMax {
 		delete(peer.cache, peer.order[0])
 		peer.order = peer.order[1:]
 	}
@@ -178,7 +255,7 @@ func (peer *peerIKEResponder) handle(raw []byte) (outerudp.PeerReply, error) {
 	return clonePeerReply(reply), nil
 }
 
-func (peer *peerIKEResponder) installIKE(previous, next ikev2.InitResult) error {
+func (peer *Responder) InstallIKE(previous, next ikev2.InitResult) error {
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
 	if peer.init.InitiatorSPI != previous.InitiatorSPI || peer.init.ResponderSPI != previous.ResponderSPI ||
@@ -188,17 +265,27 @@ func (peer *peerIKEResponder) installIKE(previous, next ikev2.InitResult) error 
 	if peer.previous != nil && (peer.previousUntil.IsZero() || time.Now().Before(peer.previousUntil)) {
 		return errors.New("previous IKE retirement still pending")
 	}
-	peer.previous = &peerIKEResponder{init: peer.init, profile: peer.profile, child: peer.child, cache: peer.cache, order: peer.order, last: peer.last, seen: peer.seen, retired: true}
+	peer.previous = &Responder{
+		init:    peer.init,
+		profile: peer.profile,
+		child:   peer.child,
+		cache:   peer.cache,
+		order:   peer.order,
+		last:    peer.last,
+		seen:    peer.seen,
+		retired: true,
+		onAbort: peer.onAbort,
+	}
 	peer.previousUntil = time.Time{}
 	peer.init = next
-	peer.cache = make(map[uint32]peerIKECache)
+	peer.cache = make(map[uint32]cacheEntry)
 	peer.order = nil
 	peer.last = 0
 	peer.seen = false
 	return nil
 }
 
-func (peer *peerIKEResponder) retireIKE(previous ikev2.InitResult) {
+func (peer *Responder) RetireIKE(previous ikev2.InitResult) {
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
 	if peer.previous != nil && peer.previous.init.InitiatorSPI == previous.InitiatorSPI && peer.previous.init.ResponderSPI == previous.ResponderSPI {
@@ -206,10 +293,23 @@ func (peer *peerIKEResponder) retireIKE(previous ikev2.InitResult) {
 	}
 }
 
-// Preserve ec620942 state_epdg_create_sa/_handle_epdg_esp_rekey's default
-// refusal policy. In-place peer ESP acceptance was experimental and off by
-// default; peer IKE acceptance was not implemented in that baseline.
-func (peer *peerIKEResponder) classifyCreateChild(inner []ikev2.Payload) uint16 {
+func (peer *Responder) NeedsRebind() bool {
+	if peer == nil {
+		return false
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return peer.recoveryPending
+}
+
+func (peer *Responder) abortError(code, detail string) error {
+	if peer.onAbort != nil {
+		return peer.onAbort(code, detail)
+	}
+	return &AbortError{Code: code, Detail: detail}
+}
+
+func (peer *Responder) classifyCreateChild(inner []ikev2.Payload) uint16 {
 	var protocol uint8
 	var rekey *ikev2.Notify
 	for _, payload := range inner {
@@ -251,52 +351,34 @@ func (peer *peerIKEResponder) classifyCreateChild(inner []ikev2.Payload) uint16 
 	return ikev2.NotifyNoProposalChosen
 }
 
-func clonePeerReply(reply outerudp.PeerReply) outerudp.PeerReply {
-	reply.Packet = append([]byte(nil), reply.Packet...)
-	return reply
-}
-
-func (peer *peerIKEResponder) needsRebind() bool {
-	if peer == nil {
-		return false
-	}
-	peer.mu.Lock()
-	defer peer.mu.Unlock()
-	return peer.recoveryPending
-}
-
-func peerTunnelFailure(code string) error {
-	return &StageError{Layer: "tunnel", Code: code, Err: errors.New("authenticated peer requested tunnel recovery")}
-}
-
-func (peer *peerIKEResponder) informational(inner []ikev2.Payload) ([]ikev2.Payload, []string, error, error) {
+func (peer *Responder) informational(inner []ikev2.Payload) ([]ikev2.Payload, []string, error, bool, error) {
 	for _, payload := range inner {
 		if payload.Critical && payload.Type != ikev2.PayloadNotify && payload.Type != ikev2.PayloadDelete && payload.Type != ikev2.PayloadCP {
-			return []ikev2.Payload{ikev2.NotifyWithZeroSPI(ikev2.NotifyUnsupportedCriticalPayload, []byte{payload.Type})}, nil, nil, nil
+			return []ikev2.Payload{ikev2.NotifyWithZeroSPI(ikev2.NotifyUnsupportedCriticalPayload, []byte{payload.Type})}, nil, nil, false, nil
 		}
 	}
 	content, err := ikev2.ParseInformationalContent(inner)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, false, err
 	}
 	plan, err := ikev2.PlanInformationalRecovery(content, peer.child)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, false, err
 	}
 	payloads := plan.Response.Payloads
 	var abort error
 	if plan.DeleteIKE {
-		return nil, nil, peerTunnelFailure("peer_ike_deleted"), nil
+		return nil, nil, peer.abortError("peer_ike_deleted", "authenticated peer requested tunnel recovery"), false, nil
 	}
 	if plan.DeleteCurrentChild {
 		ack, err := ikev2.ESPDeletePayload(peer.child.LocalSPI)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		payloads = append(payloads, ack)
-		abort = peerTunnelFailure("peer_child_deleted")
+		abort = peer.abortError("peer_child_deleted", "authenticated peer requested tunnel recovery")
 	} else if plan.RecreateIKE || plan.RecreateChild || plan.Reauthenticate || plan.Action == ikev2.InformationalRecoveryAbort {
-		abort = peerTunnelFailure("peer_tunnel_recovery_requested")
+		abort = peer.abortError("peer_tunnel_recovery_requested", "authenticated peer requested tunnel recovery")
 	}
 	var addresses []string
 	for _, payload := range inner {
@@ -305,7 +387,7 @@ func (peer *peerIKEResponder) informational(inner []ikev2.Payload) ([]ikev2.Payl
 		}
 		configuration, err := ikev2.ParseConfiguration(payload.Body)
 		if err != nil || configuration.Type != ikev2.CFGRequest {
-			return nil, nil, nil, errors.New("invalid peer configuration request")
+			return nil, nil, nil, false, errors.New("invalid peer configuration request")
 		}
 		reply := ikev2.Configuration{Type: ikev2.CFGReply}
 		for _, attribute := range configuration.Attributes {
@@ -317,32 +399,31 @@ func (peer *peerIKEResponder) informational(inner []ikev2.Payload) ([]ikev2.Payl
 				continue
 			}
 			if attribute.Type == ikev2.ConfigPCSCFIPv4Address && len(attribute.Value) != 4 || attribute.Type == ikev2.ConfigPCSCFIPv6Address && len(attribute.Value) != 16 {
-				return nil, nil, nil, errors.New("invalid peer P-CSCF address length")
+				return nil, nil, nil, false, errors.New("invalid peer P-CSCF address length")
 			}
 			address, ok := netip.AddrFromSlice(attribute.Value)
 			if !ok || !address.IsGlobalUnicast() || address.IsLoopback() {
-				return nil, nil, nil, errors.New("invalid peer P-CSCF address")
+				return nil, nil, nil, false, errors.New("invalid peer P-CSCF address")
 			}
 			addresses = append(addresses, address.String())
 		}
 		cp, err := ikev2.ConfigurationPayload(reply)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		payloads = append(payloads, cp)
 	}
+	rebind := false
 	if len(addresses) > 0 {
-		// Match the retired P-CSCF restoration preference without changing
-		// durable desired configuration or routing outside the SWu stack.
 		sort.SliceStable(addresses, func(i, j int) bool {
 			return netip.MustParseAddr(addresses[i]).Is6() && !netip.MustParseAddr(addresses[j]).Is6()
 		})
 		if abort == nil {
-			abort = peerTunnelFailure(vowifiipc.PeerPCSCFChanged)
+			rebind = true
 		}
 	}
 	for _, notify := range content.Notifies {
-		if notify.NotifyType != deviceIdentityNotify || len(notify.NotificationData) > 3 {
+		if notify.NotifyType != DeviceIdentityNotify || len(notify.NotificationData) > 3 {
 			continue
 		}
 		kind := byte(2)
@@ -351,21 +432,20 @@ func (peer *peerIKEResponder) informational(inner []ikev2.Payload) ([]ikev2.Payl
 		}
 		data, err := peer.deviceIdentity(kind)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
-		payloads = append(payloads, ikev2.NotifyWithZeroSPI(deviceIdentityNotify, data))
+		payloads = append(payloads, ikev2.NotifyWithZeroSPI(DeviceIdentityNotify, data))
 	}
-	return payloads, addresses, abort, nil
+	return payloads, addresses, abort, rebind, nil
 }
 
-func (peer *peerIKEResponder) deviceIdentity(kind byte) ([]byte, error) {
+func (peer *Responder) deviceIdentity(kind byte) ([]byte, error) {
 	digits := peer.profile.IMEI
 	if !exactDigits(digits, 15, 15) {
 		return nil, errors.New("configured equipment identity unavailable")
 	}
 	if kind == 2 {
 		digits = peer.profile.IMEISV
-		// Retain the legacy configured-identity fallback, not a hardware readback.
 		if digits == "" {
 			digits = peer.profile.IMEI[:14] + "00"
 		}
@@ -387,4 +467,21 @@ func (peer *peerIKEResponder) deviceIdentity(kind byte) ([]byte, error) {
 		data[3+i] = low | (high << 4)
 	}
 	return data, nil
+}
+
+func clonePeerReply(reply outerudp.PeerReply) outerudp.PeerReply {
+	reply.Packet = append([]byte(nil), reply.Packet...)
+	return reply
+}
+
+func exactDigits(value string, minimum, maximum int) bool {
+	if len(value) < minimum || len(value) > maximum {
+		return false
+	}
+	for _, digit := range value {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }

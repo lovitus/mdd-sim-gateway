@@ -5,11 +5,9 @@
 package cellularmedia
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +21,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -727,54 +726,19 @@ func randomID() (string, error) {
 }
 
 func decodeRequest(body io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumRequestBytes {
-		return errors.New("invalid request size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("request has trailing JSON")
-	}
-	return nil
+	return httpx.DecodeStrictJSON(nil, &http.Request{Body: io.NopCloser(body)}, maximumRequestBytes, target)
 }
 
 func validID(value string) bool {
-	value = strings.TrimSpace(value)
-	if len(value) < 1 || len(value) > 128 {
-		return false
-	}
-	for _, character := range value {
-		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
-			character >= '0' && character <= '9' || strings.ContainsRune("-_.:", character) {
-			continue
-		}
-		return false
-	}
-	return true
+	return httpx.ValidSafeID(value, 128)
 }
 
 func validCardID(value string) bool {
-	value = strings.TrimSpace(value)
-	if len(value) < 4 || len(value) > 32 {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidCardID(value, 4, 32)
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("X-Content-Type-Options", "nosniff")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }
 
 func writeServiceError(response http.ResponseWriter, err error) {

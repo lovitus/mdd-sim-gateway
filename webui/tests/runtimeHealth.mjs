@@ -22,7 +22,7 @@ assert.deepEqual(mapCatalogLine(line,projection).runtime_health,mapDevice(device
 for (const code of ['ims_recovering','ims_retry_wait']) assert.doesNotMatch(registrationOutcomeMessage({code}),/refreshed\./)
 assert.match(registrationOutcomeMessage({code:'ims_recovering'}),/no duplicate/)
 assert.match(registrationOutcomeMessage({code:'ims_registered'}),/refreshed/)
-const source=fs.readFileSync(new URL('../src/mdd/views/UnifiedPages.jsx',import.meta.url),'utf8')
+const source=fs.readFileSync(new URL('../src/mdd/views/DeviceControlViews.jsx',import.meta.url),'utf8')
 assert.ok(source.includes('<RuntimeHealth health={x.vowifi?.health} compact />'))
 assert.ok(source.includes('<RuntimeHealth health={device?.vowifi?.health} compact={compact} />'))
 assert.ok(source.includes('registrationOutcomeMessage(result, language)'))

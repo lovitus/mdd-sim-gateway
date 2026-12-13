@@ -18,6 +18,7 @@ import (
 	"github.com/boa-z/vowifi-go/runtimehost/messaging"
 	"github.com/boa-z/vowifi-go/runtimehost/voiceclient"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/imsinbound"
 )
 
 type smsReportPeer func(context.Context, voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error)
@@ -46,7 +47,7 @@ func incomingSMSFixture(t *testing.T, id string, mr byte) voiceclient.SIPIncomin
 	}, Body: append([]byte{1, mr, 0, 0, byte(len(tpdu))}, tpdu...)}
 }
 
-func newSMSReportReceiver(t *testing.T, sink MessageSink, generation string) *inboundMessaging {
+func newSMSReportReceiver(t *testing.T, sink MessageSink, generation string) *imsinbound.Handler {
 	t.Helper()
 	tracker := newMessageTracker(sink, func(id string, kind providermessages.Kind) providermessages.Event {
 		return providermessages.Event{SchemaVersion: providermessages.SchemaVersion, EventID: generation + ":" + id,
@@ -56,12 +57,12 @@ func newSMSReportReceiver(t *testing.T, sink MessageSink, generation string) *in
 	if err != nil {
 		t.Fatal(err)
 	}
-	inbound.server.Profile = voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"}
-	inbound.server.Registration = voiceclient.RegistrationBinding{PublicIdentity: "sip:user@ims.example", ContactURI: "sip:user@192.0.2.2:5060"}
-	inbound.server.ContactURI = inbound.server.Registration.ContactURI
-	inbound.registrationSnapshot = func() (runtimehost.IMSRegistrationResult, uint64) {
-		return runtimehost.IMSRegistrationResult{Registered: true, Profile: inbound.server.Profile,
-			Binding: inbound.server.Registration, VoiceTransport: inbound.server.CarrierTransport}, 0
+	inbound.Server.Profile = voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"}
+	inbound.Server.Registration = voiceclient.RegistrationBinding{PublicIdentity: "sip:user@ims.example", ContactURI: "sip:user@192.0.2.2:5060"}
+	inbound.Server.ContactURI = inbound.Server.Registration.ContactURI
+	inbound.RegistrationSnapshot = func() runtimehost.IMSRegistrationResult {
+		return runtimehost.IMSRegistrationResult{Registered: true, Profile: inbound.Server.Profile,
+			Binding: inbound.Server.Registration, VoiceTransport: inbound.Server.CarrierTransport}
 	}
 	return inbound
 }
@@ -78,28 +79,35 @@ func TestInboundSMSReportUsesRecoveredRegistration(t *testing.T) {
 			defer flow.Close()
 			sink := &recoverableMessageSink{}
 			inbound := newSMSReportReceiver(t, sink, "generation-1")
-			inbound.server.Registration.ServiceRoutes = []string{"<sip:pcscf1.ims.example;lr>"}
-			inbound.server.Registration.SecurityVerify = []string{"ipsec-3gpp;spi-c=111;spi-s=112;port-c=5062;port-s=5063"}
-			inbound.server.CarrierTransport = smsReportPeer(func(context.Context, voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
+			inbound.Server.Registration.ServiceRoutes = []string{"<sip:pcscf1.ims.example;lr>"}
+			inbound.Server.Registration.SecurityVerify = []string{"ipsec-3gpp;spi-c=111;spi-s=112;port-c=5062;port-s=5063"}
+			inbound.Server.CarrierTransport = smsReportPeer(func(context.Context, voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
 				return voiceclient.SIPResponse{}, errors.New("SMS report used retired B1 transport")
 			})
-			initial, _ := inbound.registrationSnapshot()
+			initial := inbound.RegistrationSnapshot()
 			current := initial
 			current.Binding.ServiceRoutes = []string{"<sip:pcscf2.ims.example;lr>"}
 			current.Binding.SecurityVerify = []string{"ipsec-3gpp;spi-c=221;spi-s=222;port-c=6062;port-s=6063"}
 			current.Binding.ContactURI = "sip:user@192.0.2.22:6062"
 			current.Profile.AccessNetworkInfo = "IEEE-802.11;i-wlan-node-id=020000000022"
 			current.VoiceTransport = flow
-			runtime := &upstreamRuntime{registration: initial}
+			runtime := &upstreamRuntime{}
 			if recovery == "runtime_recovery" {
-				runtime.registration.Recover = func(context.Context) (runtimehost.IMSRegistrationResult, error) { return current, nil }
+				initialWithRecover := initial
+				initialWithRecover.Recover = func(context.Context) (runtimehost.IMSRegistrationResult, error) { return current, nil }
+				runtime.core.SetRegistration(initialWithRecover)
 				if err := runtime.RecoverRegistration(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				runtime.registration.Snapshot = func() runtimehost.IMSRegistrationResult { return current }
+				initialWithSnap := initial
+				initialWithSnap.Snapshot = func() runtimehost.IMSRegistrationResult { return current }
+				runtime.core.SetRegistration(initialWithSnap)
 			}
-			inbound.registrationSnapshot = runtime.registrationSnapshot
+			inbound.RegistrationSnapshot = func() runtimehost.IMSRegistrationResult {
+				reg, _ := runtime.registrationSnapshot()
+				return reg
+			}
 			var responseWritten atomic.Bool
 			observed := make(chan error, 1)
 			go func() {
@@ -135,9 +143,7 @@ func TestInboundSMSReportUsesRecoveredRegistration(t *testing.T) {
 					return errors.New("SIP response preceded persistence or contained an RP body")
 				}
 				// A later owner update must not change the transport chosen for B2.
-				runtime.registrationMu.Lock()
-				runtime.registration = initial
-				runtime.registrationMu.Unlock()
+				runtime.core.SetRegistration(initial)
 				responseWritten.Store(true)
 				return nil
 			})
@@ -147,10 +153,10 @@ func TestInboundSMSReportUsesRecoveredRegistration(t *testing.T) {
 			if err := <-observed; err != nil {
 				t.Fatal(err)
 			}
-			if len(sink.events) != 1 || sink.events[0].Kind != providermessages.KindReceived || len(inbound.tracker.parts) != 0 {
+			if len(sink.events) != 1 || sink.events[0].Kind != providermessages.KindReceived || inbound.Tracker().PartsLen() != 0 {
 				t.Fatal("RP report changed received identity or submitted a user SMS")
 			}
-			if inbound.server.Registration.ServiceRoutes[0] != initial.Binding.ServiceRoutes[0] || inbound.server.Registration.SecurityVerify[0] != initial.Binding.SecurityVerify[0] {
+			if inbound.Server.Registration.ServiceRoutes[0] != initial.Binding.ServiceRoutes[0] || inbound.Server.Registration.SecurityVerify[0] != initial.Binding.SecurityVerify[0] {
 				t.Fatal("SMS report rewrote an existing call binding")
 			}
 		})
@@ -168,8 +174,8 @@ func TestInboundSMSReportIsSeparateFromSIPResponse(t *testing.T) {
 			access, visited := "IEEE-802.11", ""
 			if scenario == "registered_network_context" {
 				access, visited = "IEEE-802.11;i-wlan-node-id=020000000001;country=GB", "visited.example"
-				inbound.server.Profile.AccessNetworkInfo = access
-				inbound.server.Profile.VisitedNetworkID = visited
+				inbound.Server.Profile.AccessNetworkInfo = access
+				inbound.Server.Profile.VisitedNetworkID = visited
 			}
 			request := incomingSMSFixture(t, "inbound-one", 42)
 			if scenario == "missing_asserted_gateway" {
@@ -186,7 +192,7 @@ func TestInboundSMSReportIsSeparateFromSIPResponse(t *testing.T) {
 			}
 			success := scenario == "success" || scenario == "registered_network_context" || scenario == "gateway_list" || scenario == "gateway_repeated_headers"
 			responseWritten, sends, status := false, 0, 0
-			inbound.server.CarrierTransport = smsReportPeer(func(ctx context.Context, report voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
+			inbound.Server.CarrierTransport = smsReportPeer(func(ctx context.Context, report voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
 				sends++
 				if !responseWritten || len(sink.events) != 1 {
 					t.Fatal("report sent before durable ingress and SIP response")
@@ -271,7 +277,7 @@ func TestInboundSMSRedeliveryKeepsOneDurableNotification(t *testing.T) {
 			// Same sender/body but a different service-centre timestamp is another SMS.
 			request.Body[5+13] = 0x75
 		}
-		if _, err := inbound.server.HandleRequest(t.Context(), request); err != nil {
+		if _, err := inbound.Server.HandleRequest(t.Context(), request); err != nil {
 			t.Fatal(err)
 		}
 		notifications, err := store.PendingNotificationSources(10)

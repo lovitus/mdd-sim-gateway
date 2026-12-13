@@ -15,14 +15,15 @@ func TestUpstreamRuntimeRecoversTransportFailureAndRetriesOnce(t *testing.T) {
 	transportErr := errors.New("stale P-CSCF flow")
 	recoveries := 0
 	recoveredRegistration := runtimehost.IMSRegistrationResult{Registered: true, Reason: "recovered"}
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{
 		Registered: true,
 		Reason:     "initial",
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			recoveries++
 			return recoveredRegistration, nil
 		},
-	}}
+	})
 	wantCall := newFakeVoiceCall()
 	attempts := 0
 	call, result, err := runtime.startMediaCallWithRecovery(t.Context(), func(registration runtimehost.IMSRegistrationResult) (VoiceCall, voicehost.OutboundCallResult, error) {
@@ -54,11 +55,12 @@ func TestUpstreamRuntimeRecoversTransportFailureAndRetriesOnce(t *testing.T) {
 
 func TestUpstreamRuntimeManualRegistrationUsesExistingRecovery(t *testing.T) {
 	recoveries := 0
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{Registered: true,
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true,
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			recoveries++
 			return runtimehost.IMSRegistrationResult{Registered: true, Reason: "manual"}, nil
-		}}}
+		}})
 	if err := runtime.RecoverRegistration(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +68,7 @@ func TestUpstreamRuntimeManualRegistrationUsesExistingRecovery(t *testing.T) {
 	if recoveries != 1 || revision != 1 || registration.Reason != "manual" {
 		t.Fatalf("recoveries=%d revision=%d registration=%+v", recoveries, revision, registration)
 	}
-	runtime.registration.Recover = nil
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true})
 	if err := runtime.RecoverRegistration(t.Context()); err == nil {
 		t.Fatal("missing registration recovery was accepted")
 	}
@@ -74,13 +76,14 @@ func TestUpstreamRuntimeManualRegistrationUsesExistingRecovery(t *testing.T) {
 
 func TestUpstreamRuntimeDoesNotRedialCarrierResponse(t *testing.T) {
 	recoveries := 0
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{
 		Registered: true,
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			recoveries++
 			return runtimehost.IMSRegistrationResult{Registered: true}, nil
 		},
-	}}
+	})
 	attempts := 0
 	call, result, err := runtime.startMediaCallWithRecovery(t.Context(), func(runtimehost.IMSRegistrationResult) (VoiceCall, voicehost.OutboundCallResult, error) {
 		attempts++
@@ -99,12 +102,13 @@ func TestUpstreamRuntimeDoesNotRedialCarrierResponse(t *testing.T) {
 func TestUpstreamRuntimeBoundsRecoveryRetryToOne(t *testing.T) {
 	firstErr := errors.New("first transport failure")
 	secondErr := errors.New("second transport failure")
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{
 		Registered: true,
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			return runtimehost.IMSRegistrationResult{Registered: true}, nil
 		},
-	}}
+	})
 	attempts := 0
 	_, _, err := runtime.startMediaCallWithRecovery(t.Context(), func(runtimehost.IMSRegistrationResult) (VoiceCall, voicehost.OutboundCallResult, error) {
 		attempts++
@@ -120,13 +124,14 @@ func TestUpstreamRuntimeBoundsRecoveryRetryToOne(t *testing.T) {
 
 func TestUpstreamRuntimeDoesNotRecoverOrRedialCanceledInvite(t *testing.T) {
 	recoveries := 0
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{
 		Registered: true,
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			recoveries++
 			return runtimehost.IMSRegistrationResult{Registered: true}, nil
 		},
-	}}
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	attempts := 0
 	_, _, err := runtime.startMediaCallWithRecovery(ctx, func(runtimehost.IMSRegistrationResult) (VoiceCall, voicehost.OutboundCallResult, error) {
@@ -142,12 +147,13 @@ func TestUpstreamRuntimeDoesNotRecoverOrRedialCanceledInvite(t *testing.T) {
 func TestUpstreamRuntimePreservesCallAndRecoveryFailures(t *testing.T) {
 	callErr := errors.New("INVITE timeout")
 	recoveryErr := errors.New("REGISTER timeout")
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{
 		Registered: true,
 		Recover: func(context.Context) (runtimehost.IMSRegistrationResult, error) {
 			return runtimehost.IMSRegistrationResult{}, recoveryErr
 		},
-	}}
+	})
 	_, _, err := runtime.startMediaCallWithRecovery(t.Context(), func(runtimehost.IMSRegistrationResult) (VoiceCall, voicehost.OutboundCallResult, error) {
 		return nil, voicehost.OutboundCallResult{RegistrationRecoveryNeeded: true}, callErr
 	})

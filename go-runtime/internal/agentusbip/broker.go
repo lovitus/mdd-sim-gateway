@@ -19,6 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -472,9 +473,7 @@ func endpointFromHeaders(header http.Header) EndpointIdentity {
 }
 
 func bearerEqual(header, token string) bool {
-	const prefix = "Bearer "
-	return len(token) >= 32 && strings.HasPrefix(header, prefix) &&
-		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(header[len(prefix):])), []byte(token)) == 1
+	return len(token) >= 32 && httpx.ConstantTimeBearerMatch(strings.TrimSpace(header), token)
 }
 
 func hashEqual(expected [sha256.Size]byte, value string) bool {
@@ -485,17 +484,10 @@ func hashEqual(expected [sha256.Size]byte, value string) bool {
 func validStreamToken(value string) bool { return len(value) >= 32 && len(value) <= 512 }
 
 func validID(value string) bool {
-	if len(value) < 1 || len(value) > 128 {
+	if strings.TrimSpace(value) != value {
 		return false
 	}
-	for _, character := range value {
-		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
-			character >= '0' && character <= '9' || strings.ContainsRune("-_.:", character) {
-			continue
-		}
-		return false
-	}
-	return true
+	return httpx.ValidSafeID(value, 128)
 }
 
 func digits(value string, minimum, maximum int) bool {

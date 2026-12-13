@@ -45,6 +45,20 @@ function FleetBadge({ tone = 'off', children }) {
   )
 }
 
+function agentsDigest(agents) {
+  if (!Array.isArray(agents)) return ''
+  return JSON.stringify(agents.map(a => ({
+    id: a?.agent_id || a?.id || '',
+    gen: a?.process_generation || '',
+    conn: a?.connected_at || '',
+    label: a?.label || '',
+    region: a?.region || '',
+    notes: a?.notes || '',
+    caps: a?.capabilities || [],
+    topo: a?.topology || null,
+  })))
+}
+
 export default function AgentFleetPanel({
   devices = [],
   subscribe,
@@ -118,8 +132,12 @@ export default function AgentFleetPanel({
     void loadFleet()
     const clock = setInterval(() => setNow(Date.now()), 10_000)
     const poll = setInterval(loadFleet, 45_000)
+    let lastDigest = null
     const unsub = subscribe?.(msg => {
-      if (msg.type === 'agent-health') void loadFleet()
+      if (msg.type !== 'go.snapshot' || !Array.isArray(msg.snapshot?.agents)) return
+      const digest = agentsDigest(msg.snapshot.agents)
+      if (lastDigest !== null && lastDigest !== digest) void loadFleet()
+      lastDigest = digest
     })
     return () => {
       clearInterval(clock)

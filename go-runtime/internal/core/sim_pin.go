@@ -1,17 +1,16 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -49,15 +48,8 @@ func (handler *SIMPINHandler) ServeHTTP(response http.ResponseWriter, request *h
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumSIMPINRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumSIMPINRequestBytes {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_sim_pin_request"})
-		return
-	}
 	var command agentlink.SIMPINCommand
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&command) != nil || decoder.Decode(&struct{}{}) != io.EOF || command.Validate() != nil {
+	if httpx.DecodeStrictJSON(response, request, maximumSIMPINRequestBytes, &command) != nil || command.Validate() != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_sim_pin_request"})
 		return
 	}

@@ -1,33 +1,18 @@
 package com.lovitus.mddagent.local;
 
 import android.content.Context;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-import android.system.ErrnoException;
-import android.system.Os;
-import android.system.OsConstants;
+
+import com.lovitus.mddagent.storage.EncryptedJsonStore;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileDescriptor;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * Dedicated private encrypted store under context.getNoBackupFilesDir() for local eSIM
@@ -146,19 +131,24 @@ public final class LocalEsimNotificationStore {
     private static final String KEY_ALIAS = "mdd-agent-v2-esim-notifs";
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final int MAX_RECEIPTS = 64;
+    private static final String STORE_LABEL = "eSIM notification store";
 
-    private final Object lock = new Object();
-    private final StorageBackend backend;
-    private JSONObject cached;
-    private String lastEncoded;
-    private boolean unreadable;
+    private final EncryptedJsonStore store;
 
     public LocalEsimNotificationStore(Context context) {
-        this(new EncryptedFileBackend(new File(context.getNoBackupFilesDir(), "local-esim-notifications-v1")));
+        this(new EncryptedJsonStore.EncryptedFileBackend(
+            new File(context.getNoBackupFilesDir(), "local-esim-notifications-v1"), KEY_ALIAS, MAX_BYTES, STORE_LABEL));
     }
 
     public LocalEsimNotificationStore(StorageBackend backend) {
-        this.backend = backend;
+        this(new EncryptedJsonStore.Backend() {
+            @Override public JSONObject read() throws IOException { return backend.read(); }
+            @Override public void write(JSONObject root) throws IOException { backend.write(root); }
+        });
+    }
+
+    private LocalEsimNotificationStore(EncryptedJsonStore.Backend backend) {
+        this.store = new EncryptedJsonStore(backend, STORE_LABEL);
     }
 
     public static LocalEsimNotificationStore inMemory() {
@@ -166,152 +156,126 @@ public final class LocalEsimNotificationStore {
     }
 
     public void preload() {
-        synchronized (lock) {
-            ensureLoadedLocked();
-        }
+        store.preload();
     }
 
     public List<RetainedNotification> listNotifications(String eidFilter) {
-        synchronized (lock) {
-            JSONObject root = ensureLoadedLocked();
-            JSONArray arr = root.optJSONArray("notifications");
-            if (arr == null) return Collections.emptyList();
-            List<RetainedNotification> out = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject item = arr.optJSONObject(i);
-                if (item == null) continue;
-                RetainedNotification rn = RetainedNotification.fromJson(item);
-                if (eidFilter == null || eidFilter.isEmpty() || rn.eid.isEmpty() || eidFilter.equalsIgnoreCase(rn.eid)) {
-                    out.add(rn);
-                }
+        JSONObject root = store.snapshot();
+        JSONArray arr = root.optJSONArray("notifications");
+        if (arr == null) return Collections.emptyList();
+        List<RetainedNotification> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            RetainedNotification rn = RetainedNotification.fromJson(item);
+            if (eidFilter == null || eidFilter.isEmpty() || rn.eid.isEmpty() || eidFilter.equalsIgnoreCase(rn.eid)) {
+                out.add(rn);
             }
-            return Collections.unmodifiableList(out);
         }
+        return Collections.unmodifiableList(out);
     }
 
     public List<DownloadReceipt> listReceipts() {
-        synchronized (lock) {
-            JSONObject root = ensureLoadedLocked();
-            JSONArray arr = root.optJSONArray("receipts");
-            if (arr == null) return Collections.emptyList();
-            List<DownloadReceipt> out = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject item = arr.optJSONObject(i);
-                if (item != null) out.add(DownloadReceipt.fromJson(item));
-            }
-            return Collections.unmodifiableList(out);
+        JSONObject root = store.snapshot();
+        JSONArray arr = root.optJSONArray("receipts");
+        if (arr == null) return Collections.emptyList();
+        List<DownloadReceipt> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item != null) out.add(DownloadReceipt.fromJson(item));
         }
+        return Collections.unmodifiableList(out);
     }
 
     public void upsertNotification(RetainedNotification item) {
         if (item == null) return;
-        synchronized (lock) {
-            JSONObject root = ensureLoadedLocked();
-            try {
-                JSONObject next = new JSONObject(root.toString());
-                JSONArray arr = next.optJSONArray("notifications");
-                if (arr == null) arr = new JSONArray();
-                JSONArray updated = new JSONArray();
-                boolean replaced = false;
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject existing = arr.optJSONObject(i);
-                    if (existing == null) continue;
-                    if (sameIdentity(existing, item.eid, item.sequenceNumber)) {
-                        // Preserve retained payload & attempt counters if new observation omitted them
-                        RetainedNotification prev = RetainedNotification.fromJson(existing);
-                        String b64 = !item.pendingNotificationB64.isEmpty() ? item.pendingNotificationB64 : prev.pendingNotificationB64;
-                        String json = !item.pendingNotificationJson.isEmpty() ? item.pendingNotificationJson : prev.pendingNotificationJson;
-                        long retainedAt = prev.retainedAtMs > 0 ? prev.retainedAtMs : item.retainedAtMs;
-                        int attempts = Math.max(prev.replayAttempts, item.replayAttempts);
-                        String err = !item.lastError.isEmpty() ? item.lastError : prev.lastError;
-                        RetainedNotification merged = new RetainedNotification(
-                            item.eid.isEmpty() ? prev.eid : item.eid,
-                            item.sequenceNumber,
-                            item.event.isEmpty() ? prev.event : item.event,
-                            item.iccid.isEmpty() ? prev.iccid : item.iccid,
-                            item.address.isEmpty() ? prev.address : item.address,
-                            b64, json, retainedAt, attempts, err
-                        );
-                        updated.put(merged.toJson());
-                        replaced = true;
-                    } else {
-                        updated.put(existing);
-                    }
+        store.update(next -> {
+            JSONArray arr = next.optJSONArray("notifications");
+            if (arr == null) arr = new JSONArray();
+            JSONArray updated = new JSONArray();
+            boolean replaced = false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject existing = arr.optJSONObject(i);
+                if (existing == null) continue;
+                if (sameIdentity(existing, item.eid, item.sequenceNumber)) {
+                    // Preserve retained payload & attempt counters if new observation omitted them
+                    RetainedNotification prev = RetainedNotification.fromJson(existing);
+                    String b64 = !item.pendingNotificationB64.isEmpty() ? item.pendingNotificationB64 : prev.pendingNotificationB64;
+                    String json = !item.pendingNotificationJson.isEmpty() ? item.pendingNotificationJson : prev.pendingNotificationJson;
+                    long retainedAt = prev.retainedAtMs > 0 ? prev.retainedAtMs : item.retainedAtMs;
+                    int attempts = Math.max(prev.replayAttempts, item.replayAttempts);
+                    String err = !item.lastError.isEmpty() ? item.lastError : prev.lastError;
+                    RetainedNotification merged = new RetainedNotification(
+                        item.eid.isEmpty() ? prev.eid : item.eid,
+                        item.sequenceNumber,
+                        item.event.isEmpty() ? prev.event : item.event,
+                        item.iccid.isEmpty() ? prev.iccid : item.iccid,
+                        item.address.isEmpty() ? prev.address : item.address,
+                        b64, json, retainedAt, attempts, err
+                    );
+                    updated.put(merged.toJson());
+                    replaced = true;
+                } else {
+                    updated.put(existing);
                 }
-                if (!replaced) {
-                    updated.put(item.toJson());
-                }
-                next.put("notifications", updated);
-                persistIfChangedLocked(next);
-            } catch (JSONException ignored) {
             }
-        }
+            if (!replaced) {
+                updated.put(item.toJson());
+            }
+            next.put("notifications", updated);
+            return true;
+        });
     }
 
     public void recordReplayError(String eid, long sequenceNumber, String error) {
-        synchronized (lock) {
-            JSONObject root = ensureLoadedLocked();
-            try {
-                JSONObject next = new JSONObject(root.toString());
-                JSONArray arr = next.optJSONArray("notifications");
-                if (arr == null) return;
-                JSONArray updated = new JSONArray();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject existing = arr.optJSONObject(i);
-                    if (existing == null) continue;
-                    if (sameIdentity(existing, eid, sequenceNumber)) {
-                        updated.put(RetainedNotification.fromJson(existing).withReplayError(error).toJson());
-                    } else {
-                        updated.put(existing);
-                    }
+        store.update(next -> {
+            JSONArray arr = next.optJSONArray("notifications");
+            if (arr == null) return false;
+            JSONArray updated = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject existing = arr.optJSONObject(i);
+                if (existing == null) continue;
+                if (sameIdentity(existing, eid, sequenceNumber)) {
+                    updated.put(RetainedNotification.fromJson(existing).withReplayError(error).toJson());
+                } else {
+                    updated.put(existing);
                 }
-                next.put("notifications", updated);
-                persistIfChangedLocked(next);
-            } catch (JSONException ignored) {
             }
-        }
+            next.put("notifications", updated);
+            return true;
+        });
     }
 
     public void removeNotification(String eid, long sequenceNumber) {
-        synchronized (lock) {
-            JSONObject root = ensureLoadedLocked();
-            try {
-                JSONObject next = new JSONObject(root.toString());
-                JSONArray arr = next.optJSONArray("notifications");
-                if (arr == null) return;
-                JSONArray updated = new JSONArray();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject existing = arr.optJSONObject(i);
-                    if (existing == null) continue;
-                    if (!sameIdentity(existing, eid, sequenceNumber)) {
-                        updated.put(existing);
-                    }
+        store.update(next -> {
+            JSONArray arr = next.optJSONArray("notifications");
+            if (arr == null) return false;
+            JSONArray updated = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject existing = arr.optJSONObject(i);
+                if (existing == null) continue;
+                if (!sameIdentity(existing, eid, sequenceNumber)) {
+                    updated.put(existing);
                 }
-                next.put("notifications", updated);
-                persistIfChangedLocked(next);
-            } catch (JSONException ignored) {
             }
-        }
+            next.put("notifications", updated);
+            return true;
+        });
     }
 
     public void recordDownload(DownloadReceipt receipt) {
         if (receipt == null) return;
-        synchronized (lock) {
-            JSONObject root = ensureLoadedLocked();
-            try {
-                JSONObject next = new JSONObject(root.toString());
-                JSONArray arr = next.optJSONArray("receipts");
-                if (arr == null) arr = new JSONArray();
-                JSONArray updated = new JSONArray();
-                updated.put(receipt.toJson());
-                for (int i = 0; i < arr.length() && updated.length() < MAX_RECEIPTS; i++) {
-                    updated.put(arr.get(i));
-                }
-                next.put("receipts", updated);
-                persistIfChangedLocked(next);
-            } catch (JSONException ignored) {
+        store.update(next -> {
+            JSONArray arr = next.optJSONArray("receipts");
+            if (arr == null) arr = new JSONArray();
+            JSONArray updated = new JSONArray();
+            updated.put(receipt.toJson());
+            for (int i = 0; i < arr.length() && updated.length() < MAX_RECEIPTS; i++) {
+                updated.put(arr.get(i));
             }
-        }
+            next.put("receipts", updated);
+            return true;
+        });
     }
 
     private static boolean sameIdentity(JSONObject existing, String eid, long seq) {
@@ -321,168 +285,17 @@ public final class LocalEsimNotificationStore {
         return existingEid.equalsIgnoreCase(eid);
     }
 
-    private JSONObject ensureLoadedLocked() {
-        if (cached != null) return cached;
-        try {
-            JSONObject loaded = backend.read();
-            cached = loaded == null ? new JSONObject() : loaded;
-            lastEncoded = cached.toString();
-            unreadable = false;
-        } catch (IOException | RuntimeException e) {
-            cached = new JSONObject();
-            lastEncoded = "";
-            unreadable = true;
-        }
-        return cached;
-    }
-
-    private void persistIfChangedLocked(JSONObject next) {
-        if (unreadable) {
-            throw new UncheckedIOException(new IOException("eSIM notification store is unreadable; refusing to overwrite existing data"));
-        }
-        String encoded = next.toString();
-        if (encoded.equals(lastEncoded)) {
-            return; // Zero idle disk writes invariant
-        }
-        try {
-            backend.write(next);
-            cached = next;
-            lastEncoded = encoded;
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
     public static final class InMemoryBackend implements StorageBackend {
-        private JSONObject state = new JSONObject();
+        private final EncryptedJsonStore.InMemoryBackend delegate = new EncryptedJsonStore.InMemoryBackend();
 
         @Override
-        public synchronized JSONObject read() {
-            try {
-                return new JSONObject(state.toString());
-            } catch (JSONException e) {
-                return new JSONObject();
-            }
+        public JSONObject read() {
+            return delegate.read();
         }
 
         @Override
-        public synchronized void write(JSONObject root) {
-            try {
-                state = new JSONObject(root.toString());
-            } catch (JSONException ignored) {
-            }
-        }
-    }
-
-    private static final class EncryptedFileBackend implements StorageBackend {
-        private final File base;
-
-        EncryptedFileBackend(File base) {
-            this.base = base;
-        }
-
-        @Override
-        public JSONObject read() throws IOException {
-            if (!base.exists()) return new JSONObject();
-            byte[] raw = readBytes(base);
-            if (raw.length < 28 || raw.length > MAX_BYTES) {
-                throw new IOException("Invalid eSIM notification store");
-            }
-            try {
-                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(128, raw, 0, 12));
-                String json = new String(c.doFinal(raw, 12, raw.length - 12), StandardCharsets.UTF_8);
-                JSONObject env = new JSONObject(json);
-                if (env.optInt("schema", 0) != 1) {
-                    throw new IOException("Unsupported eSIM notification schema");
-                }
-                JSONObject data = env.optJSONObject("data");
-                return data == null ? new JSONObject() : data;
-            } catch (IOException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new IOException("Unable to decrypt eSIM notification store", e);
-            }
-        }
-
-        @Override
-        public void write(JSONObject root) throws IOException {
-            try {
-                JSONObject env = new JSONObject();
-                env.put("schema", 1);
-                env.put("data", root);
-                byte[] plain = env.toString().getBytes(StandardCharsets.UTF_8);
-                if (plain.length > MAX_BYTES - 28) {
-                    throw new IOException("eSIM notification store exceeded capacity");
-                }
-                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(Cipher.ENCRYPT_MODE, key(true));
-                byte[] enc = c.doFinal(plain);
-                byte[] iv = c.getIV();
-                byte[] out = new byte[iv.length + enc.length];
-                System.arraycopy(iv, 0, out, 0, iv.length);
-                System.arraycopy(enc, 0, out, iv.length, enc.length);
-
-                File parent = base.getParentFile();
-                if (parent != null && !parent.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
-                }
-                File staged = new File(base.getPath() + ".new");
-                try (FileOutputStream fos = new FileOutputStream(staged)) {
-                    fos.write(out);
-                    fos.getFD().sync();
-                }
-                Os.rename(staged.getPath(), base.getPath());
-                if (parent != null) syncDir(parent);
-            } catch (IOException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new IOException("Unable to write eSIM notification store", e);
-            }
-        }
-
-        private static SecretKey key(boolean initialize) throws Exception {
-            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-            ks.load(null);
-            if (!ks.containsAlias(KEY_ALIAS)) {
-                if (!initialize) throw new IOException("eSIM notification key unavailable");
-                KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-                gen.init(new KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .build());
-                gen.generateKey();
-            }
-            return (SecretKey) ks.getKey(KEY_ALIAS, null);
-        }
-
-        private static byte[] readBytes(File file) throws IOException {
-            try (FileInputStream in = new FileInputStream(file);
-                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    if (out.size() + n > MAX_BYTES) throw new IOException("eSIM notification store too large");
-                    out.write(buf, 0, n);
-                }
-                return out.toByteArray();
-            }
-        }
-
-        private static void syncDir(File dir) throws IOException {
-            try {
-                FileDescriptor fd = Os.open(dir.getPath(), OsConstants.O_RDONLY, 0);
-                try {
-                    Os.fsync(fd);
-                } finally {
-                    Os.close(fd);
-                }
-            } catch (ErrnoException e) {
-                throw new IOException("Directory sync failed", e);
-            }
+        public void write(JSONObject root) {
+            delegate.write(root);
         }
     }
 }

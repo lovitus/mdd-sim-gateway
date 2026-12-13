@@ -1,9 +1,10 @@
 package euiccprofiles
 
 import (
-	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
-	"mime"
 	"net/http"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 func (service *Service) recoveryCodes(w http.ResponseWriter, r *http.Request) {
@@ -11,7 +12,6 @@ func (service *Service) recoveryCodes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"code": "profile_recovery_unavailable"})
 		return
 	}
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var input struct {
 		Mode                string `json:"mode,omitempty"`
 		ActivationCode      string `json:"activation_code,omitempty"`
@@ -21,7 +21,7 @@ func (service *Service) recoveryCodes(w http.ResponseWriter, r *http.Request) {
 		ICCID               string `json:"confirm_iccid"`
 		DownloadOperationID string `json:"download_operation_id"`
 	}
-	if r.Method != http.MethodPost || err != nil || media != "application/json" || decodeStrict(r, &input) != nil || !input.Confirmed || input.ICCID != r.PathValue("iccid") {
+	if r.Method != http.MethodPost || httpx.DecodeStrictJSONContentType(w, r, maximumRequestBytes, &input) != nil || !input.Confirmed || input.ICCID != r.PathValue("iccid") {
 		writeJSON(w, 400, map[string]string{"code": "recovery_code_confirmation_required"})
 		return
 	}

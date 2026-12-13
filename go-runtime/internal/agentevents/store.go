@@ -11,8 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +20,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentmodem"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -79,42 +78,18 @@ type Store struct {
 }
 
 func Open(path string, timeout time.Duration) (*Store, error) {
-	path = strings.TrimSpace(path)
-	if path == "" || timeout <= 0 {
-		return nil, errors.New("invalid Agent event store configuration")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
+	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+		Name:          "Agent event",
+		SchemaVersion: schemaVersion,
+		MetaBucket:    bucketMeta,
+		SchemaKey:     keySchema,
+		Buckets:       [][]byte{bucketSMSBaseline, bucketSMSSeen, bucketCallCursor, bucketOutbox, bucketOutboxIDs, bucketSMSDelete},
+		RequireAbs:    false,
+	})
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{db: db, wake: make(chan struct{}, 1), validatedCalls: make(map[string]struct{})}
-	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketMeta, bucketSMSBaseline, bucketSMSSeen, bucketCallCursor, bucketOutbox, bucketOutboxIDs, bucketSMSDelete} {
-			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
-				return err
-			}
-		}
-		meta := tx.Bucket(bucketMeta)
-		stored := meta.Get(keySchema)
-		if stored == nil {
-			var wire [8]byte
-			binary.BigEndian.PutUint64(wire[:], schemaVersion)
-			return meta.Put(keySchema, wire[:])
-		}
-		if len(stored) != 8 || binary.BigEndian.Uint64(stored) != schemaVersion {
-			return errors.New("unsupported Agent event store schema")
-		}
-		return nil
-	}); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	return store, nil
+	return &Store{db: db, wake: make(chan struct{}, 1), validatedCalls: make(map[string]struct{})}, nil
 }
 
 func (store *Store) MarkReady() {

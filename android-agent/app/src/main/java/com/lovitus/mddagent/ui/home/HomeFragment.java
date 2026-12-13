@@ -20,10 +20,12 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.R;
+import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentHomeBinding;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
+import com.lovitus.mddagent.ui.common.ReaderModeSwitcher;
 import com.lovitus.mddagent.ui.common.SimChipView;
 import com.lovitus.mddagent.ui.common.StatusBadgeView;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
@@ -415,7 +417,6 @@ public final class HomeFragment extends Fragment {
         boolean loggedIn = bridge.isLoggedIn();
         if (loggedIn) {
             homeConnection.setText(svc.connectionText(c));
-            homeConnection.setTextColor(bridge.routeColor(0)); // updated below
             // Preserve exact color semantics from AgentService connection state
             homeConnection.setTextColor(bridge.isOnline() ? ThemeTokens.ok(c)
                 : bridge.isAvailable() ? ThemeTokens.warning(c) : ThemeTokens.neutral(c));
@@ -498,12 +499,12 @@ public final class HomeFragment extends Fragment {
         for (int i = 0; i < lines.length(); i++) {
             JSONObject line = lines.optJSONObject(i);
             if (line == null) continue;
-            if (bridge.routeState(line, "vowifi", false, bridge.isOnline()) == R.string.route_ready
-                    || bridge.routeState(line, "cellular", false, bridge.isOnline()) == R.string.route_ready) {
+            if (UiLabels.routeState(line, "vowifi", false, bridge.isOnline()) == R.string.route_ready
+                    || UiLabels.routeState(line, "cellular", false, bridge.isOnline()) == R.string.route_ready) {
                 callReady++;
             }
-            if (bridge.routeState(line, "vowifi", true, bridge.isOnline()) == R.string.route_ready
-                    || bridge.routeState(line, "cellular", true, bridge.isOnline()) == R.string.route_ready) {
+            if (UiLabels.routeState(line, "vowifi", true, bridge.isOnline()) == R.string.route_ready
+                    || UiLabels.routeState(line, "cellular", true, bridge.isOnline()) == R.string.route_ready) {
                 smsReady++;
             }
         }
@@ -610,24 +611,9 @@ public final class HomeFragment extends Fragment {
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
                 MaterialButton toggle = ThemeTokens.chip(c, 0,
                     getString(isLocal ? R.string.usb_switch_to_remote : R.string.usb_switch_to_local),
-                    ThemeTokens.tonalTealText(c), ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), () -> {
-                        AgentService svc = bridge.service();
-                        if (svc == null) return;
-                        svc.switchReaderMode(snap.readerKey, target, false,
-                            s -> { if (isAdded()) refreshState(); },
-                            err -> {
-                                if (!isAdded()) return;
-                                if (err instanceof UsbReaderArbiter.BusyException
-                                        && "local_call_active".equals(((UsbReaderArbiter.BusyException) err).reasonCode)) {
-                                    bridge.showConfirm(getString(R.string.usb_switch_confirm_call),
-                                        () -> svc.switchReaderMode(snap.readerKey, target, true,
-                                            s2 -> { if (isAdded()) refreshState(); },
-                                            err2 -> { if (isAdded()) bridge.showError(err2.getMessage()); }));
-                                } else {
-                                    bridge.showError(err.getMessage());
-                                }
-                            });
-                    });
+                    ThemeTokens.tonalTealText(c), ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), () ->
+                        ReaderModeSwitcher.switchWithConfirm(this, bridge.service(), bridge, snap.readerKey, target,
+                            this::refreshState, null));
                 LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
                 tlp.setMarginStart(ThemeTokens.dp(c, 8));
                 bottom.addView(toggle, tlp);
@@ -643,7 +629,7 @@ public final class HomeFragment extends Fragment {
         if (lvState != null && (!lvState.readerKey.isEmpty() || lvState.imsRegistered)) {
             SimChipView localChip = new SimChipView(c);
             String msisdn = lvState.simIdentity.msisdn.isEmpty() ? getString(R.string.number_unavailable) : lvState.simIdentity.msisdn;
-            String iccid = lvState.simIdentity.iccid.isEmpty() ? lvState.readerKey : bridge.middleIccid(lvState.simIdentity.iccid);
+            String iccid = lvState.simIdentity.iccid.isEmpty() ? lvState.readerKey : UiLabels.middleIccid(lvState.simIdentity.iccid);
             localChip.bind(
                 getString(R.string.local_vowifi_label),
                 msisdn + " · " + iccid,
@@ -663,14 +649,14 @@ public final class HomeFragment extends Fragment {
             String name = line.optString("name", line.optString("id"));
             String num = line.optString("number").trim();
             String card = line.optString("card_id").trim();
-            boolean wifiReady = bridge.routeState(line, "vowifi", false, bridge.isOnline()) == R.string.route_ready;
-            boolean cellReady = bridge.routeState(line, "cellular", false, bridge.isOnline()) == R.string.route_ready;
+            boolean wifiReady = UiLabels.routeState(line, "vowifi", false, bridge.isOnline()) == R.string.route_ready;
+            boolean cellReady = UiLabels.routeState(line, "cellular", false, bridge.isOnline()) == R.string.route_ready;
             String badge = wifiReady && cellReady ? getString(R.string.line_both_available)
                 : wifiReady ? "VoWiFi" : cellReady ? getString(R.string.cellular) : getString(R.string.route_unavailable);
             chip.bind(
                 name,
                 (num.isEmpty() ? getString(R.string.number_unavailable) : num)
-                    + (card.isEmpty() ? "" : " · " + bridge.middleIccid(card)),
+                    + (card.isEmpty() ? "" : " · " + UiLabels.middleIccid(card)),
                 badge,
                 (wifiReady || cellReady) ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.WARNING
             );

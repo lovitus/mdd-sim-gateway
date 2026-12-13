@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 	bolt "go.etcd.io/bbolt"
 )
@@ -1002,16 +1003,7 @@ func validRecordIdentity(lineID, transport, callID, direction string) bool {
 }
 
 func validCardID(value string) bool {
-	value = strings.TrimSpace(value)
-	if len(value) < 4 || len(value) > 32 {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidCardID(value, 4, 32)
 }
 
 func terminalStatus(status string) bool {

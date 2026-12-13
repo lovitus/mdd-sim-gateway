@@ -2,11 +2,10 @@ package systempreferences
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"net/http"
-	"strings"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/updatenetwork"
 )
 
@@ -17,10 +16,7 @@ func NewUpdatePolicyHandler(store *Store, token string) (http.Handler, error) {
 	}
 	expected := sha256.Sum256([]byte(token))
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		response.Header().Set("Cache-Control", "no-store")
-		header := request.Header.Get("Authorization")
-		actual := sha256.Sum256([]byte(strings.TrimPrefix(header, "Bearer ")))
-		if !strings.HasPrefix(header, "Bearer ") || subtle.ConstantTimeCompare(expected[:], actual[:]) != 1 {
+		if !httpx.ConstantTimeBearerHashMatch(request.Header.Get("Authorization"), expected) {
 			writeJSON(response, 401, map[string]string{"code": "unauthorized"})
 			return
 		}

@@ -1,11 +1,8 @@
 package providerapply
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -13,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 )
@@ -232,17 +230,5 @@ func decodeDrainRequest(request *http.Request) (DrainRequest, error) {
 	if request.Header.Get("Content-Type") != "application/json" {
 		return input, errors.New("JSON content type required")
 	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumDrainRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumDrainRequestBytes {
-		return input, errors.New("invalid drain request size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		return input, err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return input, errors.New("drain request has trailing JSON")
-	}
-	return input, nil
+	return input, httpx.DecodeStrictJSON(nil, request, maximumDrainRequestBytes, &input)
 }

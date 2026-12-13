@@ -21,10 +21,9 @@ import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
-import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
 import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.R;
+import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentEsimBinding;
 import com.lovitus.mddagent.local.LocalEsimController;
 import com.lovitus.mddagent.local.LocalEsimNotificationStore;
@@ -212,7 +211,7 @@ public final class EsimFragment extends Fragment {
             String cardId = l.optString("card_id");
             chip.bind(
                 l.optString("name", l.optString("id")),
-                bridge.middleIccid(cardId),
+                UiLabels.middleIccid(cardId),
                 getString(l.optBoolean("enabled") ? R.string.esim_profile_enabled : R.string.esim_profile_disabled),
                 l.optBoolean("enabled") ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.NEUTRAL
             );
@@ -283,7 +282,7 @@ public final class EsimFragment extends Fragment {
             LinearLayout row = ThemeTokens.horizontalRow(c, 0, 6);
             String eid = inventory == null ? "" : inventory.eid;
             MaterialButton eidPill = ThemeTokens.chip(c, R.drawable.ic_mdd_copy,
-                getString(R.string.esim_eid_label, eid.isEmpty() ? getString(loading ? R.string.connecting : R.string.unknown) : bridge.middleIccid(eid)),
+                getString(R.string.esim_eid_label, eid.isEmpty() ? getString(loading ? R.string.connecting : R.string.unknown) : UiLabels.middleIccid(eid)),
                 ThemeTokens.tonalTealText(c), ThemeTokens.bgCard(c), ThemeTokens.tonalTealStroke(c),
                 () -> {
                     if (!eid.isEmpty()) bridge.copyToClipboard("EID", eid);
@@ -398,8 +397,8 @@ public final class EsimFragment extends Fragment {
                 return;
             }
             // Double confirmation required for Physical Deletion (ESIM_FINAL)
-            bridge.showConfirm(getString(R.string.esim_delete_confirm_1, p.displayName(), bridge.middleIccid(p.iccid)),
-                () -> bridge.showConfirm(getString(R.string.esim_delete_confirm_2, bridge.middleIccid(p.iccid)),
+            bridge.showConfirm(getString(R.string.esim_delete_confirm_1, p.displayName(), UiLabels.middleIccid(p.iccid)),
+                () -> bridge.showConfirm(getString(R.string.esim_delete_confirm_2, UiLabels.middleIccid(p.iccid)),
                     () -> runEsimAction(() -> bridge.localEsim().deleteProfile(readerKey, p.iccid, eid))));
         });
         ThemeTokens.addWeighted(btns, delBtn, 8);
@@ -410,7 +409,7 @@ public final class EsimFragment extends Fragment {
     private View buildNotificationCard(Context c, String readerKey, LocalEsimNotificationStore.RetainedNotification n) {
         LinearLayout card = ThemeTokens.card(c, ThemeTokens.bgElevated(c), ThemeTokens.strokeCard(c), 12, 10, 8);
         TextView title = ThemeTokens.text(c,
-            getString(R.string.esim_notif_seq, n.sequenceNumber, n.event, bridge.middleIccid(n.iccid)), 13.5f);
+            getString(R.string.esim_notif_seq, n.sequenceNumber, n.event, UiLabels.middleIccid(n.iccid)), 13.5f);
         title.setTypeface(null, Typeface.BOLD);
         card.addView(title);
 
@@ -428,7 +427,7 @@ public final class EsimFragment extends Fragment {
         LinearLayout btns = ThemeTokens.horizontalRow(c, 8, 0);
         MaterialButton replayBtn = ThemeTokens.tonalButton(c, getString(R.string.esim_replay), R.drawable.ic_mdd_replay);
         replayBtn.setOnClickListener(v -> bridge.showConfirm(
-            getString(R.string.esim_replay_confirm_1, n.event, n.sequenceNumber, bridge.middleIccid(n.iccid), n.address),
+            getString(R.string.esim_replay_confirm_1, n.event, n.sequenceNumber, UiLabels.middleIccid(n.iccid), n.address),
             () -> bridge.showConfirm(
                 getString(R.string.esim_replay_confirm_2, n.sequenceNumber, n.address),
                 () -> runEsimAction(() -> bridge.localEsim().replayNotification(readerKey, n)))));
@@ -450,7 +449,8 @@ public final class EsimFragment extends Fragment {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(ThemeTokens.dp(c, 16), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 16), ThemeTokens.dp(c, 4));
 
-        EditText acInput = addDialogInput(c, box, R.string.esim_activation_code, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        EditText acInput = ThemeTokens.outlinedInput(c, box, 0, R.string.esim_activation_code,
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false, null);
         MaterialButton scanBtn = ThemeTokens.tonalButton(c, getString(R.string.esim_scan_qr), R.drawable.ic_mdd_qr);
         scanBtn.setOnClickListener(v -> bridge.launchQrScanner(qr -> {
             if (qr != null && !qr.trim().isEmpty()) {
@@ -462,8 +462,10 @@ public final class EsimFragment extends Fragment {
         box.addView(scanBtn, slp);
 
         // Preserve MDD-PATCH.md optional IMEI field
-        EditText imeiInput = addDialogInput(c, box, R.string.esim_optional_imei, InputType.TYPE_CLASS_NUMBER);
-        EditText confirmCodeInput = addDialogInput(c, box, R.string.esim_confirmation_code, InputType.TYPE_CLASS_TEXT);
+        EditText imeiInput = ThemeTokens.outlinedInput(c, box, 0, R.string.esim_optional_imei,
+            InputType.TYPE_CLASS_NUMBER, true, null);
+        EditText confirmCodeInput = ThemeTokens.outlinedInput(c, box, 0, R.string.esim_confirmation_code,
+            InputType.TYPE_CLASS_TEXT, true, null);
 
         new AlertDialog.Builder(c)
             .setTitle(R.string.esim_download_button)
@@ -520,21 +522,6 @@ public final class EsimFragment extends Fragment {
             })
             .setNegativeButton(R.string.cancel, null)
             .show();
-    }
-
-    private EditText addDialogInput(Context c, LinearLayout parent, int hintRes, int inputType) {
-        TextInputLayout til = new TextInputLayout(c);
-        til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
-        til.setHint(getString(hintRes));
-        til.setBoxCornerRadii(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12));
-        TextInputEditText edit = new TextInputEditText(til.getContext());
-        edit.setInputType(inputType);
-        edit.setTextSize(14f);
-        til.addView(edit, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = ThemeTokens.dp(c, 8);
-        parent.addView(til, lp);
-        return edit;
     }
 
     private interface EsimWork {

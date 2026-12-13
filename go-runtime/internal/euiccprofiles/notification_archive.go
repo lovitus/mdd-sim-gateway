@@ -1,10 +1,11 @@
 package euiccprofiles
 
 import (
-	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
-	"mime"
 	"net/http"
 	"strconv"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 func (service *Service) archivedNotifications(w http.ResponseWriter, r *http.Request) {
@@ -23,7 +24,6 @@ func (service *Service) archivedNotifications(w http.ResponseWriter, r *http.Req
 		return
 	}
 	seq, err := strconv.ParseInt(r.PathValue("sequence"), 10, 64)
-	media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var input struct {
 		OperationID string `json:"operation_id"`
 		Hash        string `json:"archive_sha256"`
@@ -31,7 +31,7 @@ func (service *Service) archivedNotifications(w http.ResponseWriter, r *http.Req
 		Confirmed   bool   `json:"confirm_operator_deactivation"`
 		Retain      bool   `json:"confirm_retain_notification"`
 	}
-	if err != nil || seq < 0 || mediaErr != nil || media != "application/json" || decodeStrict(r, &input) != nil || !input.Confirmed || !input.Retain {
+	if err != nil || seq < 0 || httpx.DecodeStrictJSONContentType(w, r, maximumRequestBytes, &input) != nil || !input.Confirmed || !input.Retain {
 		writeJSON(w, 400, map[string]string{"code": "notification_replay_multiple_confirmations_required"})
 		return
 	}

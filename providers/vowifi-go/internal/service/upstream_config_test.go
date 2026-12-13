@@ -5,14 +5,21 @@ package service
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 
 	upstreamswu "github.com/boa-z/vowifi-go/engine/swu"
 	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
+	"github.com/boa-z/vowifi-go/runtimehost"
 	"github.com/boa-z/vowifi-go/runtimehost/identity"
+	"github.com/boa-z/vowifi-go/runtimehost/voiceclient"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/outerudp"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swuruntime"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 )
 
 func TestNewUpstreamFactoryValidatesSOCKS5Proxy(t *testing.T) {
@@ -84,10 +91,10 @@ func TestNewUpstreamFactoryNormalizesPDNFamily(t *testing.T) {
 }
 
 func TestResponderIdentityAndAutomaticPDNOrder(t *testing.T) {
-	if got := responderIdentity("ims", "apn", "234", "15"); got != "ims" {
+	if got := swuruntime.ResponderIdentity("ims", "apn", "234", "15"); got != "ims" {
 		t.Fatalf("bare IDr=%q", got)
 	}
-	if got := responderIdentity("ims", "fqdn", "234", "15"); got != "ims.apn.epc.mnc015.mcc234.pub.3gppnetwork.org" {
+	if got := swuruntime.ResponderIdentity("ims", "fqdn", "234", "15"); got != "ims.apn.epc.mnc015.mcc234.pub.3gppnetwork.org" {
 		t.Fatalf("FQDN IDr=%q", got)
 	}
 	for name, test := range map[string]struct {
@@ -99,7 +106,7 @@ func TestResponderIdentityAndAutomaticPDNOrder(t *testing.T) {
 		"explicit": {mode: "v4", mcc: "234", mnc: "15", want: []string{"v4"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := pdnFamilyOrder(test.mode, test.mcc, test.mnc); !slices.Equal(got, test.want) {
+			if got := swuruntime.PDNFamilyOrder(test.mode, test.mcc, test.mnc); !slices.Equal(got, test.want) {
 				t.Fatalf("order=%v want=%v", got, test.want)
 			}
 		})
@@ -109,7 +116,7 @@ func TestResponderIdentityAndAutomaticPDNOrder(t *testing.T) {
 		offset uint64
 	}{{"dual", 0}, {"v6", 0}, {"v4", 0}, {"dual", 1}, {"v6", 1}, {"v4", 1}}
 	for attempt, want := range wantAttempts {
-		family, offset := pdnAttempt("auto", "234", "15", uint64(attempt))
+		family, offset := swuruntime.PDNAttempt("auto", "234", "15", uint64(attempt))
 		if family != want.family || offset != want.offset {
 			t.Fatalf("attempt=%d family=%s offset=%d", attempt, family, offset)
 		}
@@ -194,11 +201,11 @@ func TestNewUpstreamFactoryDefaultsIMSToTCPWithUDPOverride(t *testing.T) {
 }
 
 func TestContactUserIsStableUUID(t *testing.T) {
-	got := contactUser("line-1", "device-1", "trace-1")
-	if got != contactUser("line-1", "device-1", "trace-1") || len(got) != 36 || got[14] != '4' {
+	got := swuruntime.ContactUser("line-1", "device-1", "trace-1")
+	if got != swuruntime.ContactUser("line-1", "device-1", "trace-1") || len(got) != 36 || got[14] != '4' {
 		t.Fatalf("contact user=%q", got)
 	}
-	if got == contactUser("line-1", "device-2", "trace-1") {
+	if got == swuruntime.ContactUser("line-1", "device-2", "trace-1") {
 		t.Fatal("different device produced the same contact user")
 	}
 }
@@ -228,7 +235,7 @@ func TestSWUPDNConfigurationKeepsCPAndTrafficSelectorsInSameFamily(t *testing.T)
 		{family: "dual", wantAttrs: []uint16{ikev2.ConfigInternalIPv4Address, ikev2.ConfigInternalIPv4DNS, ikev2.ConfigPCSCFIPv4Address, ikev2.ConfigInternalIPv6Address, ikev2.ConfigInternalIPv6DNS, ikev2.ConfigPCSCFIPv6Address}, wantTS: []uint8{ikev2.TSIPv4AddressRange, ikev2.TSIPv6AddressRange}},
 	}
 	for _, tt := range tests {
-		configuration, selectors := swuPDNConfiguration(tt.family)
+		configuration, selectors := swuruntime.SWUPDNConfiguration(tt.family)
 		if len(configuration.Attributes) != len(tt.wantAttrs) || len(selectors.Selectors) != len(tt.wantTS) {
 			t.Fatalf("family %s configuration=%+v selectors=%+v", tt.family, configuration, selectors)
 		}
@@ -246,7 +253,7 @@ func TestSWUPDNConfigurationKeepsCPAndTrafficSelectorsInSameFamily(t *testing.T)
 }
 
 func TestSWUIKEProposalPrefersSHA256AndRetains3GPPCompatibility(t *testing.T) {
-	offered := swuIKEProposalForDH(ikev2.DHGroup2048BitMODP)
+	offered := swuruntime.SWUIKEProposalForDH(ikev2.DHGroup2048BitMODP)
 	if len(offered.Proposals) != 4 {
 		t.Fatalf("proposals=%d, want 4", len(offered.Proposals))
 	}
@@ -281,11 +288,11 @@ func TestSWUIKEProposalPrefersSHA256AndRetains3GPPCompatibility(t *testing.T) {
 func TestSWUIKEInitFallsBackOnceWithFreshGroup2Exchange(t *testing.T) {
 	calls := 0
 	initial := ikev2.InitConfig{
-		SA: swuIKEProposalForDH(ikev2.DHGroup2048BitMODP), InitiatorSPI: 41,
+		SA: swuruntime.SWUIKEProposalForDH(ikev2.DHGroup2048BitMODP), InitiatorSPI: 41,
 		NonceI: []byte("rejected-nonce"), X25519PrivateKey: []byte("rejected-key"),
 	}
 	want := ikev2.InitResult{InitiatorSPI: 82}
-	got, err := runSWUIKEInitWith(context.Background(), initial, func(_ context.Context, config ikev2.InitConfig) (ikev2.InitResult, error) {
+	got, err := swuruntime.RunSWUIKEInitWith(context.Background(), initial, func(_ context.Context, config ikev2.InitConfig) (ikev2.InitResult, error) {
 		calls++
 		if calls == 1 {
 			return ikev2.InitResult{}, ikev2.NotifyErrorFor(ikev2.Notify{NotifyType: ikev2.NotifyNoProposalChosen})
@@ -309,7 +316,7 @@ func TestSWUIKEInitFallsBackOnceWithFreshGroup2Exchange(t *testing.T) {
 func TestSWUIKEInitDoesNotFallbackOnUnrelatedFailure(t *testing.T) {
 	calls := 0
 	wantErr := errors.New("transport timeout")
-	_, err := runSWUIKEInitWith(context.Background(), ikev2.InitConfig{}, func(context.Context, ikev2.InitConfig) (ikev2.InitResult, error) {
+	_, err := swuruntime.RunSWUIKEInitWith(context.Background(), ikev2.InitConfig{}, func(context.Context, ikev2.InitConfig) (ikev2.InitResult, error) {
 		calls++
 		return ikev2.InitResult{}, wantErr
 	})
@@ -325,11 +332,94 @@ func TestLegacyIKEFallbackRequiresExactNegotiationSignal(t *testing.T) {
 	invalidGroup14 := ikev2.NotifyErrorFor(ikev2.Notify{
 		NotifyType: ikev2.NotifyInvalidKEPayload, NotificationData: []byte{0, byte(ikev2.DHGroup2048BitMODP)},
 	})
-	if !shouldFallbackLegacyIKE(invalidGroup2) {
+	if !swuruntime.ShouldFallbackLegacyIKE(invalidGroup2) {
 		t.Fatal("explicit group 2 INVALID_KE_PAYLOAD did not permit one legacy fallback")
 	}
-	if shouldFallbackLegacyIKE(invalidGroup14) || shouldFallbackLegacyIKE(errors.New("no proposal text only")) {
+	if swuruntime.ShouldFallbackLegacyIKE(invalidGroup14) || swuruntime.ShouldFallbackLegacyIKE(errors.New("no proposal text only")) {
 		t.Fatal("legacy fallback accepted an unsupported or untyped error")
+	}
+}
+
+type captureSDPCodecTransport struct {
+	lastOffer string
+}
+
+func (c *captureSDPCodecTransport) RoundTripInvite(_ context.Context, req voiceclient.SIPRequestMessage, _ voiceclient.ProvisionalResponseHandler) (voiceclient.SIPResponse, error) {
+	c.lastOffer = string(req.Body)
+	return voiceclient.SIPResponse{}, errors.New("stop after capturing SDP offer")
+}
+func (c *captureSDPCodecTransport) RoundTripRequest(context.Context, voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
+	return voiceclient.SIPResponse{}, errors.New("unexpected")
+}
+func (c *captureSDPCodecTransport) WriteRequest(context.Context, voiceclient.SIPRequestMessage) error {
+	return nil
+}
+
+func TestNewUpstreamFactoryAndRuntimeHonorConfiguredCodec(t *testing.T) {
+	base := UpstreamConfig{
+		LineID: "line-1", DeviceID: "device-1",
+		Profile:   identity.Profile{IMSI: "234100000000001"},
+		BrokerURL: "http://127.0.0.1:39002/v1/agent/aka", BrokerToken: strings.Repeat("a", 32),
+	}
+	for _, tc := range []struct {
+		input string
+		want  media.Codec
+	}{
+		{input: "", want: media.CodecAMR},
+		{input: "AMR", want: media.CodecAMR},
+		{input: "pcmu", want: media.CodecPCMU},
+		{input: "PCMA", want: media.CodecPCMA},
+	} {
+		cfg := base
+		cfg.Codec = tc.input
+		factory, err := NewUpstreamFactory(cfg)
+		if err != nil {
+			t.Fatalf("NewUpstreamFactory(%q) failed: %v", tc.input, err)
+		}
+		if factory.codec != tc.want {
+			t.Fatalf("NewUpstreamFactory(%q).codec = %q, want %q", tc.input, factory.codec, tc.want)
+		}
+	}
+	bad := base
+	bad.Codec = "OPUS"
+	if _, err := NewUpstreamFactory(bad); err == nil {
+		t.Fatal("expected unsupported codec to be rejected")
+	}
+
+	// Verify runtime.StartMediaCall uses the configured codec in the SDP offer (Bug 6).
+	for _, tc := range []struct {
+		codec    media.Codec
+		wantLine string
+	}{
+		{codec: media.CodecPCMU, wantLine: "a=rtpmap:0 PCMU/8000"},
+		{codec: media.CodecPCMA, wantLine: "a=rtpmap:8 PCMA/8000"},
+	} {
+		stack, err := usernet.Open(context.Background(), cleanupPacketSink{}, usernet.Config{
+			Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := &captureSDPCodecTransport{}
+		rt := &upstreamRuntime{
+			stack:    stack,
+			localIP:  "192.0.2.10",
+			deviceID: "dev-codec",
+			codec:    tc.codec,
+		}
+		rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+			Registered:     true,
+			VoiceTransport: peer,
+			Profile:        voiceclient.IMSProfile{IMPU: "sip:self@ims.test", Domain: "ims.test"},
+			Binding:        voiceclient.RegistrationBinding{ContactURI: "sip:self@192.0.2.10:5060", PublicIdentity: "sip:self@ims.test"},
+		})
+		_, _ = rt.StartMediaCall(context.Background(), vowifiipc.StartCallRequest{
+			OperationID: "op-1", CallID: "call-1", Callee: "+447700900123", MediaBufferMS: 200,
+		})
+		_ = stack.Close(context.Background())
+		if !strings.Contains(peer.lastOffer, tc.wantLine) {
+			t.Fatalf("Bug 6 failed for %s: expected %q in SDP offer, got:\n%s", tc.codec, tc.wantLine, peer.lastOffer)
+		}
 	}
 }
 

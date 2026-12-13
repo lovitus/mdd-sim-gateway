@@ -4,14 +4,8 @@
 package euiccprofiles
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"sort"
 	"strconv"
@@ -21,6 +15,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 )
@@ -194,16 +189,10 @@ func (service *Service) refreshInventory(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 405, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeJSON(w, 415, map[string]string{"code": "json_required"})
-		return
-	}
 	var input struct {
 		OperationID string `json:"operation_id"`
 	}
-	if decodeStrict(r, &input) != nil {
-		writeJSON(w, 400, map[string]string{"code": "invalid_euicc_refresh"})
+	if !decodeJSON415(w, r, &input, "invalid_euicc_refresh") {
 		return
 	}
 	command := agentlink.EUICCProfileCommand{OperationID: input.OperationID, EID: r.PathValue("eid"), Action: agentlink.EUICCProfileRefresh}
@@ -228,13 +217,11 @@ func (service *Service) removeAcknowledgedNotification(response http.ResponseWri
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeJSON(response, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
+	var input notificationRemovalRequest
+	if !decodeJSON415(response, request, &input, "notification_removal_confirmation_required") {
 		return
 	}
-	var input notificationRemovalRequest
-	if decodeStrict(request, &input) != nil || !input.Confirmed || !input.ReceiverAcknowledged {
+	if !input.Confirmed || !input.ReceiverAcknowledged {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "notification_removal_confirmation_required"})
 		return
 	}
@@ -277,13 +264,11 @@ func (service *Service) deliverNotification(response http.ResponseWriter, reques
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeJSON(response, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
+	var input notificationDeliveryRequest
+	if !decodeJSON415(response, request, &input, "notification_delivery_confirmation_required") {
 		return
 	}
-	var input notificationDeliveryRequest
-	if decodeStrict(request, &input) != nil || !input.Confirmed {
+	if !input.Confirmed {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "notification_delivery_confirmation_required"})
 		return
 	}
@@ -362,11 +347,7 @@ func (service *Service) notifications(response http.ResponseWriter, request *htt
 }
 
 func notificationOperationID() (string, error) {
-	var random [12]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return "", err
-	}
-	return "notification-" + hex.EncodeToString(random[:]), nil
+	return httpx.RandomHexID("notification-", 12)
 }
 
 func (service *Service) discovery(response http.ResponseWriter, request *http.Request) {
@@ -374,14 +355,8 @@ func (service *Service) discovery(response http.ResponseWriter, request *http.Re
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeJSON(response, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
-		return
-	}
 	var input discoveryRequest
-	if err := decodeStrict(request, &input); err != nil {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_euicc_discovery_request"})
+	if !decodeJSON415(response, request, &input, "invalid_euicc_discovery_request") {
 		return
 	}
 	command := agentlink.EUICCDiscoveryCommand{
@@ -407,14 +382,8 @@ func (service *Service) download(response http.ResponseWriter, request *http.Req
 	retainCodes := false
 	switch {
 	case request.Method == http.MethodPost && operationID == "":
-		mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			writeJSON(response, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
-			return
-		}
 		var input downloadStartRequest
-		if err := decodeStrict(request, &input); err != nil {
-			writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_euicc_download_request"})
+		if !decodeJSON415(response, request, &input, "invalid_euicc_download_request") {
 			return
 		}
 		command = agentlink.EUICCDownloadCommand{
@@ -428,14 +397,8 @@ func (service *Service) download(response http.ResponseWriter, request *http.Req
 			OperationID: operationID, EID: eid, Action: agentlink.EUICCDownloadStatus,
 		}
 	case request.Method == http.MethodPost && operationID != "" && strings.HasSuffix(request.URL.Path, "/cancel"):
-		mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			writeJSON(response, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
-			return
-		}
 		var empty struct{}
-		if err := decodeStrict(request, &empty); err != nil {
-			writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_euicc_download_request"})
+		if !decodeJSON415(response, request, &empty, "invalid_euicc_download_request") {
 			return
 		}
 		command = agentlink.EUICCDownloadCommand{
@@ -558,14 +521,8 @@ func (service *Service) inventory(response http.ResponseWriter) {
 }
 
 func (service *Service) mutate(response http.ResponseWriter, request *http.Request) {
-	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeJSON(response, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
-		return
-	}
 	var input mutationRequest
-	if err := decodeStrict(request, &input); err != nil {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_euicc_profile_request"})
+	if !decodeJSON415(response, request, &input, "invalid_euicc_profile_request") {
 		return
 	}
 	action := agentlink.EUICCProfileAction(strings.TrimSpace(request.PathValue("action")))
@@ -608,6 +565,7 @@ func (service *Service) mutate(response http.ResponseWriter, request *http.Reque
 		}
 	}
 	var result agentlink.EUICCProfileResponse
+	var err error
 	if action == agentlink.EUICCProfileEnable || action == agentlink.EUICCProfileDisable {
 		result, err = service.mutateProfile(request.Context(), command)
 	} else {
@@ -654,19 +612,19 @@ func (service *Service) profileMutationSafe(ctx context.Context, iccid string) e
 }
 
 func decodeStrict(request *http.Request, target any) error {
-	body, err := io.ReadAll(io.LimitReader(request.Body, maximumRequestBytes+1))
-	if err != nil || len(body) > maximumRequestBytes {
-		return errors.New("request body is too large")
+	return httpx.DecodeStrictJSON(nil, request, maximumRequestBytes, target)
+}
+
+func decodeJSON415(w http.ResponseWriter, r *http.Request, target any, invalidCode string) bool {
+	if err := httpx.DecodeStrictJSONContentType(w, r, maximumRequestBytes, target); err != nil {
+		if errors.Is(err, httpx.ErrUnsupportedMediaType) {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"code": "json_required"})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": invalidCode})
+		return false
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("request has trailing JSON")
-	}
-	return nil
+	return true
 }
 
 func writeOperationError(response http.ResponseWriter, err error) {
@@ -724,7 +682,5 @@ func cloneEUICC(source *agentlink.EUICCFact) *agentlink.EUICCFact {
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

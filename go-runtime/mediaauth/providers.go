@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaproxy"
 )
 
@@ -300,13 +301,8 @@ func validateProvider(provider Provider) error {
 }
 
 func validCardID(value string) bool {
-	if len(value) < 4 || len(value) > 32 {
+	if strings.TrimSpace(value) != value {
 		return false
 	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidCardID(value, 4, 32)
 }

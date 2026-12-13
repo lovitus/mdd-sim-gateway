@@ -758,30 +758,27 @@ func run(ctx context.Context, settings config) error {
 		return err
 	}
 	router.SetAdmission(updateAdmission.Enter)
-	lifecycleGuard := linecatalog.LifecycleGuardFunc(func(lineID string) (bool, error) {
-		if active, err := store.ActiveExitRecovery(lineID); err != nil || active {
-			return active, err
-		}
-		if _, current := providers.CurrentGeneration(lineID); current {
-			return true, nil
-		}
-		if active, err := rawModemAPI.ActiveLine(lineID); err != nil || active {
-			return active, err
-		}
-		if active, err := calls.ActiveLine(lineID); err != nil || active {
-			return active, err
-		}
-		if active, err := router.ActiveLine(lineID); err != nil || active {
-			return active, err
-		}
-		if active, err := allowanceStore.ActiveLine(lineID); err != nil || active {
-			return active, err
-		}
-		if active, err := notificationStore.ActiveLine(lineID); err != nil || active {
-			return active, err
-		}
-		return cellularData.ActiveLine(lineID)
-	})
+	baseActiveChecks := []func(string) (bool, error){
+		store.ActiveExitRecovery,
+		rawModemAPI.ActiveLine,
+		calls.ActiveLine,
+		router.ActiveLine,
+		allowanceStore.ActiveLine,
+		cellularData.ActiveLine,
+	}
+	lifecycleGuard := linecatalog.LifecycleGuardFunc(anyActiveLine(
+		store.ActiveExitRecovery,
+		func(lineID string) (bool, error) {
+			_, current := providers.CurrentGeneration(lineID)
+			return current, nil
+		},
+		rawModemAPI.ActiveLine,
+		calls.ActiveLine,
+		router.ActiveLine,
+		allowanceStore.ActiveLine,
+		notificationStore.ActiveLine,
+		cellularData.ActiveLine,
+	))
 	catalogAPI := linecatalog.NewHandler(catalog, lifecycleGuard)
 	lineDeletionAPI, err := linedeletion.NewHandler(linedeletion.Config{
 		Catalog: catalog, Guard: lifecycleGuard, Notifications: notificationStore,
@@ -976,7 +973,7 @@ func run(ctx context.Context, settings config) error {
 	}
 	updateMaintenance, err := systemupdate.NewMaintenanceOwner(updateStore, updateAdmission, core.UpdateMaintenanceRuntime{
 		Catalog: catalog, Providers: providers, Agents: agents, EUICC: euiccProfiles, CheckMedia: cellularMedia.UpdateBusy,
-		Checks: []func(string) (bool, error){store.ActiveExitRecovery, rawModemAPI.ActiveLine, calls.ActiveLine, router.ActiveLine, allowanceStore.ActiveLine, cellularData.ActiveLine},
+		Checks: baseActiveChecks,
 	}, fmt.Sprintf("core-%x", instanceBytes), coreDigest)
 	if err != nil {
 		return err
@@ -1009,24 +1006,7 @@ func run(ctx context.Context, settings config) error {
 		core.WithCellularMedia(cellularMedia),
 		core.WithAgentFacts(agents),
 		core.WithAgentMetadata(auth),
-		core.WithAgentRestartBusyCheck(func(lineID string) (bool, error) {
-			if active, err := store.ActiveExitRecovery(lineID); err != nil || active {
-				return active, err
-			}
-			if active, err := rawModemAPI.ActiveLine(lineID); err != nil || active {
-				return active, err
-			}
-			if active, err := calls.ActiveLine(lineID); err != nil || active {
-				return active, err
-			}
-			if active, err := router.ActiveLine(lineID); err != nil || active {
-				return active, err
-			}
-			if active, err := allowanceStore.ActiveLine(lineID); err != nil || active {
-				return active, err
-			}
-			return cellularData.ActiveLine(lineID)
-		}),
+		core.WithAgentRestartBusyCheck(anyActiveLine(baseActiveChecks...)),
 		core.WithModemPolicies(agents),
 		core.WithProviderFacts(providers),
 		core.WithRuntimeInfo(runtimeInfo),
@@ -1237,6 +1217,20 @@ func runNotificationsImport(arguments []string, output io.Writer) error {
 			"webhook": config.Webhook.Enabled, "telegram": config.Telegram.Enabled, "pushplus": config.PushPlus.Enabled,
 		},
 	})
+}
+
+func anyActiveLine(checks ...func(string) (bool, error)) func(string) (bool, error) {
+	return func(lineID string) (bool, error) {
+		for _, check := range checks {
+			if check == nil {
+				continue
+			}
+			if active, err := check(lineID); err != nil || active {
+				return active, err
+			}
+		}
+		return false, nil
+	}
 }
 
 func serve(result chan<- error, function func() error) {

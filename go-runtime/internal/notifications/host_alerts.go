@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -68,7 +69,7 @@ func (handler *Handler) hostAlerts(response http.ResponseWriter, request *http.R
 			Key        string `json:"key"`
 			Occurrence uint64 `json:"occurrence"`
 		}
-		if err := decodeNotificationRequest(request.Body, &input); err != nil || !identifier(input.Key, 256) {
+		if err := httpx.DecodeStrictJSON(response, request, maximumNotificationRequestBytes, &input); err != nil || !identifier(input.Key, 256) {
 			writeNotificationJSON(response, 400, map[string]string{"code": "invalid_host_alert_request"})
 			return
 		}

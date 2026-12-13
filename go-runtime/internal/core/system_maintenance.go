@@ -1,14 +1,12 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providerapply"
 )
 
@@ -53,18 +51,11 @@ func (handler *SystemMaintenanceHandler) ServeHTTP(response http.ResponseWriter,
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumSystemMaintenanceBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumSystemMaintenanceBytes {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_maintenance_request"})
-		return
-	}
 	var input struct {
 		Action  string                     `json:"action"`
 		Request providerapply.DrainRequest `json:"request"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || (strings.TrimSpace(input.Action) != "begin" && strings.TrimSpace(input.Action) != "resume") {
+	if httpx.DecodeStrictJSON(response, request, maximumSystemMaintenanceBytes, &input) != nil || (strings.TrimSpace(input.Action) != "begin" && strings.TrimSpace(input.Action) != "resume") {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_maintenance_request"})
 		return
 	}

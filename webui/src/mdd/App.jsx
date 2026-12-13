@@ -62,7 +62,6 @@ export default function App() {
   const wsEvents = useRef({ handlers: new Set() }); const toastTimer = useRef(null); const unifiedAvailable = useRef(false)
   const updateCompletionSeen = useRef('')
   const refreshInFlight = useRef(false)
-  const refreshDebounce = useRef(null)
   const [observation, setObservation] = useState(null)
   const [snapshotClock, setSnapshotClock] = useState(Date.now)
   const [transports, setTransports] = useState({ rest: 'unknown', ws: 'unknown' })
@@ -132,11 +131,6 @@ export default function App() {
       refreshInFlight.current = false
     }
   }, [])
-  const scheduleRefresh = useCallback(() => {
-    clearTimeout(refreshDebounce.current)
-    refreshDebounce.current = setTimeout(refresh, 750)
-  }, [refresh])
-  useEffect(() => () => clearTimeout(refreshDebounce.current), [])
   useEffect(()=>{
     window.addEventListener('mdd-auth-expired',expireAuth)
     return()=>window.removeEventListener('mdd-auth-expired',expireAuth)
@@ -178,18 +172,8 @@ export default function App() {
       setDevices(list=>list.map(d=>String(d.instance_id)===String(msg.instance)
         ? mergeLiveLineStatus(d, status, facts) : d))
     }
-    // The card scan is what makes readers (and their lines) appear. Rebuild the device list
-    // from it immediately instead of leaving the page empty until the next 10s poll.
-    if(msg.type==='cards'){setCards(msg.cards||[]);scheduleRefresh()}
-    if(msg.type==='engine'&&['card_removed','reader_lost','reader_added','reader_removed'].includes(msg.event)){
-      const name=msg.args?.[0]
-      showToast({card_removed:t('SIM removed — line stopped'),reader_lost:t('Reader unplugged — line stopped'),reader_added:`${t('Card reader connected')}${name?`: ${name}`:''}`,reader_removed:`${t('Card reader disconnected')}${name?`: ${name}`:''}`}[msg.event])
-    }
-    if(['device','capability','cellular','engine','remote-modem'].includes(msg.type)) scheduleRefresh()
     wsEvents.current.handlers.forEach(h=>h(msg))
-    if(msg.type==='sms'&&msg.message?.direction==='in')showToast(t('SMS from {peer}',{peer:msg.message.peer}))
-    if(msg.type==='call'&&msg.call?.direction==='in')showToast(t('Incoming call from {peer}',{peer:msg.call.peer}))
-  },expireAuth)},[scheduleRefresh,showToast,t,authState?.authenticated,expireAuth])
+  },expireAuth)},[authState?.authenticated,expireAuth,observeSnapshot])
   const subscribe=useCallback(h=>{wsEvents.current.handlers.add(h);return()=>wsEvents.current.handlers.delete(h)},[])
   const callCoordinator = useGoCallCoordinator({
     enabled: !!authState?.authenticated,

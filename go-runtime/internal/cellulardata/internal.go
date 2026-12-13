@@ -2,11 +2,12 @@ package cellulardata
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const InternalPath = "/v1/internal/cellular-data/session"
@@ -87,10 +88,5 @@ func (handler *InternalHandler) ServeHTTP(response http.ResponseWriter, request 
 }
 
 func (handler *InternalHandler) authorized(request *http.Request) bool {
-	header := request.Header.Get("Authorization")
-	if !strings.HasPrefix(header, "Bearer ") {
-		return false
-	}
-	presented := sha256.Sum256([]byte(strings.TrimPrefix(header, "Bearer ")))
-	return subtle.ConstantTimeCompare(presented[:], handler.token[:]) == 1
+	return httpx.ConstantTimeBearerHashMatch(request.Header.Get("Authorization"), handler.token)
 }

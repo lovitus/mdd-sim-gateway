@@ -26,9 +26,10 @@ func TestPeerRekeyPreservesLegacyDefaultClassificationWithoutReplacingSA(t *test
 		t.Run(test.name, func(t *testing.T) {
 			peer, init := peerFixture(t)
 			if test.previous {
-				peer.setChild([]byte{9, 10, 11, 12}, []byte{13, 14, 15, 16})
+				peer.SetChild([]byte{9, 10, 11, 12}, []byte{13, 14, 15, 16})
 			}
-			beforeLocal, beforeRemote := append([]byte(nil), peer.child.LocalSPI...), append([]byte(nil), peer.child.RemoteSPI...)
+			childBefore := peer.Child()
+			beforeLocal, beforeRemote := childBefore.LocalSPI, childBefore.RemoteSPI
 			payloads, _, _, err := ikev2.BuildCreateChildSAPayloads(ikev2.CreateChildSAConfig{ChildSPI: []byte{21, 22, 23, 24}, RekeySPI: test.spi, Nonce: bytes.Repeat([]byte{0x42}, 32)})
 			if err != nil {
 				t.Fatal(err)
@@ -46,7 +47,7 @@ func TestPeerRekeyPreservesLegacyDefaultClassificationWithoutReplacingSA(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			reply, err := peer.handle(request)
+			reply, err := peer.Handle(request)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -58,10 +59,11 @@ func TestPeerRekeyPreservesLegacyDefaultClassificationWithoutReplacingSA(t *test
 			if err != nil || notify.NotifyType != test.want {
 				t.Fatalf("notify=%d want=%d err=%v", notify.NotifyType, test.want, err)
 			}
-			if reply.Abort != nil || reply.AfterSend != nil || !bytes.Equal(peer.child.LocalSPI, beforeLocal) || !bytes.Equal(peer.child.RemoteSPI, beforeRemote) {
+			childAfter := peer.Child()
+			if reply.Abort != nil || reply.AfterSend != nil || !bytes.Equal(childAfter.LocalSPI, beforeLocal) || !bytes.Equal(childAfter.RemoteSPI, beforeRemote) {
 				t.Fatal("refusal changed live SA or triggered recovery")
 			}
-			duplicate, err := peer.handle(request)
+			duplicate, err := peer.Handle(request)
 			if err != nil || !bytes.Equal(reply.Packet, duplicate.Packet) {
 				t.Fatal("refusal retransmission was not exact")
 			}

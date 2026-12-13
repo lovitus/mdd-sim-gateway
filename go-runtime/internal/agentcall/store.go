@@ -4,16 +4,12 @@
 package agentcall
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -50,60 +46,18 @@ type Store struct {
 }
 
 func Open(path string, timeout time.Duration) (*Store, error) {
-	path = strings.TrimSpace(path)
-	if !filepath.IsAbs(path) || timeout <= 0 {
-		return nil, errors.New("invalid paid-call store configuration")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create paid-call state directory: %w", err)
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("protect paid-call state directory: %w", err)
-	}
-	_, statErr := os.Stat(path)
-	created := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !created {
-		return nil, fmt.Errorf("stat paid-call store: %w", statErr)
-	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
-	if err != nil {
-		return nil, fmt.Errorf("open paid-call store: %w", err)
-	}
-	store := &Store{db: db}
-	if err := store.initialize(); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if created {
-		if err := syncParentDirectory(filepath.Dir(path)); err != nil {
-			return nil, errors.Join(err, db.Close())
-		}
-	}
-	return store, nil
-}
-
-func (store *Store) initialize() error {
-	return store.db.Update(func(tx *bolt.Tx) error {
-		meta, err := tx.CreateBucketIfNotExists(bucketMeta)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateBucketIfNotExists(bucketLeases); err != nil {
-			return err
-		}
-		stored := meta.Get(keySchema)
-		if stored == nil {
-			encoded := make([]byte, 8)
-			binary.BigEndian.PutUint64(encoded, schemaVersion)
-			return meta.Put(keySchema, encoded)
-		}
-		if len(stored) != 8 || binary.BigEndian.Uint64(stored) != schemaVersion {
-			return errors.New("unsupported paid-call store schema")
-		}
-		return nil
+	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+		Name:          "paid-call",
+		SchemaVersion: schemaVersion,
+		MetaBucket:    bucketMeta,
+		SchemaKey:     keySchema,
+		Buckets:       [][]byte{bucketLeases},
+		RequireAbs:    true,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db}, nil
 }
 
 func (store *Store) Begin(record Record) (Record, bool, error) {

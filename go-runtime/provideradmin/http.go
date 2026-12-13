@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -255,13 +257,7 @@ func (client *Client) requestPath(ctx context.Context, method, path string, inpu
 }
 
 func decodeRequest(response http.ResponseWriter, request *http.Request, output any) error {
-	request.Body = http.MaxBytesReader(response, request.Body, maximumBodyBytes)
-	decoder := json.NewDecoder(request.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(output); err != nil {
-		return &Error{Status: http.StatusBadRequest, Code: "invalid_apply_request"}
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if httpx.DecodeStrictJSON(response, request, maximumBodyBytes, output) != nil {
 		return &Error{Status: http.StatusBadRequest, Code: "invalid_apply_request"}
 	}
 	return nil
@@ -287,7 +283,5 @@ func writeError(response http.ResponseWriter, err error) {
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

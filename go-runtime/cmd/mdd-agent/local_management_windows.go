@@ -776,27 +776,60 @@ func dialManagement(ctx context.Context, expected managementInstallation) (net.C
 
 type windowsManagementClient struct{ installation managementInstallation }
 
+func doWindowsManagementPipeHTTP(ctx context.Context, installation managementInstallation, method, path string, reqBody any, maxRespBytes int64) (int, []byte, error) {
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			return dialManagement(dialCtx, installation)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	var body io.Reader
+	if reqBody != nil {
+		payload, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, nil, err
+		}
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://mdd-local"+path, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("management redirect refused")
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	if maxRespBytes <= 0 {
+		maxRespBytes = 1 << 20
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, rawResp, nil
+}
+
 func (client *windowsManagementClient) request(ctx context.Context, edit *localManagementEdit) (localManagementState, error) {
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
-	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return dialManagement(ctx, client.installation)
-	}}
-	defer transport.CloseIdleConnections()
 	method := http.MethodGet
-	var body io.Reader
+	var reqBody any
 	if edit != nil {
-		payload, err := json.Marshal(edit)
-		if err != nil {
-			return localManagementState{}, err
-		}
-		method, body = http.MethodPut, bytes.NewReader(payload)
+		method, reqBody = http.MethodPut, edit
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://mdd-local/v1/connection", body)
-	if err != nil {
-		return localManagementState{}, err
-	}
-	response, err := (&http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("management redirect refused") }}).Do(request)
+	statusCode, rawResp, err := doWindowsManagementPipeHTTP(ctx, client.installation, method, "/v1/connection", reqBody, 1<<20)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return localManagementState{}, errors.New("本账户没有本机管理访问权限；请由管理员明确授权操作账户。")
@@ -806,16 +839,15 @@ func (client *windowsManagementClient) request(ctx context.Context, edit *localM
 		}
 		return localManagementState{}, errors.New("本机服务管理不可用或请求结果未确认；未重试保存。请检查服务、授权和版本。")
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
+	if statusCode != http.StatusOK {
 		var failure struct {
 			Code string `json:"code"`
 		}
-		_ = json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&failure)
+		_ = json.Unmarshal(rawResp, &failure)
 		return localManagementState{}, managementMessage(failure.Code)
 	}
 	var state localManagementState
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 1<<20))
+	decoder := json.NewDecoder(bytes.NewReader(rawResp))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&state) != nil || decoder.Decode(&struct{}{}) != io.EOF || state.Version != localManagementVersion || len(state.Session) != 32 || len(state.Revision) != 64 {
 		return localManagementState{}, errors.New("本机管理响应无效；没有重试操作。")

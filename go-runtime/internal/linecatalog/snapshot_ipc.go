@@ -1,15 +1,15 @@
 package linecatalog
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -37,10 +37,7 @@ func (handler *SnapshotHandler) ServeHTTP(response http.ResponseWriter, request 
 		writeCatalogJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	prefix := "Bearer "
-	header := request.Header.Get("Authorization")
-	presented := sha256.Sum256([]byte(strings.TrimPrefix(header, prefix)))
-	if !strings.HasPrefix(header, prefix) || subtle.ConstantTimeCompare(presented[:], handler.tokenHash[:]) != 1 {
+	if !httpx.ConstantTimeBearerHashMatch(request.Header.Get("Authorization"), handler.tokenHash) {
 		writeCatalogJSON(response, http.StatusUnauthorized, map[string]string{"code": "authentication_required"})
 		return
 	}
@@ -74,11 +71,7 @@ func FetchSnapshot(ctx context.Context, url, token string, client *http.Client) 
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maximumSnapshotIPCBytes))
 		return snapshot, errors.New("catalog snapshot request failed")
 	}
-	payload, err := io.ReadAll(io.LimitReader(response.Body, maximumSnapshotIPCBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumSnapshotIPCBytes {
-		return Snapshot{}, errors.New("catalog snapshot response is invalid")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder := json.NewDecoder(io.LimitReader(response.Body, maximumSnapshotIPCBytes))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&snapshot) != nil || decoder.Decode(&struct{}{}) != io.EOF || snapshot.SchemaVersion != SchemaVersion {
 		return Snapshot{}, errors.New("catalog snapshot response is invalid")

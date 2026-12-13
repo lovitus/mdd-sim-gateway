@@ -8,31 +8,30 @@ import (
 
 	"github.com/boa-z/vowifi-go/runtimehost"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swuruntime"
 )
 
 func observedTime(at time.Time) *time.Time {
-	if at.IsZero() {
-		return nil
-	}
-	value := at.UTC()
-	return &value
+	return swuruntime.ObservedTime(at)
 }
 
 func (runtime *upstreamRuntime) StatusWithHealth() (Layers, *vowifiipc.RuntimeHealth) {
 	registration, _ := runtime.registrationSnapshot()
-	health := &vowifiipc.RuntimeHealth{IMSRegistered: registration.Registered, IMSExpiresAt: observedTime(registration.ExpiresAt),
-		IMSStatusCode: registration.StatusCode, IMSFailures: registration.RecoveryState.ConsecutiveFailures,
-		IMSRecovering: registration.RecoveryState.InProgress, IMSNextAttemptAt: observedTime(registration.RecoveryState.NextAttemptAt),
-		IMSRetryAfterUntil: observedTime(registration.RecoveryState.RetryAfterUntil)}
-	if health.IMSFailures > 0 {
-		health.IMSFailureCode = "ims_register_transport_failed"
-		if health.IMSStatusCode >= 400 {
-			health.IMSFailureCode = "ims_register_rejected"
-		}
-	}
-	if snapshot, ok := runtime.packetSession.LivenessSnapshot(); ok {
-		health.LastInboundAt, health.LastDPDSuccessAt = observedTime(snapshot.LastInbound), observedTime(snapshot.LastDPDSuccess)
-		health.DPDEnabled, health.DPDDead, health.MissedDPDProbes = snapshot.DPDEnabled, snapshot.Dead, snapshot.MissedDPDProbes
+	shared := swuruntime.ComputeRuntimeHealth(runtime.packetSession, registration, false)
+	health := &vowifiipc.RuntimeHealth{
+		LastInboundAt:      shared.LastInboundAt,
+		LastDPDSuccessAt:   shared.LastDPDSuccessAt,
+		DPDEnabled:         shared.DPDEnabled,
+		DPDDead:            shared.DPDDead,
+		MissedDPDProbes:    shared.MissedDPDProbes,
+		IMSRegistered:      shared.IMSRegistered,
+		IMSExpiresAt:       shared.IMSExpiresAt,
+		IMSStatusCode:      shared.IMSStatusCode,
+		IMSFailureCode:     shared.IMSFailureCode,
+		IMSFailures:        shared.IMSFailures,
+		IMSRecovering:      shared.IMSRecovering,
+		IMSNextAttemptAt:   shared.IMSNextAttemptAt,
+		IMSRetryAfterUntil: shared.IMSRetryAfterUntil,
 	}
 	return runtime.registrationLayers(registration), health
 }

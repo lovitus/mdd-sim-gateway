@@ -2,8 +2,6 @@ package allowance
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
@@ -406,9 +405,5 @@ func (service *Service) line(lineID string) (linecatalog.Line, error) {
 }
 
 func randomID(prefix string) (string, error) {
-	var token [16]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return "", err
-	}
-	return prefix + hex.EncodeToString(token[:]), nil
+	return httpx.RandomHexID(prefix, 16)
 }

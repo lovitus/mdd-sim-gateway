@@ -138,8 +138,8 @@ export default function Softphone({
     callCoordinator.cancelMediaTest?.()
   }, [callCoordinator.cancelMediaTest])
   useEffect(() => subscribe?.(message => {
-    if (message.type === 'go.snapshot' || (message.type === 'call' && String(message.instance) === String(id))) void loadCalls()
-  }), [subscribe, id, loadCalls])
+    if (message.type === 'go.snapshot') void loadCalls()
+  }), [subscribe, loadCalls])
   useEffect(() => { if (!calls.length) { setCallSelMode(false); setCallSel(new Set()) } }, [calls.length])
   const toggleCallSel = cid => setCallSel(previous => {
     const next = new Set(previous); next.has(cid) ? next.delete(cid) : next.add(cid); return next

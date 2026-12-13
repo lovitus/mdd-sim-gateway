@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -75,9 +75,7 @@ func (handler *DefaultsHandler) ServeHTTP(response http.ResponseWriter, request 
 		RekeyMinutes    *int `json:"rekey_minutes"`
 		IKERekeyMinutes *int `json:"ike_rekey_minutes"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 4096))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || (input.RekeyMinutes == nil && input.IKERekeyMinutes == nil) {
+	if httpx.DecodeStrictJSON(response, request, 4096, &input) != nil || (input.RekeyMinutes == nil && input.IKERekeyMinutes == nil) {
 		writeCatalogJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_provider_defaults"})
 		return
 	}

@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"golang.org/x/crypto/scrypt"
 )
 
@@ -806,9 +807,7 @@ func randomToken(bytes int) (string, error) {
 func tokenHash(token string) [32]byte { return sha256.Sum256([]byte(token)) }
 
 func secureEqual(left, right string) bool {
-	leftHash := sha256.Sum256([]byte(left))
-	rightHash := sha256.Sum256([]byte(right))
-	return subtle.ConstantTimeCompare(leftHash[:], rightHash[:]) == 1
+	return httpx.SecureEqual(left, right)
 }
 
 func secureBytes(left, right []byte) bool {

@@ -3,15 +3,14 @@ package rawmodem
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -145,15 +144,8 @@ func (handler *Handler) read(response http.ResponseWriter, lineID string) {
 }
 
 func (handler *Handler) put(response http.ResponseWriter, request *http.Request, lineID string) {
-	request.Body = http.MaxBytesReader(response, request.Body, maximumBindingRequestBytes)
-	decoder := json.NewDecoder(request.Body)
-	decoder.DisallowUnknownFields()
 	var input bindingRequest
-	if err := decoder.Decode(&input); err != nil {
-		http.Error(response, "invalid raw modem binding request", http.StatusBadRequest)
-		return
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	if err := httpx.DecodeStrictJSON(response, request, maximumBindingRequestBytes, &input); err != nil {
 		http.Error(response, "invalid raw modem binding request", http.StatusBadRequest)
 		return
 	}
@@ -356,7 +348,5 @@ func writeBindingError(response http.ResponseWriter, err error) {
 }
 
 func writeBindingJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

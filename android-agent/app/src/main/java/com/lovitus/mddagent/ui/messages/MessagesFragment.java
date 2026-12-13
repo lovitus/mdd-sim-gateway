@@ -13,15 +13,11 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.inputmethod.EditorInfo;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -30,17 +26,17 @@ import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
-import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
+import com.lovitus.mddagent.AgentService;
+import com.lovitus.mddagent.MessageJournal;
 import com.lovitus.mddagent.R;
+import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentMessagesBinding;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
+import com.lovitus.mddagent.ui.common.LineRouteSelectorHelper;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
-import com.lovitus.mddagent.usb.UsbReaderArbiter;
 
 import org.json.JSONArray;
-import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.text.DateFormat;
@@ -56,10 +52,7 @@ public final class MessagesFragment extends Fragment {
     private FragmentMessagesBinding binding;
     private AppBridge bridge;
 
-    private Spinner lineChoice;
-    private MaterialButtonToggleGroup routeChoice;
-    private TextView capabilityView;
-    private TextView directoryStatusView;
+    private LineRouteSelectorHelper lineSelector;
     private EditText numberInput;
     private EditText messageInput;
     private LinearLayout messageOperations;
@@ -69,8 +62,6 @@ public final class MessagesFragment extends Fragment {
     private TextView inboxStatus;
     private LinearLayout inboxItems;
 
-    private JSONArray selectionSnapshot = new JSONArray();
-    private final ArrayList<String> renderedLabels = new ArrayList<>();
     private JSONArray conversations = new JSONArray();
     private String inboxSnapshotKey = "";
     private String inboxFailure = "";
@@ -78,6 +69,7 @@ public final class MessagesFragment extends Fragment {
     private long inboxAccount = -1;
     private long inboxVersion;
     private String messageViewKey = "";
+    private String messageOperationView = "";
     private String builtModeKey = "";
     private long builtComposeVersion = -1L;
 
@@ -108,10 +100,7 @@ public final class MessagesFragment extends Fragment {
         captureDraft();
         super.onDestroyView();
         binding = null;
-        lineChoice = null;
-        routeChoice = null;
-        capabilityView = null;
-        directoryStatusView = null;
+        lineSelector = null;
         numberInput = null;
         messageInput = null;
         messageOperations = null;
@@ -125,15 +114,7 @@ public final class MessagesFragment extends Fragment {
         if (bridge == null || bridge.getComposeDraftVersion() != builtComposeVersion) return;
         if (numberInput != null) bridge.setDraftNumber(numberInput.getText().toString());
         if (messageInput != null) bridge.setDraftMessage(messageInput.getText().toString());
-        if (routeChoice != null) {
-            bridge.setSelectedRoute(routeChoice.getCheckedButtonId() == R.id.route_cellular ? 1 : 0);
-        }
-        if (lineChoice != null) {
-            JSONObject row = selectionSnapshot.optJSONObject(lineChoice.getSelectedItemPosition());
-            if (row != null) {
-                bridge.setSelectedLine(row.optString("id"), row.optString("card_id"));
-            }
-        }
+        if (lineSelector != null) lineSelector.captureDraft();
     }
 
     public void refreshState() {
@@ -162,10 +143,7 @@ public final class MessagesFragment extends Fragment {
             primaryBar.removeAllViews();
             primaryBar.setVisibility(View.GONE);
         }
-        lineChoice = null;
-        routeChoice = null;
-        capabilityView = null;
-        directoryStatusView = null;
+        lineSelector = null;
         numberInput = null;
         messageInput = null;
         messageOperations = null;
@@ -174,6 +152,7 @@ public final class MessagesFragment extends Fragment {
         inboxStatus = null;
         inboxItems = null;
         messageViewKey = "";
+        messageOperationView = "";
         inboxSnapshotKey = "";
         inboxLoading = false;
 
@@ -282,7 +261,7 @@ public final class MessagesFragment extends Fragment {
         if (!bridge.getReplyBannerPeer().isEmpty() && bridge.getPinnedLine() != null) {
             JSONObject pinned = bridge.getPinnedLine();
             LinearLayout banner = ThemeTokens.tonalCard(c);
-            String simSum = pinned.optString("name", pinned.optString("id")) + " · " + bridge.middleIccid(pinned.optString("card_id"));
+            String simSum = pinned.optString("name", pinned.optString("id")) + " · " + UiLabels.middleIccid(pinned.optString("card_id"));
             TextView rbText = ThemeTokens.text(c, getString(R.string.reply_pinned_banner, bridge.getReplyBannerPeer(), simSum), 12.5f);
             rbText.setTypeface(null, Typeface.BOLD);
             rbText.setTextColor(ThemeTokens.tonalTealText(c));
@@ -292,88 +271,15 @@ public final class MessagesFragment extends Fragment {
 
         // Selectors Card
         if (bridge.service() != null) bridge.refreshLineNumbers(true);
-        LinearLayout selCard = ThemeTokens.surfaceCard(c);
-        LinearLayout hdr = ThemeTokens.horizontalRow(c, 0, 4);
-        TextView hdrTitle = ThemeTokens.text(c, getString(R.string.active_line_header) + " · " + getString(R.string.switch_line_hint), 12.5f);
-        hdrTitle.setTypeface(null, Typeface.BOLD);
-        hdrTitle.setTextColor(ThemeTokens.textSecondary(c));
-        hdr.addView(hdrTitle, new LinearLayout.LayoutParams(0, -2, 1));
-        ImageButton dirBtn = ThemeTokens.toolButton(c, R.drawable.ic_mdd_search, getString(R.string.search_lines),
-            () -> bridge.openAllLinesDirectoryDialog(true, chosen -> {
-                captureDraft();
-                bridge.setSelectedLine(chosen.optString("id"), chosen.optString("card_id"));
-                refreshState();
-            }));
-        hdr.addView(dirBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 48), ThemeTokens.dp(c, 48)));
-        selCard.addView(hdr);
-
-        lineChoice = bridge.createRichLineSpinner(() -> {
-            if (selectionSnapshot.length() == 0) {
-                bridge.openAllLinesDirectoryDialog(true, chosen -> {
-                    captureDraft();
-                    bridge.setSelectedLine(chosen.optString("id"), chosen.optString("card_id"));
-                    refreshState();
-                });
-                return;
-            }
-            bridge.openLinePickerSheet(selectionSnapshot, lineChoice.getSelectedItemPosition(), true, idx -> {
-                if (lineChoice != null) lineChoice.setSelection(idx);
-                bridge.clearPinnedReply();
-                updateCapability();
-            });
-        });
-        lineChoice.setId(R.id.line_selector);
-        selCard.addView(lineChoice, new LinearLayout.LayoutParams(-1, -2));
-
-        routeChoice = new MaterialButtonToggleGroup(c);
-        routeChoice.setId(R.id.route_selector);
-        routeChoice.setSingleSelection(true);
-        routeChoice.setSelectionRequired(true);
-        for (int i = 0; i < 2; i++) {
-            MaterialButton b = ThemeTokens.outlinedButton(c, i == 0 ? "VoWiFi" : getString(R.string.cellular));
-            b.setId(i == 0 ? R.id.route_vowifi : R.id.route_cellular);
-            b.setCheckable(true);
-            b.setMinHeight(ThemeTokens.dp(c, 48));
-            b.setMinimumHeight(ThemeTokens.dp(c, 48));
-            b.setBackgroundTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{ThemeTokens.tonalTealBg(c), ThemeTokens.bgCard(c)}));
-            b.setTextColor(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{ThemeTokens.tonalTealText(c), ThemeTokens.textSecondary(c)}));
-            routeChoice.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
-        }
-        routeChoice.check(bridge.getSelectedRoute() == 1 ? R.id.route_cellular : R.id.route_vowifi);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-        rlp.topMargin = ThemeTokens.dp(c, 8);
-        selCard.addView(routeChoice, rlp);
-
-        capabilityView = ThemeTokens.text(c, "", 12f);
-        capabilityView.setPadding(ThemeTokens.dp(c, 2), ThemeTokens.dp(c, 6), ThemeTokens.dp(c, 2), 0);
-        selCard.addView(capabilityView);
-
-        directoryStatusView = ThemeTokens.text(c, "", 12.5f);
-        directoryStatusView.setId(R.id.directory_status);
-        directoryStatusView.setVisibility(View.GONE);
-        selCard.addView(directoryStatusView);
-        content.addView(selCard);
-
-        lineChoice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { updateCapability(); }
-            @Override public void onNothingSelected(AdapterView<?> p) { updateCapability(); }
-        });
-        routeChoice.addOnButtonCheckedListener((g, id, checked) -> {
-            if (checked) {
-                bridge.setSelectedRoute(id == R.id.route_cellular ? 1 : 0);
-                updateCapability();
-            }
-        });
+        lineSelector = new LineRouteSelectorHelper(c, content, bridge, true, 48,
+            () -> bridge.clearPinnedReply(),
+            () -> { if (lineSelector != null && getContext() != null) lineSelector.updateCapability(getContext()); });
 
         // Compose Card
         LinearLayout composeCard = ThemeTokens.surfaceCard(c);
-        numberInput = addOutlinedInput(c, composeCard, R.id.dial_number, R.string.number,
+        numberInput = ThemeTokens.outlinedInput(c, composeCard, R.id.dial_number, R.string.number,
             InputType.TYPE_CLASS_PHONE, true, bridge.getDraftNumber());
-        messageInput = addOutlinedInput(c, composeCard, R.id.message_body, R.string.sms_body,
+        messageInput = ThemeTokens.outlinedInput(c, composeCard, R.id.message_body, R.string.sms_body,
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false, bridge.getDraftMessage());
         messageInput.setMinLines(3);
         messageInput.setMaxLines(6);
@@ -410,30 +316,10 @@ public final class MessagesFragment extends Fragment {
         content.addView(recentCard);
     }
 
-    private EditText addOutlinedInput(Context c, ViewGroup parent, int id, int hintRes,
-                                      int inputType, boolean singleLine, String initialValue) {
-        TextInputLayout layout = new TextInputLayout(c);
-        layout.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
-        layout.setHint(getString(hintRes));
-        layout.setBoxCornerRadii(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12));
-        TextInputEditText edit = new TextInputEditText(layout.getContext());
-        edit.setId(id);
-        edit.setSingleLine(singleLine);
-        edit.setTextSize(15.5f);
-        edit.setInputType(inputType);
-        edit.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
-        edit.setText(initialValue);
-        layout.addView(edit, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = ThemeTokens.dp(c, 8);
-        parent.addView(layout, lp);
-        return edit;
-    }
-
     private void onSendClicked() {
-        if (bridge == null) return;
-        int idx = lineChoice == null ? -1 : lineChoice.getSelectedItemPosition();
-        JSONObject line = selectionSnapshot.optJSONObject(idx);
+        if (bridge == null || lineSelector == null || getContext() == null) return;
+        Context c = getContext();
+        JSONObject line = lineSelector.selectedLine();
         if (line == null || !line.optBoolean("enabled")) {
             bridge.showError(getString(R.string.line_unavailable));
             return;
@@ -444,7 +330,7 @@ public final class MessagesFragment extends Fragment {
         if (line.optBoolean("is_local")) {
             LocalVowifiController lv = bridge.localVowifi();
             if (lv == null) return;
-            bridge.showConfirm(getString(R.string.sms_confirm) + "\n\n" + bridge.lineLabel(line) + "\n" + target,
+            bridge.showConfirm(getString(R.string.sms_confirm) + "\n\n" + UiLabels.line(c, line) + "\n" + target,
                 () -> bridge.ioExecutor().execute(() -> {
                     try {
                         lv.sendSms(target, body);
@@ -465,9 +351,9 @@ public final class MessagesFragment extends Fragment {
             return;
         }
 
-        String mode = routeChoice != null && routeChoice.getCheckedButtonId() == R.id.route_cellular ? "cellular" : "vowifi";
-        bridge.showConfirm(getString(R.string.sms_confirm) + "\n\n" + bridge.lineLabel(line)
-                + " · " + bridge.transportLabel(mode) + "\n" + target,
+        String mode = lineSelector.selectedMode();
+        bridge.showConfirm(getString(R.string.sms_confirm) + "\n\n" + UiLabels.line(c, line)
+                + " · " + UiLabels.transport(c, mode) + "\n" + target,
             () -> {
                 try {
                     bridge.sendRemoteSms(line, mode, target, body);
@@ -479,16 +365,60 @@ public final class MessagesFragment extends Fragment {
 
     private void bindDynamicValues() {
         if (bridge == null || getContext() == null) return;
+        Context c = getContext();
         if (messageOperations != null) {
-            bridge.bindRemoteMessageOperations(messageOperations, bridge.isComposingMessage());
+            bindRemoteMessageOperations(c, messageOperations, bridge.isComposingMessage());
         }
         if (!bridge.isComposingMessage()) {
             loadInbox(false);
             renderInbox();
             return;
         }
-        updateSelection();
+        if (lineSelector != null) lineSelector.updateSelection(c);
         updateRecentMessages();
+    }
+
+    private void bindRemoteMessageOperations(Context c, LinearLayout container, boolean composingMode) {
+        AgentService service = bridge.service();
+        if (container == null || service == null) return;
+        JSONObject privateState = service.publicConfig();
+        String scope = privateState.optString("account_scope");
+        if (privateState.optString("token").isEmpty()
+                || !privateState.optString("server").equals(bridge.savedConfig().optString("server"))) {
+            container.removeAllViews();
+            messageOperationView = "";
+            return;
+        }
+        JSONArray operations = privateState == null ? null : privateState.optJSONArray("message_operations");
+        if (operations == null) operations = new JSONArray();
+        String sig = scope + "|" + operations + "|" + service.canQueryMessages() + "|" + composingMode;
+        if (sig.equals(messageOperationView)) return;
+        messageOperationView = sig;
+        container.removeAllViews();
+
+        for (int i = operations.length() - 1; i >= 0; i--) {
+            JSONObject record = operations.optJSONObject(i);
+            if (record == null || !scope.equals(record.optString("scope"))) continue;
+            if (!composingMode && MessageJournal.resolved(record)) continue;
+            String state = record.optString("state");
+            String operation = record.optString("operation_id");
+            LinearLayout card = ThemeTokens.card(c,
+                state.equals("failure_observed") ? ThemeTokens.errorBg(c) : ThemeTokens.warningBg(c),
+                state.equals("failure_observed") ? ThemeTokens.errorStroke(c) : ThemeTokens.warningStroke(c),
+                12, 10, 8);
+            TextView tv = ThemeTokens.text(c,
+                UiLabels.messageState(c, state) + " · " + record.optString("recipient"), 13f);
+            tv.setTypeface(null, Typeface.BOLD);
+            card.addView(tv);
+            if (!MessageJournal.resolved(record)) {
+                MaterialButton checkBtn = ThemeTokens.outlinedButton(c, getString(R.string.check_original_message));
+                checkBtn.setId(R.id.message_reconcile);
+                checkBtn.setEnabled(service.canQueryMessages() && !service.messageChecking(scope, operation));
+                checkBtn.setOnClickListener(v -> service.reconcileMessage(scope, operation));
+                card.addView(checkBtn);
+            }
+            container.addView(card);
+        }
     }
 
     private void loadInbox(boolean manual) {
@@ -571,18 +501,18 @@ public final class MessagesFragment extends Fragment {
             String peer = conv.optString("peer");
             String body = last.optString("body");
             String card = line.optString("card_id");
-            if (!(peer + " " + body + " " + bridge.lineLabel(line) + " " + card).toLowerCase(Locale.ROOT).contains(query)) continue;
+            if (!(peer + " " + body + " " + UiLabels.line(c, line) + " " + card).toLowerCase(Locale.ROOT).contains(query)) continue;
             visible++;
 
             String lineName = line.optString("name", line.optString("id"));
             if (lineName.isEmpty()) lineName = line.optString("id");
-            String chipStr = lineName + (card.isEmpty() ? "" : " · " + bridge.middleIccid(card))
-                + " · " + bridge.transportLabel(conv.optString("transport"));
+            String chipStr = lineName + (card.isEmpty() ? "" : " · " + UiLabels.middleIccid(card))
+                + " · " + UiLabels.transport(c, conv.optString("transport"));
             final String lineId = conv.optString("line_id");
             final String transport = conv.optString("transport");
             inboxItems.addView(buildConversationCard(c, peer,
-                body.isEmpty() ? bridge.messageEventLabel(last) : body,
-                bridge.messageTimeLabel(last),
+                body.isEmpty() ? UiLabels.messageEvent(c, last) : body,
+                UiLabels.messageTime(c, last),
                 conv.optInt("count"),
                 chipStr,
                 () -> bridge.openConversationThreadDialog(lineId, transport, peer, peer)));
@@ -690,14 +620,14 @@ public final class MessagesFragment extends Fragment {
             bubble.setBackground(ThemeTokens.chatBubble(c, outbound, "failed".equals(r.state)));
             bubble.setPadding(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 8), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 8));
             bubble.addView(ThemeTokens.text(c, r.body, 14.5f));
-            String otp = bridge.extractOtpCode(r.body);
+            String otp = UiLabels.extractVerificationCode(r.body);
             if (!otp.isEmpty()) {
                 MaterialButton otpBtn = ThemeTokens.chip(c, R.drawable.ic_mdd_copy,
                     getString(R.string.copy_otp_code, otp), ThemeTokens.tonalTealText(c),
                     ThemeTokens.bgCard(c), ThemeTokens.tonalTealStroke(c), () -> bridge.copyToClipboard("OTP", otp));
                 bubble.addView(otpBtn);
             }
-            TextView meta = ThemeTokens.text(c, bridge.messageStateLabel(r.state) + " · "
+            TextView meta = ThemeTokens.text(c, UiLabels.messageState(c, r.state) + " · "
                 + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(r.observedAtMs)), 11f);
             meta.setTextColor(ThemeTokens.textSecondary(c));
             bubble.addView(meta);
@@ -714,154 +644,10 @@ public final class MessagesFragment extends Fragment {
             .show();
     }
 
-    private void updateSelection() {
-        if (lineChoice == null || bridge == null || getContext() == null) return;
-        JSONObject prior = selectionSnapshot.optJSONObject(lineChoice.getSelectedItemPosition());
-        String id = prior == null ? bridge.getSelectedLineId() : prior.optString("id");
-        String card = prior == null ? bridge.getSelectedCardId() : prior.optString("card_id");
-        JSONArray remote = bridge.linesArray();
-        JSONArray next = new JSONArray();
-        ArrayList<String> labels = new ArrayList<>();
-        int selected = -1;
-        boolean online = bridge.isOnline();
-
-        for (int i = 0; i < remote.length(); i++) {
-            JSONObject l = remote.optJSONObject(i);
-            if (l == null) continue;
-            if (l.optString("id").equals(id) && l.optString("card_id").equals(card)) selected = next.length();
-            next.put(l);
-            labels.add(bridge.lineLabel(l) + "\n"
-                + getString(bridge.routeState(l, "vowifi", true, online)) + " / "
-                + getString(bridge.routeState(l, "cellular", true, online)));
-        }
-
-        if (!id.isEmpty() && !id.startsWith("local:") && selected < 0 && bridge.getPinnedLine() != null) {
-            JSONObject retained = bridge.getPinnedLine();
-            if (id.equals(retained.optString("id")) && card.equals(retained.optString("card_id"))) {
-                selected = next.length();
-                next.put(retained);
-                labels.add(bridge.lineLabel(retained) + " · " + getString(R.string.revalidate_line));
-            }
-        }
-
-        LocalVowifiController lv = bridge.localVowifi();
-        LocalVowifiController.State lvState = lv == null ? null : lv.state();
-        UsbReaderArbiter.ReaderSnapshot localReader = firstLocalReader();
-        if (localReader != null && lvState != null) {
-            try {
-                String localId = "local:" + localReader.readerKey;
-                String localCard = lvState.simIdentity.iccid.isEmpty() ? localReader.readerKey : lvState.simIdentity.iccid;
-                JSONObject ops = new JSONObject()
-                    .put("vowifi_sms", new JSONObject().put("ready", lvState.imsRegistered && lvState.messagingAvailable))
-                    .put("cellular_sms", new JSONObject().put("ready", false));
-                JSONObject localLine = new JSONObject()
-                    .put("id", localId)
-                    .put("card_id", localCard)
-                    .put("name", getString(R.string.local_vowifi_sms_label))
-                    .put("number", lvState.simIdentity.msisdn)
-                    .put("enabled", true)
-                    .put("is_local", true)
-                    .put("operations", ops);
-                if (localId.equals(id)) selected = next.length();
-                next.put(localLine);
-                labels.add(bridge.lineLabel(localLine) + "\n"
-                    + getString(lvState.imsRegistered ? R.string.route_ready : R.string.route_offline));
-            } catch (JSONException ignored) {
-            }
-        }
-
-        if (labels.isEmpty()) labels.add(getString(R.string.no_lines));
-        selectionSnapshot = next;
-        if (!renderedLabels.equals(labels) || lineChoice.getAdapter() == null) {
-            renderedLabels.clear();
-            renderedLabels.addAll(labels);
-            Context c = getContext();
-            lineChoice.setAdapter(new ArrayAdapter<String>(c, android.R.layout.simple_spinner_item, android.R.id.text1, new ArrayList<>(labels)) {
-                private View row(int pos, View reuse, boolean chevron) {
-                    JSONObject l = next.optJSONObject(pos);
-                    if (l == null) {
-                        TextView empty = ThemeTokens.text(c, getString(R.string.no_lines), 14f);
-                        empty.setPadding(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 10));
-                        return empty;
-                    }
-                    return bridge.createLineStatusRow(l, online || l.optBoolean("is_local"), true, chevron);
-                }
-
-                @NonNull @Override public View getView(int position, View convertView, @NonNull ViewGroup parent) {
-                    return row(position, convertView, true);
-                }
-
-                @Override public View getDropDownView(int position, View convertView, @NonNull ViewGroup parent) {
-                    return row(position, convertView, false);
-                }
-            });
-        }
-        int pos = Math.max(0, selected);
-        if (lineChoice.getSelectedItemPosition() != pos) lineChoice.setSelection(pos);
-        updateDirectoryStatus();
-        updateCapability();
-    }
-
-    private void updateDirectoryStatus() {
-        if (directoryStatusView == null || bridge == null || getContext() == null) return;
-        Context c = getContext();
-        if (firstLocalReader() != null && !bridge.isLoggedIn()) {
-            directoryStatusView.setVisibility(View.GONE);
-            return;
-        }
-        JSONArray list = bridge.linesArray();
-        int msg = !bridge.isOnline()
-            ? (bridge.service() != null && bridge.service().connectionResource() == R.string.link_upgrade
-                ? R.string.core_mobile_endpoint_required : R.string.directory_offline)
-            : list.length() == 0 ? R.string.directory_empty : 0;
-        if (msg == 0) {
-            directoryStatusView.setVisibility(View.GONE);
-            return;
-        }
-        directoryStatusView.setText(msg);
-        directoryStatusView.setTextColor(msg == R.string.core_mobile_endpoint_required
-            ? ThemeTokens.error(c) : msg == R.string.directory_offline ? ThemeTokens.warning(c) : ThemeTokens.textSecondary(c));
-        directoryStatusView.setVisibility(View.VISIBLE);
-    }
-
-    private void updateCapability() {
-        if (capabilityView == null || lineChoice == null || bridge == null || getContext() == null) return;
-        Context c = getContext();
-        JSONObject line = selectionSnapshot.optJSONObject(lineChoice.getSelectedItemPosition());
-        View sendBtn = bridge.primaryBar() == null ? null : bridge.primaryBar().findViewById(R.id.message_send);
-
-        boolean isLocal = line != null && line.optBoolean("is_local");
-        View cellularBtn = routeChoice == null ? null : routeChoice.findViewById(R.id.route_cellular);
-        if (cellularBtn != null) {
-            cellularBtn.setEnabled(!isLocal);
-        }
-        if (isLocal) {
-            if (routeChoice != null && routeChoice.getCheckedButtonId() == R.id.route_cellular) {
-                routeChoice.check(R.id.route_vowifi);
-            }
-            LocalVowifiController lv = bridge.localVowifi();
-            LocalVowifiController.State lvState = lv == null ? null : lv.state();
-            boolean ready = lvState != null && lvState.imsRegistered && lvState.messagingAvailable;
-            capabilityView.setText(ready ? R.string.transport_sms_ready : R.string.local_vowifi_stopped);
-            capabilityView.setTextColor(ready ? ThemeTokens.ok(c) : ThemeTokens.warning(c));
-            if (sendBtn != null) sendBtn.setEnabled(ready);
-            return;
-        }
-
-        String mode = routeChoice != null && routeChoice.getCheckedButtonId() == R.id.route_cellular ? "cellular" : "vowifi";
-        boolean connected = bridge.isOnline();
-        boolean ready = line != null && bridge.routeState(line, mode, true, connected) == R.string.route_ready;
-        capabilityView.setText(!connected ? R.string.connect_first
-            : ready ? R.string.transport_sms_ready : R.string.transport_unavailable);
-        capabilityView.setTextColor(!connected ? ThemeTokens.warning(c)
-            : ready ? ThemeTokens.ok(c) : ThemeTokens.error(c));
-        if (sendBtn != null) sendBtn.setEnabled(connected && ready && !bridge.messageBusy());
-    }
-
     private void updateRecentMessages() {
         if (messageList == null || bridge == null || getContext() == null) return;
         Context c = getContext();
-        JSONArray remoteMessages = bridge.messageHistoryRows(bridge.snapshotJson().optJSONArray("messages"));
+        JSONArray remoteMessages = MessageJournal.history(bridge.snapshotJson().optJSONArray("messages"));
         LocalVowifiController lv = bridge.localVowifi();
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
         int localCount = lvState == null ? 0 : lvState.smsMessages.size();
@@ -900,7 +686,7 @@ public final class MessagesFragment extends Fragment {
     private View buildRemoteMessageRow(Context c, JSONObject event) {
         String kind = event.optString("kind");
         String body = event.optString("body").trim();
-        String peer = bridge.messagePeer(event);
+        String peer = UiLabels.messagePeer(event);
         String lineId = event.optString("line_id");
         String transport = event.optString("transport");
         boolean outbound = !"received".equals(kind);
@@ -908,9 +694,9 @@ public final class MessagesFragment extends Fragment {
         LinearLayout box = ThemeTokens.card(c, ThemeTokens.bgElevated(c), ThemeTokens.strokeCard(c), 12, 10, 8);
         TextView meta = ThemeTokens.text(c,
             (outbound ? getString(R.string.message_to, peer) : getString(R.string.message_from, peer))
-                + " · " + bridge.transportLabel(transport) + " · " + bridge.messageEventLabel(event),
+                + " · " + UiLabels.transport(c, transport) + " · " + UiLabels.messageEvent(c, event),
             12f);
-        meta.setTextColor(ThemeTokens.adaptiveStatusColor(c, bridge.messageColor(event)));
+        meta.setTextColor(ThemeTokens.adaptiveStatusColor(c, UiLabels.messageColor(event)));
         meta.setTypeface(null, Typeface.BOLD);
         box.addView(meta);
 
@@ -933,13 +719,5 @@ public final class MessagesFragment extends Fragment {
             box.addView(replyBtn, rlp);
         }
         return box;
-    }
-
-    private UsbReaderArbiter.ReaderSnapshot firstLocalReader() {
-        if (bridge.arbiter() == null) return null;
-        for (UsbReaderArbiter.ReaderSnapshot s : bridge.arbiter().snapshots()) {
-            if (s.attached && s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) return s;
-        }
-        return null;
     }
 }

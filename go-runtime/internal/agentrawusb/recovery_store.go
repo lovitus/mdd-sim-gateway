@@ -1,17 +1,14 @@
 package agentrawusb
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -59,60 +56,18 @@ type RecoveryStore struct {
 }
 
 func OpenRecoveryStore(path string, timeout time.Duration) (*RecoveryStore, error) {
-	path = strings.TrimSpace(path)
-	if !filepath.IsAbs(path) || timeout <= 0 {
-		return nil, errors.New("invalid raw modem recovery store configuration")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create raw modem recovery directory: %w", err)
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("protect raw modem recovery directory: %w", err)
-	}
-	_, statErr := os.Stat(path)
-	created := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !created {
-		return nil, fmt.Errorf("stat raw modem recovery store: %w", statErr)
-	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
-	if err != nil {
-		return nil, fmt.Errorf("open raw modem recovery store: %w", err)
-	}
-	store := &RecoveryStore{db: db}
-	if err := store.initialize(); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if created {
-		if err := syncRecoveryParent(filepath.Dir(path)); err != nil {
-			return nil, errors.Join(err, db.Close())
-		}
-	}
-	return store, nil
-}
-
-func (store *RecoveryStore) initialize() error {
-	return store.db.Update(func(tx *bolt.Tx) error {
-		metadata, err := tx.CreateBucketIfNotExists(recoveryMetadataBucket)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateBucketIfNotExists(recoveryRecordsBucket); err != nil {
-			return err
-		}
-		stored := metadata.Get(recoverySchemaKey)
-		if stored == nil {
-			encoded := make([]byte, 8)
-			binary.BigEndian.PutUint64(encoded, recoveryStoreSchema)
-			return metadata.Put(recoverySchemaKey, encoded)
-		}
-		if len(stored) != 8 || binary.BigEndian.Uint64(stored) != recoveryStoreSchema {
-			return errors.New("unsupported raw modem recovery store schema")
-		}
-		return nil
+	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+		Name:          "raw modem recovery",
+		SchemaVersion: recoveryStoreSchema,
+		MetaBucket:    recoveryMetadataBucket,
+		SchemaKey:     recoverySchemaKey,
+		Buckets:       [][]byte{recoveryRecordsBucket},
+		RequireAbs:    true,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &RecoveryStore{db: db}, nil
 }
 
 func (store *RecoveryStore) Arm(input RecoveryRecord) (RecoveryRecord, bool, error) {

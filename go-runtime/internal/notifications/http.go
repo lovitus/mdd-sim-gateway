@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumNotificationRequestBytes = 128 << 10
@@ -163,7 +165,7 @@ func (handler *Handler) config(response http.ResponseWriter, request *http.Reque
 		writeNotificationJSON(response, http.StatusOK, configView(config))
 	case http.MethodPut:
 		var patch configPatch
-		if decodeNotificationRequest(request.Body, &patch) != nil || patch.ExpectedRevision == 0 ||
+		if httpx.DecodeStrictJSON(response, request, maximumNotificationRequestBytes, &patch) != nil || patch.ExpectedRevision == 0 ||
 			patch.Webhook == nil || patch.Telegram == nil || patch.PushPlus == nil {
 			writeNotificationError(response, http.StatusBadRequest, "invalid_notification_config_request")
 			return
@@ -209,7 +211,7 @@ func (handler *Handler) deliveries(response http.ResponseWriter, request *http.R
 		}
 		writeNotificationJSON(response, http.StatusOK, map[string]any{"deliveries": deliveries})
 	case http.MethodDelete:
-		if decodeNotificationRequest(request.Body, &struct{}{}) != nil {
+		if httpx.DecodeStrictJSON(response, request, maximumNotificationRequestBytes, &struct{}{}) != nil {
 			writeNotificationError(response, http.StatusBadRequest, "invalid_notification_delivery_request")
 			return
 		}
@@ -236,7 +238,7 @@ func (handler *Handler) test(response http.ResponseWriter, request *http.Request
 	var input struct {
 		OperationID string `json:"operation_id"`
 	}
-	if decodeNotificationRequest(request.Body, &input) != nil || !identifier(input.OperationID, 200) {
+	if httpx.DecodeStrictJSON(response, request, maximumNotificationRequestBytes, &input) != nil || !identifier(input.OperationID, 200) {
 		writeNotificationError(response, http.StatusBadRequest, "invalid_notification_test")
 		return
 	}
@@ -340,31 +342,12 @@ func applyConfigPatch(current Config, patch configPatch) (Config, error) {
 	return next, nil
 }
 
-func decodeNotificationRequest(body io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumNotificationRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumNotificationRequestBytes {
-		return errors.New("invalid notification request size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("notification request has trailing JSON")
-	}
-	return nil
-}
-
 func writeNotificationJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("X-Content-Type-Options", "nosniff")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }
 
 func writeNotificationError(response http.ResponseWriter, status int, code string) {
-	writeNotificationJSON(response, status, map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }
 
 func sortedHeaderNames(headers map[string]string) []string {

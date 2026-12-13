@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,7 +15,6 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
-	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
 	"golang.org/x/sys/windows"
@@ -39,48 +36,14 @@ type windowsLocalOpsPipeClient struct {
 func (c *windowsLocalOpsPipeClient) doPipeRequest(ctx context.Context, method, path string, reqBody any, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-			return dialManagement(dialCtx, c.installation)
-		},
-	}
-	defer transport.CloseIdleConnections()
-
-	var body io.Reader
-	if reqBody != nil {
-		raw, err := json.Marshal(reqBody)
-		if err != nil {
-			return err
-		}
-		body = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://mdd-local"+path, body)
-	if err != nil {
-		return err
-	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("management redirect refused")
-		},
-	}
-	resp, err := client.Do(req)
+	statusCode, rawResp, err := doWindowsManagementPipeHTTP(ctx, c.installation, method, path, reqBody, 1<<20)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return errors.New("本账户没有本机管理访问权限")
 		}
 		return err
 	}
-	defer resp.Body.Close()
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
+	if statusCode != http.StatusOK {
 		var failure struct {
 			Code      string                `json:"code"`
 			DataGuard *localDataGuardStatus `json:"data_guard"`
@@ -90,9 +53,9 @@ func (c *windowsLocalOpsPipeClient) doPipeRequest(ctx context.Context, method, p
 			return errors.New("本地释放被拒绝（需要管理员权限或 -confirm-hardware-control 授权）")
 		}
 		if failure.Code != "" {
-			return &coreAPIError{Status: resp.StatusCode, Code: failure.Code}
+			return &coreAPIError{Status: statusCode, Code: failure.Code}
 		}
-		return fmt.Errorf("local management error HTTP %d", resp.StatusCode)
+		return fmt.Errorf("local management error HTTP %d", statusCode)
 	}
 	if out != nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		return json.Unmarshal(rawResp, out)
@@ -191,14 +154,6 @@ type coreDevicePolicyView struct {
 	MDDActiveAPN         string                       `json:"mdd_active_apn,omitempty"`
 }
 
-type coreDeviceProfilesView struct {
-	SchemaVersion    int                          `json:"schema_version"`
-	Device           coreDevicePolicyView         `json:"device"`
-	Profiles         []agentlink.ModemProfileView `json:"profiles"`
-	MDDProfiles      []agentlink.ModemProfileView `json:"mdd_profiles"`
-	MDDActiveProfile string                       `json:"mdd_active_profile"`
-}
-
 type coreRawModemView struct {
 	SchemaVersion    int                          `json:"schema_version"`
 	Revision         uint64                       `json:"revision"`
@@ -210,44 +165,12 @@ type coreRawModemView struct {
 }
 
 func (e *desktopCommsEngine) GetDevicePolicy(ctx context.Context, deviceID string) (coreDevicePolicyView, string, error) {
-	e.mu.Lock()
-	baseURL := e.baseURL
-	origin := e.origin
-	client := e.httpClient
-	tok := e.sessionToken
-	auth := e.authenticated
-	e.mu.Unlock()
-	if !auth || baseURL == "" || client == nil {
-		return coreDevicePolicyView{}, "", errors.New("请先登录 Core 操作员会话")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/devices/"+url.PathEscape(deviceID)+"/policy", nil)
-	if err != nil {
-		return coreDevicePolicyView{}, "", err
-	}
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Cookie", "mdd_session="+tok)
-	resp, err := client.Do(req)
-	if err != nil {
-		return coreDevicePolicyView{}, "", err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return coreDevicePolicyView{}, "", err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		e.handleAuthExpired()
-		return coreDevicePolicyView{}, "", &coreAPIError{Status: resp.StatusCode, Code: "session_expired", Detail: "Session expired — sign in again"}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return coreDevicePolicyView{}, "", parseCoreError(resp.StatusCode, raw)
-	}
 	var view coreDevicePolicyView
-	if err := json.Unmarshal(raw, &view); err != nil {
+	headers, err := e.doCoreJSONWithHeaders(ctx, http.MethodGet, "/v1/devices/"+url.PathEscape(deviceID)+"/policy", nil, &view, nil)
+	if err != nil {
 		return coreDevicePolicyView{}, "", err
 	}
-	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	etag := strings.TrimSpace(headers.Get("ETag"))
 	if etag == "" {
 		etag = `"` + strconv.FormatUint(view.Policy.Revision, 10) + `"`
 	}
@@ -295,12 +218,6 @@ func (e *desktopCommsEngine) PatchDevicePolicy(ctx context.Context, deviceID str
 	}
 	e.triggerDeltaRefresh()
 	return updated, nil
-}
-
-func (e *desktopCommsEngine) GetDeviceProfiles(ctx context.Context, deviceID string) (coreDeviceProfilesView, error) {
-	var out coreDeviceProfilesView
-	err := e.doCoreJSON(ctx, http.MethodGet, "/v1/devices/"+url.PathEscape(deviceID)+"/profiles", nil, &out, nil)
-	return out, err
 }
 
 func (e *desktopCommsEngine) GetLineRawModem(ctx context.Context, lineID string) (coreRawModemView, error) {
@@ -427,5 +344,3 @@ func dataGuardSummaryText(dg localDataGuardStatus) string {
 		return "4G 隔离状态待核验"
 	}
 }
-
-var _ = agentcontrol.StateRunning

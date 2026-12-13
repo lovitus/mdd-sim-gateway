@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -214,29 +216,11 @@ func validParser(value string) bool {
 }
 
 func validID(value string) bool {
-	value = strings.TrimSpace(value)
-	if value == "" || len(value) > 200 {
-		return false
-	}
-	for _, character := range value {
-		if character <= 0x20 || character == 0x7f {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidID(strings.TrimSpace(value), 200)
 }
 
 func validCardID(value string) bool {
-	value = strings.TrimSpace(value)
-	if len(value) < 4 || len(value) > 32 {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidCardID(value, 4, 32)
 }
 
 func queryRequestHash(lineID string, request QueryRequest) (string, error) {

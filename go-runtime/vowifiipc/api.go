@@ -3,15 +3,11 @@ package vowifiipc
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
-	"net"
 	"net/http"
-	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const (
@@ -62,24 +58,12 @@ func (api *API) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 }
 
 func loopbackRemote(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return httpx.IsLoopbackRemote(remote)
 }
 
 func (api *API) authorized(next http.HandlerFunc) http.HandlerFunc {
 	return func(response http.ResponseWriter, request *http.Request) {
-		const prefix = "Bearer "
-		header := request.Header.Get("Authorization")
-		if !strings.HasPrefix(header, prefix) {
-			writeError(response, http.StatusUnauthorized, &OperationError{Kind: ErrorRejected, Code: "unauthorized"})
-			return
-		}
-		presented := sha256.Sum256([]byte(strings.TrimPrefix(header, prefix)))
-		if subtle.ConstantTimeCompare(presented[:], api.tokenHash[:]) != 1 {
+		if !httpx.ConstantTimeBearerHashMatch(request.Header.Get("Authorization"), api.tokenHash) {
 			writeError(response, http.StatusUnauthorized, &OperationError{Kind: ErrorRejected, Code: "unauthorized"})
 			return
 		}
@@ -339,27 +323,13 @@ func validateRequest(response http.ResponseWriter, err error) bool {
 }
 
 func decodeRequest(response http.ResponseWriter, request *http.Request, value any) bool {
-	contentType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		writeError(response, http.StatusUnsupportedMediaType, &OperationError{
-			Kind: ErrorInvalid, Code: "json_content_type_required",
-		})
-		return false
-	}
-	request.Body = http.MaxBytesReader(response, request.Body, maxRequestBytes)
-	decoder := json.NewDecoder(request.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeError(response, http.StatusRequestEntityTooLarge, &OperationError{Kind: ErrorInvalid, Code: "request_too_large"})
+	if err := httpx.DecodeStrictJSONContentType(response, request, maxRequestBytes, value); err != nil {
+		if errors.Is(err, httpx.ErrUnsupportedMediaType) {
+			writeError(response, http.StatusUnsupportedMediaType, &OperationError{
+				Kind: ErrorInvalid, Code: "json_content_type_required",
+			})
 			return false
 		}
-		writeError(response, http.StatusBadRequest, &OperationError{Kind: ErrorInvalid, Code: "invalid_json"})
-		return false
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeError(response, http.StatusRequestEntityTooLarge, &OperationError{Kind: ErrorInvalid, Code: "request_too_large"})
@@ -414,9 +384,5 @@ func writeError(response http.ResponseWriter, status int, failure *OperationErro
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("Cache-Control", "no-store")
-	response.Header().Set("X-Content-Type-Options", "nosniff")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

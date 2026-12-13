@@ -67,5 +67,6 @@ func NewManagedSerialProber(simAPDU bool, profilesJSON []byte, guard *linuxdatag
 	prober.rawRecovery = recovery
 	prober.recoveryOnly = recoveryOnly
 	prober.sourceAgentID = agentID
+	prober.rawSources = agentrawusb.NewSourceManager(prober.sourceAgentID, prober.rawRecovery, prober)
 	return prober, nil
 }

@@ -1,13 +1,13 @@
 package mediaauth
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumLeaseRequestBytes = 4096
@@ -93,24 +93,9 @@ func (handler *LeaseHandler) revoke(response http.ResponseWriter, request *http.
 }
 
 func decodeLeaseRequest(body io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(body, maximumLeaseRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumLeaseRequestBytes {
-		return errors.New("invalid media lease request size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("media lease request has trailing JSON")
-	}
-	return nil
+	return httpx.DecodeStrictJSON(nil, &http.Request{Body: io.NopCloser(body)}, maximumLeaseRequestBytes, target)
 }
 
 func writeLeaseJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.Header().Set("X-Content-Type-Options", "nosniff")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

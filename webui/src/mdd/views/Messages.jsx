@@ -167,7 +167,7 @@ function Messages({
     if (!msgs.length) { setSelMode(false); setSelIds(new Set()) }
   }, [msgs.length])
   useEffect(() => subscribe(message => {
-    if (message.type === 'go.snapshot' || message.type === 'sms') {
+    if (message.type === 'go.snapshot') {
       void loadThreads()
       void loadMsgs()
     }

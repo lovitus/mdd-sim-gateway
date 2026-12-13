@@ -1,15 +1,12 @@
 package systempreferences
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
+	"net/http"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/recovery"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/updatenetwork"
-	"io"
-	"net/http"
-	"strconv"
-	"strings"
 )
 
 const maximumBodyBytes = 4096
@@ -52,14 +49,9 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 }
 
 func (handler *Handler) patch(response http.ResponseWriter, request *http.Request) {
-	expected, err := parseETag(request.Header.Get("If-Match"))
+	expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if err != nil {
 		writeJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "system_preferences_revision_required"})
-		return
-	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumBodyBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumBodyBytes {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_system_preferences"})
 		return
 	}
 	var patch struct {
@@ -76,9 +68,7 @@ func (handler *Handler) patch(response http.ResponseWriter, request *http.Reques
 		CallAudioBufferMS  *int                     `json:"call_audio_buffer_ms"`
 		RingTimeoutSeconds *int                     `json:"ring_timeout_seconds"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&patch) != nil || decoder.Decode(&struct{}{}) != io.EOF || (patch.CallAudioBufferMS == nil && patch.RingTimeoutSeconds == nil && patch.AuditEnabled == nil && patch.TrustedProxies == nil && patch.Updates == nil && patch.NewDeviceDefaults == nil && patch.Retry == nil) {
+	if httpx.DecodeStrictJSON(response, request, maximumBodyBytes, &patch) != nil || (patch.CallAudioBufferMS == nil && patch.RingTimeoutSeconds == nil && patch.AuditEnabled == nil && patch.TrustedProxies == nil && patch.Updates == nil && patch.NewDeviceDefaults == nil && patch.Retry == nil) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_system_preferences"})
 		return
 	}
@@ -150,17 +140,8 @@ func (handler *Handler) patch(response http.ResponseWriter, request *http.Reques
 	writeJSON(response, http.StatusOK, updated)
 }
 
-func etag(revision uint64) string { return `"` + strconv.FormatUint(revision, 10) + `"` }
-
-func parseETag(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
-		return 0, errors.New("invalid ETag")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
-}
+func etag(revision uint64) string { return httpx.FormatETag(revision) }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

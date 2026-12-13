@@ -64,8 +64,8 @@ func TestInboundRequestFailureDoesNotPoisonMessaging(t *testing.T) {
 						t.Fatal(err)
 					}
 					transport := &captureSMSTransport{}
-					runtime := &upstreamRuntime{deviceID: "device-1", imsi: "234100000000001", inbound: inbound, tracker: tracker,
-						registration: runtimehost.IMSRegistrationResult{Registered: true, SMSTransport: transport}}
+					runtime := &upstreamRuntime{deviceID: "device-1", imsi: "234100000000001", inbound: inbound, tracker: tracker}
+					runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true, SMSTransport: transport})
 					sequence := 0
 					writeErr := error(nil)
 					receive := func(contentType string, body []byte) int {
@@ -111,7 +111,7 @@ func TestInboundRequestFailureDoesNotPoisonMessaging(t *testing.T) {
 						receive("text/plain", []byte("queue recovered"))
 					case "receive_loop":
 						failure := errors.New("receive loop stopped")
-						inbound.finish(failure)
+						inbound.Finish(failure)
 						receive("text/plain", []byte("in-flight message"))
 						if !errors.Is(inbound.Fault(), failure) || runtime.Layers().Messaging.Available {
 							t.Fatalf("in-flight success erased terminal receive failure: %v", inbound.Fault())
@@ -148,8 +148,8 @@ func TestUpstreamRuntimeUsesRegisteredSMSTransport(t *testing.T) {
 	transport := &captureSMSTransport{}
 	runtime := &upstreamRuntime{
 		deviceID: "device-1", imsi: "234100000000001",
-		registration: runtimehost.IMSRegistrationResult{Registered: true, SMSTransport: transport},
 	}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true, SMSTransport: transport})
 	request := vowifiipc.SendMessageRequest{
 		OperationID: "send-1", MessageID: "message-1", Recipient: "+441234567890", Body: "hello",
 	}
@@ -179,7 +179,7 @@ func TestInboundCloseIsIdempotentAfterReceiveLoopFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-inbound.done:
+	case <-inbound.Done():
 	case <-time.After(time.Second):
 		t.Fatal("receive loop did not finish")
 	}
@@ -223,8 +223,11 @@ func TestInboundMessageBridgeParsesAndQueuesBusinessEvent(t *testing.T) {
 	}
 	tracker := newMessageTracker(sink, identity)
 	service := messaging.NewService("device-1", "234100000000001", tracker, nil)
-	inbound := &inboundMessaging{service: service, tracker: tracker, sink: sink}
-	result, err := inbound.handle(context.Background(), voicehost.IMSMessageRequest{
+	inbound, err := newInboundMessaging(service, tracker, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := inbound.HandleMessage(context.Background(), voicehost.IMSMessageRequest{
 		FromURI: "sip:+44123@example", ToURI: "sip:+44999@example", CallID: "incoming-call", CSeq: 7,
 		ContentType: "text/plain", Body: []byte("hello"),
 	})
@@ -232,8 +235,29 @@ func TestInboundMessageBridgeParsesAndQueuesBusinessEvent(t *testing.T) {
 		t.Fatalf("handle() result=%+v err=%v", result, err)
 	}
 	if len(sink.events) != 1 || sink.events[0].Kind != providermessages.KindReceived ||
-		sink.events[0].Sender != "sip:+44123@example" || sink.events[0].Body != "hello" || sink.events[0].EventID != "generation-1:received:incoming-call:7" {
+		sink.events[0].Sender != "sip:+44123@example" || sink.events[0].Body != "hello" || sink.events[0].EventID != "generation-1:received:incoming-call:7" ||
+		sink.events[0].LineID != "line-1" || sink.events[0].ProviderID != "provider-1" || sink.events[0].ProcessGeneration != "generation-1" {
 		t.Fatalf("events=%+v", sink.events)
+	}
+	if err := sink.events[0].Validate(); err != nil {
+		t.Fatalf("received event failed Validate(): %v (%+v)", err, sink.events[0])
+	}
+
+	// Verify delivery report events also inherit LineID/ProviderID/ProcessGeneration and <generation>: prefix.
+	sink.events = nil
+	reportRes, err := inbound.HandleMessage(context.Background(), voicehost.IMSMessageRequest{
+		FromURI: "sip:ipsmgw@example", ToURI: "sip:+44999@example", CallID: "delivery-call", CSeq: 9,
+		ContentType: messaging.IMS3GPPSMSContentType, Body: messaging.BuildSMSRPAck(7),
+	})
+	if err != nil || reportRes.StatusCode != 200 || len(sink.events) != 1 {
+		t.Fatalf("delivery report handle() res=%+v err=%v events=%+v", reportRes, err, sink.events)
+	}
+	if sink.events[0].Kind != providermessages.KindDelivery || sink.events[0].EventID != "generation-1:delivery:delivery-call:9" ||
+		sink.events[0].LineID != "line-1" || sink.events[0].ProviderID != "provider-1" || sink.events[0].ProcessGeneration != "generation-1" {
+		t.Fatalf("delivery event lost identity fields: %+v", sink.events[0])
+	}
+	if err := sink.events[0].Validate(); err != nil {
+		t.Fatalf("delivery event failed Validate(): %v (%+v)", err, sink.events[0])
 	}
 }
 
@@ -247,8 +271,11 @@ func TestInboundMessageBridgeReturnsServerFailureWhenDurableQueueFails(t *testin
 	}
 	tracker := newMessageTracker(failingMessageSink{}, identity)
 	service := messaging.NewService("device-1", "234100000000001", tracker, nil)
-	inbound := &inboundMessaging{service: service, tracker: tracker, sink: failingMessageSink{}}
-	result, err := inbound.handle(context.Background(), voicehost.IMSMessageRequest{
+	inbound, err := newInboundMessaging(service, tracker, failingMessageSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := inbound.HandleMessage(context.Background(), voicehost.IMSMessageRequest{
 		FromURI: "sip:+44123@example", ToURI: "sip:+44999@example", CallID: "incoming-call", CSeq: 7,
 		ContentType: "text/plain", Body: []byte("hello"),
 	})
@@ -258,7 +285,8 @@ func TestInboundMessageBridgeReturnsServerFailureWhenDurableQueueFails(t *testin
 }
 
 func TestUpstreamRuntimeRejectsMissingCurrentMessagingTransport(t *testing.T) {
-	runtime := &upstreamRuntime{registration: runtimehost.IMSRegistrationResult{Registered: true}}
+	runtime := &upstreamRuntime{}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true})
 	err := runtime.SendMessage(context.Background(), vowifiipc.SendMessageRequest{
 		OperationID: "send-1", MessageID: "message-1", Recipient: "+441234567890", Body: "hello",
 	})
@@ -280,8 +308,8 @@ func TestOutboundMessageReportsDurableCorrelationFailureWithoutResending(t *test
 	transport := &captureSMSTransport{}
 	runtime := &upstreamRuntime{
 		deviceID: "device-1", imsi: "234100000000001", messaging: messagingService, tracker: tracker,
-		registration: runtimehost.IMSRegistrationResult{Registered: true, SMSTransport: transport},
 	}
+	runtime.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true, SMSTransport: transport})
 	err := runtime.SendMessage(context.Background(), vowifiipc.SendMessageRequest{
 		OperationID: "send-1", MessageID: "message-1", Recipient: "+441234567890", Body: "hello",
 	})

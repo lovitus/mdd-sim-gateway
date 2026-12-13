@@ -2,10 +2,7 @@ package com.lovitus.mddagent.ui.common;
 
 import android.content.Context;
 import android.hardware.usb.UsbDevice;
-import android.view.View;
-import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.Spinner;
 
 import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.local.LocalEsimController;
@@ -79,22 +76,6 @@ public interface AppBridge {
     // Remote + Unified Call & SMS helpers
     JSONObject snapshotJson();
     JSONArray linesArray();
-    String lineLabel(JSONObject line);
-    String middleIccid(String cardId);
-    String cardSuffix(String cardId);
-    String transportLabel(String mode);
-    String callStateLabel(String code);
-    int callStateColor(String code);
-    String messageStateLabel(String code);
-    String messageEventLabel(JSONObject event);
-    String messageTimeLabel(JSONObject event);
-    String messagePeer(JSONObject event);
-    int messageColor(JSONObject event);
-    String extractOtpCode(String body);
-    int routeState(JSONObject line, String mode, boolean sms, boolean online);
-    int routeColor(int state);
-    String readinessReason(JSONObject reason);
-    JSONArray messageHistoryRows(JSONArray events);
     JSONObject messageLine(String lineId);
 
     boolean hasActiveRemoteCall();
@@ -121,8 +102,6 @@ public interface AppBridge {
     void openConversationThreadDialog(String lineId, String transport, String title, String peer);
     void openReplyLinePickerDialog(String mode, String target, JSONObject event);
     void openLinePickerSheet(JSONArray snapshot, int currentIndex, boolean smsMode, Consumer<Integer> onPicked);
-    Spinner createRichLineSpinner(Runnable onOpenSheet);
-    View createLineStatusRow(JSONObject line, boolean online, boolean smsMode, boolean showChevron);
 
     String getDraftNumber();
     void setDraftNumber(String value);
@@ -161,8 +140,7 @@ public interface AppBridge {
     void requestMicrophonePermission();
     boolean hasMicrophonePermission();
 
-    // Message operations journal view helper
-    void bindRemoteMessageOperations(LinearLayout container, boolean composingMode);
+    // Remote history & conversations
     void loadRemoteCallHistory(Consumer<JSONArray> onLoaded, Consumer<String> onError);
     void loadRemoteConversations(Consumer<JSONArray> onLoaded, Consumer<String> onError);
     long accountEpoch();

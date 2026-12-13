@@ -5,20 +5,16 @@
 package cellularmessages
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/operations"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
@@ -463,43 +459,15 @@ func (service *Service) acceptFact(lineID string, target agentlink.ModemTarget, 
 }
 
 func decodeRequest(request *http.Request, target any) error {
-	contentType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		return errors.New("invalid content type")
-	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumRequestBytes {
-		return errors.New("invalid request size")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("request has trailing JSON")
-	}
-	return nil
+	return httpx.DecodeStrictJSONContentType(nil, request, maximumRequestBytes, target)
 }
 
 func randomID(prefix string) (string, error) {
-	wire := make([]byte, 16)
-	if _, err := rand.Read(wire); err != nil {
-		return "", err
-	}
-	return prefix + hex.EncodeToString(wire), nil
+	return httpx.RandomHexID(prefix, 16)
 }
 
 func validID(value string) bool {
-	if len(value) < 1 || len(value) > 200 {
-		return false
-	}
-	for _, character := range value {
-		if character <= 0x20 || character == 0x7f {
-			return false
-		}
-	}
-	return true
+	return httpx.ValidID(value, 200)
 }
 
 func validTelephone(value string) bool {
@@ -554,11 +522,9 @@ func writeAgentFailure(response http.ResponseWriter, err error) {
 }
 
 func writeFailure(response http.ResponseWriter, status int, code string) {
-	writeJSON(response, status, map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

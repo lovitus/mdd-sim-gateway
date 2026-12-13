@@ -8,7 +8,6 @@ import android.text.InputType;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -21,8 +20,6 @@ import androidx.fragment.app.Fragment;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.materialswitch.MaterialSwitch;
-import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
 import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.databinding.FragmentSettingsBinding;
 import com.lovitus.mddagent.local.LocalVowifiController;
@@ -198,11 +195,11 @@ public final class SettingsFragment extends Fragment {
             LinearLayout lvCard = ThemeTokens.surfaceCard(c);
             lvCard.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_settings_section));
 
-            EditText epdgIn = addInput(c, lvCard, R.string.local_vowifi_epdg, ov.epdgAddress);
-            EditText pcscfIn = addInput(c, lvCard, R.string.local_vowifi_pcscf, ov.pcscf);
-            EditText apnIn = addInput(c, lvCard, R.string.local_vowifi_apn, ov.imsApn);
-            EditText paniIn = addInput(c, lvCard, R.string.local_vowifi_pani, ov.pani);
-            EditText codecIn = addInput(c, lvCard, R.string.local_vowifi_codec, ov.codec);
+            EditText epdgIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_epdg, InputType.TYPE_CLASS_TEXT, true, ov.epdgAddress);
+            EditText pcscfIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_pcscf, InputType.TYPE_CLASS_TEXT, true, ov.pcscf);
+            EditText apnIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_apn, InputType.TYPE_CLASS_TEXT, true, ov.imsApn);
+            EditText paniIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_pani, InputType.TYPE_CLASS_TEXT, true, ov.pani);
+            EditText codecIn = ThemeTokens.outlinedInput(c, lvCard, 0, R.string.local_vowifi_codec, InputType.TYPE_CLASS_TEXT, true, ov.codec);
 
             MaterialSwitch autoReg = new MaterialSwitch(c);
             autoReg.setText(R.string.local_vowifi_auto_reg);
@@ -288,24 +285,6 @@ public final class SettingsFragment extends Fragment {
         acctCard.addView(helpBtn, hlp);
 
         content.addView(acctCard);
-    }
-
-    private EditText addInput(Context c, LinearLayout parent, int hintRes, String value) {
-        TextInputLayout til = new TextInputLayout(c);
-        til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
-        til.setHint(getString(hintRes));
-        til.setBoxCornerRadii(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 12));
-        TextInputEditText edit = new TextInputEditText(til.getContext());
-        edit.setSingleLine(true);
-        edit.setTextSize(14f);
-        edit.setInputType(InputType.TYPE_CLASS_TEXT);
-        edit.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
-        edit.setText(value);
-        til.addView(edit, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = ThemeTokens.dp(c, 8);
-        parent.addView(til, lp);
-        return edit;
     }
 
     private static String versionLabel(Context c) {

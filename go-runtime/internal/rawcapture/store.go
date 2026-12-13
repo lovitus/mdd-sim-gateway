@@ -4,16 +4,14 @@
 package rawcapture
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawusb"
 	bolt "go.etcd.io/bbolt"
 )
@@ -78,51 +76,18 @@ var (
 )
 
 func Open(path string, timeout time.Duration) (*Store, error) {
-	if !filepath.IsAbs(path) || timeout <= 0 {
-		return nil, errors.New("invalid raw capture store configuration")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
+	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+		Name:          "raw capture",
+		SchemaVersion: SchemaVersion,
+		MetaBucket:    metadataBucket,
+		SchemaKey:     schemaKey,
+		Buckets:       [][]byte{desiredBucket, captureBucket, selectionBucket},
+		RequireAbs:    true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{db: db}
-	if err := store.initialize(); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	return store, nil
-}
-
-func (store *Store) initialize() error {
-	return store.db.Update(func(tx *bolt.Tx) error {
-		metadata, err := tx.CreateBucketIfNotExists(metadataBucket)
-		if err != nil {
-			return err
-		}
-		for _, bucket := range [][]byte{desiredBucket, captureBucket, selectionBucket} {
-			if _, err := tx.CreateBucketIfNotExists(bucket); err != nil {
-				return err
-			}
-		}
-		stored := metadata.Get(schemaKey)
-		if stored == nil {
-			var encoded [8]byte
-			binary.BigEndian.PutUint64(encoded[:], SchemaVersion)
-			return metadata.Put(schemaKey, encoded[:])
-		}
-		if len(stored) != 8 || binary.BigEndian.Uint64(stored) != SchemaVersion {
-			return errors.New("unsupported raw capture store schema")
-		}
-		return nil
-	})
+	return &Store{db: db}, nil
 }
 
 func (store *Store) Snapshot() (Snapshot, error) {

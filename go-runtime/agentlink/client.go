@@ -326,12 +326,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 			_ = socket.Close(websocket.StatusPolicyViolation, "unexpected modem policy request")
 			return errors.New("Core sent an unexpected modem policy request")
 		}
-		if message.Kind != kindReaderReadbackRequest &&
-			message.Kind != kindAKARequest && message.Kind != kindModemRequest && message.Kind != kindMediaRequest &&
-			message.Kind != kindSIMPINRequest && message.Kind != kindModemRecoveryRequest &&
-			message.Kind != kindDataRequest && message.Kind != kindPolicyRequest && message.Kind != kindRawUSBRequest &&
-			message.Kind != kindEUICCRequest && message.Kind != kindDownloadRequest && message.Kind != kindDiscoveryRequest &&
-			message.Kind != kindNotificationRequest && message.Kind != kindProvisionRequest {
+		if _, supported := clientKindSpecs[message.Kind]; !supported {
 			_ = socket.Close(websocket.StatusPolicyViolation, "invalid request")
 			return errors.New("Core sent an invalid Agent request")
 		}
@@ -413,397 +408,447 @@ func (client Client) reportEvents(ctx context.Context, socket *websocket.Conn, w
 	}
 }
 
+type clientKindSpec struct {
+	timeout  func(message envelope) time.Duration
+	overload func(requestID string, message envelope, failure *RemoteError) envelope
+	execute  func(client Client, ctx context.Context, message envelope) envelope
+}
+
+var clientKindSpecs = map[string]clientKindSpec{
+	kindReaderReadbackRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.ReaderReadbackRequest
+			result := ReaderReadbackResponse{Scope: request.Scope, OperationID: request.OperationID,
+				ProcessGeneration: request.ProcessGeneration, ReaderName: request.ReaderName,
+				CardID: request.CardID, SIMSessionGeneration: request.SIMSessionGeneration,
+				State: "failed", ErrorCode: failure.Code}
+			return envelope{Kind: kindReaderReadbackResponse, RequestID: requestID, ReaderReadbackResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.ReaderReadbackRequest
+			result := ReaderReadbackResponse{
+				Scope:       request.Scope,
+				OperationID: request.OperationID, ProcessGeneration: request.ProcessGeneration,
+				ReaderName: request.ReaderName, CardID: request.CardID,
+				SIMSessionGeneration: request.SIMSessionGeneration, State: "unknown",
+				ErrorCode: "reader_readback_unavailable",
+			}
+			if client.ReaderReadback != nil {
+				result = client.ReaderReadback.ReadReader(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = ReaderReadbackResponse{
+					Scope:       request.Scope,
+					OperationID: request.OperationID, ProcessGeneration: request.ProcessGeneration,
+					ReaderName: request.ReaderName, CardID: request.CardID,
+					SIMSessionGeneration: request.SIMSessionGeneration, State: "failed",
+					ErrorCode: "invalid_agent_reader_readback_result",
+				}
+			}
+			return envelope{Kind: kindReaderReadbackResponse, ReaderReadbackResult: &result}
+		},
+	},
+	kindProvisionRequest: {
+		timeout: func(envelope) time.Duration { return provisionOperationTimeout },
+		overload: func(requestID string, message envelope, _ *RemoteError) envelope {
+			request := *message.ProvisionRequest
+			result := ProvisionResponse{
+				OperationID: request.OperationID, EquipmentID: request.EquipmentID,
+				CardID: request.CardID, SIMSessionGeneration: request.SIMSessionGeneration,
+				State: ProvisionUnknown, ErrorCode: "agent_operation_limit",
+			}
+			return envelope{Kind: kindProvisionResponse, RequestID: requestID, ProvisionResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.ProvisionRequest
+			result := ProvisionResponse{OperationID: request.OperationID, EquipmentID: request.EquipmentID,
+				CardID: request.CardID, SIMSessionGeneration: request.SIMSessionGeneration,
+				State: ProvisionUnknown, ErrorCode: "provision_unavailable"}
+			if request.ReadOnly {
+				if reconciler, ok := client.Provision.(ProvisionReconciler); ok {
+					result = reconciler.ReconcileProvision(ctx, request)
+				} else {
+					result.ErrorCode = "provision_reconcile_unavailable"
+				}
+			} else if client.Provision != nil {
+				result = client.Provision.ExecuteProvision(ctx, request)
+			}
+			return envelope{Kind: kindProvisionResponse, ProvisionResult: &result}
+		},
+	},
+	kindSIMPINRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.SIMPINRequest
+			result := SIMPINResponse{OperationID: request.OperationID, CardID: request.CardID, ReaderName: request.ReaderName,
+				AttachmentID: request.AttachmentID, EquipmentID: request.EquipmentID, SIMSessionGeneration: request.SIMSessionGeneration,
+				Action: request.Action, State: "unavailable", Failure: failure}
+			return envelope{Kind: kindSIMPINResponse, RequestID: requestID, SIMPINResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.SIMPINRequest
+			result := SIMPINResponse{OperationID: request.OperationID, CardID: request.CardID, ReaderName: request.ReaderName, AttachmentID: request.AttachmentID, EquipmentID: request.EquipmentID, SIMSessionGeneration: request.SIMSessionGeneration, Action: request.Action, State: "unavailable", Failure: &RemoteError{Kind: "not_ready", Code: "sim_pin_unavailable"}}
+			if client.PIN != nil {
+				result = client.PIN.ExecuteSIMPIN(ctx, request)
+			}
+			if result.OperationID == "" {
+				result.OperationID = request.OperationID
+			}
+			if result.CardID == "" {
+				result.CardID = request.CardID
+			}
+			if result.Action == "" {
+				result.Action = request.Action
+			}
+			return envelope{Kind: kindSIMPINResponse, SIMPINResult: &result}
+		},
+	},
+	kindModemRecoveryRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.ModemRecoveryRequest
+			result := ModemRecoveryResponse{OperationID: request.OperationID, EquipmentID: request.EquipmentID,
+				CardID: request.CardID, AttachmentID: request.AttachmentID, SIMSessionGeneration: request.SIMSessionGeneration,
+				Action: request.Action, State: "unavailable", Failure: failure}
+			return envelope{Kind: kindModemRecoveryResponse, RequestID: requestID, ModemRecoveryResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.ModemRecoveryRequest
+			result := ModemRecoveryResponse{OperationID: request.OperationID, EquipmentID: request.EquipmentID,
+				CardID: request.CardID, AttachmentID: request.AttachmentID, SIMSessionGeneration: request.SIMSessionGeneration,
+				Action: request.Action, State: "unavailable",
+				Failure: &RemoteError{Kind: "not_ready", Code: "modem_recovery_unavailable"}}
+			if client.Recovery != nil {
+				result = client.Recovery.ExecuteModemRecovery(ctx, request)
+			}
+			return envelope{Kind: kindModemRecoveryResponse, ModemRecoveryResult: &result}
+		},
+	},
+	kindPolicyRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.PolicyRequest
+			result := ModemPolicyResponse{OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID,
+				SIMSessionGeneration: request.SIMSessionGeneration, Failure: failure}
+			return envelope{Kind: kindPolicyResponse, RequestID: requestID, PolicyResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.PolicyRequest
+			result := ModemPolicyResponse{OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID,
+				SIMSessionGeneration: request.SIMSessionGeneration,
+				Failure:              &RemoteError{Kind: "not_ready", Code: "modem_policy_unavailable"}}
+			if client.Policies != nil {
+				result = client.Policies.ExecuteModemPolicy(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = ModemPolicyResponse{OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+					EquipmentID: request.EquipmentID, CardID: request.CardID,
+					SIMSessionGeneration: request.SIMSessionGeneration,
+					Failure:              &RemoteError{Kind: "failed", Code: "invalid_agent_policy_result"}}
+			}
+			return envelope{Kind: kindPolicyResponse, PolicyResult: &result}
+		},
+	},
+	kindRawUSBRequest: {
+		timeout: func(message envelope) time.Duration {
+			if message.RawUSBRequest != nil && message.RawUSBRequest.Action != RawUSBStop {
+				return rawUSBStartTimeout
+			}
+			return 0
+		},
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			result := rawUSBResponse(*message.RawUSBRequest)
+			result.Failure = failure
+			return envelope{Kind: kindRawUSBResponse, RequestID: requestID, RawUSBResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.RawUSBRequest
+			result := rawUSBResponse(request)
+			result.Failure = &RemoteError{Kind: "not_ready", Code: "raw_usb_unavailable"}
+			if client.RawUSB != nil {
+				result = client.RawUSB.ExecuteRawUSB(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = rawUSBResponse(request)
+				result.Failure = &RemoteError{Kind: "failed", Code: "invalid_agent_raw_usb_result"}
+			}
+			return envelope{Kind: kindRawUSBResponse, RawUSBResult: &result}
+		},
+	},
+	kindDataRequest: {
+		timeout: func(message envelope) time.Duration {
+			if message.DataRequest != nil && message.DataRequest.Action == ModemDataPrepare {
+				return modemDataPrepareTimeout
+			}
+			return 0
+		},
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.DataRequest
+			result := ModemDataResponse{
+				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID,
+				SIMSessionGeneration: request.SIMSessionGeneration, SessionID: request.SessionID,
+				StreamID: request.StreamID, Failure: failure,
+			}
+			return envelope{Kind: kindDataResponse, RequestID: requestID, DataResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.DataRequest
+			result := ModemDataResponse{
+				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID,
+				SIMSessionGeneration: request.SIMSessionGeneration, SessionID: request.SessionID,
+				StreamID: request.StreamID,
+				Failure:  &RemoteError{Kind: "not_ready", Code: "modem_data_unavailable"},
+			}
+			if client.Data != nil {
+				result = client.Data.ExecuteModemData(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = ModemDataResponse{
+					OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+					EquipmentID: request.EquipmentID, CardID: request.CardID,
+					SIMSessionGeneration: request.SIMSessionGeneration, SessionID: request.SessionID,
+					StreamID: request.StreamID,
+					Failure:  &RemoteError{Kind: "failed", Code: "invalid_agent_data_result"},
+				}
+			}
+			return envelope{Kind: kindDataResponse, DataResult: &result}
+		},
+	},
+	kindNotificationRequest: {
+		timeout: func(message envelope) time.Duration {
+			if message.NotificationRequest != nil && message.NotificationRequest.Action != "" {
+				return euiccNotificationMutationTimeout
+			}
+			return euiccNotificationOperationTimeout
+		},
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.NotificationRequest
+			result := EUICCNotificationResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID: request.EID, Failure: failure,
+			}
+			return envelope{Kind: kindNotificationResponse, RequestID: requestID, NotificationResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.NotificationRequest
+			result := EUICCNotificationResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID:     request.EID,
+				Failure: &RemoteError{Kind: "not_ready", Code: "euicc_notification_inventory_unavailable"},
+			}
+			if client.Notifications != nil {
+				result = client.Notifications.ExecuteEUICCNotification(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = EUICCNotificationResponse{
+					OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+					EID:     request.EID,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_notification_result"},
+				}
+			}
+			return envelope{Kind: kindNotificationResponse, NotificationResult: &result}
+		},
+	},
+	kindDiscoveryRequest: {
+		timeout: func(envelope) time.Duration { return euiccDiscoveryOperationTimeout },
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.DiscoveryRequest
+			result := EUICCDiscoveryResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID: request.EID, Failure: failure,
+			}
+			return envelope{Kind: kindDiscoveryResponse, RequestID: requestID, DiscoveryResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.DiscoveryRequest
+			result := EUICCDiscoveryResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID:     request.EID,
+				Failure: &RemoteError{Kind: "not_ready", Code: "euicc_discovery_unavailable"},
+			}
+			if client.Discovery != nil {
+				result = client.Discovery.ExecuteEUICCDiscovery(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = EUICCDiscoveryResponse{
+					OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+					EID:     request.EID,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_discovery_result"},
+				}
+			}
+			return envelope{Kind: kindDiscoveryResponse, DiscoveryResult: &result}
+		},
+	},
+	kindDownloadRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.DownloadRequest
+			result := EUICCDownloadResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID: request.EID, Action: request.Action, Failure: failure,
+			}
+			return envelope{Kind: kindDownloadResponse, RequestID: requestID, DownloadResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.DownloadRequest
+			result := EUICCDownloadResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID: request.EID, Action: request.Action,
+				Failure: &RemoteError{Kind: "not_ready", Code: "euicc_download_unavailable"},
+			}
+			if client.Downloads != nil {
+				result = client.Downloads.ExecuteEUICCDownload(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = EUICCDownloadResponse{
+					OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+					EID: request.EID, Action: request.Action,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_download_result"},
+				}
+			}
+			return envelope{Kind: kindDownloadResponse, DownloadResult: &result}
+		},
+	},
+	kindEUICCRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.EUICCRequest
+			result := EUICCProfileResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID: request.EID, ICCID: request.ICCID, Action: request.Action, Failure: failure,
+			}
+			return envelope{Kind: kindEUICCResponse, RequestID: requestID, EUICCResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.EUICCRequest
+			result := EUICCProfileResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+				EID: request.EID, ICCID: request.ICCID, Action: request.Action,
+				Failure: &RemoteError{Kind: "not_ready", Code: "euicc_profile_management_unavailable"},
+			}
+			if client.EUICC != nil {
+				result = client.EUICC.ExecuteEUICCProfile(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = EUICCProfileResponse{
+					OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+					EID: request.EID, ICCID: request.ICCID, Action: request.Action,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_result"},
+				}
+			}
+			return envelope{Kind: kindEUICCResponse, EUICCResult: &result}
+		},
+	},
+	kindMediaRequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.MediaRequest
+			result := ModemMediaResponse{
+				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID, SessionID: request.SessionID,
+				Failure: failure,
+			}
+			return envelope{Kind: kindMediaResponse, RequestID: requestID, MediaResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.MediaRequest
+			result := ModemMediaResponse{
+				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID, SessionID: request.SessionID,
+				Failure: &RemoteError{Kind: "not_ready", Code: "modem_media_unavailable"},
+			}
+			if client.Media != nil {
+				result = client.Media.ExecuteModemMedia(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = ModemMediaResponse{
+					OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+					EquipmentID: request.EquipmentID, CardID: request.CardID, SessionID: request.SessionID,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_media_result"},
+				}
+			}
+			return envelope{Kind: kindMediaResponse, MediaResult: &result}
+		},
+	},
+	kindModemRequest: {
+		timeout: func(message envelope) time.Duration {
+			if message.ModemRequest != nil && message.ModemRequest.Action == ModemSMSSend {
+				return smsSubmitOperationTimeout
+			}
+			return 0
+		},
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.ModemRequest
+			result := ModemResponse{
+				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID, Failure: failure,
+			}
+			return envelope{Kind: kindModemResponse, RequestID: requestID, ModemResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.ModemRequest
+			result := ModemResponse{
+				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+				EquipmentID: request.EquipmentID, CardID: request.CardID,
+				Failure: &RemoteError{Kind: "not_ready", Code: "modem_operations_unavailable"},
+			}
+			if client.Modems != nil {
+				result = client.Modems.ExecuteModem(ctx, request)
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = ModemResponse{
+					OperationID: request.OperationID, AttachmentID: request.AttachmentID,
+					EquipmentID: request.EquipmentID, CardID: request.CardID,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_result"},
+				}
+			}
+			return envelope{Kind: kindModemResponse, ModemResult: &result}
+		},
+	},
+	kindAKARequest: {
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.AKARequest
+			result := AKAResponse{
+				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration, Failure: failure,
+			}
+			return envelope{Kind: kindAKAResponse, RequestID: requestID, AKAResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.AKARequest
+			result := client.Authenticator.AuthenticateAKA(ctx, request)
+			if result.OperationID == "" {
+				result.OperationID = request.OperationID
+			}
+			if result.SessionGeneration == "" {
+				result.SessionGeneration = request.SessionGeneration
+			}
+			if err := result.ValidateFor(request); err != nil {
+				result = AKAResponse{
+					OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
+					Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_result"},
+				}
+			}
+			return envelope{Kind: kindAKAResponse, AKAResult: &result}
+		},
+	},
+}
+
 func (client Client) timeoutFor(message envelope) time.Duration {
-	if message.Kind == kindRawUSBRequest && message.RawUSBRequest != nil &&
-		message.RawUSBRequest.Action != RawUSBStop && client.OperationTimeout < rawUSBStartTimeout {
-		return rawUSBStartTimeout
-	}
-	if message.Kind == kindDataRequest && message.DataRequest != nil &&
-		message.DataRequest.Action == ModemDataPrepare && client.OperationTimeout < modemDataPrepareTimeout {
-		return modemDataPrepareTimeout
-	}
-	if message.Kind == kindNotificationRequest && message.NotificationRequest != nil &&
-		message.NotificationRequest.Action != "" && client.OperationTimeout < euiccNotificationMutationTimeout {
-		return euiccNotificationMutationTimeout
-	}
-	if message.Kind == kindNotificationRequest && client.OperationTimeout < euiccNotificationOperationTimeout {
-		return euiccNotificationOperationTimeout
-	}
-	if message.Kind == kindDiscoveryRequest && client.OperationTimeout < euiccDiscoveryOperationTimeout {
-		return euiccDiscoveryOperationTimeout
-	}
-	if message.Kind == kindModemRequest && message.ModemRequest != nil &&
-		message.ModemRequest.Action == ModemSMSSend && client.OperationTimeout < smsSubmitOperationTimeout {
-		return smsSubmitOperationTimeout
-	}
-	if message.Kind == kindProvisionRequest && client.OperationTimeout < provisionOperationTimeout {
-		return provisionOperationTimeout
+	if spec, ok := clientKindSpecs[message.Kind]; ok && spec.timeout != nil {
+		if minimum := spec.timeout(message); client.OperationTimeout < minimum {
+			return minimum
+		}
 	}
 	return client.OperationTimeout
 }
 
 func (client Client) writeOverload(ctx context.Context, socket *websocket.Conn, requestID string, message envelope) error {
 	failure := &RemoteError{Kind: "conflict", Code: "agent_operation_limit", Retryable: true}
-	if message.Kind == kindReaderReadbackRequest {
-		request := *message.ReaderReadbackRequest
-		result := ReaderReadbackResponse{Scope: request.Scope, OperationID: request.OperationID,
-			ProcessGeneration: request.ProcessGeneration, ReaderName: request.ReaderName,
-			CardID: request.CardID, SIMSessionGeneration: request.SIMSessionGeneration,
-			State: "failed", ErrorCode: failure.Code}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindReaderReadbackResponse, RequestID: requestID, ReaderReadbackResult: &result})
-	}
-	if message.Kind == kindPolicyRequest {
-		request := *message.PolicyRequest
-		result := ModemPolicyResponse{OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID,
-			SIMSessionGeneration: request.SIMSessionGeneration, Failure: failure}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindPolicyResponse, RequestID: requestID, PolicyResult: &result})
-	}
-	if message.Kind == kindRawUSBRequest {
-		request := *message.RawUSBRequest
-		result := rawUSBResponse(request)
-		result.Failure = failure
-		return writeEnvelope(ctx, socket, envelope{Kind: kindRawUSBResponse, RequestID: requestID, RawUSBResult: &result})
-	}
-	if message.Kind == kindDataRequest {
-		request := *message.DataRequest
-		result := ModemDataResponse{
-			OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID,
-			SIMSessionGeneration: request.SIMSessionGeneration, SessionID: request.SessionID,
-			StreamID: request.StreamID, Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindDataResponse, RequestID: requestID, DataResult: &result})
-	}
-	if message.Kind == kindNotificationRequest {
-		request := *message.NotificationRequest
-		result := EUICCNotificationResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID: request.EID, Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindNotificationResponse, RequestID: requestID, NotificationResult: &result})
-	}
-	if message.Kind == kindProvisionRequest {
-		request := *message.ProvisionRequest
-		result := ProvisionResponse{
-			OperationID: request.OperationID, EquipmentID: request.EquipmentID,
-			CardID: request.CardID, SIMSessionGeneration: request.SIMSessionGeneration,
-			State: ProvisionUnknown, ErrorCode: "agent_operation_limit",
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindProvisionResponse, RequestID: requestID, ProvisionResult: &result})
-	}
-	if message.Kind == kindDiscoveryRequest {
-		request := *message.DiscoveryRequest
-		result := EUICCDiscoveryResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID: request.EID, Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindDiscoveryResponse, RequestID: requestID, DiscoveryResult: &result})
-	}
-	if message.Kind == kindDownloadRequest {
-		request := *message.DownloadRequest
-		result := EUICCDownloadResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID: request.EID, Action: request.Action, Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindDownloadResponse, RequestID: requestID, DownloadResult: &result})
-	}
-	if message.Kind == kindEUICCRequest {
-		request := *message.EUICCRequest
-		result := EUICCProfileResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID: request.EID, ICCID: request.ICCID, Action: request.Action, Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindEUICCResponse, RequestID: requestID, EUICCResult: &result})
-	}
-	if message.Kind == kindMediaRequest {
-		request := *message.MediaRequest
-		result := ModemMediaResponse{
-			OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID, SessionID: request.SessionID,
-			Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindMediaResponse, RequestID: requestID, MediaResult: &result})
-	}
-	if message.Kind == kindModemRequest {
-		request := *message.ModemRequest
-		result := ModemResponse{
-			OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID, Failure: failure,
-		}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindModemResponse, RequestID: requestID, ModemResult: &result})
-	}
-	if message.Kind == kindSIMPINRequest {
-		request := *message.SIMPINRequest
-		result := SIMPINResponse{OperationID: request.OperationID, CardID: request.CardID, ReaderName: request.ReaderName,
-			AttachmentID: request.AttachmentID, EquipmentID: request.EquipmentID, SIMSessionGeneration: request.SIMSessionGeneration,
-			Action: request.Action, State: "unavailable", Failure: failure}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindSIMPINResponse, RequestID: requestID, SIMPINResult: &result})
-	}
-	if message.Kind == kindModemRecoveryRequest {
-		request := *message.ModemRecoveryRequest
-		result := ModemRecoveryResponse{OperationID: request.OperationID, EquipmentID: request.EquipmentID,
-			CardID: request.CardID, AttachmentID: request.AttachmentID, SIMSessionGeneration: request.SIMSessionGeneration,
-			Action: request.Action, State: "unavailable", Failure: failure}
-		return writeEnvelope(ctx, socket, envelope{Kind: kindModemRecoveryResponse, RequestID: requestID, ModemRecoveryResult: &result})
-	}
-	request := *message.AKARequest
-	result := AKAResponse{
-		OperationID: request.OperationID, SessionGeneration: request.SessionGeneration, Failure: failure,
-	}
-	return writeEnvelope(ctx, socket, envelope{Kind: kindAKAResponse, RequestID: requestID, AKAResult: &result})
+	spec := clientKindSpecs[message.Kind]
+	return writeEnvelope(ctx, socket, spec.overload(requestID, message, failure))
 }
 
 func (client Client) execute(ctx context.Context, message envelope) envelope {
-	if message.Kind == kindReaderReadbackRequest {
-		request := *message.ReaderReadbackRequest
-		result := ReaderReadbackResponse{
-			Scope:       request.Scope,
-			OperationID: request.OperationID, ProcessGeneration: request.ProcessGeneration,
-			ReaderName: request.ReaderName, CardID: request.CardID,
-			SIMSessionGeneration: request.SIMSessionGeneration, State: "unknown",
-			ErrorCode: "reader_readback_unavailable",
-		}
-		if client.ReaderReadback != nil {
-			result = client.ReaderReadback.ReadReader(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = ReaderReadbackResponse{
-				Scope:       request.Scope,
-				OperationID: request.OperationID, ProcessGeneration: request.ProcessGeneration,
-				ReaderName: request.ReaderName, CardID: request.CardID,
-				SIMSessionGeneration: request.SIMSessionGeneration, State: "failed",
-				ErrorCode: "invalid_agent_reader_readback_result",
-			}
-		}
-		return envelope{Kind: kindReaderReadbackResponse, ReaderReadbackResult: &result}
-	}
-	if message.Kind == kindProvisionRequest {
-		request := *message.ProvisionRequest
-		result := ProvisionResponse{OperationID: request.OperationID, EquipmentID: request.EquipmentID,
-			CardID: request.CardID, SIMSessionGeneration: request.SIMSessionGeneration,
-			State: ProvisionUnknown, ErrorCode: "provision_unavailable"}
-		if request.ReadOnly {
-			if reconciler, ok := client.Provision.(ProvisionReconciler); ok {
-				result = reconciler.ReconcileProvision(ctx, request)
-			} else {
-				result.ErrorCode = "provision_reconcile_unavailable"
-			}
-		} else if client.Provision != nil {
-			result = client.Provision.ExecuteProvision(ctx, request)
-		}
-		return envelope{Kind: kindProvisionResponse, ProvisionResult: &result}
-	}
-	if message.Kind == kindSIMPINRequest {
-		request := *message.SIMPINRequest
-		result := SIMPINResponse{OperationID: request.OperationID, CardID: request.CardID, ReaderName: request.ReaderName, AttachmentID: request.AttachmentID, EquipmentID: request.EquipmentID, SIMSessionGeneration: request.SIMSessionGeneration, Action: request.Action, State: "unavailable", Failure: &RemoteError{Kind: "not_ready", Code: "sim_pin_unavailable"}}
-		if client.PIN != nil {
-			result = client.PIN.ExecuteSIMPIN(ctx, request)
-		}
-		if result.OperationID == "" {
-			result.OperationID = request.OperationID
-		}
-		if result.CardID == "" {
-			result.CardID = request.CardID
-		}
-		if result.Action == "" {
-			result.Action = request.Action
-		}
-		return envelope{Kind: kindSIMPINResponse, SIMPINResult: &result}
-	}
-	if message.Kind == kindModemRecoveryRequest {
-		request := *message.ModemRecoveryRequest
-		result := ModemRecoveryResponse{OperationID: request.OperationID, EquipmentID: request.EquipmentID,
-			CardID: request.CardID, AttachmentID: request.AttachmentID, SIMSessionGeneration: request.SIMSessionGeneration,
-			Action: request.Action, State: "unavailable",
-			Failure: &RemoteError{Kind: "not_ready", Code: "modem_recovery_unavailable"}}
-		if client.Recovery != nil {
-			result = client.Recovery.ExecuteModemRecovery(ctx, request)
-		}
-		return envelope{Kind: kindModemRecoveryResponse, ModemRecoveryResult: &result}
-	}
-	if message.Kind == kindPolicyRequest {
-		request := *message.PolicyRequest
-		result := ModemPolicyResponse{OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID,
-			SIMSessionGeneration: request.SIMSessionGeneration,
-			Failure:              &RemoteError{Kind: "not_ready", Code: "modem_policy_unavailable"}}
-		if client.Policies != nil {
-			result = client.Policies.ExecuteModemPolicy(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = ModemPolicyResponse{OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-				EquipmentID: request.EquipmentID, CardID: request.CardID,
-				SIMSessionGeneration: request.SIMSessionGeneration,
-				Failure:              &RemoteError{Kind: "failed", Code: "invalid_agent_policy_result"}}
-		}
-		return envelope{Kind: kindPolicyResponse, PolicyResult: &result}
-	}
-	if message.Kind == kindRawUSBRequest {
-		request := *message.RawUSBRequest
-		result := rawUSBResponse(request)
-		result.Failure = &RemoteError{Kind: "not_ready", Code: "raw_usb_unavailable"}
-		if client.RawUSB != nil {
-			result = client.RawUSB.ExecuteRawUSB(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = rawUSBResponse(request)
-			result.Failure = &RemoteError{Kind: "failed", Code: "invalid_agent_raw_usb_result"}
-		}
-		return envelope{Kind: kindRawUSBResponse, RawUSBResult: &result}
-	}
-	if message.Kind == kindDataRequest {
-		request := *message.DataRequest
-		result := ModemDataResponse{
-			OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID,
-			SIMSessionGeneration: request.SIMSessionGeneration, SessionID: request.SessionID,
-			StreamID: request.StreamID,
-			Failure:  &RemoteError{Kind: "not_ready", Code: "modem_data_unavailable"},
-		}
-		if client.Data != nil {
-			result = client.Data.ExecuteModemData(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = ModemDataResponse{
-				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-				EquipmentID: request.EquipmentID, CardID: request.CardID,
-				SIMSessionGeneration: request.SIMSessionGeneration, SessionID: request.SessionID,
-				StreamID: request.StreamID,
-				Failure:  &RemoteError{Kind: "failed", Code: "invalid_agent_data_result"},
-			}
-		}
-		return envelope{Kind: kindDataResponse, DataResult: &result}
-	}
-	if message.Kind == kindNotificationRequest {
-		request := *message.NotificationRequest
-		result := EUICCNotificationResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID:     request.EID,
-			Failure: &RemoteError{Kind: "not_ready", Code: "euicc_notification_inventory_unavailable"},
-		}
-		if client.Notifications != nil {
-			result = client.Notifications.ExecuteEUICCNotification(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = EUICCNotificationResponse{
-				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-				EID:     request.EID,
-				Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_notification_result"},
-			}
-		}
-		return envelope{Kind: kindNotificationResponse, NotificationResult: &result}
-	}
-	if message.Kind == kindDiscoveryRequest {
-		request := *message.DiscoveryRequest
-		result := EUICCDiscoveryResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID:     request.EID,
-			Failure: &RemoteError{Kind: "not_ready", Code: "euicc_discovery_unavailable"},
-		}
-		if client.Discovery != nil {
-			result = client.Discovery.ExecuteEUICCDiscovery(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = EUICCDiscoveryResponse{
-				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-				EID:     request.EID,
-				Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_discovery_result"},
-			}
-		}
-		return envelope{Kind: kindDiscoveryResponse, DiscoveryResult: &result}
-	}
-	if message.Kind == kindDownloadRequest {
-		request := *message.DownloadRequest
-		result := EUICCDownloadResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID: request.EID, Action: request.Action,
-			Failure: &RemoteError{Kind: "not_ready", Code: "euicc_download_unavailable"},
-		}
-		if client.Downloads != nil {
-			result = client.Downloads.ExecuteEUICCDownload(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = EUICCDownloadResponse{
-				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-				EID: request.EID, Action: request.Action,
-				Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_download_result"},
-			}
-		}
-		return envelope{Kind: kindDownloadResponse, DownloadResult: &result}
-	}
-	if message.Kind == kindEUICCRequest {
-		request := *message.EUICCRequest
-		result := EUICCProfileResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			EID: request.EID, ICCID: request.ICCID, Action: request.Action,
-			Failure: &RemoteError{Kind: "not_ready", Code: "euicc_profile_management_unavailable"},
-		}
-		if client.EUICC != nil {
-			result = client.EUICC.ExecuteEUICCProfile(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = EUICCProfileResponse{
-				OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-				EID: request.EID, ICCID: request.ICCID, Action: request.Action,
-				Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_euicc_result"},
-			}
-		}
-		return envelope{Kind: kindEUICCResponse, EUICCResult: &result}
-	}
-	if message.Kind == kindMediaRequest {
-		request := *message.MediaRequest
-		result := ModemMediaResponse{
-			OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID, SessionID: request.SessionID,
-			Failure: &RemoteError{Kind: "not_ready", Code: "modem_media_unavailable"},
-		}
-		if client.Media != nil {
-			result = client.Media.ExecuteModemMedia(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = ModemMediaResponse{
-				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-				EquipmentID: request.EquipmentID, CardID: request.CardID, SessionID: request.SessionID,
-				Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_media_result"},
-			}
-		}
-		return envelope{Kind: kindMediaResponse, MediaResult: &result}
-	}
-	if message.Kind == kindModemRequest {
-		request := *message.ModemRequest
-		result := ModemResponse{
-			OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-			EquipmentID: request.EquipmentID, CardID: request.CardID,
-			Failure: &RemoteError{Kind: "not_ready", Code: "modem_operations_unavailable"},
-		}
-		if client.Modems != nil {
-			result = client.Modems.ExecuteModem(ctx, request)
-		}
-		if err := result.ValidateFor(request); err != nil {
-			result = ModemResponse{
-				OperationID: request.OperationID, AttachmentID: request.AttachmentID,
-				EquipmentID: request.EquipmentID, CardID: request.CardID,
-				Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_result"},
-			}
-		}
-		return envelope{Kind: kindModemResponse, ModemResult: &result}
-	}
-	request := *message.AKARequest
-	result := client.Authenticator.AuthenticateAKA(ctx, request)
-	if result.OperationID == "" {
-		result.OperationID = request.OperationID
-	}
-	if result.SessionGeneration == "" {
-		result.SessionGeneration = request.SessionGeneration
-	}
-	if err := result.ValidateFor(request); err != nil {
-		result = AKAResponse{
-			OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
-			Failure: &RemoteError{Kind: "failed", Code: "invalid_agent_result"},
-		}
-	}
-	return envelope{Kind: kindAKAResponse, AKAResult: &result}
+	spec := clientKindSpecs[message.Kind]
+	return spec.execute(client, ctx, message)
 }
 
 func rawUSBResponse(request RawUSBRequest) RawUSBResponse {

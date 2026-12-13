@@ -1,15 +1,11 @@
 package allowance
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
-	"strconv"
 	"strings"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
@@ -58,13 +54,13 @@ func (handler *Handler) snapshot(response http.ResponseWriter, request *http.Req
 		response.Header().Set("ETag", revisionETag(snapshot.Revision))
 		writeJSON(response, http.StatusOK, map[string]any{"snapshot": snapshot})
 	case http.MethodPut:
-		expected, err := parseIfMatch(request.Header.Get("If-Match"))
+		expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 		if err != nil {
 			writeFailure(response, http.StatusPreconditionRequired, "allowance_if_match_required")
 			return
 		}
 		var values Values
-		if decodeRequest(request, &values) != nil {
+		if httpx.DecodeStrictJSONContentType(response, request, maximumRequestBytes, &values) != nil {
 			writeFailure(response, http.StatusBadRequest, "invalid_allowance_snapshot")
 			return
 		}
@@ -95,13 +91,13 @@ func (handler *Handler) rule(response http.ResponseWriter, request *http.Request
 		response.Header().Set("ETag", revisionETag(rule.Revision))
 		writeJSON(response, http.StatusOK, map[string]any{"rule": rule})
 	case http.MethodPut:
-		expected, err := parseIfMatch(request.Header.Get("If-Match"))
+		expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 		if err != nil {
 			writeFailure(response, http.StatusPreconditionRequired, "allowance_rule_if_match_required")
 			return
 		}
 		var input QueryRule
-		if decodeRequest(request, &input) != nil {
+		if httpx.DecodeStrictJSONContentType(response, request, maximumRequestBytes, &input) != nil {
 			writeFailure(response, http.StatusBadRequest, "invalid_allowance_query_rule")
 			return
 		}
@@ -117,7 +113,7 @@ func (handler *Handler) rule(response http.ResponseWriter, request *http.Request
 		response.Header().Set("ETag", revisionETag(rule.Revision))
 		writeJSON(response, http.StatusOK, map[string]any{"rule": rule})
 	case http.MethodDelete:
-		expected, err := parseIfMatch(request.Header.Get("If-Match"))
+		expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 		if err != nil {
 			writeFailure(response, http.StatusPreconditionRequired, "allowance_rule_if_match_required")
 			return
@@ -149,7 +145,7 @@ func (handler *Handler) query(response http.ResponseWriter, request *http.Reques
 		writeJSON(response, http.StatusOK, view)
 	case http.MethodPost:
 		var input QueryRequest
-		if decodeRequest(request, &input) != nil {
+		if httpx.DecodeStrictJSONContentType(response, request, maximumRequestBytes, &input) != nil {
 			writeFailure(response, http.StatusBadRequest, "invalid_allowance_query")
 			return
 		}
@@ -215,42 +211,12 @@ func (handler *Handler) writeError(response http.ResponseWriter, lineID, represe
 	}
 }
 
-func parseIfMatch(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
-		return 0, errors.New("invalid If-Match")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
-}
-
-func revisionETag(revision uint64) string { return `"` + strconv.FormatUint(revision, 10) + `"` }
-
-func decodeRequest(request *http.Request, target any) error {
-	contentType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		return errors.New("request must use application/json")
-	}
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumRequestBytes+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumRequestBytes {
-		return errors.New("invalid allowance request body")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("allowance request has trailing JSON")
-	}
-	return nil
-}
+func revisionETag(revision uint64) string { return httpx.FormatETag(revision) }
 
 func writeFailure(response http.ResponseWriter, status int, code string) {
-	writeJSON(response, status, map[string]string{"code": code})
+	httpx.WriteErrorCode(response, status, code)
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }

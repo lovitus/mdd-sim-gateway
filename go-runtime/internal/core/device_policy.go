@@ -1,15 +1,12 @@
 package core
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
 const maximumDevicePolicyBody = 16 << 10
@@ -37,7 +34,7 @@ func (s *Server) devicePolicy(response http.ResponseWriter, request *http.Reques
 		return
 	}
 	if request.Method == http.MethodGet {
-		response.Header().Set("ETag", `"`+strconv.FormatUint(view.Policy.Revision, 10)+`"`)
+		response.Header().Set("ETag", httpx.FormatETag(view.Policy.Revision))
 		writeJSON(response, http.StatusOK, view)
 		return
 	}
@@ -45,7 +42,7 @@ func (s *Server) devicePolicy(response http.ResponseWriter, request *http.Reques
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	expected, err := parseDeviceRevision(request.Header.Get("If-Match"))
+	expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if err != nil {
 		writeJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "device_policy_revision_required"})
 		return
@@ -59,7 +56,7 @@ func (s *Server) devicePolicy(response http.ResponseWriter, request *http.Reques
 		SelectedProfile   *string                         `json:"selected_profile,omitempty"`
 		ExpectedTarget    *agentlink.ModemControlIdentity `json:"expected_target"`
 	}
-	if decodeDevicePolicyBody(request, &input) != nil {
+	if httpx.DecodeStrictJSON(response, request, maximumDevicePolicyBody, &input) != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_device_policy"})
 		return
 	}
@@ -85,7 +82,7 @@ func (s *Server) devicePolicy(response http.ResponseWriter, request *http.Reques
 	}
 	view.Policy = *result.Policy
 	s.rememberPolicy(device, *result.Policy)
-	response.Header().Set("ETag", `"`+strconv.FormatUint(view.Policy.Revision, 10)+`"`)
+	response.Header().Set("ETag", httpx.FormatETag(view.Policy.Revision))
 	writeJSON(response, http.StatusOK, view)
 }
 
@@ -109,7 +106,7 @@ func (s *Server) deviceProfiles(response http.ResponseWriter, request *http.Requ
 		}
 		view.Policy = *result.Policy
 		s.rememberPolicy(device, *result.Policy)
-		response.Header().Set("ETag", `"`+strconv.FormatUint(view.Policy.Revision, 10)+`"`)
+		response.Header().Set("ETag", httpx.FormatETag(view.Policy.Revision))
 		writeJSON(response, http.StatusOK, map[string]any{"schema_version": 1, "device": view, "profiles": result.Profiles, "mdd_profiles": view.MDDAPNProfiles, "mdd_active_profile": view.MDDActiveAPN})
 		return
 	}
@@ -123,7 +120,7 @@ func (s *Server) deviceProfiles(response http.ResponseWriter, request *http.Requ
 		})
 		return
 	}
-	expected, err := parseDeviceRevision(request.Header.Get("If-Match"))
+	expected, err := httpx.ParseETagRevision(request.Header.Get("If-Match"))
 	if err != nil {
 		writeJSON(response, http.StatusPreconditionRequired, map[string]string{"code": "device_policy_revision_required"})
 		return
@@ -138,7 +135,7 @@ func (s *Server) deviceProfiles(response http.ResponseWriter, request *http.Requ
 		PasswordSet    bool                            `json:"password_set"`
 		ExpectedTarget *agentlink.ModemControlIdentity `json:"expected_target"`
 	}
-	if decodeDevicePolicyBody(request, &input) != nil {
+	if httpx.DecodeStrictJSON(response, request, maximumDevicePolicyBody, &input) != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_modem_profile"})
 		return
 	}
@@ -163,7 +160,7 @@ func (s *Server) deviceProfiles(response http.ResponseWriter, request *http.Requ
 	}
 	view.Policy = *result.Policy
 	s.rememberPolicy(device, *result.Policy)
-	response.Header().Set("ETag", `"`+strconv.FormatUint(view.Policy.Revision, 10)+`"`)
+	response.Header().Set("ETag", httpx.FormatETag(view.Policy.Revision))
 	writeJSON(response, http.StatusOK, map[string]any{"schema_version": 1, "device": view, "profiles": result.Profiles, "mdd_profiles": view.MDDAPNProfiles, "mdd_active_profile": view.MDDActiveAPN})
 }
 
@@ -215,27 +212,6 @@ func (view devicePolicyView) target() agentlink.ModemTarget {
 	return agentlink.ModemTarget{AgentID: view.AgentID, ProcessGeneration: view.ProcessGeneration,
 		EquipmentID: view.EquipmentID, AttachmentID: view.AttachmentID, CardID: view.CardID,
 		SIMSessionGeneration: view.SIMSessionGeneration}
-}
-
-func parseDeviceRevision(value string) (uint64, error) {
-	value = strings.TrimSpace(value)
-	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
-		return 0, errors.New("invalid revision")
-	}
-	return strconv.ParseUint(value[1:len(value)-1], 10, 64)
-}
-
-func decodeDevicePolicyBody(request *http.Request, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(request.Body, maximumDevicePolicyBody+1))
-	if err != nil || len(payload) == 0 || len(payload) > maximumDevicePolicyBody {
-		return errors.New("invalid body")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(target) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-		return errors.New("invalid body")
-	}
-	return nil
 }
 
 func writeDevicePolicyError(response http.ResponseWriter, err error) {

@@ -41,7 +41,7 @@
   <item type="id" name="call_mute" /><item type="id" name="call_speaker" />
   <item type="id" name="call_dtmf" /><item type="id" name="dtmf_signal" />
   <item type="id" name="call_reconcile" />
-  <item type="id" name="gateway_manage" /><item type="id" name="availability_toggle" />
+  <item type="id" name="gateway_manage" />
   <item type="id" name="route_vowifi" /><item type="id" name="route_cellular" />
   <item type="id" name="dial_plus" /><item type="id" name="dial_backspace" />
   <item type="id" name="message_reply" />

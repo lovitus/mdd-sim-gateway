@@ -4,7 +4,6 @@
 package cellulardata
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -22,6 +21,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentdata"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressconfig"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	socks5 "github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/bufferpool"
@@ -887,38 +887,17 @@ func wirePurpose(value string) string {
 }
 func validOperationID(value string) bool { return validToken(value, 128) }
 func validToken(value string, maximum int) bool {
-	if len(value) < 1 || len(value) > maximum {
+	if strings.TrimSpace(value) != value {
 		return false
 	}
-	for _, char := range value {
-		if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' ||
-			strings.ContainsRune("-_.:", char) {
-			continue
-		}
-		return false
-	}
-	return true
+	return httpx.ValidSafeID(value, maximum)
 }
 
 func decodeRequest(reader io.Reader, target any) error {
-	payload, err := io.ReadAll(io.LimitReader(reader, 4097))
-	if err != nil || len(payload) > 4096 {
-		return errors.New("request too large")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("trailing request data")
-	}
-	return nil
+	return httpx.DecodeStrictJSON(nil, &http.Request{Body: io.NopCloser(reader)}, 4096, target)
 }
 func writeJSON(response http.ResponseWriter, status int, value any) {
-	response.Header().Set("Content-Type", "application/json")
-	response.WriteHeader(status)
-	_ = json.NewEncoder(response).Encode(value)
+	httpx.WriteJSON(response, status, value)
 }
 func writeServiceError(response http.ResponseWriter, err error) {
 	status := http.StatusConflict
