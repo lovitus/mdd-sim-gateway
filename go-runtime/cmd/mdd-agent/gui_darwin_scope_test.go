@@ -77,6 +77,7 @@ func TestGUIDarwinScopePreservedAgentAccessOnly(t *testing.T) {
 		"释放 USB/IP",
 		"登录 Core",
 		"WASAPI",
+		"本地代理池",
 	}
 	for _, token := range forbidden {
 		if strings.Contains(joined, token) {
@@ -97,12 +98,17 @@ func TestGUIDarwinBuildExcludesWindowsCommsAndMalgo(t *testing.T) {
 		if strings.Contains(file, "desktop_comms") ||
 			strings.Contains(file, "desktop_audio") ||
 			strings.Contains(file, "desktop_devices") ||
+			strings.Contains(file, "desktop_proxypool") ||
+			strings.Contains(file, "gui_proxypool") ||
 			strings.Contains(file, "gui_view_windows") {
 			t.Fatalf("darwin gui build unexpectedly includes %s", file)
 		}
 	}
 	for _, imp := range pkg.Imports {
-		if strings.Contains(imp, "malgo") || strings.Contains(imp, "desktopmedia") {
+		if strings.Contains(imp, "malgo") ||
+			strings.Contains(imp, "desktopmedia") ||
+			strings.Contains(imp, "clientproxy") ||
+			strings.Contains(imp, "sing-box") {
 			t.Fatalf("darwin gui build unexpectedly imports %s", imp)
 		}
 	}

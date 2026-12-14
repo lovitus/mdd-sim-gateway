@@ -93,6 +93,23 @@ type windowsDesktopWorkspace struct {
 	usbipBox        *fyne.Container
 	deviceStatusLbl *widget.Label
 
+	// Local Proxy Pool & Local Mode IMEI binding widgets (gui && windows)
+	proxyPoolStore        *dpapiProxyPoolStore
+	lastProxyPoolDigest   string
+	proxyFormInitialized  bool
+	suppressProxySelect   atomic.Bool
+	proxyCardSelect       *widget.Select
+	proxyIMEIEntry        *widget.Entry
+	proxyGenIMEIBtn       *widget.Button
+	proxyEgressSelect     *widget.Select
+	proxySaveBindingBtn   *widget.Button
+	proxyAddBtn           *widget.Button
+	proxySavedBindingsBox *fyne.Container
+	proxyPoolListBox      *fyne.Container
+	proxyStatusLabel      *widget.Label
+	proxyCardIDByLabel    map[string]string
+	proxyOptionIDByLabel  map[string]string
+
 	// Connection & Service tab operator auth card
 	authCardStatus *widget.Label
 	authCardBtn    *widget.Button
@@ -238,6 +255,7 @@ func (ws *windowsDesktopWorkspace) initWidgets() {
 
 	ws.initCommsWidgets()
 	ws.initDevicesWidgets()
+	ws.initProxyPoolWidgets()
 
 	// Auth card on connection tab
 	ws.authCardStatus = guiLabel("未登录 Core 操作员会话（仅本机管理模式 / Local-Only Mode）", false)
@@ -270,6 +288,7 @@ func (ws *windowsDesktopWorkspace) onDiagnosticExtras(result map[string]any) {
 		return
 	}
 	result["desktop_comms"] = ws.comms.DiagnosticExtras()
+	result["local_proxy_pool"] = ws.diagnosticProxyPoolSummary()
 	ws.mu.Lock()
 	ls := ws.localStatus
 	ws.mu.Unlock()
@@ -477,6 +496,7 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 
 	ws.renderCommsViews(st)
 	ws.renderDevicesViews(st, ls, lsErr)
+	ws.renderProxyPoolSection(ls)
 }
 
 func (ws *windowsDesktopWorkspace) refreshLocalStatusAsync() {

@@ -283,13 +283,14 @@ public final class LocalVowifiController {
         public final LocalAudioBridge.AudioRoute audioRoute;
         public final List<LocalCallRecord> callHistory;
         public final List<LocalSmsRecord> smsMessages;
+        public final String activeProxyName;
 
         State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
               String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
               boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
               ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
               LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
-              List<LocalSmsRecord> smsMessages) {
+              List<LocalSmsRecord> smsMessages, String activeProxyName) {
             this.readerKey = readerKey;
             this.registrationState = registrationState;
             this.statusCode = statusCode;
@@ -308,6 +309,7 @@ public final class LocalVowifiController {
             this.audioRoute = audioRoute;
             this.callHistory = Collections.unmodifiableList(callHistory);
             this.smsMessages = Collections.unmodifiableList(smsMessages);
+            this.activeProxyName = activeProxyName == null ? "" : activeProxyName;
         }
     }
 
@@ -340,6 +342,7 @@ public final class LocalVowifiController {
     private boolean messagingAvailable;
     private String localIp = "";
     private String epdgAddress = "";
+    private String activeProxyName = "";
     private SimIdentity simIdentity = new SimIdentity("", "", "", "", "", "", false, "");
     private ActiveCall activeCall;
     private IncomingCall pendingIncoming;
@@ -348,6 +351,7 @@ public final class LocalVowifiController {
     private String lastOverridesEncoded = "";
     private final File overridesFile;
     private final LocalHistoryStore historyStore;
+    private final LocalProxyPoolStore proxyPoolStore;
     private volatile java.util.function.BooleanSupplier externalCallBusyCheck;
     private boolean callOperationInFlight;
 
@@ -363,6 +367,15 @@ public final class LocalVowifiController {
                                  UsbReaderArbiter.CoreBridgeClient bridge,
                                  boolean hardwareAudioEnabled,
                                  LocalHistoryStore customHistoryStore) {
+        this(context, arbiter, bridge, hardwareAudioEnabled, customHistoryStore, null);
+    }
+
+    public LocalVowifiController(Context context,
+                                 UsbReaderArbiter arbiter,
+                                 UsbReaderArbiter.CoreBridgeClient bridge,
+                                 boolean hardwareAudioEnabled,
+                                 LocalHistoryStore customHistoryStore,
+                                 LocalProxyPoolStore customProxyPoolStore) {
         this.appContext = context == null ? null : context.getApplicationContext();
         this.arbiter = arbiter;
         this.bridge = bridge;
@@ -371,8 +384,32 @@ public final class LocalVowifiController {
             : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-overrides-v1.json");
         this.historyStore = customHistoryStore != null ? customHistoryStore
             : (this.appContext == null ? LocalHistoryStore.inMemory() : new LocalHistoryStore(this.appContext));
+        this.proxyPoolStore = customProxyPoolStore != null ? customProxyPoolStore
+            : (this.appContext == null ? LocalProxyPoolStore.inMemory() : new LocalProxyPoolStore(this.appContext));
         loadOverrides();
         loadHistory();
+    }
+
+    public LocalProxyPoolStore proxyPool() {
+        return proxyPoolStore;
+    }
+
+    public JSONObject testProxyProfile(LocalProxyPoolStore.ProxyProfile profile, boolean checkExit) throws Exception {
+        if (bridge == null) throw new IOException("Native core bridge unavailable");
+        if (profile == null) throw new IOException("Proxy profile is empty");
+        LocalProxyPoolStore.validateProfileBasic(profile);
+        long handle;
+        synchronized (stateLock) {
+            handle = runtimeHandle;
+        }
+        JSONObject req = new JSONObject();
+        req.put("profile", profile.toClientProxyJson());
+        req.put("check_exit", checkExit);
+        if (appContext != null) {
+            req.put("dns_servers", new JSONArray(MddCoreBridge.activeDnsServersJson(appContext)));
+        }
+        String raw = bridge.proxyTest(handle, req.toString());
+        return parseJson(raw, "Proxy probe failed");
     }
 
     public void addListener(Listener listener) {
@@ -461,7 +498,8 @@ public final class LocalVowifiController {
                 readerKey, regState, statusCode, failedLayer, failureDetail,
                 tunnelReady, imsRegistered, voiceAvailable, messagingAvailable,
                 localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
-                muted, route, new ArrayList<>(callHistory), new ArrayList<>(smsMessages)
+                muted, route, new ArrayList<>(callHistory), new ArrayList<>(smsMessages),
+                activeProxyName
             );
         }
     }
@@ -534,10 +572,40 @@ public final class LocalVowifiController {
             ov = overrides;
             sim = simIdentity;
         }
+        if (sim.iccid.isEmpty()) {
+            try {
+                sim = readSimIdentity(key);
+            } catch (Exception ignored) {
+                // Fall back to Go-side EF readback during VoWiFiRegister if pre-read fails.
+            }
+        }
+        LocalProxyPoolStore.ResolvedRoute localRoute;
+        try {
+            localRoute = proxyPoolStore.resolveForCard(sim.iccid, "");
+        } catch (Exception routeErr) {
+            synchronized (stateLock) {
+                regState = RegistrationState.FAILED;
+                statusCode = "proxy_binding_invalid";
+                failedLayer = "proxy";
+                failureDetail = routeErr.getMessage() == null ? "Invalid local proxy binding" : routeErr.getMessage();
+                activeProxyName = "";
+            }
+            notifyListeners();
+            throw routeErr;
+        }
+        synchronized (stateLock) {
+            activeProxyName = localRoute.isDirect() ? "" : localRoute.profile.name;
+        }
+        notifyListeners();
+
         JSONObject cfg = new JSONObject();
         cfg.put("line_id", "local:" + key);
         cfg.put("device_id", "android-local");
         cfg.put("codec", ov.codec);
+        if (!localRoute.effectiveImei.isEmpty()) cfg.put("imei", localRoute.effectiveImei);
+        if (!localRoute.isDirect() && localRoute.profile != null) {
+            cfg.put("proxy_profile", localRoute.profile.toClientProxyJson());
+        }
         if (!sim.iccid.isEmpty()) cfg.put("iccid", sim.iccid);
         if (!sim.imsi.isEmpty()) cfg.put("imsi", sim.imsi);
         if (!sim.mcc.isEmpty()) cfg.put("mcc", sim.mcc);
@@ -616,6 +684,7 @@ public final class LocalVowifiController {
             messagingAvailable = false;
             localIp = "";
             epdgAddress = "";
+            activeProxyName = "";
             failedLayer = "";
             failureDetail = "";
         }

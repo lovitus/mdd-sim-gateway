@@ -22,6 +22,7 @@ import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentReadersBinding;
+import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.EmptyStateView;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
@@ -281,6 +282,16 @@ public final class ReadersFragment extends Fragment {
                 atrTv.setTypeface(Typeface.MONOSPACE);
                 atrTv.setTextColor(ThemeTokens.textSecondary(c));
                 card.addView(atrTv);
+            }
+            if (snap != null && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED && bridge.localVowifi() != null) {
+                LocalVowifiController.SimIdentity sim = bridge.localVowifi().state().simIdentity;
+                if (sim != null && !sim.iccid.isEmpty()) {
+                    String numPart = sim.msisdn.isEmpty() ? getString(R.string.number_unavailable) : sim.msisdn;
+                    String spnPart = sim.efSpn.isEmpty() ? "" : (sim.efSpn + " · ");
+                    TextView simTv = ThemeTokens.text(c, spnPart + numPart + " · " + UiLabels.middleIccid(sim.iccid), 12.5f);
+                    simTv.setTextColor(ThemeTokens.textPrimary(c));
+                    card.addView(simTv);
+                }
             }
 
             // APDU Lock / Barrier Indicator

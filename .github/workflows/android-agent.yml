@@ -8,6 +8,7 @@ on:
     paths:
       - 'android-agent/**'
       - 'providers/vowifi-go/**'
+      - 'go-runtime/clientproxy/**'
       - 'go-runtime/third_party/euicc-go/**'
       - 'VERSION'
       - 'tools/publish-release*'
@@ -19,6 +20,7 @@ on:
     paths:
       - 'android-agent/**'
       - 'providers/vowifi-go/**'
+      - 'go-runtime/clientproxy/**'
       - 'go-runtime/third_party/euicc-go/**'
       - 'VERSION'
       - 'tools/publish-release*'
@@ -49,6 +51,7 @@ jobs:
         with:
           go-version: '1.26.3'
           cache-dependency-path: |
+            go-runtime/go.sum
             android-agent/native-core/go.sum
             providers/vowifi-go/go.sum
       - uses: gradle/actions/setup-gradle@v4
@@ -122,6 +125,7 @@ jobs:
         with:
           go-version: '1.26.3'
           cache-dependency-path: |
+            go-runtime/go.sum
             android-agent/native-core/go.sum
             providers/vowifi-go/go.sum
       - uses: gradle/actions/setup-gradle@v4

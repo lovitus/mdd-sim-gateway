@@ -82,6 +82,7 @@ public final class UsbReaderArbiter {
         String esimRemoveNotification(long handle, long sequenceNumber);
         String esimDownloadProfile(long handle, String requestJson);
         default String vowifiResolveCarrierCompat(String configJson) { return "{\"ok\":false}"; }
+        default String proxyTest(long handle, String requestJson) { return "{\"ok\":false,\"error\":\"unavailable\"}"; }
         String vowifiRegister(long handle, String configJson);
         String vowifiUnregister(long handle);
         String vowifiStatus(long handle);
@@ -124,6 +125,8 @@ public final class UsbReaderArbiter {
         public String esimDownloadProfile(long handle, String requestJson) { return MddCoreBridge.esimDownloadProfile(handle, requestJson); }
         @Override
         public String vowifiResolveCarrierCompat(String configJson) { return MddCoreBridge.vowifiResolveCarrierCompat(configJson); }
+        @Override
+        public String proxyTest(long handle, String requestJson) { return MddCoreBridge.proxyTest(handle, requestJson); }
         @Override
         public String vowifiRegister(long handle, String configJson) { return MddCoreBridge.vowifiRegister(handle, configJson); }
         @Override

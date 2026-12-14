@@ -36,6 +36,7 @@ import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentCallsBinding;
 import com.lovitus.mddagent.local.LocalAudioBridge;
+import com.lovitus.mddagent.local.LocalProxyPoolStore;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.DtmfKeypadDialog;
@@ -68,10 +69,12 @@ public final class CallsFragment extends Fragment {
     private LineRouteSelectorHelper lineSelector;
     private EditText numberInput;
     private TextView callAudioDetails;
+    private StatusBadgeView remoteCallBadge;
     private TextView localTimerView;
     private LinearLayout recentCallsBox;
     private TextView recentCallsStatus;
     private LinearLayout localControlCard;
+    private StatusBadgeView localEgressBadge;
     private TextView localStatusText;
     private MaterialButton localRegButton;
 
@@ -127,10 +130,12 @@ public final class CallsFragment extends Fragment {
         lineSelector = null;
         numberInput = null;
         callAudioDetails = null;
+        remoteCallBadge = null;
         localTimerView = null;
         recentCallsBox = null;
         recentCallsStatus = null;
         localControlCard = null;
+        localEgressBadge = null;
         localStatusText = null;
         localRegButton = null;
     }
@@ -178,10 +183,12 @@ public final class CallsFragment extends Fragment {
         lineSelector = null;
         numberInput = null;
         callAudioDetails = null;
+        remoteCallBadge = null;
         localTimerView = null;
         recentCallsBox = null;
         recentCallsStatus = null;
         localControlCard = null;
+        localEgressBadge = null;
         localStatusText = null;
         localRegButton = null;
         recentCallsLoaded = false;
@@ -222,9 +229,9 @@ public final class CallsFragment extends Fragment {
         }
 
         LinearLayout activeCard = ThemeTokens.card(c, ThemeTokens.bgCard(c), ThemeTokens.tonalTealStroke(c), 16, 16, 12);
-        StatusBadgeView badge = new StatusBadgeView(c);
-        badge.setBadge(getString(R.string.remote_tag) + " · " + bridge.activeRemoteCallSummary(), StatusBadgeView.Tone.OK);
-        activeCard.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+        remoteCallBadge = new StatusBadgeView(c);
+        remoteCallBadge.setBadge(getString(R.string.remote_tag) + " · " + bridge.activeRemoteCallSummary(), StatusBadgeView.Tone.OK);
+        activeCard.addView(remoteCallBadge, new LinearLayout.LayoutParams(-2, -2));
 
         TextView identity = ThemeTokens.text(c, bridge.activeRemoteCallIdentity(), 15f);
         identity.setId(R.id.call_line_identity);
@@ -379,7 +386,14 @@ public final class CallsFragment extends Fragment {
         // Local VoWiFi quick registration card (shown when a LOCAL_OWNED USB reader is attached)
         localControlCard = ThemeTokens.slateCard(c);
         localControlCard.setVisibility(View.GONE);
-        localControlCard.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_label));
+        LinearLayout localHdr = ThemeTokens.horizontalRow(c, 0, 4);
+        localHdr.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_label), new LinearLayout.LayoutParams(0, -2, 1f));
+        localEgressBadge = new StatusBadgeView(c);
+        localEgressBadge.setClickable(true);
+        localEgressBadge.setFocusable(true);
+        localEgressBadge.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_SETTINGS));
+        localHdr.addView(localEgressBadge);
+        localControlCard.addView(localHdr);
         localStatusText = ThemeTokens.text(c, "", 13f);
         localControlCard.addView(localStatusText);
         localRegButton = ThemeTokens.tonalButton(c, getString(R.string.local_vowifi_register), 0);
@@ -574,6 +588,11 @@ public final class CallsFragment extends Fragment {
         if (bridge == null || getContext() == null) return;
         Context c = getContext();
         if (bridge.hasActiveRemoteCall()) {
+            if (remoteCallBadge != null) {
+                String summary = bridge.hasActiveRemoteAudio()
+                    ? getString(R.string.state_active) : bridge.activeRemoteCallSummary();
+                remoteCallBadge.setBadge(getString(R.string.remote_tag) + " · " + summary, StatusBadgeView.Tone.OK);
+            }
             if (callAudioDetails != null) {
                 String audioDesc = bridge.activeRemoteCallAudioDescription();
                 callAudioDetails.setText(audioDesc);
@@ -633,6 +652,23 @@ public final class CallsFragment extends Fragment {
             return;
         }
         localControlCard.setVisibility(View.VISIBLE);
+        if (localEgressBadge != null) {
+            String proxyTag = "";
+            if (!lvState.activeProxyName.isEmpty()) {
+                proxyTag = getString(R.string.local_proxy_active_tag, lvState.activeProxyName);
+            } else if (lv.proxyPool() != null) {
+                try {
+                    LocalProxyPoolStore.ResolvedRoute r = lv.proxyPool().resolveForCard(lvState.simIdentity.iccid, "");
+                    proxyTag = r.isDirect()
+                        ? getString(R.string.local_proxy_direct_tag)
+                        : getString(R.string.local_proxy_active_tag, r.profile.name);
+                } catch (Exception ignored) {
+                    proxyTag = getString(R.string.local_proxy_direct_tag);
+                }
+            }
+            localEgressBadge.setBadge(proxyTag.isEmpty() ? getString(R.string.local_proxy_direct_tag) : proxyTag,
+                proxyTag.contains(":") ? StatusBadgeView.Tone.INFO : StatusBadgeView.Tone.NEUTRAL);
+        }
         if (lvState.imsRegistered) {
             localStatusText.setText(getString(R.string.local_vowifi_registered, lvState.localIp));
             localStatusText.setTextColor(ThemeTokens.ok(c));

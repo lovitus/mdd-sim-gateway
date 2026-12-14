@@ -1869,14 +1869,23 @@ jobs:
             find "$directory" -type f -size +0c -print -quit | grep -q .
           done
           for license in \
+            "$output/THIRD-PARTY-LICENSES/sagernet-fswatch-GPL-3.0-or-later.txt" \
             "$output/THIRD-PARTY-LICENSES/sagernet-sing-GPL-3.0-or-later.txt" \
             "$output/THIRD-PARTY-LICENSES/sagernet-sing-mux-GPL-3.0-or-later.txt" \
-            "$output/THIRD-PARTY-LICENSES/sagernet-sing-usbip-GPL-3.0-or-later.txt"; do
+            "$output/THIRD-PARTY-LICENSES/sagernet-sing-shadowsocks-GPL-3.0-or-later.txt" \
+            "$output/THIRD-PARTY-LICENSES/sagernet-sing-shadowsocks2-GPL-3.0-or-later.txt" \
+            "$output/THIRD-PARTY-LICENSES/sagernet-sing-tun-GPL-3.0-or-later.txt" \
+            "$output/THIRD-PARTY-LICENSES/sagernet-sing-usbip-GPL-3.0-or-later.txt" \
+            "$output/THIRD-PARTY-LICENSES/sagernet-sing-vmess-GPL-3.0-or-later.txt"; do
             test -s "$license"
             printf '%s  %s\n' \
               2f02b7486bcfa90d115c71a20437f3906b6fd5bef81c5dc0efd341399e89d0fd \
               "$license" | sha256sum -c -
           done
+          test -s "$output/THIRD-PARTY-LICENSES/sagernet-sing-box-GPL-3.0-or-later.txt"
+          printf '%s  %s\n' \
+            650d5e3b99a446fb38e820fa87a49562e0c79eab868fff58618ac487a58e554c \
+            "$output/THIRD-PARTY-LICENSES/sagernet-sing-box-GPL-3.0-or-later.txt" | sha256sum -c -
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/MDD-Agent-Windows-amd64.tar.gz" \
             MDD-Agent-Windows-amd64
 

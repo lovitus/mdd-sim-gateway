@@ -170,27 +170,44 @@ public final class LineRouteSelectorHelper {
         String card = prior == null ? bridge.getSelectedCardId() : prior.optString("card_id");
 
         JSONArray remote = bridge.linesArray();
-        JSONArray next = new JSONArray();
-        ArrayList<String> labels = new ArrayList<>();
-        int selected = -1;
+        ArrayList<JSONObject> readyRows = new ArrayList<>();
+        ArrayList<JSONObject> otherRows = new ArrayList<>();
+        ArrayList<String> readyLabels = new ArrayList<>();
+        ArrayList<String> otherLabels = new ArrayList<>();
         boolean online = bridge.isOnline();
 
         for (int i = 0; i < remote.length(); i++) {
             JSONObject l = remote.optJSONObject(i);
             if (l == null) continue;
-            if (l.optString("id").equals(id) && l.optString("card_id").equals(card)) selected = next.length();
-            next.put(l);
-            labels.add(UiLabels.line(c, l) + "\n"
-                + c.getString(UiLabels.routeState(l, "vowifi", smsMode, online)) + " / "
-                + c.getString(UiLabels.routeState(l, "cellular", smsMode, online)));
+            int wifiSt = UiLabels.routeState(l, "vowifi", smsMode, online);
+            int cellSt = UiLabels.routeState(l, "cellular", smsMode, online);
+            boolean isReady = wifiSt == R.string.route_ready || cellSt == R.string.route_ready;
+            String lbl = UiLabels.line(c, l) + "\n"
+                + c.getString(wifiSt) + " / " + c.getString(cellSt);
+            if (isReady) {
+                readyRows.add(l);
+                readyLabels.add(lbl);
+            } else {
+                otherRows.add(l);
+                otherLabels.add(lbl);
+            }
         }
 
-        if (smsMode && !id.isEmpty() && !id.startsWith("local:") && selected < 0 && bridge.getPinnedLine() != null) {
+        boolean foundPriorInRemote = false;
+        for (JSONObject l : readyRows) {
+            if (l.optString("id").equals(id) && l.optString("card_id").equals(card)) { foundPriorInRemote = true; break; }
+        }
+        if (!foundPriorInRemote) {
+            for (JSONObject l : otherRows) {
+                if (l.optString("id").equals(id) && l.optString("card_id").equals(card)) { foundPriorInRemote = true; break; }
+            }
+        }
+
+        if (smsMode && !id.isEmpty() && !id.startsWith("local:") && !foundPriorInRemote && bridge.getPinnedLine() != null) {
             JSONObject retained = bridge.getPinnedLine();
             if (id.equals(retained.optString("id")) && card.equals(retained.optString("card_id"))) {
-                selected = next.length();
-                next.put(retained);
-                labels.add(UiLabels.line(c, retained) + " · " + c.getString(R.string.revalidate_line));
+                otherRows.add(retained);
+                otherLabels.add(UiLabels.line(c, retained) + " · " + c.getString(R.string.revalidate_line));
             }
         }
 
@@ -201,6 +218,7 @@ public final class LineRouteSelectorHelper {
             try {
                 String localId = "local:" + localReader.readerKey;
                 String localCard = lvState.simIdentity.iccid.isEmpty() ? localReader.readerKey : lvState.simIdentity.iccid;
+                boolean localReady = lvState.imsRegistered && (smsMode ? lvState.messagingAvailable : lvState.voiceAvailable);
                 JSONObject ops = new JSONObject()
                     .put("vowifi_sms", new JSONObject().put("ready", lvState.imsRegistered && lvState.messagingAvailable))
                     .put("cellular_sms", new JSONObject().put("ready", false));
@@ -216,12 +234,39 @@ public final class LineRouteSelectorHelper {
                     .put("enabled", true)
                     .put("is_local", true)
                     .put("operations", ops);
-                if (localId.equals(id)) selected = next.length();
-                next.put(localLine);
-                labels.add(UiLabels.line(c, localLine) + "\n"
-                    + c.getString(lvState.imsRegistered ? R.string.route_ready : R.string.route_offline));
+                String localLbl = UiLabels.line(c, localLine) + "\n"
+                    + c.getString(lvState.imsRegistered ? R.string.route_ready : R.string.route_offline);
+                if (localReady) {
+                    readyRows.add(0, localLine);
+                    readyLabels.add(0, localLbl);
+                } else {
+                    otherRows.add(0, localLine);
+                    otherLabels.add(0, localLbl);
+                }
             } catch (JSONException ignored) {
             }
+        }
+
+        JSONArray next = new JSONArray();
+        ArrayList<String> labels = new ArrayList<>(readyLabels.size() + otherLabels.size());
+        int selected = -1;
+        for (int i = 0; i < readyRows.size(); i++) {
+            JSONObject l = readyRows.get(i);
+            if (l.optBoolean("is_local") ? l.optString("id").equals(id)
+                : (l.optString("id").equals(id) && l.optString("card_id").equals(card))) {
+                selected = next.length();
+            }
+            next.put(l);
+            labels.add(readyLabels.get(i));
+        }
+        for (int i = 0; i < otherRows.size(); i++) {
+            JSONObject l = otherRows.get(i);
+            if (l.optBoolean("is_local") ? l.optString("id").equals(id)
+                : (l.optString("id").equals(id) && l.optString("card_id").equals(card))) {
+                selected = next.length();
+            }
+            next.put(l);
+            labels.add(otherLabels.get(i));
         }
 
         if (labels.isEmpty()) labels.add(c.getString(R.string.no_lines));

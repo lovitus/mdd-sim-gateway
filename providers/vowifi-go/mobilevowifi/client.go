@@ -19,6 +19,7 @@ import (
 	"github.com/boa-z/vowifi-go/runtimehost/messaging"
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
 	"github.com/boa-z/vowifi-go/runtimehost/voicehost"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/ims"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/imsinbound"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
@@ -106,6 +107,7 @@ type mobileRuntime struct {
 	epdgAddress   string
 	messaging     *messaging.Service
 	inbound       *imsinbound.Handler
+	proxyBridge   *clientproxy.Bridge
 }
 
 // NewClient validates Config and constructs an idle local VoWiFi client.
@@ -169,6 +171,12 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	if cfg.PDNFamily != "auto" && cfg.PDNFamily != "v4" && cfg.PDNFamily != "v6" && cfg.PDNFamily != "dual" {
 		return nil, fmt.Errorf("%w: PDN family must be auto, v4, v6, or dual", ErrInvalidConfig)
+	}
+	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
+	if cfg.ProxyProfile != nil {
+		if err := cfg.ProxyProfile.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
 	}
 	return &Client{
 		cfg:             cfg,
@@ -435,14 +443,34 @@ func (c *Client) Register(ctx context.Context) error {
 		pdnFamily:    effectiveFamily,
 		epdgAddress:  prepared.EPDGAddr,
 	}
+	effectiveProxyURL := strings.TrimSpace(cfg.ProxyURL)
+	if cfg.ProxyProfile != nil {
+		var hostResolver clientproxy.HostResolveFunc
+		if cfg.ResolveContext != nil {
+			hostResolver = clientproxy.HostResolveFunc(cfg.ResolveContext)
+		}
+		bridge, bridgeErr := clientproxy.StartBridge(regCtx, *cfg.ProxyProfile, clientproxy.BridgeOptions{
+			HostResolver:   hostResolver,
+			ConnectTimeout: min(cfg.IKETimeout, 12*time.Second),
+		})
+		if bridgeErr != nil {
+			return c.failStart(regCtx, "tunnel", "proxy_bridge_failed", bridgeErr)
+		}
+		rt.proxyBridge = bridge
+		effectiveProxyURL = bridge.ProxyURL()
+	}
+
 	var resolveCtx outerudp.ResolveContextFunc
-	if cfg.ResolveContext != nil {
+	// When routing via an outer proxy, ePDG hostnames must resolve inside the
+	// proxy tunnel (proxyResolveContext + EDNS0 GeoDNS) rather than on the host
+	// network, preventing Fake-IP VPN DNS leaks (e.g. 198.18.0.0/15).
+	if effectiveProxyURL == "" && cfg.ResolveContext != nil {
 		resolveCtx = outerudp.ResolveContextFunc(cfg.ResolveContext)
 	}
 	res, sessErr := swuruntime.StartSession(regCtx, swuruntime.SessionConfig{
 		LineID: cfg.LineID, DeviceID: cfg.DeviceID, TraceID: cfg.TraceID,
 		SIMProvider: simProvider, Prepared: prepared, HasExplicitPCSCF: len(cfg.PCSCF) > 0 || len(observedPCSCF) > 0,
-		Profile: prepared.Profile, CandidateOffset: candidateOffset, ResolveContext: resolveCtx,
+		Profile: prepared.Profile, ProxyURL: effectiveProxyURL, CandidateOffset: candidateOffset, ResolveContext: resolveCtx,
 		EffectiveFamily: effectiveFamily, IMSAPN: cfg.IMSAPN, IDRMode: cfg.IDRMode,
 		IKETimeout: cfg.IKETimeout, SIPTimeout: cfg.SIPTimeout, CloseTimeout: cfg.CloseTimeout,
 		RekeyMinutes: cfg.RekeyMinutes, IKERekeyMinutes: cfg.IKERekeyMinutes, MTU: cfg.MTU,
@@ -472,6 +500,10 @@ func (c *Client) Register(ctx context.Context) error {
 		},
 	})
 	if sessErr != nil {
+		if rt.proxyBridge != nil {
+			_ = rt.proxyBridge.Close()
+			rt.proxyBridge = nil
+		}
 		return c.failStart(regCtx, sessErr.Layer, sessErr.Code, sessErr.Err)
 	}
 	rt.peer, rt.outer, rt.packetSession, rt.stack = res.Peer, res.Outer, res.PacketSession, res.Stack
@@ -972,6 +1004,11 @@ func (rt *mobileRuntime) Close(ctx context.Context) error {
 	}
 	if rt.stack != nil {
 		if err := rt.stack.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if rt.proxyBridge != nil {
+		if err := rt.proxyBridge.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

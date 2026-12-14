@@ -177,8 +177,8 @@ fi
 	cd "$runtime_root"
 	CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go build -tags="$windows_usbip_tags" \
 		-trimpath -ldflags='-s -w' -o "$payload/mdd-agent.exe" ./cmd/mdd-agent
-	if CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go list -deps -tags="$windows_usbip_tags" ./cmd/mdd-agent | grep -Eq 'github\.com/gen2brain/malgo|fyne\.io/fyne/v2'; then
-		printf '%s\n' "CGO_ENABLED=0 mdd-agent.exe unexpectedly depends on malgo or Fyne" >&2
+	if CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go list -deps -tags="$windows_usbip_tags" ./cmd/mdd-agent | grep -Eq 'github\.com/gen2brain/malgo|fyne\.io/fyne/v2|github\.com/sagernet/sing-box'; then
+		printf '%s\n' "CGO_ENABLED=0 mdd-agent.exe unexpectedly depends on malgo, Fyne, or sing-box" >&2
 		exit 1
 	fi
 	if ! CGO_ENABLED=1 GOOS=windows GOARCH="$architecture" go list -deps -tags="gui,$windows_usbip_tags" ./cmd/mdd-agent | grep -Fxq 'github.com/gen2brain/malgo'; then
@@ -256,9 +256,15 @@ done
 	CGO_ENABLED=1 GOOS=windows GOARCH="$architecture" CC="$compiler" GOFLAGS="-tags=gui,$windows_usbip_tags" \
 		"$go_licenses" save ./cmd/mdd-agent \
 		--ignore github.com/lovitus/mdd-sim-gateway/go-runtime \
-		--ignore github.com/sagernet/sing/common \
+		--ignore github.com/sagernet/fswatch \
+		--ignore github.com/sagernet/sing \
+		--ignore github.com/sagernet/sing-box \
 		--ignore github.com/sagernet/sing-mux \
+		--ignore github.com/sagernet/sing-shadowsocks \
+		--ignore github.com/sagernet/sing-shadowsocks2 \
+		--ignore github.com/sagernet/sing-tun \
 		--ignore github.com/sagernet/sing-usbip \
+		--ignore github.com/sagernet/sing-vmess \
 		--save_path "$payload/THIRD-PARTY-LICENSES/go-gui"
 )
 (

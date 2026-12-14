@@ -14,7 +14,7 @@ used here as proof of license compliance.
 | MddIdd/mdd-sim-gateway | GPL project lineage and substantial original gateway code | GPL-3.0-only | https://github.com/MddIdd/mdd-sim-gateway |
 | MDD VoWiFi Go Provider (`providers/vowifi-go/**`) | Native VoWiFi runtime and its maintained upstream fork | AGPL-3.0-only | https://github.com/lovitus/mdd-sim-gateway/tree/main/providers/vowifi-go |
 | pagecat/vowifi_gateway | Upstream project this gateway derives from: control-plane, engine and WebUI architecture and substantial code | MIT | https://github.com/pagecat/vowifi_gateway |
-| SagerNet/sing-box | Country-specific network exits | GPL-3.0-or-later | https://github.com/SagerNet/sing-box |
+| SagerNet/sing-box (`v1.13.15`) | Country-specific Core network exits and embedded client-local VoWiFi outbound proxy pool (`go-runtime/clientproxy`, linked into Android `libmddmobile.so` and `//go:build gui && windows` Windows Desktop GUI; excluded from `CGO_ENABLED=0` CLI/service `mdd-agent` and macOS GUI); upstream non-endorsement notice retained in `go-runtime/licenses/sagernet-sing-box-GPL-3.0-or-later.txt` | GPL-3.0-or-later | https://github.com/SagerNet/sing-box |
 | SagerNet/sing-usbip (`v0.0.0-20260831204559-463a80475917`) | Windows/Linux raw USB/IP exporter/importer transport, pinned to `463a80475917` by the exact replacement in `go-runtime/go.mod` | GPL-3.0-or-later | https://github.com/lovitus/sing-usbip (fork of SagerNet) |
 | SagerNet/sing-mux (`v0.3.5`) | Multiplexes all raw USB/IP logical connections inside one authenticated WSS session | GPL-3.0-or-later | https://github.com/SagerNet/sing-mux |
 | LudovicRousseau/PCSC | PC/SC middleware | BSD-3-Clause | https://github.com/LudovicRousseau/PCSC |
@@ -102,19 +102,21 @@ Android APK alongside `libusbreset.so` and Android NDK `libmediandk`) by linking
 
 - `providers/vowifi-go/**` (`AGPL-3.0-only`, via `providers/vowifi-go/mobilevowifi` and `internal/media` Android `AMediaCodec` bridge)
 - `go-runtime/third_party/euicc-go/**` (`MIT`, including `MDD-PATCH.md` optional-IMEI compatibility)
-- `go-runtime` (`GPL-3.0-only`)
+- `go-runtime` (`GPL-3.0-only`, including `go-runtime/clientproxy` with `github.com/sagernet/sing-box v1.13.15` `GPL-3.0-or-later` outbound protocols for optional Local Mode VoWiFi proxy pools)
 
 Because `libmddmobile.so` combines `AGPL-3.0-only` (`providers/vowifi-go/**`), `GPL-3.0-only` (`go-runtime` /
 `android-agent`), and `MIT` (`euicc-go`) code into a single binary distribution, combined `android-agent` distributions
 retain the full `GPL-3.0-only` / `AGPL-3.0-only` notices, `providers/vowifi-go/LICENSE-NOTICE.md`, `euicc-go` MIT
 notices, and corresponding source availability for the exact release commit.
 
-### Windows desktop GUI audio (`github.com/gen2brain/malgo`)
+### Windows desktop GUI audio and local proxy pool (`github.com/gen2brain/malgo`, `github.com/sagernet/sing-box`)
 
-`go-runtime/go.mod` includes `github.com/gen2brain/malgo` (`Unlicense`), imported exclusively behind
-`//go:build gui && windows` (`go-runtime/cmd/mdd-agent/desktop_audio_windows.go`) for Windows WASAPI desktop softphone
-capture/playback. `CGO_ENABLED=0` CLI/service builds of `mdd-agent` and macOS `//go:build gui && darwin` builds do
-not import `malgo`. `go-runtime/release/build-windows-agent.sh` verifies dependency license retention via
+`go-runtime/go.mod` includes `github.com/gen2brain/malgo` (`Unlicense`) and `github.com/sagernet/sing-box`
+(`GPL-3.0-or-later`), imported exclusively behind `//go:build gui && windows`
+(`go-runtime/cmd/mdd-agent/desktop_audio_windows.go` and `desktop_proxypool_windows.go`) for Windows WASAPI desktop
+softphone capture/playback and DPAPI-persisted client-local proxy pools. `CGO_ENABLED=0` CLI/service builds of
+`mdd-agent` and macOS `//go:build gui && darwin` builds do not import `malgo`, `clientproxy`, or `sing-box`.
+`go-runtime/release/build-windows-agent.sh` packages curated `sagernet-*-GPL-3.0-or-later.txt` notices alongside
 `go-licenses save`.
 
 Historical Asterisk derivative files remain GPL-2.0-only in Git history. Their full license text is preserved in

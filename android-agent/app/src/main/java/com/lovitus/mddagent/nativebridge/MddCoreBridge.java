@@ -173,6 +173,11 @@ public final class MddCoreBridge {
         return nativeVowifiResolveCarrierCompat(configJson);
     }
 
+    public static String proxyTest(long handle, String requestJson) {
+        ensureLoaded();
+        return nativeProxyTest(handle, requestJson);
+    }
+
     public static String vowifiUnregister(long handle) {
         ensureLoaded();
         return nativeVowifiUnregister(handle);
@@ -232,6 +237,7 @@ public final class MddCoreBridge {
     private static native String nativeEsimDownloadProfile(long handle, String requestJson);
     private static native String nativeVowifiRegister(long handle, String configJson);
     private static native String nativeVowifiResolveCarrierCompat(String configJson);
+    private static native String nativeProxyTest(long handle, String requestJson);
     private static native String nativeVowifiUnregister(long handle);
     private static native String nativeVowifiStatus(long handle);
     private static native String nativeVowifiDial(long handle, String callId, String callee);

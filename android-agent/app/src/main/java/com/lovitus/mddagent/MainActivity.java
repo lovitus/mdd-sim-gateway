@@ -672,11 +672,25 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         UsbManager manager = getSystemService(UsbManager.class);
         int pending = 0;
         if (manager != null) {
+            UsbReaderArbiter arb = arbiter();
+            java.util.HashSet<String> healthyLocalKeys = new java.util.HashSet<>();
+            if (arb != null) {
+                for (UsbReaderArbiter.ReaderSnapshot s : arb.snapshots()) {
+                    if (s.attached && s.hasPermission && s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                        healthyLocalKeys.add(s.readerKey);
+                    }
+                }
+            }
             ArrayList<String> attached = new ArrayList<>(), permitted = new ArrayList<>(), scanned = new ArrayList<>();
             for (UsbDevice d : attachedCcidDevices()) {
+                boolean hasPerm = manager.hasPermission(d);
+                if (hasPerm && healthyLocalKeys.contains(usbReaderKey(d))) {
+                    // Healthy LOCAL_OWNED readers are intentionally used locally and need zero attention.
+                    continue;
+                }
                 String name = "USB-" + d.getVendorId() + "-" + d.getProductId() + "-" + d.getDeviceId() + "-slot0";
                 attached.add(name);
-                if (manager.hasPermission(d)) permitted.add(name);
+                if (hasPerm) permitted.add(name);
             }
             if (service != null) {
                 JSONArray rows = Json.array(service.readers(), "readers");

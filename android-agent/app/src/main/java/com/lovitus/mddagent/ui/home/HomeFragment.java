@@ -591,10 +591,12 @@ public final class HomeFragment extends Fragment {
 
             LinearLayout bottom = ThemeTokens.horizontalRow(c, 8, 0);
             StatusBadgeView ownerBadge = new StatusBadgeView(c);
-            boolean isLocal = snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED;
-            boolean isRemote = snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
+            boolean needsPerm = !snap.hasPermission;
+            boolean isLocal = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED;
+            boolean isRemote = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
             ownerBadge.setBadge(
-                getString(isLocal ? R.string.usb_owner_local
+                getString(needsPerm ? R.string.usb_grant_permission
+                    : isLocal ? R.string.usb_owner_local
                     : isRemote ? R.string.usb_owner_remote
                     : snap.state == UsbReaderArbiter.ReaderState.SWITCHING ? R.string.usb_owner_switching
                     : snap.state == UsbReaderArbiter.ReaderState.ERROR_RECOVERY ? R.string.usb_owner_error
@@ -606,7 +608,26 @@ public final class HomeFragment extends Fragment {
             View spacer = new View(c);
             bottom.addView(spacer, new LinearLayout.LayoutParams(0, 0, 1f));
 
-            if (isLocal || isRemote) {
+            if (needsPerm) {
+                android.hardware.usb.UsbDevice targetDev = null;
+                for (android.hardware.usb.UsbDevice d : bridge.attachedCcidDevices()) {
+                    if (snap.readerKey.equals(bridge.usbReaderKey(d))) {
+                        targetDev = d;
+                        break;
+                    }
+                }
+                if (targetDev != null) {
+                    final String attachKey = bridge.usbLegacyAttachmentKey(targetDev);
+                    MaterialButton grantBtn = ThemeTokens.chip(c, 0,
+                        getString(R.string.usb_grant_permission),
+                        ThemeTokens.tonalTealText(c), ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), () ->
+                            bridge.requestReaderAccess(attachKey));
+                    grantBtn.setEnabled(bridge.readerAccessCanRequest(attachKey));
+                    LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(-2, -2);
+                    glp.setMarginStart(ThemeTokens.dp(c, 8));
+                    bottom.addView(grantBtn, glp);
+                }
+            } else if (isLocal || isRemote) {
                 UsbReaderArbiter.OwnerMode target = isLocal
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
                 MaterialButton toggle = ThemeTokens.chip(c, 0,

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/carriercompat"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swuruntime"
 )
@@ -127,6 +128,8 @@ type Config struct {
 	CloseTimeout      time.Duration
 	MediaBufferMS     int
 	Codec             string // "AMR" (default), "AMR-WB", "PCMU", "PCMA"
+	ProxyURL          string
+	ProxyProfile      *clientproxy.Profile
 
 	SIMAuth        SIMAKAAuthenticator
 	ResolveContext ResolveContextFunc

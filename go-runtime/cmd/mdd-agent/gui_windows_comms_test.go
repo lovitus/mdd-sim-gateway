@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +30,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/coder/websocket"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
@@ -236,6 +239,11 @@ func newTestWindowsWorkspace(t *testing.T, srv *httptest.Server, audio AudioDevi
 	}
 	ws.comms.reconnectDelays = []time.Duration{25 * time.Millisecond, 50 * time.Millisecond}
 	ws.comms.mu.Unlock()
+	ws.setProxyPoolStore(newDPAPIProxyPoolStore(
+		filepath.Join(t.TempDir(), "local-proxy-pool.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	))
 
 	cleanup := func() {
 		ws.onClosed()
@@ -2158,5 +2166,393 @@ func TestGuiWindowsCommsSMSNewComposeResetAndUncertainWarning(t *testing.T) {
 	ws.mu.Unlock()
 	if !composing || selectedKey != "" {
 		t.Fatalf("resetSMSCompose left selectedConvoKey=%q composing=%t", selectedKey, composing)
+	}
+}
+
+func startLocalTestDNSServer(t *testing.T) (string, func()) {
+	t.Helper()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpAddr := tcpLn.Addr().(*net.TCPAddr)
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: tcpAddr.Port})
+	if err != nil {
+		_ = tcpLn.Close()
+		t.Fatal(err)
+	}
+	replyDNS := func(q []byte) []byte {
+		if len(q) < 17 {
+			return nil
+		}
+		off := 12
+		for off < len(q) && q[off] != 0 {
+			off += 1 + int(q[off])
+		}
+		if off+5 > len(q) {
+			return nil
+		}
+		resp := make([]byte, 0, off+5+16)
+		resp = append(resp, q[0], q[1], 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+		resp = append(resp, q[12:off+5]...)
+		resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216, 34)
+		return resp
+	}
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var lb [2]byte
+				if _, err := io.ReadFull(conn, lb[:]); err != nil {
+					return
+				}
+				q := make([]byte, int(binary.BigEndian.Uint16(lb[:])))
+				if _, err := io.ReadFull(conn, q); err != nil {
+					return
+				}
+				rep := replyDNS(q)
+				if rep == nil {
+					return
+				}
+				out := make([]byte, 2+len(rep))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(rep)))
+				copy(out[2:], rep)
+				_, _ = conn.Write(out)
+			}(c)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, src, err := udpConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if rep := replyDNS(buf[:n]); rep != nil {
+				_, _ = udpConn.WriteToUDP(rep, src)
+			}
+		}
+	}()
+	return tcpLn.Addr().String(), func() {
+		_ = tcpLn.Close()
+		_ = udpConn.Close()
+	}
+}
+
+func startLocalTestSOCKS5UDPServer(t *testing.T) (int, func()) {
+	t.Helper()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var greet [2]byte
+				if _, err := io.ReadFull(conn, greet[:]); err != nil {
+					return
+				}
+				methods := make([]byte, int(greet[1]))
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+
+				var reqHdr [4]byte
+				if _, err := io.ReadFull(conn, reqHdr[:]); err != nil {
+					return
+				}
+				var host string
+				switch reqHdr[3] {
+				case 0x01:
+					var ipb [4]byte
+					if _, err := io.ReadFull(conn, ipb[:]); err != nil {
+						return
+					}
+					host = net.IP(ipb[:]).String()
+				case 0x03:
+					var dl [1]byte
+					if _, err := io.ReadFull(conn, dl[:]); err != nil {
+						return
+					}
+					dom := make([]byte, int(dl[0]))
+					if _, err := io.ReadFull(conn, dom); err != nil {
+						return
+					}
+					host = string(dom)
+				case 0x04:
+					var ip6 [16]byte
+					if _, err := io.ReadFull(conn, ip6[:]); err != nil {
+						return
+					}
+					host = net.IP(ip6[:]).String()
+				default:
+					return
+				}
+				var pb [2]byte
+				if _, err := io.ReadFull(conn, pb[:]); err != nil {
+					return
+				}
+				port := int(binary.BigEndian.Uint16(pb[:]))
+
+				switch reqHdr[1] {
+				case 0x01: // CONNECT
+					dst, err := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), 3*time.Second)
+					if err != nil {
+						_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					defer dst.Close()
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+					done := make(chan struct{}, 2)
+					go func() { _, _ = io.Copy(dst, conn); done <- struct{}{} }()
+					go func() { _, _ = io.Copy(conn, dst); done <- struct{}{} }()
+					<-done
+				case 0x03: // UDP ASSOCIATE
+					relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+					if err != nil {
+						return
+					}
+					defer relay.Close()
+					rPort := relay.LocalAddr().(*net.UDPAddr).Port
+					rep := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(rPort >> 8), byte(rPort)}
+					_, _ = conn.Write(rep)
+
+					go func() {
+						var d [8]byte
+						for {
+							if _, e := conn.Read(d[:]); e != nil {
+								_ = relay.Close()
+								return
+							}
+						}
+					}()
+
+					outUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+					if err != nil {
+						return
+					}
+					defer outUDP.Close()
+
+					var clientAddr atomic.Pointer[net.UDPAddr]
+					go func() {
+						rb := make([]byte, 4096)
+						for {
+							n, src, rErr := outUDP.ReadFromUDP(rb)
+							if rErr != nil {
+								return
+							}
+							ca := clientAddr.Load()
+							if ca == nil {
+								continue
+							}
+							ip4 := src.IP.To4()
+							pkt := make([]byte, 10+n)
+							pkt[3] = 0x01
+							copy(pkt[4:8], ip4)
+							binary.BigEndian.PutUint16(pkt[8:10], uint16(src.Port))
+							copy(pkt[10:], rb[:n])
+							_, _ = relay.WriteToUDP(pkt, ca)
+						}
+					}()
+
+					buf := make([]byte, 4096)
+					for {
+						n, src, rErr := relay.ReadFromUDP(buf)
+						if rErr != nil {
+							return
+						}
+						if n < 10 || buf[3] != 0x01 {
+							continue
+						}
+						cp := &net.UDPAddr{IP: append(net.IP(nil), src.IP...), Port: src.Port}
+						clientAddr.Store(cp)
+						dstIP := net.IPv4(buf[4], buf[5], buf[6], buf[7])
+						dstPort := int(binary.BigEndian.Uint16(buf[8:10]))
+						_, _ = outUDP.WriteToUDP(buf[10:n], &net.UDPAddr{IP: dstIP, Port: dstPort})
+					}
+				}
+			}(c)
+		}
+	}()
+
+	return tcpLn.Addr().(*net.TCPAddr).Port, func() {
+		_ = tcpLn.Close()
+	}
+}
+
+func TestGuiWindowsLocalProxyPoolDPAPIIMEIBindingAndUDPProbe(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer srv.Close()
+
+	dnsAddr, closeDNS := startLocalTestDNSServer(t)
+	defer closeDNS()
+	socksPort, closeSOCKS := startLocalTestSOCKS5UDPServer(t)
+	defer closeSOCKS()
+
+	pipeStub := &testLocalPipeStub{}
+	pipeStub.status.Readers = []localReaderStatus{{
+		ReaderName:   "EMV Smartcard Reader 0",
+		ATRPresent:   true,
+		CardPresent:  true,
+		CardID:       "8944110000000002420",
+		SharingState: "local",
+	}}
+
+	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, pipeStub)
+	defer cleanup()
+
+	dpapiPath := filepath.Join(t.TempDir(), "local-proxy-pool.dpapi")
+	var protectCalls atomic.Int32
+	store := newDPAPIProxyPoolStore(
+		dpapiPath,
+		func(plain []byte) ([]byte, error) {
+			protectCalls.Add(1)
+			return protectUserDPAPI(plain)
+		},
+		unprotectUserDPAPI,
+	)
+	store.probeOpts = &clientproxy.ProbeOptions{
+		DNSServers: []string{dnsAddr},
+		CheckExit:  false,
+		Timeout:    5 * time.Second,
+	}
+	ws.setProxyPoolStore(store)
+
+	// Zero idle writes on load & render before first mutation.
+	ws.refreshLocalStatusNow(t.Context())
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+	})
+	if _, err := os.Stat(dpapiPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected zero idle writes before mutation, stat err=%v", err)
+	}
+
+	// Tap "+ 添加代理" to verify modal opens cleanly, then dismiss.
+	doFyneUIAndWait(func() {
+		test.Tap(ws.proxyAddBtn)
+	})
+	var modalCount int
+	doFyneUIAndWait(func() {
+		modalCount = len(window.Canvas().Overlays().List())
+		for _, ov := range window.Canvas().Overlays().List() {
+			ov.Hide()
+		}
+	})
+	if modalCount == 0 {
+		t.Fatal("expected Add Local Proxy modal overlay")
+	}
+
+	// Upsert two profiles (1 SOCKS5 with secret password, 1 sing-box node URI) and probe UDP.
+	const secretPass = "dpapi-never-plaintext-secret-9921"
+	ukProf, err := store.UpsertProfile(clientproxy.Profile{
+		Name:  "UK Local Node",
+		Type:  clientproxy.ProfileTypeNode,
+		Value: fmt.Sprintf("socks5://127.0.0.1:%d#UK%%20Local", socksPort),
+	})
+	if err != nil {
+		t.Fatalf("UpsertProfile ukProf: %v", err)
+	}
+	authProf, err := store.UpsertProfile(clientproxy.Profile{
+		Name:     "Auth SOCKS5",
+		Type:     clientproxy.ProfileTypeSOCKS5,
+		Server:   "127.0.0.1",
+		Port:     socksPort,
+		Username: "operator",
+		Password: secretPass,
+	})
+	if err != nil {
+		t.Fatalf("UpsertProfile authProf: %v", err)
+	}
+
+	// Verify DPAPI ciphertext on disk contains zero plaintext credentials and zero idle writes on identical upsert.
+	diskBytes, err := os.ReadFile(dpapiPath)
+	if err != nil {
+		t.Fatalf("ReadFile dpapiPath: %v", err)
+	}
+	if bytes.Contains(diskBytes, []byte(secretPass)) || bytes.Contains(diskBytes, []byte("UK Local Node")) {
+		t.Fatal("DPAPI proxy pool file leaked plaintext proxy fields on disk")
+	}
+	writesBeforeNoop := protectCalls.Load()
+	if _, err := store.UpsertProfile(authProf); err != nil {
+		t.Fatalf("idempotent UpsertProfile: %v", err)
+	}
+	if protectCalls.Load() != writesBeforeNoop {
+		t.Fatalf("unchanged UpsertProfile triggered unnecessary DPAPI disk write (%d -> %d)", writesBeforeNoop, protectCalls.Load())
+	}
+
+	// Probe UDP over embedded sing-box bridge against local test SOCKS5 + DNS server.
+	probeRes := store.ProbeProfile(t.Context(), ukProf, false)
+	if !probeRes.OK || !probeRes.TCPOK || !probeRes.UDPOK {
+		t.Fatalf("ProbeProfile failed: %+v", probeRes)
+	}
+
+	// Exercise GUI controls: refresh options, auto-target single PC/SC SIM, generate IMEI, select UK proxy, save binding.
+	doFyneUIAndWait(func() {
+		ws.invalidateProxyPoolRender()
+	})
+	doFyneUIAndWait(func() {
+		test.Tap(ws.proxyGenIMEIBtn)
+	})
+	genIMEI := strings.TrimSpace(ws.proxyIMEIEntry.Text)
+	if len(genIMEI) != 15 || clientproxy.ValidateIMEI(genIMEI) != nil {
+		t.Fatalf("proxyGenIMEIBtn produced invalid IMEI %q", genIMEI)
+	}
+
+	var ukOptionLabel string
+	for _, opt := range ws.proxyEgressSelect.Options {
+		if strings.Contains(opt, "UK Local Node") {
+			ukOptionLabel = opt
+			break
+		}
+	}
+	if ukOptionLabel == "" {
+		t.Fatalf("UK Local Node missing from proxyEgressSelect options: %v", ws.proxyEgressSelect.Options)
+	}
+	doFyneUIAndWait(func() {
+		ws.proxyEgressSelect.SetSelected(ukOptionLabel)
+		test.Tap(ws.proxySaveBindingBtn)
+	})
+
+	// Verify persisted round-trip in a brand-new dpapiProxyPoolStore reading the encrypted file.
+	reloaded := newDPAPIProxyPoolStore(dpapiPath, protectUserDPAPI, unprotectUserDPAPI)
+	gotIMEI, gotProxyID, gotProf, err := reloaded.ResolveForCard("8944110000000002420", "")
+	if err != nil || gotIMEI != genIMEI || gotProxyID != ukProf.ID || gotProf == nil {
+		t.Fatalf("reloaded ResolveForCard mismatch: imei=%q proxyID=%q prof=%v err=%v", gotIMEI, gotProxyID, gotProf, err)
+	}
+
+	// Bound profile deletion must be refused until unbound.
+	if err := reloaded.DeleteProfile(ukProf.ID); !errors.Is(err, clientproxy.ErrProfileInUse) {
+		t.Fatalf("expected ErrProfileInUse deleting bound profile, got %v", err)
+	}
+	if err := reloaded.RemoveIMEIBinding(genIMEI); err != nil {
+		t.Fatalf("RemoveIMEIBinding: %v", err)
+	}
+	if err := reloaded.DeleteProfile(ukProf.ID); err != nil {
+		t.Fatalf("DeleteProfile after unbind: %v", err)
+	}
+
+	// Fail-closed: corrupting DPAPI ciphertext must refuse reads and refuse overwrites.
+	if err := os.WriteFile(dpapiPath, []byte("not-valid-dpapi-base64!!!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptStore := newDPAPIProxyPoolStore(dpapiPath, protectUserDPAPI, unprotectUserDPAPI)
+	if _, err := corruptStore.Snapshot(); err == nil {
+		t.Fatal("expected Snapshot error on corrupt DPAPI file")
+	}
+	if err := corruptStore.SaveBinding("", genIMEI, clientproxy.ModeDirect); err == nil {
+		t.Fatal("expected SaveBinding to fail closed rather than overwrite corrupt DPAPI file")
 	}
 }

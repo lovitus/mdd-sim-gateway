@@ -52,6 +52,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 )
 
 type cCallbacksAdapter struct {
@@ -395,6 +397,30 @@ func mdd_vowifi_resolve_carrier_compat(cfgJSON *C.char) *C.char {
 		"user_agent":          res.UserAgent,
 		"visited_network_id":  res.VisitedNetworkID,
 	})
+}
+
+//export mdd_proxy_test
+func mdd_proxy_test(handle C.int64_t, reqJSON *C.char) *C.char {
+	defer func() { _ = recover() }()
+	var req struct {
+		Profile    clientproxy.Profile `json:"profile"`
+		CheckExit  bool                `json:"check_exit"`
+		DnsServers []string            `json:"dns_servers,omitempty"`
+	}
+	if reqJSON != nil {
+		if raw := C.GoString(reqJSON); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return jsonErr(err)
+			}
+		}
+	}
+	if int64(handle) > 0 {
+		if entry, rt, ok := acquireRuntime(int64(handle)); ok {
+			defer releaseRuntime(entry)
+			return jsonOK(rt.TestProxyProfile(req.Profile, req.CheckExit))
+		}
+	}
+	return jsonOK(TestProxyProfileStandalone(req.Profile, req.CheckExit, req.DnsServers))
 }
 
 //export mdd_vowifi_register

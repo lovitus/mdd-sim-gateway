@@ -36,6 +36,8 @@ func (ws *windowsDesktopWorkspace) buildDevicesTab() fyne.CanvasObject {
 		container.NewHBox(rescanBtn),
 		ws.localReadersBox,
 		widget.NewSeparator(),
+		ws.buildProxyPoolSection(),
+		widget.NewSeparator(),
 		guiLabel("Modem & 4G Isolation (Fail-Closed WFP)", true),
 		ws.dataGuardLabel,
 		container.NewHBox(verifyGuardBtn),

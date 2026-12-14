@@ -71,8 +71,11 @@ public final class SettingsFragment extends Fragment {
 
     private String currentDepsKey() {
         if (bridge == null) return "";
+        LocalVowifiController lv = bridge.localVowifi();
+        String localCard = (lv == null || lv.state().simIdentity == null) ? "" : lv.state().simIdentity.iccid;
         return (bridge.usbPreferences() != null) + "|"
-            + (bridge.localVowifi() != null) + "|"
+            + (lv != null) + "|"
+            + localCard + "|"
             + bridge.isLoggedIn() + "|"
             + bridge.savedConfig().optString("server");
     }
@@ -191,9 +194,10 @@ public final class SettingsFragment extends Fragment {
             content.addView(usbCard);
         }
 
-        // 3. Local VoWiFi Carrier Overrides Card
+        // 3. Local Proxy Pool & Carrier Overrides Cards
         LocalVowifiController lv = bridge.localVowifi();
         if (lv != null) {
+            LocalProxyPoolCardBuilder.addCard(this, c, content, bridge, lv, this::render);
             LocalVowifiController.Overrides ov = lv.getOverrides();
             LinearLayout lvCard = ThemeTokens.surfaceCard(c);
             lvCard.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_settings_section));

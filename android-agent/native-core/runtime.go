@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/mobilevowifi"
 )
 
@@ -50,9 +51,11 @@ type VoWiFiRegisterConfig struct {
 	AccessType        string   `json:"access_type,omitempty"`
 	UserEqualsPhone   bool     `json:"user_equals_phone,omitempty"`
 	SIPNetwork        string   `json:"sip_network,omitempty"`
-	Codec             string   `json:"codec,omitempty"`
-	MediaBufferMS     int      `json:"media_buffer_ms,omitempty"`
-	DnsServers        []string `json:"dns_servers,omitempty"`
+	Codec             string               `json:"codec,omitempty"`
+	MediaBufferMS     int                  `json:"media_buffer_ms,omitempty"`
+	DnsServers        []string             `json:"dns_servers,omitempty"`
+	ProxyURL          string               `json:"proxy_url,omitempty"`
+	ProxyProfile      *clientproxy.Profile `json:"proxy_profile,omitempty"`
 }
 
 type Runtime struct {
@@ -431,6 +434,8 @@ func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
 		SIPNetwork:        cfg.SIPNetwork,
 		Codec:             cfg.Codec,
 		MediaBufferMS:     cfg.MediaBufferMS,
+		ProxyURL:          cfg.ProxyURL,
+		ProxyProfile:      cfg.ProxyProfile,
 	}
 	if r != nil {
 		out.SIMAuth = newLocalSIMAKA(r.lockedApdu())
@@ -446,4 +451,39 @@ func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
 
 func ResolveVoWiFiCarrierCompat(cfg VoWiFiRegisterConfig) mobilevowifi.CarrierCompatResult {
 	return mobilevowifi.ResolveCarrierCompat(toMobileConfig(cfg, nil))
+}
+
+func (r *Runtime) TestProxyProfile(profile clientproxy.Profile, checkExit bool) clientproxy.TestResult {
+	ctx, cancel := r.opCtx(15 * time.Second)
+	defer cancel()
+	var resolver clientproxy.HostResolveFunc
+	if r != nil && r.dns != nil {
+		resolver = r.dns.ResolveContext
+	}
+	return clientproxy.TestProfile(ctx, profile, clientproxy.ProbeOptions{
+		HostResolver: resolver,
+		Timeout:      12 * time.Second,
+		CheckExit:    checkExit,
+	})
+}
+
+func TestProxyProfileStandalone(profile clientproxy.Profile, checkExit bool, dnsServers []string) clientproxy.TestResult {
+	globalDnsMu.RLock()
+	active := globalDnsBridge
+	globalDnsMu.RUnlock()
+
+	var resolver clientproxy.HostResolveFunc
+	if active != nil {
+		resolver = active.ResolveContext
+	} else if len(dnsServers) > 0 {
+		tmpBridge := NewDnsBridge(nil, dnsServers)
+		resolver = tmpBridge.ResolveContext
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+	defer cancel()
+	return clientproxy.TestProfile(ctx, profile, clientproxy.ProbeOptions{
+		HostResolver: resolver,
+		Timeout:      12 * time.Second,
+		CheckExit:    checkExit,
+	})
 }

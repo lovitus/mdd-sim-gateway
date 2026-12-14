@@ -633,6 +633,15 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiResolveCarrierC
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeProxyTest(JNIEnv *env, jclass clazz, jlong handle, jstring reqJson) {
+    (void)clazz;
+    const char *c_req = reqJson != NULL ? (*env)->GetStringUTFChars(env, reqJson, NULL) : "{}";
+    char *res = mdd_proxy_test((int64_t)handle, (char *)c_req);
+    if (reqJson != NULL) (*env)->ReleaseStringUTFChars(env, reqJson, c_req);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiStatus(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
     return take_go_string(env, mdd_vowifi_status((int64_t)handle));
