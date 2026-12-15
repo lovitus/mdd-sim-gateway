@@ -206,6 +206,7 @@ public final class LocalVowifiController {
         public final String mcc;
         public final String mnc;
         public final String msisdn;
+        public final String smsc;
         public final String epdgFqdn;
         public final boolean pinRequired;
         public final String errorCode;
@@ -222,11 +223,18 @@ public final class LocalVowifiController {
         public SimIdentity(String iccid, String imsi, String mcc, String mnc,
                            String msisdn, String epdgFqdn, boolean pinRequired, String errorCode,
                            String efSpn, String efGid1, String efGid2, String carrierProfile) {
+            this(iccid, imsi, mcc, mnc, msisdn, "", epdgFqdn, pinRequired, errorCode, efSpn, efGid1, efGid2, carrierProfile);
+        }
+
+        public SimIdentity(String iccid, String imsi, String mcc, String mnc,
+                           String msisdn, String smsc, String epdgFqdn, boolean pinRequired, String errorCode,
+                           String efSpn, String efGid1, String efGid2, String carrierProfile) {
             this.iccid = iccid == null ? "" : iccid;
             this.imsi = imsi == null ? "" : imsi;
             this.mcc = mcc == null ? "" : mcc;
             this.mnc = mnc == null ? "" : mnc;
             this.msisdn = msisdn == null ? "" : msisdn;
+            this.smsc = smsc == null ? "" : smsc;
             this.epdgFqdn = epdgFqdn == null ? "" : epdgFqdn;
             this.pinRequired = pinRequired;
             this.errorCode = errorCode == null ? "" : errorCode;
@@ -244,6 +252,7 @@ public final class LocalVowifiController {
                 obj.optString("mcc"),
                 obj.optString("mnc"),
                 obj.optString("msisdn"),
+                obj.optString("smsc"),
                 obj.optString("epdg_fqdn"),
                 obj.optBoolean("pin_required"),
                 obj.optString("error_code"),
@@ -424,6 +433,7 @@ public final class LocalVowifiController {
     private final ReconnectScheduler scheduler;
     private volatile java.util.function.BooleanSupplier externalCallBusyCheck;
     private boolean callOperationInFlight;
+    private String locallyCanceledDialId = "";
 
     private boolean desiredRegistered;
     private String desiredReaderKey = "";
@@ -912,6 +922,7 @@ public final class LocalVowifiController {
         if (!sim.mcc.isEmpty()) cfg.put("mcc", sim.mcc);
         if (!sim.mnc.isEmpty()) cfg.put("mnc", sim.mnc);
         if (!sim.mcc.isEmpty() && !sim.mnc.isEmpty()) cfg.put("hplmn", sim.mcc + sim.mnc);
+        if (!sim.smsc.isEmpty()) cfg.put("smsc", sim.smsc);
         if (!sim.efSpn.isEmpty()) cfg.put("ef_spn", sim.efSpn);
         if (!sim.efGid1.isEmpty()) cfg.put("ef_gid1", sim.efGid1);
         if (!sim.efGid2.isEmpty()) cfg.put("ef_gid2", sim.efGid2);
@@ -1214,11 +1225,14 @@ public final class LocalVowifiController {
 
     public ActiveCall dial(String callee) throws Exception {
         String target = normalizeDialTarget(callee);
+        long handle;
+        String callId = UUID.randomUUID().toString();
+        long dialStartedMs = System.currentTimeMillis();
+        ActiveCall dialingCall = new ActiveCall(callId, target, "out", "DIALING", dialStartedMs);
         synchronized (callOpLock) {
             if (isExternalCallBusy()) {
                 throw new IllegalStateException("Another call is currently active");
             }
-            long handle;
             synchronized (stateLock) {
                 if (activeCall != null || pendingIncoming != null || callOperationInFlight) {
                     throw new IllegalStateException("Local VoWiFi call is already active or ringing");
@@ -1227,38 +1241,102 @@ public final class LocalVowifiController {
                 if (handle <= 0 || !imsRegistered) {
                     throw new IllegalStateException("Local VoWiFi is not registered");
                 }
+                locallyCanceledDialId = "";
                 callOperationInFlight = true;
+                activeCall = dialingCall;
             }
-
-            String callId = UUID.randomUUID().toString();
             try {
                 startAudioBridgeLocked(handle);
-                JSONObject resp = parseOkJson(bridge.vowifiDial(handle, callId, target), "Local VoWiFi dial failed");
-                String confirmedId = resp.optString("call_id", callId);
-                ActiveCall call = new ActiveCall(confirmedId, target, "out", "DIALING", System.currentTimeMillis());
-                boolean stillRegistered;
+            } catch (Exception audioErr) {
                 synchronized (stateLock) {
-                    stillRegistered = runtimeHandle == handle && imsRegistered;
-                    if (stillRegistered) {
-                        activeCall = call;
+                    if (activeCall != null && activeCall.callId.equals(callId)) {
+                        activeCall = null;
                     }
-                }
-                if (!stillRegistered) {
-                    try {
-                        bridge.vowifiHangup(handle, confirmedId);
-                    } catch (RuntimeException ignored) {
-                    }
-                    throw new IOException("Local VoWiFi unregistered during dial");
-                }
-                notifyListeners();
-                return call;
-            } catch (Exception failure) {
-                closeAudioBridge();
-                throw failure;
-            } finally {
-                synchronized (stateLock) {
                     callOperationInFlight = false;
                 }
+                closeAudioBridge();
+                notifyListeners();
+                throw audioErr;
+            }
+        }
+
+        // Release callOpLock before the blocking INVITE JNI call so hangup() during
+        // ringing can immediately invoke bridge.vowifiHangup -> SIP CANCEL.
+        try {
+            notifyListeners();
+            JSONObject resp = parseOkJson(bridge.vowifiDial(handle, callId, target), "Local VoWiFi dial failed");
+            String confirmedId = resp.optString("call_id", callId);
+            boolean stillRegistered;
+            boolean endedDuringDial = false;
+            ActiveCall resolvedCall = null;
+            synchronized (stateLock) {
+                if (callId.equals(locallyCanceledDialId)) {
+                    locallyCanceledDialId = "";
+                    endedDuringDial = true;
+                }
+                stillRegistered = runtimeHandle == handle && imsRegistered;
+                if (!stillRegistered) {
+                    if (activeCall != null && (activeCall.callId.equals(callId) || activeCall.callId.equals(confirmedId))) {
+                        activeCall = null;
+                    }
+                } else if (activeCall == null || endedDuringDial) {
+                    endedDuringDial = true;
+                    if (activeCall != null && (activeCall.callId.equals(callId) || activeCall.callId.equals(confirmedId))) {
+                        activeCall = null;
+                    }
+                } else if (activeCall.callId.equals(callId) || activeCall.callId.equals(confirmedId)) {
+                    activeCall = new ActiveCall(confirmedId, target, "out", "ACTIVE", activeCall.startedAtMs);
+                    resolvedCall = activeCall;
+                } else {
+                    resolvedCall = activeCall;
+                }
+            }
+            if (!stillRegistered) {
+                try {
+                    bridge.vowifiHangup(handle, confirmedId);
+                } catch (RuntimeException ignored) {
+                }
+                closeAudioBridge();
+                notifyListeners();
+                throw new IOException("Local VoWiFi unregistered during dial");
+            }
+            if (endedDuringDial) {
+                closeAudioBridge();
+                notifyListeners();
+                return null;
+            }
+            notifyListeners();
+            return resolvedCall != null
+                ? resolvedCall
+                : new ActiveCall(confirmedId, target, "out", "ACTIVE", dialStartedMs);
+        } catch (Exception failure) {
+            boolean wasLocallyCanceled;
+            List<LocalCallRecord> callsSnap = null;
+            List<LocalSmsRecord> smsSnap = null;
+            synchronized (stateLock) {
+                wasLocallyCanceled = callId.equals(locallyCanceledDialId);
+                if (wasLocallyCanceled) {
+                    locallyCanceledDialId = "";
+                }
+                if (activeCall != null && activeCall.callId.equals(callId)) {
+                    if (!wasLocallyCanceled) {
+                        recordCallHistoryLocked(callId, target, "out", "failed", dialStartedMs);
+                        callsSnap = new ArrayList<>(callHistory);
+                        smsSnap = new ArrayList<>(smsMessages);
+                    }
+                    activeCall = null;
+                }
+            }
+            closeAudioBridge();
+            persistHistory(callsSnap, smsSnap);
+            notifyListeners();
+            if (wasLocallyCanceled) {
+                return null;
+            }
+            throw failure;
+        } finally {
+            synchronized (stateLock) {
+                callOperationInFlight = false;
             }
         }
     }
@@ -1352,6 +1430,9 @@ public final class LocalVowifiController {
             synchronized (stateLock) {
                 handle = runtimeHandle;
                 current = activeCall;
+                if (current != null && "DIALING".equals(current.phase)) {
+                    locallyCanceledDialId = current.callId;
+                }
             }
             closeAudioBridge();
             if (handle > 0 && current != null) {
@@ -1422,15 +1503,49 @@ public final class LocalVowifiController {
             }
         }
         String messageId = UUID.randomUUID().toString();
-        parseOkJson(bridge.vowifiSendSms(handle, messageId, target, body), "Local VoWiFi SMS failed");
-        LocalSmsRecord record = new LocalSmsRecord(
-            messageId, "submitted", target, body, "submitted", cardId, System.currentTimeMillis()
+        long nowMs = System.currentTimeMillis();
+        LocalSmsRecord initial = new LocalSmsRecord(
+            messageId, "submitted", target, body, "submitted", cardId, nowMs
         );
+        synchronized (stateLock) {
+            smsMessages.add(0, initial);
+            if (smsMessages.size() > LocalHistoryStore.MAX_SMS) smsMessages.remove(smsMessages.size() - 1);
+        }
+        notifyListeners();
+        try {
+            parseOkJson(bridge.vowifiSendSms(handle, messageId, target, body), "Local VoWiFi SMS failed");
+        } catch (Exception sendErr) {
+            List<LocalCallRecord> callsSnap = null;
+            List<LocalSmsRecord> smsSnap = null;
+            synchronized (stateLock) {
+                for (int i = 0; i < smsMessages.size(); i++) {
+                    LocalSmsRecord cur = smsMessages.get(i);
+                    if (cur.messageId.equals(messageId)) {
+                        if ("failed".equals(cur.state)) {
+                            callsSnap = new ArrayList<>(callHistory);
+                            smsSnap = new ArrayList<>(smsMessages);
+                        } else {
+                            smsMessages.remove(i);
+                        }
+                        break;
+                    }
+                }
+            }
+            persistHistory(callsSnap, smsSnap);
+            notifyListeners();
+            throw sendErr;
+        }
+        LocalSmsRecord record = initial;
         List<LocalCallRecord> callsSnap;
         List<LocalSmsRecord> smsSnap;
         synchronized (stateLock) {
-            smsMessages.add(0, record);
-            if (smsMessages.size() > LocalHistoryStore.MAX_SMS) smsMessages.remove(smsMessages.size() - 1);
+            for (int i = 0; i < smsMessages.size(); i++) {
+                LocalSmsRecord cur = smsMessages.get(i);
+                if (cur.messageId.equals(messageId)) {
+                    record = cur;
+                    break;
+                }
+            }
             callsSnap = new ArrayList<>(callHistory);
             smsSnap = new ArrayList<>(smsMessages);
         }
@@ -1627,8 +1742,10 @@ public final class LocalVowifiController {
                     case "call_active": {
                         String cid = ev.optString("call_id");
                         if (activeCall != null && (cid.isEmpty() || cid.equals(activeCall.callId))) {
+                            long connectedAtMs = "ACTIVE".equals(activeCall.phase)
+                                ? activeCall.startedAtMs : System.currentTimeMillis();
                             activeCall = new ActiveCall(activeCall.callId, activeCall.peer,
-                                activeCall.direction, "ACTIVE", activeCall.startedAtMs);
+                                activeCall.direction, "ACTIVE", connectedAtMs);
                         } else if (!cid.isEmpty() && !isExternalCallBusy()) {
                             String peer = ev.optString("callee", ev.optString("caller"));
                             activeCall = new ActiveCall(cid, peer, "out", "ACTIVE", System.currentTimeMillis());
@@ -1638,6 +1755,12 @@ public final class LocalVowifiController {
                     case "call_ended": {
                         String cid = ev.optString("call_id");
                         String code = ev.optString("code", "ended");
+                        if ("failed".equals(code)) {
+                            try {
+                                android.util.Log.w("MddLocalVoWiFi", "Local call ended with fault: " + ev.optString("detail", code));
+                            } catch (Throwable ignored) {
+                            }
+                        }
                         if (pendingIncoming != null && (cid.isEmpty() || cid.equals(pendingIncoming.callId))) {
                             recordCallHistoryLocked(pendingIncoming.callId, pendingIncoming.caller, "in",
                                 "rejected".equals(code) ? "rejected" : "missed", pendingIncoming.observedAtMs);
@@ -1674,9 +1797,21 @@ public final class LocalVowifiController {
                         for (int i = 0; i < smsMessages.size(); i++) {
                             LocalSmsRecord r = smsMessages.get(i);
                             if (r.messageId.equals(msgId)) {
-                                smsMessages.set(i, new LocalSmsRecord(r.messageId, r.kind, r.peer, r.body,
-                                    "failed".equalsIgnoreCase(st) ? "failed" : "delivered", r.cardId, r.observedAtMs));
-                                historyChanged = true;
+                                String nextState;
+                                if ("failed".equalsIgnoreCase(st) || "error".equalsIgnoreCase(st)) {
+                                    nextState = "failed";
+                                } else if ("delivered".equalsIgnoreCase(st)) {
+                                    nextState = "delivered";
+                                } else {
+                                    // SIP 202 ("submitted"/"accepted") is not RP-ACK delivery confirmation.
+                                    nextState = ("delivered".equals(r.state) || "failed".equals(r.state))
+                                        ? r.state : "submitted";
+                                }
+                                if (!nextState.equals(r.state)) {
+                                    smsMessages.set(i, new LocalSmsRecord(r.messageId, r.kind, r.peer, r.body,
+                                        nextState, r.cardId, r.observedAtMs));
+                                    historyChanged = true;
+                                }
                                 break;
                             }
                         }

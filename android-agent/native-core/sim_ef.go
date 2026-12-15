@@ -18,6 +18,7 @@ type SIMIdentity struct {
 	MCC              string   `json:"mcc,omitempty"`
 	MNC              string   `json:"mnc,omitempty"`
 	MSISDN           string   `json:"msisdn,omitempty"`
+	SMSC             string   `json:"smsc,omitempty"`
 	SPN              string   `json:"ef_spn,omitempty"`
 	GID1             string   `json:"ef_gid1,omitempty"`
 	GID2             string   `json:"ef_gid2,omitempty"`
@@ -90,6 +91,9 @@ func ReadSIMIdentity(transport ApduTransport) (SIMIdentity, error) {
 	if msisdn, err := readEFMSISDN(transport); err == nil {
 		out.MSISDN = msisdn
 	}
+	if smsc, err := readEFSMSP(transport); err == nil {
+		out.SMSC = smsc
+	}
 
 	if spnRaw, err := readTransparentEFAutoLen(transport, 0x6F46); err == nil {
 		out.SPN = decodeEFSPN(spnRaw)
@@ -104,6 +108,13 @@ func ReadSIMIdentity(transport ApduTransport) (SIMIdentity, error) {
 	if ust, err := readTransparentEFAutoLen(transport, 0x6F38); err == nil {
 		out.USTEPDGSelection = serviceBitmapEnabled(ust, 87)
 		out.USTIMSConfig = serviceBitmapEnabled(ust, 95)
+	}
+	if out.SMSC == "" {
+		if selectFile(transport, 0x3F00) == nil && selectFile(transport, 0x7F10) == nil {
+			if smsc, err := readEFSMSP(transport); err == nil {
+				out.SMSC = smsc
+			}
+		}
 	}
 
 	if epdg, err := mobilevowifi.DeriveEPDGFQDN(out.MCC, out.MNC); err == nil {
@@ -331,6 +342,37 @@ func readEFMSISDN(transport ApduTransport) (string, error) {
 	}
 	alphaLen := recLen - 14
 	return decodeTONNPIBCD(rec[alphaLen : alphaLen+12])
+}
+
+// readEFSMSP reads EF_SMSP (0x6F42) per 3GPP TS 31.102 §4.2.27 and extracts
+// the TS-Service Centre Address from the first populated record.
+func readEFSMSP(transport ApduTransport) (string, error) {
+	fcp, sw1, sw2, err := exchangeAPDU(transport, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x6F, 0x42, 0x00})
+	if err != nil {
+		return "", err
+	}
+	if !isStatusSelectOK(sw1, sw2) {
+		return "", &apduStatusError{op: "select EF_SMSP", sw1: sw1, sw2: sw2}
+	}
+	recLen := linearFixedRecordLen(fcp)
+	if recLen < 28 || recLen > 255 {
+		return "", errors.New("invalid EF_SMSP record length")
+	}
+	alphaLen := recLen - 28
+	for recNo := 1; recNo <= 4; recNo++ {
+		rec, rSw1, rSw2, txErr := exchangeAPDU(transport, []byte{0x00, 0xB2, byte(recNo), 0x04, byte(recLen)})
+		if txErr != nil || !isStatusOK(rSw1, rSw2) || len(rec) < recLen {
+			break
+		}
+		// TS 31.102 §4.2.27: Parameter Indicators bit 2 == 0 means SC Address is present.
+		if (rec[alphaLen] & 0x02) != 0 {
+			continue
+		}
+		if smsc, decErr := decodeTONNPIBCD(rec[alphaLen+13 : alphaLen+25]); decErr == nil && smsc != "" {
+			return smsc, nil
+		}
+	}
+	return "", errors.New("EF_SMSP service centre unavailable")
 }
 
 func readLinearFixedEFAll(transport ApduTransport, fid uint16, maxRecords int) ([][]byte, error) {

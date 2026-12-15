@@ -831,6 +831,7 @@ func BuildMessageRequest(cfg DialogRequestConfig, contentType string, body []byt
 	msg.Headers["Accept"] = "text/plain, application/vnd.3gpp.sms"
 	msg.Headers["P-Preferred-Service"] = "urn:urn-7:3gpp-service.ims.icsi.sms"
 	msg.Headers["Accept-Contact"] = "*;+g.3gpp.smsip"
+	msg.Headers["Request-Disposition"] = "no-fork"
 	if contactURI := firstNonEmpty(cfg.ContactURI, cfg.Registration.ContactURI); contactURI != "" {
 		msg.Headers["Contact"] = "<" + contactURI + ">"
 	}

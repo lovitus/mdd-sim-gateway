@@ -77,6 +77,7 @@ type Client struct {
 
 	runtime         *mobileRuntime
 	activeCall      *activeCallState
+	pendingDial     *pendingDialState
 	startCancel     context.CancelFunc
 	startDone       chan struct{}
 	uplinkFIFO      []byte
@@ -91,6 +92,13 @@ type activeCallState struct {
 	stream   callStream
 	stopPump context.CancelFunc
 	pumpDone chan struct{}
+}
+
+type pendingDialState struct {
+	callID   string
+	cancel   context.CancelFunc
+	done     chan struct{}
+	canceled bool
 }
 
 type mobileRuntime struct {
@@ -353,6 +361,8 @@ func (c *Client) Status() Status {
 	}
 	if c.activeCall != nil {
 		status.ActiveCallID = c.activeCall.callID
+	} else if c.pendingDial != nil {
+		status.ActiveCallID = c.pendingDial.callID
 	}
 	if c.runtime != nil && (c.state == "running" || c.state == "failed") {
 		if fault := c.runtime.core.Fault(); fault != nil {
@@ -533,7 +543,7 @@ func (c *Client) Register(ctx context.Context) error {
 		IKETimeout: cfg.IKETimeout, SIPTimeout: cfg.SIPTimeout, CloseTimeout: cfg.CloseTimeout,
 		RekeyMinutes: cfg.RekeyMinutes, IKERekeyMinutes: cfg.IKERekeyMinutes, MTU: cfg.MTU,
 		SIPNetwork: cfg.SIPNetwork, SIPServer: cfg.SIPServer, SIPExpires: cfg.SIPExpires,
-		Codec: media.Codec(cfg.Codec),
+		Codec:     media.Codec(cfg.Codec),
 		UserAgent: cfg.UserAgent, AccessNetworkInfo: cfg.AccessNetworkInfo,
 		VisitedNetworkID: cfg.VisitedNetworkID, AccessType: cfg.AccessType, UserEqualsPhone: cfg.UserEqualsPhone,
 		UpdatePCSCF: func(addresses []string) { c.observePeerPCSCF(peerEpoch, addresses) },
@@ -553,7 +563,7 @@ func (c *Client) Register(ctx context.Context) error {
 			r.Inbound.SetCallAvailability(func() bool {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				return c.state == "running" && c.runtime == rt && c.activeCall == nil && rt.core.Fault() == nil && !r.Peer.NeedsRebind()
+				return c.state == "running" && c.runtime == rt && c.activeCall == nil && c.pendingDial == nil && rt.core.Fault() == nil && !r.Peer.NeedsRebind()
 			})
 		},
 	})
@@ -609,12 +619,24 @@ func (c *Client) Unregister(ctx context.Context) error {
 	startCancel := c.startCancel
 	startDone := c.startDone
 	c.startCancel = nil
+	pending := c.pendingDial
+	if pending != nil {
+		pending.canceled = true
+	}
 	rt := c.runtime
 	active := c.activeCall
 	c.activeCall = nil
 	c.runtime = nil
 	c.mu.Unlock()
 
+	if pending != nil {
+		pending.cancel()
+		select {
+		case <-pending.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if startCancel != nil {
 		startCancel()
 	}
@@ -667,23 +689,45 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 		c.mu.Unlock()
 		return "", ErrNotRegistered
 	}
-	if c.activeCall != nil {
+	if c.activeCall != nil || c.pendingDial != nil {
 		c.mu.Unlock()
 		return "", ErrCallBusy
 	}
+	codec, err := parseCodec(c.cfg.Codec)
+	if err != nil {
+		c.mu.Unlock()
+		return "", err
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	pending := &pendingDialState{
+		callID: callID,
+		cancel: dialCancel,
+		done:   make(chan struct{}),
+	}
+	c.pendingDial = pending
 	rt := c.runtime
 	c.mu.Unlock()
 
-	codec, err := parseCodec(c.cfg.Codec)
-	if err != nil {
-		return "", err
-	}
-	mediaCall, result, err := swuruntime.StartCallWithRecovery(&rt.core, ctx, func(reg runtimehost.IMSRegistrationResult) (callStream, bool, voicehost.OutboundCallResult, error) {
+	defer func() {
+		dialCancel()
+		c.mu.Lock()
+		if c.pendingDial == pending {
+			c.pendingDial = nil
+		}
+		c.mu.Unlock()
+		close(pending.done)
+	}()
+
+	mediaCall, result, err := swuruntime.StartCallWithRecovery(&rt.core, dialCtx, func(reg runtimehost.IMSRegistrationResult) (*ims.MediaCall, bool, voicehost.OutboundCallResult, error) {
 		agent, agentErr := ims.NewOutboundAgent(reg)
 		if agentErr != nil {
 			return nil, false, voicehost.OutboundCallResult{}, agentErr
 		}
-		started, res, callErr := ims.StartMediaCall(ctx, agent, rt.stack, ims.MediaCallConfig{
+		var outboundBinding *imsinbound.OutboundCallBinding
+		if rt.inbound != nil {
+			outboundBinding = rt.inbound.TrackOutboundCall(callID, agent)
+		}
+		started, res, callErr := ims.StartMediaCall(dialCtx, agent, rt.stack, ims.MediaCallConfig{
 			LocalRTP:  net.JoinHostPort(rt.localIP, "0"),
 			LocalRTCP: net.JoinHostPort(rt.localIP, "0"),
 			Codec:     codec,
@@ -694,18 +738,46 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 			Callee:   callee,
 		})
 		if started == nil {
+			if outboundBinding != nil {
+				outboundBinding.Release()
+			}
 			return nil, false, res, callErr
 		}
-		return started, true, res, callErr
+		if callErr != nil || !res.Accepted {
+			if outboundBinding != nil {
+				outboundBinding.Release()
+			}
+			return started, true, res, callErr
+		}
+		if outboundBinding != nil {
+			outboundBinding.Attach(started)
+		}
+		return started, true, res, nil
 	})
+
+	c.mu.Lock()
+	localCanceled := pending.canceled
+	c.mu.Unlock()
+	if localCanceled {
+		if mediaCall != nil {
+			_, _ = mediaCall.End(context.Background())
+		}
+		if err != nil {
+			return "", err
+		}
+		return "", context.Canceled
+	}
 	if err != nil {
+		if mediaCall != nil {
+			_, _ = mediaCall.End(context.Background())
+		}
 		return "", err
 	}
 	if !result.Accepted || mediaCall == nil {
 		return "", fmt.Errorf("call rejected: %s", strings.TrimSpace(result.Reason))
 	}
 
-	if err := c.attachActiveCall(callID, mediaCall, nil); err != nil {
+	if err := c.attachOutboundCall(pending, callID, mediaCall, mediaCall.RemoteEnded()); err != nil {
 		_, _ = mediaCall.End(context.Background())
 		return "", err
 	}
@@ -723,7 +795,7 @@ func (c *Client) Answer(ctx context.Context, callID string) error {
 		c.mu.Unlock()
 		return ErrNotRegistered
 	}
-	if c.activeCall != nil {
+	if c.activeCall != nil || c.pendingDial != nil {
 		c.mu.Unlock()
 		return ErrCallBusy
 	}
@@ -780,18 +852,39 @@ func (c *Client) Hangup(ctx context.Context, callID string) error {
 	callID = strings.TrimSpace(callID)
 	c.mu.Lock()
 	active := c.activeCall
-	if active == nil || (callID != "" && active.callID != callID) {
+	if active != nil {
+		if callID != "" && active.callID != callID {
+			c.mu.Unlock()
+			return ErrCallNotFound
+		}
+		c.activeCall = nil
 		c.mu.Unlock()
-		return ErrCallNotFound
-	}
-	c.activeCall = nil
-	c.mu.Unlock()
 
-	_, err := active.stream.End(ctx)
-	active.stopPump()
-	<-active.pumpDone
-	c.emitEvent(Event{Kind: EventCallEnded, CallID: active.callID, Code: "hangup", Detail: "local_hangup"})
-	return err
+		_, err := active.stream.End(ctx)
+		active.stopPump()
+		<-active.pumpDone
+		c.emitEvent(Event{Kind: EventCallEnded, CallID: active.callID, Code: "hangup", Detail: "local_hangup"})
+		return err
+	}
+	pending := c.pendingDial
+	if pending != nil && (callID == "" || pending.callID == callID) {
+		alreadyCanceled := pending.canceled
+		pending.canceled = true
+		c.mu.Unlock()
+
+		pending.cancel()
+		select {
+		case <-pending.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if !alreadyCanceled {
+			c.emitEvent(Event{Kind: EventCallEnded, CallID: pending.callID, Code: "hangup", Detail: "local_cancel"})
+		}
+		return nil
+	}
+	c.mu.Unlock()
+	return ErrCallNotFound
 }
 
 func (c *Client) SendDTMF(ctx context.Context, callID, signal string, durationMS int) error {
@@ -928,6 +1021,10 @@ func (c *Client) PushUplinkPCM(sampleRate int, pcm []byte) error {
 }
 
 func (c *Client) attachActiveCall(callID string, stream callStream, remoteEnded <-chan struct{}) error {
+	return c.attachOutboundCall(nil, callID, stream, remoteEnded)
+}
+
+func (c *Client) attachOutboundCall(pending *pendingDialState, callID string, stream callStream, remoteEnded <-chan struct{}) error {
 	pumpCtx, stopPump := context.WithCancel(context.Background())
 	active := &activeCallState{
 		callID:   callID,
@@ -936,11 +1033,20 @@ func (c *Client) attachActiveCall(callID string, stream callStream, remoteEnded 
 		pumpDone: make(chan struct{}),
 	}
 	c.mu.Lock()
+	if pending != nil && pending.canceled {
+		c.mu.Unlock()
+		stopPump()
+		close(active.pumpDone)
+		return context.Canceled
+	}
 	if c.activeCall != nil {
 		c.mu.Unlock()
 		stopPump()
 		close(active.pumpDone)
 		return ErrCallBusy
+	}
+	if pending != nil && c.pendingDial == pending {
+		c.pendingDial = nil
 	}
 	c.activeCall = active
 	c.mu.Unlock()
@@ -964,6 +1070,11 @@ func (c *Client) attachActiveCall(callID string, stream callStream, remoteEnded 
 				return
 			case frame, ok := <-pcmCh:
 				if !ok {
+					select {
+					case <-remoteEnded:
+						c.handleRemoteCallEnd(active, "remote_ended")
+					default:
+					}
 					return
 				}
 				if c.cfg.Audio != nil && len(frame.Data) > 0 {
@@ -974,7 +1085,7 @@ func (c *Client) attachActiveCall(callID string, stream callStream, remoteEnded 
 				return
 			case err, ok := <-errCh:
 				if ok && err != nil {
-					c.handleRemoteCallEnd(active, err.Error())
+					c.handleMediaCallFault(active, err)
 					return
 				}
 				errCh = nil
@@ -994,6 +1105,31 @@ func (c *Client) handleRemoteCallEnd(active *activeCallState, reason string) {
 	c.mu.Unlock()
 	active.stopPump()
 	c.emitEvent(Event{Kind: EventCallEnded, CallID: active.callID, Code: "ended", Detail: reason})
+}
+
+func (c *Client) handleMediaCallFault(active *activeCallState, mediaErr error) {
+	c.mu.Lock()
+	if c.activeCall != active {
+		c.mu.Unlock()
+		return
+	}
+	c.activeCall = nil
+	closeTimeout := c.cfg.CloseTimeout
+	c.mu.Unlock()
+
+	active.stopPump()
+	if closeTimeout <= 0 {
+		closeTimeout = 5 * time.Second
+	}
+	endCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	_, _ = active.stream.End(endCtx)
+	cancel()
+
+	detail := "media_fault"
+	if mediaErr != nil && strings.TrimSpace(mediaErr.Error()) != "" {
+		detail = mediaErr.Error()
+	}
+	c.emitEvent(Event{Kind: EventCallEnded, CallID: active.callID, Code: "failed", Detail: detail})
 }
 
 func (c *Client) observeStack(rt *mobileRuntime) {

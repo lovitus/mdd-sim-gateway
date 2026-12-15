@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -794,5 +795,397 @@ func TestStatusSurfacesAssociatedURIs(t *testing.T) {
 	status := client.Status()
 	if len(status.AssociatedURIs) != 2 || status.AssociatedURIs[0] != "sip:+447700900123@ims.example" || status.AssociatedURIs[1] != "tel:+447700900123" {
 		t.Fatalf("unexpected status.AssociatedURIs: %#v", status.AssociatedURIs)
+	}
+}
+
+func TestActiveCallMediaStreamErrorSendsSIPByeAndEmitsFailedCode(t *testing.T) {
+	var mu sync.Mutex
+	var events []Event
+	eventCh := make(chan Event, 4)
+
+	client, err := NewClient(Config{
+		IMSI:    "234330000000001",
+		MCC:     "234",
+		MNC:     "33",
+		SIMAuth: fakeSIMAuth{},
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			select {
+			case eventCh <- ev:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Local fatal media stream error must send SIP BYE via stream.End() and emit Code="failed".
+	mediaErrStream := &mockCallStream{
+		pcm:  make(chan media.PCMFrame),
+		errs: make(chan error, 1),
+	}
+	if err := client.attachActiveCall("call-media-fault", mediaErrStream, nil); err != nil {
+		t.Fatal(err)
+	}
+	mediaErrStream.errs <- errors.New("encode RTP audio: android AMediaCodec AMR-NB encode failed (-7)")
+
+	select {
+	case ev := <-eventCh:
+		if ev.Kind != EventCallEnded || ev.CallID != "call-media-fault" || ev.Code != "failed" {
+			t.Fatalf("expected EventCallEnded with Code=\"failed\", got %+v", ev)
+		}
+		if ev.Detail == "" {
+			t.Fatalf("expected failure detail on EventCallEnded, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventCallEnded on media stream fault")
+	}
+
+	mediaErrStream.mu.Lock()
+	endedOnFault := mediaErrStream.ended
+	mediaErrStream.mu.Unlock()
+	if !endedOnFault {
+		t.Fatal("expected fatal media error to invoke stream.End() so carrier SIP dialog receives BYE")
+	}
+
+	// 2. Remote SIP BYE (remoteEnded channel closed) must NOT re-send BYE and must emit Code="ended".
+	remoteByeStream := &mockCallStream{
+		pcm:  make(chan media.PCMFrame),
+		errs: make(chan error, 1),
+	}
+	remoteEnded := make(chan struct{})
+	if err := client.attachActiveCall("call-remote-bye", remoteByeStream, remoteEnded); err != nil {
+		t.Fatal(err)
+	}
+	close(remoteEnded)
+
+	select {
+	case ev := <-eventCh:
+		if ev.Kind != EventCallEnded || ev.CallID != "call-remote-bye" || ev.Code != "ended" || ev.Detail != "remote_ended" {
+			t.Fatalf("expected remote hangup EventCallEnded with Code=\"ended\", got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventCallEnded on remote hangup")
+	}
+
+	remoteByeStream.mu.Lock()
+	endedOnRemoteBye := remoteByeStream.ended
+	remoteByeStream.mu.Unlock()
+	if endedOnRemoteBye {
+		t.Fatal("remote hangup should not invoke outbound stream.End() again")
+	}
+}
+
+type outboundLifecycleSIPTransport struct {
+	mu             sync.Mutex
+	holdInvite     bool
+	ringingCh      chan struct{}
+	cancelCh       chan struct{}
+	inviteMethods  []string
+	requestMethods []string
+	writtenMethods []string
+}
+
+func (tr *outboundLifecycleSIPTransport) RoundTripInvite(ctx context.Context, msg voiceclient.SIPRequestMessage, onProvisional voiceclient.ProvisionalResponseHandler) (voiceclient.SIPResponse, error) {
+	tr.mu.Lock()
+	tr.inviteMethods = append(tr.inviteMethods, msg.Method)
+	hold := tr.holdInvite
+	tr.mu.Unlock()
+
+	if onProvisional != nil {
+		_ = onProvisional(ctx, msg, voiceclient.SIPResponse{
+			StatusCode: 180,
+			Reason:     "Ringing",
+			Headers: map[string][]string{
+				"To": {msg.Headers["To"] + ";tag=carrier-tag"},
+			},
+		})
+	}
+	if tr.ringingCh != nil {
+		select {
+		case tr.ringingCh <- struct{}{}:
+		default:
+		}
+	}
+	if hold {
+		select {
+		case <-tr.cancelCh:
+			return voiceclient.SIPResponse{
+				StatusCode: 487,
+				Reason:     "Request Terminated",
+				Headers:    map[string][]string{"To": {msg.Headers["To"] + ";tag=carrier-tag"}},
+			}, nil
+		case <-ctx.Done():
+			return voiceclient.SIPResponse{}, ctx.Err()
+		}
+	}
+	sdp := "v=0\r\n" +
+		"o=- 1 1 IN IP4 10.0.0.1\r\n" +
+		"s=-\r\n" +
+		"c=IN IP4 10.0.0.1\r\n" +
+		"t=0 0\r\n" +
+		"m=audio 49170 RTP/AVP 0 101\r\n" +
+		"a=rtpmap:0 PCMU/8000\r\n" +
+		"a=rtpmap:101 telephone-event/8000\r\n" +
+		"a=fmtp:101 0-15\r\n" +
+		"a=ptime:20\r\n" +
+		"a=sendrecv\r\n"
+	return voiceclient.SIPResponse{
+		StatusCode: 200,
+		Reason:     "OK",
+		Headers: map[string][]string{
+			"To":              {msg.Headers["To"] + ";tag=carrier-tag"},
+			"Contact":         {"<sip:carrier@10.0.0.1:5060>"},
+			"Content-Type":    {"application/sdp"},
+			"Session-Expires": {"1800;refresher=uas"},
+		},
+		Body: []byte(sdp),
+	}, nil
+}
+
+func (tr *outboundLifecycleSIPTransport) RoundTripRequest(_ context.Context, msg voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
+	tr.mu.Lock()
+	tr.requestMethods = append(tr.requestMethods, msg.Method)
+	tr.mu.Unlock()
+	if msg.Method == "CANCEL" && tr.cancelCh != nil {
+		select {
+		case <-tr.cancelCh:
+		default:
+			close(tr.cancelCh)
+		}
+	}
+	return voiceclient.SIPResponse{StatusCode: 200, Reason: "OK"}, nil
+}
+
+func (tr *outboundLifecycleSIPTransport) WriteRequest(_ context.Context, msg voiceclient.SIPRequestMessage) error {
+	tr.mu.Lock()
+	tr.writtenMethods = append(tr.writtenMethods, msg.Method)
+	tr.mu.Unlock()
+	return nil
+}
+
+func setupRunningMobileClientForOutboundTest(t *testing.T, tr *outboundLifecycleSIPTransport, eventCh chan Event) *Client {
+	t.Helper()
+	sess := newBlockingPacketSession()
+	stack, err := usernet.Open(context.Background(), sess, usernet.Config{
+		Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stack.Close(context.Background()) })
+
+	client, err := NewClient(Config{
+		IMSI:          "234330000000001",
+		MCC:           "234",
+		MNC:           "33",
+		Codec:         "PCMU",
+		MediaBufferMS: 200,
+		SIMAuth:       fakeSIMAuth{},
+		OnEvent: func(ev Event) {
+			if eventCh != nil {
+				select {
+				case eventCh <- ev:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	profile := voiceclient.IMSProfile{
+		IMPI:   "234330000000001@ims.mnc033.mcc234.3gppnetwork.org",
+		IMPU:   "sip:234330000000001@ims.mnc033.mcc234.3gppnetwork.org",
+		Domain: "ims.mnc033.mcc234.3gppnetwork.org",
+	}
+	binding := voiceclient.RegistrationBinding{
+		PublicIdentity: "sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org",
+		ContactURI:     "sip:ue@10.0.0.2:5060",
+		AssociatedURIs: []string{"sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org", "tel:+447700900123"},
+	}
+	tracker := newMobileMessageTracker(client.emitEvent)
+	msgSvc := messaging.NewService("android-local", "234330000000001", tracker, nil)
+	inbound, err := newMobileInboundHandler(msgSvc, tracker, client.emitEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbound.ConfigureVoice(stack, "10.0.0.2", binding.ContactURI, "mob-in", "MDD-Agent", profile, binding, tr); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &mobileRuntime{
+		stack:        stack,
+		localIP:      "10.0.0.2",
+		deviceID:     "android-local",
+		imsi:         "234330000000001",
+		pdnFamily:    "v4",
+		epdgAddress:  "epdg.epc.mnc033.mcc234.pub.3gppnetwork.org",
+		messaging:    msgSvc,
+		inbound:      inbound,
+		closeTimeout: time.Second,
+	}
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
+		Registered:     true,
+		StatusCode:     200,
+		Profile:        profile,
+		Binding:        binding,
+		VoiceTransport: tr,
+	})
+	inbound.SetCallAvailability(func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return client.activeCall == nil
+	})
+	client.mu.Lock()
+	client.runtime = rt
+	client.state = "running"
+	client.code = "ready"
+	client.mu.Unlock()
+	return client
+}
+
+func TestClientOutboundCallHandlesRemoteSessionUpdateAndRemoteBye(t *testing.T) {
+	eventCh := make(chan Event, 16)
+	tr := &outboundLifecycleSIPTransport{}
+	client := setupRunningMobileClientForOutboundTest(t, tr, eventCh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	callID, err := client.Dial(ctx, "out-remote-bye-1", "+448000480408")
+	if err != nil || callID != "out-remote-bye-1" {
+		t.Fatalf("Dial() = %q, %v", callID, err)
+	}
+	if got := client.Status().ActiveCallID; got != "out-remote-bye-1" {
+		t.Fatalf("Status().ActiveCallID = %q, want out-remote-bye-1", got)
+	}
+
+	// 1. Carrier sends RFC 4028 session-timer refresh SIP UPDATE on the outbound dialog.
+	updateResponses := client.runtime.inbound.HandleSIPIncoming(ctx, voiceclient.SIPIncomingRequest{
+		Method: "UPDATE",
+		URI:    "sip:ue@10.0.0.2:5060",
+		Headers: map[string][]string{
+			"Via":             {"SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKupd1"},
+			"From":            {"<sip:+448000480408@ims.mnc033.mcc234.3gppnetwork.org>;tag=carrier-tag"},
+			"To":              {"<sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org>;tag=vowifi-go"},
+			"Call-ID":         {"out-remote-bye-1"},
+			"CSeq":            {"2 UPDATE"},
+			"Max-Forwards":    {"70"},
+			"Session-Expires": {"1800;refresher=uas"},
+			"Supported":       {"timer"},
+		},
+	})
+	if len(updateResponses) != 1 || updateResponses[0].StatusCode != 200 {
+		t.Fatalf("outbound dialog SIP UPDATE responses = %+v, want single 200 OK", updateResponses)
+	}
+	if !strings.Contains(updateResponses[0].Headers["Session-Expires"], "1800") {
+		t.Fatalf("expected Session-Expires echoed on outbound UPDATE 200 OK, got %+v", updateResponses[0].Headers)
+	}
+
+	// 2. Remote party hangs up: carrier sends incoming SIP BYE for the outbound Call-ID.
+	byeResponses := client.runtime.inbound.HandleSIPIncoming(ctx, voiceclient.SIPIncomingRequest{
+		Method: "BYE",
+		URI:    "sip:ue@10.0.0.2:5060",
+		Headers: map[string][]string{
+			"Via":          {"SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKbye1"},
+			"From":         {"<sip:+448000480408@ims.mnc033.mcc234.3gppnetwork.org>;tag=carrier-tag"},
+			"To":           {"<sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org>;tag=vowifi-go"},
+			"Call-ID":      {"out-remote-bye-1"},
+			"CSeq":         {"3 BYE"},
+			"Max-Forwards": {"70"},
+		},
+	})
+	if len(byeResponses) != 1 || byeResponses[0].StatusCode != 200 {
+		t.Fatalf("outbound dialog remote SIP BYE responses = %+v, want 200 OK (got 481 before fix)", byeResponses)
+	}
+
+	sawEnded := false
+	deadline := time.After(2 * time.Second)
+	for !sawEnded {
+		select {
+		case ev := <-eventCh:
+			if ev.Kind == EventCallEnded && ev.CallID == "out-remote-bye-1" && ev.Code == "ended" {
+				sawEnded = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for EventCallEnded after remote SIP BYE on outbound call")
+		}
+	}
+	if got := client.Status().ActiveCallID; got != "" {
+		t.Fatalf("ActiveCallID still %q after remote BYE", got)
+	}
+	tr.mu.Lock()
+	reqMethods := append([]string(nil), tr.requestMethods...)
+	tr.mu.Unlock()
+	for _, m := range reqMethods {
+		if m == "BYE" {
+			t.Fatalf("remote BYE must not trigger redundant outbound BYE: requestMethods=%v", reqMethods)
+		}
+	}
+}
+
+func TestClientHangupDuringRingingDialSendsSIPCancel(t *testing.T) {
+	eventCh := make(chan Event, 16)
+	tr := &outboundLifecycleSIPTransport{
+		holdInvite: true,
+		ringingCh:  make(chan struct{}, 1),
+		cancelCh:   make(chan struct{}),
+	}
+	client := setupRunningMobileClientForOutboundTest(t, tr, eventCh)
+
+	dialErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.Dial(context.Background(), "out-cancel-1", "+448000480408")
+		dialErrCh <- err
+	}()
+
+	select {
+	case <-tr.ringingCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for outbound INVITE to reach 180 Ringing")
+	}
+
+	hangupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := client.Hangup(hangupCtx, "out-cancel-1"); err != nil {
+		t.Fatalf("Hangup() during ringing outbound call failed: %v", err)
+	}
+
+	select {
+	case <-dialErrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Dial() did not return after local Hangup cancellation")
+	}
+
+	tr.mu.Lock()
+	reqMethods := append([]string(nil), tr.requestMethods...)
+	tr.mu.Unlock()
+	sawCancel := false
+	for _, m := range reqMethods {
+		if m == "CANCEL" {
+			sawCancel = true
+		}
+	}
+	if !sawCancel {
+		t.Fatalf("expected SIP CANCEL to be sent on Hangup during ringing, got requestMethods=%v", reqMethods)
+	}
+	if got := client.Status().ActiveCallID; got != "" {
+		t.Fatalf("ActiveCallID=%q after canceled dial, want empty", got)
+	}
+	sawHangupEvent := false
+	deadline := time.After(time.Second)
+	for !sawHangupEvent {
+		select {
+		case ev := <-eventCh:
+			if ev.Kind == EventCallEnded && ev.CallID == "out-cancel-1" && ev.Code == "hangup" {
+				sawHangupEvent = true
+			}
+		case <-deadline:
+			t.Fatal("expected EventCallEnded(Code=hangup) after canceling ringing call")
+		}
 	}
 }

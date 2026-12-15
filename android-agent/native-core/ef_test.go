@@ -61,13 +61,21 @@ func (m *mockSIMCard) Transmit(cmd []byte) ([]byte, error) {
 				}
 				return []byte{0x90, 0x00}, nil
 			}
+			if fid == 0x7F10 {
+				if _, ok := m.files["telecom:6F42"]; !ok {
+					return []byte{0x6A, 0x82}, nil
+				}
+				m.currentApp = "telecom"
+				m.currentEF = fid
+				return []byte{0x90, 0x00}, nil
+			}
 			key := m.currentApp + ":" + hexUpper16(fid)
 			val, ok := m.files[key]
 			if !ok {
 				return []byte{0x6A, 0x82}, nil
 			}
 			m.currentEF = fid
-			if fid == 0x6F40 || (m.currentApp == "isim" && fid == 0x6F04) {
+			if fid == 0x6F40 || fid == 0x6F42 || (m.currentApp == "isim" && fid == 0x6F04) {
 				// Linear fixed FCP with record length.
 				recLen := byte(len(val))
 				fcp := []byte{0x62, 0x07, 0x82, 0x05, 0x42, 0x21, 0x00, recLen, 0x01}
@@ -480,5 +488,72 @@ func TestVoWiFiRegisterPreservesCachedSIMIdentityAndRotatesCandidateAcrossRetrie
 	}
 	if epdgHits.Load() < 6 {
 		t.Fatalf("expected >=6 IKE attempts against ePDG across 6 retries, got %d", epdgHits.Load())
+	}
+}
+
+func buildTestEFSMSPRecord(alphaLen int, paramIndicators byte, bcdDigits []byte) []byte {
+	rec := make([]byte, alphaLen+28)
+	for i := range rec {
+		rec[i] = 0xFF
+	}
+	rec[alphaLen] = paramIndicators
+	rec[alphaLen+13] = byte(1 + len(bcdDigits)) // length in octets including TON/NPI
+	rec[alphaLen+14] = 0x91                     // International E.164
+	copy(rec[alphaLen+15:], bcdDigits)
+	return rec
+}
+
+func TestReadSIMIdentityExtractsEFSMSPWithTelecomFallback(t *testing.T) {
+	imsiBytes, err := simauth.EncodeUSIMIMSI("234330000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// +447958879879 -> swapped BCD: 44 97 85 78 89 97
+	eeSmscRec := buildTestEFSMSPRecord(10, 0xFD, []byte{0x44, 0x97, 0x85, 0x78, 0x89, 0x97})
+
+	usimCard := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":   {0x98, 0x44, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x23, 0x45},
+			"usim:6F07": imsiBytes,
+			"usim:6FAD": {0x00, 0x00, 0x00, 0x02},
+			"usim:6F42": eeSmscRec,
+		},
+	}
+	simID, err := ReadSIMIdentity(usimCard)
+	if err != nil {
+		t.Fatalf("ReadSIMIdentity(USIM EF_SMSP) error = %v", err)
+	}
+	encoded, err := json.Marshal(simID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := decoded["smsc"].(string); got != "+447958879879" {
+		t.Fatalf("USIM EF_SMSP smsc = %q (json=%s), want +447958879879", got, string(encoded))
+	}
+
+	// Fallback to DF_TELECOM (0x3F00 -> 0x7F10 -> 0x6F42) when ADF_USIM lacks 0x6F42:
+	// +447802000332 -> swapped BCD: 44 87 20 00 30 23
+	telecomSmscRec := buildTestEFSMSPRecord(4, 0xFD, []byte{0x44, 0x87, 0x20, 0x00, 0x30, 0x23})
+	telecomCard := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":      {0x98, 0x44, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x23, 0x45},
+			"usim:6F07":    imsiBytes,
+			"usim:6FAD":    {0x00, 0x00, 0x00, 0x02},
+			"telecom:6F42": telecomSmscRec,
+		},
+	}
+	simID2, err := ReadSIMIdentity(telecomCard)
+	if err != nil {
+		t.Fatalf("ReadSIMIdentity(DF_TELECOM EF_SMSP) error = %v", err)
+	}
+	encoded2, _ := json.Marshal(simID2)
+	var decoded2 map[string]any
+	_ = json.Unmarshal(encoded2, &decoded2)
+	if got, _ := decoded2["smsc"].(string); got != "+447802000332" {
+		t.Fatalf("DF_TELECOM EF_SMSP smsc = %q (json=%s), want +447802000332", got, string(encoded2))
 	}
 }

@@ -215,7 +215,7 @@ func (factory *UpstreamFactory) Start(ctx context.Context) (startedRuntime Runti
 		IKETimeout: config.IKETimeout, SIPTimeout: config.SIPTimeout, CloseTimeout: config.CloseTimeout,
 		RekeyMinutes: config.RekeyMinutes, IKERekeyMinutes: config.IKERekeyMinutes, MTU: config.MTU,
 		SIPNetwork: config.SIPNetwork, SIPServer: config.SIPServer, SIPExpires: config.SIPExpires,
-		Codec: codec,
+		Codec:     codec,
 		UserAgent: config.UserAgent, AccessNetworkInfo: config.AccessNetworkInfo,
 		VisitedNetworkID: config.VisitedNetworkID, AccessType: config.AccessType, UserEqualsPhone: config.UserEqualsPhone,
 		UpdatePCSCF: func(addresses []string) { factory.observePeerPCSCF(peerEpoch, addresses) },
@@ -494,6 +494,10 @@ func (runtime *upstreamRuntime) StartMediaCall(ctx context.Context, request vowi
 		if agentErr != nil {
 			return nil, voicehost.OutboundCallResult{}, &StageError{Layer: "voice", Code: "voice_transport_unavailable", Err: agentErr}
 		}
+		var outboundBinding *imsinbound.OutboundCallBinding
+		if runtime.inbound != nil {
+			outboundBinding = runtime.inbound.TrackOutboundCall(request.CallID, agent)
+		}
 		mediaCall, result, err := ims.StartMediaCall(ctx, agent, runtime.stack, ims.MediaCallConfig{
 			LocalRTP: net.JoinHostPort(runtime.localIP, "0"), LocalRTCP: net.JoinHostPort(runtime.localIP, "0"),
 			Codec: codec, BufferMS: request.MediaBufferMS,
@@ -501,7 +505,19 @@ func (runtime *upstreamRuntime) StartMediaCall(ctx context.Context, request vowi
 			DeviceID: runtime.deviceID, CallID: request.CallID, Callee: request.Callee,
 		})
 		if mediaCall == nil {
+			if outboundBinding != nil {
+				outboundBinding.Release()
+			}
 			return nil, result, err // Do not create a typed-nil VoiceCall.
+		}
+		if err != nil || !result.Accepted {
+			if outboundBinding != nil {
+				outboundBinding.Release()
+			}
+			return mediaCall, result, err
+		}
+		if outboundBinding != nil {
+			outboundBinding.Attach(mediaCall)
 		}
 		return mediaCall, result, err
 	})

@@ -1868,6 +1868,126 @@ func (a *IMSOutboundAgent) deleteDialog(callID string) {
 	}
 }
 
+func (a *IMSOutboundAgent) HasDialog(callID string) bool {
+	_, ok := a.dialog(callID)
+	return ok
+}
+
+// ObserveRemoteBye retires an established outbound dialog when the remote peer
+// sends an incoming SIP BYE on the registered flow, stopping session-refresh
+// timers and RTP relay state without transmitting a redundant outbound BYE.
+func (a *IMSOutboundAgent) ObserveRemoteBye(callID string) bool {
+	callID = strings.TrimSpace(callID)
+	if a == nil || callID == "" {
+		return false
+	}
+	a.mu.Lock()
+	state, ok := a.dialogs[callID]
+	if !ok || state.early {
+		a.mu.Unlock()
+		return false
+	}
+	stopDialogSessionRefresh(&state)
+	delete(a.dialogs, callID)
+	a.mu.Unlock()
+	if state.relay != nil {
+		_ = state.relay.Close()
+	}
+	return true
+}
+
+func (a *IMSOutboundAgent) HandleInboundUpdate(_ context.Context, req InboundDialogRequest) (InboundCallResult, bool, error) {
+	return a.handleInboundDialogRefresh(req.CallID, req.RawSDP, req.Headers)
+}
+
+func (a *IMSOutboundAgent) HandleInboundReinvite(_ context.Context, req InboundCallRequest) (InboundCallResult, bool, error) {
+	return a.handleInboundDialogRefresh(req.CallID, req.RawSDP, req.Headers)
+}
+
+func (a *IMSOutboundAgent) handleInboundDialogRefresh(callID string, rawSDP []byte, headers map[string][]string) (InboundCallResult, bool, error) {
+	callID = strings.TrimSpace(callID)
+	if a == nil || callID == "" {
+		return InboundCallResult{}, false, nil
+	}
+	a.mu.Lock()
+	state, ok := a.dialogs[callID]
+	if !ok {
+		a.mu.Unlock()
+		return InboundCallResult{}, false, nil
+	}
+	if state.early || state.terminating {
+		a.mu.Unlock()
+		return InboundCallResult{Accepted: false, StatusCode: 491, Reason: "Request Pending"}, true, nil
+	}
+	minSE := state.cfg.MinSE
+	relay := state.relay
+	localSDPBody := append([]byte(nil), state.localSDPBody...)
+	a.mu.Unlock()
+
+	interval := sessionExpiresResponseHeader(headers)
+	if interval.Expires > 0 && minSE > 0 && interval.Expires < minSE {
+		return InboundCallResult{
+			Accepted:   false,
+			StatusCode: 422,
+			Reason:     "Session Interval Too Small",
+			Headers:    map[string]string{"Min-SE": strconv.Itoa(minSE)},
+		}, true, nil
+	}
+
+	var answerSDP []byte
+	if len(rawSDP) > 0 {
+		remoteSDP, err := ParseSDP(rawSDP)
+		if err != nil {
+			return InboundCallResult{Accepted: false, StatusCode: 488, Reason: "Not Acceptable Here"}, true, err
+		}
+		if relay != nil {
+			if err := relay.SetIMSRemote(remoteSDP); err != nil {
+				return InboundCallResult{Accepted: false, StatusCode: 503, Reason: "Service Unavailable"}, true, err
+			}
+			if len(localSDPBody) > 0 {
+				answerSDP = RewriteSDPMediaEndpoint(localSDPBody, relay.IMSEndpoint())
+			}
+		} else if len(localSDPBody) > 0 {
+			answerSDP = localSDPBody
+		}
+	}
+
+	var respHeaders map[string]string
+	a.mu.Lock()
+	if latest, exists := a.dialogs[callID]; exists && !latest.early && !latest.terminating {
+		if contact := sipHeaderURI(firstVoiceHeader(headers, "Contact")); contact != "" {
+			latest.cfg.RemoteTargetURI = contact
+		}
+		if interval.Expires > 0 {
+			refresher := normalizeSessionRefresher(interval.Refresher)
+			if refresher == "" {
+				// Per RFC 4028 section 9, UAS defaults refresher when peer omitted it.
+				refresher = "uas"
+			}
+			latest.cfg.SessionExpires = interval.Expires
+			latest.cfg.SessionRefresher = refresher
+			respHeaders = map[string]string{
+				"Session-Expires": strconv.Itoa(interval.Expires) + ";refresher=" + refresher,
+			}
+			if headerHasToken(headers, "Supported", "timer") || headerHasToken(headers, "Require", "timer") {
+				respHeaders["Require"] = "timer"
+			}
+		}
+		a.dialogs[callID] = latest
+	}
+	a.mu.Unlock()
+	if interval.Expires > 0 {
+		a.scheduleDialogSessionRefresh(callID)
+	}
+	return InboundCallResult{
+		Accepted:   true,
+		StatusCode: 200,
+		Reason:     "OK",
+		RawSDP:     answerSDP,
+		Headers:    respHeaders,
+	}, true, nil
+}
+
 func (a *IMSOutboundAgent) StopSessionTimers() {
 	if a == nil {
 		return

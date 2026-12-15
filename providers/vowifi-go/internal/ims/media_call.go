@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,14 +42,20 @@ type MediaCallConfig struct {
 // It deliberately does not own registration recovery or browser heartbeat
 // policy. End always closes media, even when the peer does not accept BYE.
 type MediaCall struct {
-	agent      *voicehost.IMSOutboundAgent
-	bridge     *media.Bridge
-	dialog     voicehost.DialogInfo
-	dtmfEvents uint16
+	agent       *voicehost.IMSOutboundAgent
+	bridge      *media.Bridge
+	dialog      voicehost.DialogInfo
+	dtmfPayload uint8
+	dtmfEvents  uint16
 
-	endMu     sync.Mutex
-	ended     bool
-	endResult voicehost.DialogInfoResult
+	remoteEnded   chan struct{}
+	remoteEndOnce sync.Once
+
+	endMu          sync.Mutex
+	ended          bool
+	endResult      voicehost.DialogInfoResult
+	onEnd          func()
+	endCleanupOnce sync.Once
 }
 
 // StartMediaCall reserves userspace media ports, sends the SDP offer through
@@ -90,14 +97,21 @@ func StartMediaCall(
 		}
 	}()
 
-	localSDP, err := mediaOffer(bridge, config.Codec)
+	offeredCodecs := offeredAudioCodecs(config.Codec)
+	localSDP, err := mediaOfferWithCodecs(bridge, offeredCodecs)
 	if err != nil {
 		return nil, voicehost.OutboundCallResult{}, err
 	}
 	localSDP.Payloads = append(localSDP.Payloads, voicehost.DefaultRTPDTMFPayloadType)
+	sdpCodecs := make([]voicehost.SDPCodec, 0, len(offeredCodecs)+1)
+	for _, c := range offeredCodecs {
+		sdpCodecs = append(sdpCodecs, sdpCodec(c))
+	}
+	sdpCodecs = append(sdpCodecs, voicehost.NewSDPTelephoneEventCodec(voicehost.DefaultRTPDTMFPayloadType, media.SampleRate))
 	request.RawSDP = voicehost.BuildSDPAnswerWithOptions(localSDP, voicehost.SDPAnswerOptions{
-		Codecs:  []voicehost.SDPCodec{sdpCodec(config.Codec), voicehost.NewSDPTelephoneEventCodec(voicehost.DefaultRTPDTMFPayloadType, media.SampleRate)},
-		PTimeMS: 20, MaxPTimeMS: 20,
+		Codecs:     sdpCodecs,
+		PTimeMS:    20,
+		MaxPTimeMS: 20,
 	})
 	request.RemoteSDP = localSDP
 	result, startErr := agent.StartOutboundCall(ctx, request)
@@ -105,18 +119,26 @@ func StartMediaCall(
 		return nil, result, startErr
 	}
 	call := &MediaCall{
-		agent: agent, bridge: bridge,
-		dialog:     voicehost.DialogInfo{DeviceID: request.DeviceID, CallID: request.CallID},
-		dtmfEvents: acceptedDTMFEvents(result.RawSDP),
+		agent:       agent,
+		bridge:      bridge,
+		dialog:      voicehost.DialogInfo{DeviceID: request.DeviceID, CallID: request.CallID},
+		dtmfPayload: voicehost.DefaultRTPDTMFPayloadType,
+		dtmfEvents:  acceptedDTMFEvents(result.RawSDP),
+		remoteEnded: make(chan struct{}),
 	}
 	if startErr == nil && !result.Accepted {
 		startErr = fmt.Errorf("%w: established dialog has no usable media", ErrMediaNegotiation)
 	}
 	if startErr == nil {
-		var remoteRTP, remoteRTCP string
-		remoteRTP, remoteRTCP, startErr = acceptedMediaEndpoints(result, config.Codec)
+		var negotiated negotiatedOutboundAudio
+		negotiated, startErr = negotiateOutboundMedia(result, offeredCodecs)
 		if startErr == nil {
-			startErr = bridge.SetRemote(remoteRTP, remoteRTCP)
+			call.dtmfPayload = negotiated.dtmfPayload
+			call.dtmfEvents = negotiated.dtmfEvents
+			startErr = bridge.ConfigureNegotiatedMedia(negotiated.codec, negotiated.payloadType, negotiated.amrNB, negotiated.amrWB)
+		}
+		if startErr == nil {
+			startErr = bridge.SetRemote(negotiated.remoteRTP, negotiated.remoteRTCP)
 		}
 	}
 	if startErr != nil {
@@ -142,19 +164,86 @@ func (call *MediaCall) End(ctx context.Context) (voicehost.DialogInfoResult, err
 		return voicehost.DialogInfoResult{}, nil
 	}
 	call.endMu.Lock()
-	defer call.endMu.Unlock()
 	if call.ended {
-		return call.endResult, nil
+		res := call.endResult
+		call.endMu.Unlock()
+		return res, nil
 	}
 	result, err := call.agent.EndVoiceCallWithResult(ctx, call.dialog)
 	if closeErr := closeMedia(call.bridge); closeErr != nil {
 		err = errors.Join(err, closeErr)
 	}
+	runCleanup := false
 	if err == nil && result.Accepted {
 		call.ended = true
 		call.endResult = result
+		runCleanup = true
+	}
+	call.endMu.Unlock()
+	if runCleanup {
+		call.runOnEnd()
 	}
 	return result, err
+}
+
+func (call *MediaCall) RemoteEnded() <-chan struct{} {
+	if call == nil || call.remoteEnded == nil {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return call.remoteEnded
+}
+
+func (call *MediaCall) SetOnEnd(fn func()) {
+	if call == nil {
+		return
+	}
+	call.endMu.Lock()
+	ended := call.ended
+	call.onEnd = fn
+	call.endMu.Unlock()
+	if ended {
+		call.runOnEnd()
+	}
+}
+
+func (call *MediaCall) runOnEnd() {
+	if call == nil {
+		return
+	}
+	call.endCleanupOnce.Do(func() {
+		if call.onEnd != nil {
+			call.onEnd()
+		}
+	})
+}
+
+// ObserveRemoteBye stops local RTP/RTCP and retires the outbound SIP dialog
+// when the remote party ends the call with an incoming SIP BYE.
+func (call *MediaCall) ObserveRemoteBye() bool {
+	if call == nil {
+		return false
+	}
+	call.endMu.Lock()
+	alreadyEnded := call.ended
+	if !call.ended {
+		if call.agent != nil {
+			call.agent.ObserveRemoteBye(call.dialog.CallID)
+		}
+		call.ended = true
+		call.endResult = voicehost.DialogInfoResult{Accepted: true, StatusCode: 200, Reason: "OK"}
+		if call.remoteEnded != nil {
+			call.remoteEndOnce.Do(func() { close(call.remoteEnded) })
+		}
+		_ = closeMedia(call.bridge)
+	}
+	call.endMu.Unlock()
+	if call.remoteEnded != nil {
+		call.remoteEndOnce.Do(func() { close(call.remoteEnded) })
+	}
+	call.runOnEnd()
+	return !alreadyEnded
 }
 
 func (call *MediaCall) SendDTMF(ctx context.Context, signal string, durationMS int) (string, error) {
@@ -168,7 +257,11 @@ func (call *MediaCall) SendDTMF(ctx context.Context, signal string, durationMS i
 	if call.dtmfEvents&(uint16(1)<<event) != 0 {
 		// A failed/partial RTP send is unknown, never a reason to send the same
 		// digit again through INFO. Only an unnegotiated event takes the fallback.
-		if err := call.bridge.SendDTMF(ctx, signal, durationMS, voicehost.DefaultRTPDTMFPayloadType, call.bridge.MediaRevision()); err != nil {
+		dtmfPT := call.dtmfPayload
+		if dtmfPT == 0 {
+			dtmfPT = voicehost.DefaultRTPDTMFPayloadType
+		}
+		if err := call.bridge.SendDTMF(ctx, signal, durationMS, dtmfPT, call.bridge.MediaRevision()); err != nil {
 			return "", err
 		}
 		return voicehost.DialogDTMFRouteRTP, nil
@@ -228,7 +321,24 @@ func (call *MediaCall) Stats() media.Stats {
 	return call.bridge.Stats()
 }
 
+func offeredAudioCodecs(preferred media.Codec) []media.Codec {
+	switch preferred {
+	case media.CodecAMRWB:
+		return []media.Codec{media.CodecAMRWB, media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
+	case media.CodecAMR:
+		return []media.Codec{media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
+	case media.CodecPCMA:
+		return []media.Codec{media.CodecPCMA}
+	default:
+		return []media.Codec{media.CodecPCMU}
+	}
+}
+
 func mediaOffer(bridge *media.Bridge, codec media.Codec) (voicehost.SDPInfo, error) {
+	return mediaOfferWithCodecs(bridge, []media.Codec{codec})
+}
+
+func mediaOfferWithCodecs(bridge *media.Bridge, codecs []media.Codec) (voicehost.SDPInfo, error) {
 	rtpAddress, rtcpAddress, err := bridge.LocalEndpoints()
 	if err != nil {
 		return voicehost.SDPInfo{}, err
@@ -244,10 +354,14 @@ func mediaOffer(bridge *media.Bridge, codec media.Codec) (voicehost.SDPInfo, err
 	if rtp.Addr() != rtcp.Addr() {
 		return voicehost.SDPInfo{}, fmt.Errorf("%w: RTP and RTCP must use the same local IP", ErrMediaNegotiation)
 	}
+	payloads := make([]int, 0, len(codecs))
+	for _, c := range codecs {
+		payloads = append(payloads, int(c.PayloadType()))
+	}
 	return voicehost.SDPInfo{
 		ConnectionIP: rtp.Addr().String(), MediaPort: int(rtp.Port()),
 		RTCPIP: rtcp.Addr().String(), RTCPPort: int(rtcp.Port()),
-		Payloads: []int{int(codec.PayloadType())}, Direction: "sendrecv",
+		Payloads: payloads, Direction: "sendrecv",
 		PTimeMS: 20, MaxPTimeMS: 20,
 	}, nil
 }
@@ -302,6 +416,204 @@ func dtmfCodecEvents(codec voicehost.SDPCodec) uint16 {
 		}
 	}
 	return events
+}
+
+type negotiatedOutboundAudio struct {
+	remoteRTP   string
+	remoteRTCP  string
+	codec       media.Codec
+	payloadType uint8
+	amrNB       media.AMRNBConfig
+	amrWB       media.AMRWBConfig
+	dtmfPayload uint8
+	dtmfEvents  uint16
+}
+
+func negotiateOutboundMedia(result voicehost.OutboundCallResult, offered []media.Codec) (negotiatedOutboundAudio, error) {
+	description, err := voicehost.ParseSDPMediaDescription(result.RawSDP)
+	if err != nil {
+		return negotiatedOutboundAudio{}, fmt.Errorf("%w: invalid SDP answer: %v", ErrMediaNegotiation, err)
+	}
+	remoteRTP, remoteRTCP, err := validateAnswerMediaTransport(description)
+	if err != nil {
+		return negotiatedOutboundAudio{}, err
+	}
+	var candidates []voicehost.SDPCodec
+	if len(description.Info.Payloads) > 0 {
+		for _, pt := range description.Info.Payloads {
+			if matched, ok := findAnswerCodecByPayload(description.Codecs, pt); ok {
+				candidates = append(candidates, matched)
+			}
+		}
+	} else {
+		candidates = description.Codecs
+	}
+	var firstFormatErr error
+	for _, candidate := range candidates {
+		for _, codec := range offered {
+			want := sdpCodec(codec)
+			if !strings.EqualFold(candidate.EncodingName, want.EncodingName) {
+				continue
+			}
+			if candidate.ClockRate != 0 && candidate.ClockRate != want.ClockRate {
+				continue
+			}
+			if candidate.Channels > 1 {
+				continue
+			}
+			switch codec {
+			case media.CodecPCMU, media.CodecPCMA:
+				if candidate.Payload != want.Payload {
+					continue
+				}
+				dtmfPT, dtmfEvents := negotiatedOutboundDTMF(description, candidate.Payload)
+				return negotiatedOutboundAudio{
+					remoteRTP:   remoteRTP,
+					remoteRTCP:  remoteRTCP,
+					codec:       codec,
+					payloadType: uint8(candidate.Payload),
+					dtmfPayload: dtmfPT,
+					dtmfEvents:  dtmfEvents,
+				}, nil
+			case media.CodecAMR:
+				if candidate.Payload < 96 || candidate.Payload > 127 {
+					continue
+				}
+				if !voicehost.ClassifySDPAMRFMTPCompatibility(candidate.FMTP, amrNBBandwidthEfficientFMTP).Compatible {
+					if firstFormatErr == nil {
+						firstFormatErr = fmt.Errorf("%w: incompatible AMR fmtp %q", ErrMediaNegotiation, candidate.FMTP)
+					}
+					continue
+				}
+				_, amrCfg, fmtErr := inboundAMRFormat(candidate.FMTP)
+				if fmtErr != nil {
+					if firstFormatErr == nil {
+						firstFormatErr = fmtErr
+					}
+					continue
+				}
+				dtmfPT, dtmfEvents := negotiatedOutboundDTMF(description, candidate.Payload)
+				return negotiatedOutboundAudio{
+					remoteRTP:   remoteRTP,
+					remoteRTCP:  remoteRTCP,
+					codec:       codec,
+					payloadType: uint8(candidate.Payload),
+					amrNB:       amrCfg,
+					dtmfPayload: dtmfPT,
+					dtmfEvents:  dtmfEvents,
+				}, nil
+			case media.CodecAMRWB:
+				if candidate.Payload < 96 || candidate.Payload > 127 {
+					continue
+				}
+				if !voicehost.ClassifySDPAMRFMTPCompatibility(candidate.FMTP, amrNBBandwidthEfficientFMTP).Compatible {
+					if firstFormatErr == nil {
+						firstFormatErr = fmt.Errorf("%w: incompatible AMR-WB fmtp %q", ErrMediaNegotiation, candidate.FMTP)
+					}
+					continue
+				}
+				_, amrWBCfg, fmtErr := inboundAMRWBFormat(candidate.FMTP)
+				if fmtErr != nil {
+					if firstFormatErr == nil {
+						firstFormatErr = fmtErr
+					}
+					continue
+				}
+				dtmfPT, dtmfEvents := negotiatedOutboundDTMF(description, candidate.Payload)
+				return negotiatedOutboundAudio{
+					remoteRTP:   remoteRTP,
+					remoteRTCP:  remoteRTCP,
+					codec:       codec,
+					payloadType: uint8(candidate.Payload),
+					amrWB:       amrWBCfg,
+					dtmfPayload: dtmfPT,
+					dtmfEvents:  dtmfEvents,
+				}, nil
+			}
+		}
+	}
+	if firstFormatErr != nil {
+		return negotiatedOutboundAudio{}, firstFormatErr
+	}
+	if len(offered) > 0 {
+		want := sdpCodec(offered[0])
+		return negotiatedOutboundAudio{}, fmt.Errorf("%w: answer did not accept %s payload %d", ErrMediaNegotiation, want.EncodingName, want.Payload)
+	}
+	return negotiatedOutboundAudio{}, fmt.Errorf("%w: answer did not accept any offered audio codec", ErrMediaNegotiation)
+}
+
+func findAnswerCodecByPayload(codecs []voicehost.SDPCodec, payload int) (voicehost.SDPCodec, bool) {
+	for _, c := range codecs {
+		if c.Payload == payload {
+			return c, true
+		}
+	}
+	switch payload {
+	case 0:
+		return voicehost.NewSDPPCMUCodec(), true
+	case 8:
+		return voicehost.NewSDPPCMACodec(), true
+	default:
+		return voicehost.SDPCodec{}, false
+	}
+}
+
+func negotiatedOutboundDTMF(description voicehost.SDPMediaDescription, audioPayload int) (uint8, uint16) {
+	for _, codec := range description.Codecs {
+		if codec.Payload == audioPayload || codec.Payload < 96 || codec.Payload > 127 ||
+			codec.ClockRate != media.SampleRate || codec.Channels > 1 ||
+			!strings.EqualFold(codec.EncodingName, voicehost.SDPCodecTelephoneEvent) {
+			continue
+		}
+		if len(description.Info.Payloads) > 0 && !slices.Contains(description.Info.Payloads, codec.Payload) {
+			continue
+		}
+		events := dtmfCodecEvents(codec)
+		if events == 0 {
+			continue
+		}
+		return uint8(codec.Payload), events
+	}
+	return voicehost.DefaultRTPDTMFPayloadType, 0
+}
+
+func validateAnswerMediaTransport(description voicehost.SDPMediaDescription) (string, string, error) {
+	if description.RTCPMux {
+		return "", "", fmt.Errorf("%w: RTCP mux is not supported", ErrMediaNegotiation)
+	}
+	info := description.Info
+	if info.MediaPort <= 0 || strings.TrimSpace(info.ConnectionIP) == "" {
+		return "", "", fmt.Errorf("%w: remote audio stream was rejected", ErrMediaNegotiation)
+	}
+	if direction := strings.ToLower(strings.TrimSpace(info.Direction)); direction != "" && direction != "sendrecv" {
+		return "", "", fmt.Errorf("%w: remote audio direction %q is not bidirectional", ErrMediaNegotiation, direction)
+	}
+	if info.PTimeMS > 0 && info.PTimeMS != 20 {
+		return "", "", fmt.Errorf("%w: unsupported answer ptime %d ms", ErrMediaNegotiation, info.PTimeMS)
+	}
+	if info.MaxPTimeMS > 0 && info.MaxPTimeMS < 20 {
+		return "", "", fmt.Errorf("%w: answer maxptime %d ms is below 20 ms", ErrMediaNegotiation, info.MaxPTimeMS)
+	}
+	remoteIP, err := netip.ParseAddr(strings.TrimSpace(info.ConnectionIP))
+	if err != nil || remoteIP.IsUnspecified() || remoteIP.IsMulticast() {
+		return "", "", fmt.Errorf("%w: remote RTP address must be a literal unicast IP", ErrMediaNegotiation)
+	}
+	rtcpIP := remoteIP
+	if strings.TrimSpace(info.RTCPIP) != "" {
+		rtcpIP, err = netip.ParseAddr(strings.TrimSpace(info.RTCPIP))
+		if err != nil || rtcpIP.IsUnspecified() || rtcpIP.IsMulticast() {
+			return "", "", fmt.Errorf("%w: remote RTCP address must be a literal unicast IP", ErrMediaNegotiation)
+		}
+	}
+	rtcpPort := info.RTCPPort
+	if rtcpPort <= 0 {
+		rtcpPort = info.MediaPort + 1
+	}
+	if info.MediaPort > 65535 || rtcpPort <= 0 || rtcpPort > 65535 {
+		return "", "", fmt.Errorf("%w: remote media port is out of range", ErrMediaNegotiation)
+	}
+	return netip.AddrPortFrom(remoteIP, uint16(info.MediaPort)).String(),
+		netip.AddrPortFrom(rtcpIP, uint16(rtcpPort)).String(), nil
 }
 
 func acceptedMediaEndpoints(result voicehost.OutboundCallResult, codec media.Codec) (string, string, error) {

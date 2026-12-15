@@ -91,3 +91,9 @@ type IMSByeHandlerFunc func(context.Context, IMSByeRequest) (IMSByeResult, error
 func (f IMSByeHandlerFunc) HandleIMSBye(ctx context.Context, req IMSByeRequest) (IMSByeResult, error) {
 	return f(ctx, req)
 }
+
+type IMSOutboundDialogHandler interface {
+	HandleOutboundUpdate(context.Context, InboundDialogRequest) (InboundCallResult, bool, error)
+	HandleOutboundReinvite(context.Context, InboundCallRequest) (InboundCallResult, bool, error)
+	AckOutboundCall(context.Context, DialogInfo) bool
+}

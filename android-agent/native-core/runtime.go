@@ -23,34 +23,34 @@ type AudioSink interface {
 }
 
 type VoWiFiRegisterConfig struct {
-	LineID            string   `json:"line_id,omitempty"`
-	DeviceID          string   `json:"device_id,omitempty"`
-	CardID            string   `json:"card_id,omitempty"`
-	ICCID             string   `json:"iccid,omitempty"`
-	IMSI              string   `json:"imsi,omitempty"`
-	MCC               string   `json:"mcc,omitempty"`
-	MNC               string   `json:"mnc,omitempty"`
-	HPLMN             string   `json:"hplmn,omitempty"`
-	EFSPN             string   `json:"ef_spn,omitempty"`
-	EFGID1            string   `json:"ef_gid1,omitempty"`
-	EFGID2            string   `json:"ef_gid2,omitempty"`
-	IMEI              string   `json:"imei,omitempty"`
-	SMSC              string   `json:"smsc,omitempty"`
-	EPDGAddress       string   `json:"epdg_address,omitempty"`
-	PCSCF             []string `json:"pcscf,omitempty"`
-	IMSAPN            string   `json:"ims_apn,omitempty"`
-	IDRMode           string   `json:"idr_mode,omitempty"`
-	PDNFamily         string   `json:"pdn_family,omitempty"`
-	IMPI              string   `json:"impi,omitempty"`
-	IMPU              string   `json:"impu,omitempty"`
-	IMSDomain         string   `json:"ims_domain,omitempty"`
-	AKAAppPreference  string   `json:"aka_app_preference,omitempty"`
-	UserAgent         string   `json:"user_agent,omitempty"`
-	AccessNetworkInfo string   `json:"access_network_info,omitempty"`
-	VisitedNetworkID  string   `json:"visited_network_id,omitempty"`
-	AccessType        string   `json:"access_type,omitempty"`
-	UserEqualsPhone   bool     `json:"user_equals_phone,omitempty"`
-	SIPNetwork        string   `json:"sip_network,omitempty"`
+	LineID            string               `json:"line_id,omitempty"`
+	DeviceID          string               `json:"device_id,omitempty"`
+	CardID            string               `json:"card_id,omitempty"`
+	ICCID             string               `json:"iccid,omitempty"`
+	IMSI              string               `json:"imsi,omitempty"`
+	MCC               string               `json:"mcc,omitempty"`
+	MNC               string               `json:"mnc,omitempty"`
+	HPLMN             string               `json:"hplmn,omitempty"`
+	EFSPN             string               `json:"ef_spn,omitempty"`
+	EFGID1            string               `json:"ef_gid1,omitempty"`
+	EFGID2            string               `json:"ef_gid2,omitempty"`
+	IMEI              string               `json:"imei,omitempty"`
+	SMSC              string               `json:"smsc,omitempty"`
+	EPDGAddress       string               `json:"epdg_address,omitempty"`
+	PCSCF             []string             `json:"pcscf,omitempty"`
+	IMSAPN            string               `json:"ims_apn,omitempty"`
+	IDRMode           string               `json:"idr_mode,omitempty"`
+	PDNFamily         string               `json:"pdn_family,omitempty"`
+	IMPI              string               `json:"impi,omitempty"`
+	IMPU              string               `json:"impu,omitempty"`
+	IMSDomain         string               `json:"ims_domain,omitempty"`
+	AKAAppPreference  string               `json:"aka_app_preference,omitempty"`
+	UserAgent         string               `json:"user_agent,omitempty"`
+	AccessNetworkInfo string               `json:"access_network_info,omitempty"`
+	VisitedNetworkID  string               `json:"visited_network_id,omitempty"`
+	AccessType        string               `json:"access_type,omitempty"`
+	UserEqualsPhone   bool                 `json:"user_equals_phone,omitempty"`
+	SIPNetwork        string               `json:"sip_network,omitempty"`
 	Codec             string               `json:"codec,omitempty"`
 	MTU               int                  `json:"mtu,omitempty"`
 	MediaBufferMS     int                  `json:"media_buffer_ms,omitempty"`
@@ -263,6 +263,9 @@ func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status,
 			}
 			if cfg.CardID == "" {
 				cfg.CardID = simID.ICCID
+			}
+			if cfg.SMSC == "" && simID.SMSC != "" {
+				cfg.SMSC = simID.SMSC
 			}
 			if cfg.EFSPN == "" {
 				cfg.EFSPN = simID.SPN

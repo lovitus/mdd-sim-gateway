@@ -513,3 +513,134 @@ func TestBridgeSymmetricRTPNATPortLearningAndThirdPartyRejection(t *testing.T) {
 		t.Fatalf("unexpected NAT outbound RTP: err=%v ssrc=%x", err, out.SSRC)
 	}
 }
+
+type flakyEncodeCodec struct {
+	payload []byte
+	errFn   func(call int) error
+	calls   int
+}
+
+func (c *flakyEncodeCodec) ValidateRTP([]byte) error { return nil }
+func (c *flakyEncodeCodec) EncodePCM([]byte) ([]byte, error) {
+	c.calls++
+	if err := c.errFn(c.calls); err != nil {
+		return nil, err
+	}
+	return c.payload, nil
+}
+func (c *flakyEncodeCodec) DecodeRTP([]byte) ([]byte, error) { return make([]byte, PCMFrameBytes), nil }
+func (c *flakyEncodeCodec) Close()                           {}
+
+func TestBridgeToleratesTransientEncodeFailuresAndFailsOnPersistentEncoderFault(t *testing.T) {
+	rtpConn := &sinkPacketConn{capture: true}
+	rtcpConn := &sinkPacketConn{}
+	ready := make(chan struct{})
+	close(ready)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	transientErr := errors.New("android AMediaCodec AMR-NB encode failed (-7)")
+	payload := []byte{0xf4, 0x11, 0x22, 0x33}
+	codec := &flakyEncodeCodec{
+		payload: payload,
+		errFn: func(call int) error {
+			// Simulate 3 initial cold-start MediaCodec timeouts, then 1 success,
+			// 2 mid-call transient timeouts, 1 success, then persistent failure.
+			switch {
+			case call <= 3:
+				return transientErr
+			case call == 4:
+				return nil
+			case call == 5 || call == 6:
+				return transientErr
+			case call == 7:
+				return nil
+			default:
+				return transientErr
+			}
+		},
+	}
+
+	bridge := &Bridge{
+		rtpConn:         rtpConn,
+		rtcpConn:        rtcpConn,
+		rtpPeer:         &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 5000},
+		codec:           CodecAMR,
+		payloadType:     CodecAMR.PayloadType(),
+		frames:          codec,
+		ssrc:            0x12345678,
+		sequence:        100,
+		timestamp:       1000,
+		ctx:             ctx,
+		cancel:          cancel,
+		errors:          make(chan error, 1),
+		peerReady:       ready,
+		previousSilence: true,
+		sendEnabled:     true,
+		receiveEnabled:  true,
+		txBuf:           make([]byte, 1500),
+	}
+	frame := PCMFrame{Data: make([]byte, PCMFrameBytes), CapturedAt: time.Now()}
+
+	// 1. First 3 cold-start encode timeouts must NOT abort the call or write corrupt RTP.
+	for step := 1; step <= 3; step++ {
+		if !bridge.writeRTP(frame, false) {
+			t.Fatalf("cold-start transient encode timeout at step %d aborted bridge", step)
+		}
+		if rtpConn.lastLen != 0 {
+			t.Fatalf("unexpected RTP packet emitted on failed encode at step %d", step)
+		}
+		select {
+		case err := <-bridge.Errors():
+			t.Fatalf("unexpected fatal bridge error at step %d: %v", step, err)
+		default:
+		}
+	}
+
+	// 2. Call #4 succeeds: emits first RTP packet with Marker=true, seq=100, timestamp advanced across the 3 skipped 20ms frames.
+	if !bridge.writeRTP(frame, false) {
+		t.Fatal("first recovered encode after cold-start failed")
+	}
+	var firstPkt rtp.Packet
+	if err := firstPkt.Unmarshal(rtpConn.last); err != nil {
+		t.Fatalf("unmarshal first recovered RTP failed: %v", err)
+	}
+	if !firstPkt.Marker || firstPkt.SequenceNumber != 100 || firstPkt.Timestamp < 1000+3*FrameSamples {
+		t.Fatalf("first recovered RTP header = %+v, want Marker=true seq=100 ts>=%d", firstPkt.Header, 1000+3*FrameSamples)
+	}
+
+	// 3. Two mid-call transient encode hiccups followed by recovery also keep the call alive and re-assert Marker=true after the gap.
+	if !bridge.writeRTP(frame, false) || !bridge.writeRTP(frame, false) {
+		t.Fatal("mid-call transient encode timeout aborted bridge")
+	}
+	if !bridge.writeRTP(frame, false) {
+		t.Fatal("mid-call recovered encode failed")
+	}
+	var secondPkt rtp.Packet
+	if err := secondPkt.Unmarshal(rtpConn.last); err != nil {
+		t.Fatalf("unmarshal second recovered RTP failed: %v", err)
+	}
+	if !secondPkt.Marker || secondPkt.SequenceNumber != 101 || secondPkt.Timestamp < firstPkt.Timestamp+3*FrameSamples {
+		t.Fatalf("second recovered RTP header = %+v, want Marker=true seq=101 ts>=%d", secondPkt.Header, firstPkt.Timestamp+3*FrameSamples)
+	}
+
+	// 4. Persistent consecutive encoder failure eventually fails the bridge cleanly.
+	abortedAt := 0
+	for attempt := 1; attempt <= 40; attempt++ {
+		if !bridge.writeRTP(frame, false) {
+			abortedAt = attempt
+			break
+		}
+	}
+	if abortedAt < 10 {
+		t.Fatalf("persistent encoder failure aborted too early (abortedAt=%d)", abortedAt)
+	}
+	select {
+	case err := <-bridge.Errors():
+		if err == nil {
+			t.Fatal("expected non-nil fatal bridge error after persistent encoder failure")
+		}
+	default:
+		t.Fatal("expected fatal bridge error on bridge.Errors() after persistent encoder failure")
+	}
+}

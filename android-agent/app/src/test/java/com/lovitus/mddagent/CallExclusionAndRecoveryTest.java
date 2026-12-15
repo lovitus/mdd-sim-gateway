@@ -7,6 +7,7 @@ import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.nativebridge.MddCoreBridge;
 import com.lovitus.mddagent.usb.UsbPreferences;
 import com.lovitus.mddagent.usb.UsbReaderArbiter;
+import org.json.JSONObject;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -55,6 +56,19 @@ public class CallExclusionAndRecoveryTest {
         final AtomicInteger rejectCount = new AtomicInteger();
         final AtomicInteger hangupCount = new AtomicInteger();
         final AtomicReference<String> lastRejectedId = new AtomicReference<>();
+        final AtomicReference<String> lastRegisterConfig = new AtomicReference<>();
+        volatile String simIdentityJson = "{\"ok\":true,\"iccid\":\"8944110000000001\"}";
+        volatile DialHook dialHook;
+        volatile Runnable hangupHook;
+        volatile SmsHook smsHook;
+
+        interface DialHook {
+            String onDial(long handle, String callId, String callee);
+        }
+
+        interface SmsHook {
+            String onSendSms(long handle, String messageId, String recipient, String body);
+        }
 
         @Override
         public long initRuntime(MddCoreBridge.ApduCallbacks apdu, MddCoreBridge.AudioCallbacks audio,
@@ -65,7 +79,7 @@ public class CallExclusionAndRecoveryTest {
 
         @Override public void destroyRuntime(long handle) {}
         @Override public int updateDnsServers(long handle, String dnsServersJson) { return 0; }
-        @Override public String simReadIdentity(long handle) { return "{\"ok\":true,\"iccid\":\"8944110000000001\"}"; }
+        @Override public String simReadIdentity(long handle) { return simIdentityJson; }
         @Override public String esimListProfiles(long handle) { return "{\"ok\":true}"; }
         @Override public String esimSetProfileState(long handle, String iccid, boolean enabled) { return "{\"ok\":true}"; }
         @Override public String esimDeleteProfile(long handle, String iccid) { return "{\"ok\":true}"; }
@@ -76,6 +90,7 @@ public class CallExclusionAndRecoveryTest {
 
         @Override
         public String vowifiRegister(long handle, String configJson) {
+            lastRegisterConfig.set(configJson);
             return "{\"ok\":true,\"status\":{\"state\":\"registered\",\"code\":\"ims_200\",\"tunnel_ready\":true,\"ims_registered\":true,\"voice_available\":true,\"messaging_available\":true}}";
         }
 
@@ -85,6 +100,10 @@ public class CallExclusionAndRecoveryTest {
         @Override
         public String vowifiDial(long handle, String callId, String callee) {
             dialCount.incrementAndGet();
+            DialHook hook = dialHook;
+            if (hook != null) {
+                return hook.onDial(handle, callId, callee);
+            }
             return "{\"ok\":true,\"call_id\":\"" + callId + "\"}";
         }
 
@@ -104,11 +123,22 @@ public class CallExclusionAndRecoveryTest {
         @Override
         public String vowifiHangup(long handle, String callId) {
             hangupCount.incrementAndGet();
+            Runnable hook = hangupHook;
+            if (hook != null) {
+                hook.run();
+            }
             return "{\"ok\":true}";
         }
 
         @Override public String vowifiSendDtmf(long handle, String callId, String signal, int durationMs) { return "{\"ok\":true}"; }
-        @Override public String vowifiSendSms(long handle, String messageId, String recipient, String body) { return "{\"ok\":true}"; }
+        @Override
+        public String vowifiSendSms(long handle, String messageId, String recipient, String body) {
+            SmsHook hook = smsHook;
+            if (hook != null) {
+                return hook.onSendSms(handle, messageId, recipient, body);
+            }
+            return "{\"ok\":true}";
+        }
         @Override public int pushUplinkPcm(long handle, int sampleRate, byte[] pcm, int length) { return length; }
     }
 
@@ -411,5 +441,124 @@ public class CallExclusionAndRecoveryTest {
             );
             assertEquals("remote_aka_or_readback_active", leaseEx.reasonCode);
         }
+    }
+
+    @Test
+    public void dialPublishesDialingBeforeActivePreservesActivePhaseAndRecordsFailedMediaDrop() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        LocalVowifiController ctrl = newRegisteredController(bridge);
+
+        AtomicReference<LocalVowifiController.ActiveCall> duringInviteCall = new AtomicReference<>();
+        bridge.dialHook = (handle, callId, callee) -> {
+            // While SIP INVITE is in flight (before 200 OK), UI & AgentService must already see DIALING.
+            duringInviteCall.set(ctrl.state().activeCall);
+            // Match real mobilevowifi.Client.Dial: EventCallActive fires right before vowifiDial returns.
+            bridge.events.onEvent("{\"kind\":\"call_active\",\"call_id\":\"" + callId + "\",\"callee\":\"" + callee + "\"}");
+            return "{\"ok\":true,\"call_id\":\"" + callId + "\"}";
+        };
+
+        LocalVowifiController.ActiveCall established = ctrl.dial("+447700900456");
+        assertNotNull("activeCall should be published as DIALING while vowifiDial is in flight", duringInviteCall.get());
+        assertEquals("DIALING", duringInviteCall.get().phase);
+        assertNotNull(established);
+        assertNotNull(ctrl.state().activeCall);
+        assertEquals("ACTIVE", ctrl.state().activeCall.phase);
+
+        // Fatal media stream error arrives with code="failed" -> clears activeCall and records "failed" in history.
+        bridge.events.onEvent("{\"kind\":\"call_ended\",\"call_id\":\"" + established.callId + "\",\"code\":\"failed\",\"detail\":\"encode RTP audio\"}");
+        assertNull(ctrl.state().activeCall);
+        assertEquals(1, ctrl.state().callHistory.size());
+        assertEquals("failed", ctrl.state().callHistory.get(0).status);
+
+        // Subcase: if call_ended fires after call_active BEFORE vowifiDial returns to Java, dial() must not resurrect a zombie activeCall.
+        bridge.dialHook = (handle, callId, callee) -> {
+            bridge.events.onEvent("{\"kind\":\"call_active\",\"call_id\":\"" + callId + "\",\"callee\":\"" + callee + "\"}");
+            bridge.events.onEvent("{\"kind\":\"call_ended\",\"call_id\":\"" + callId + "\",\"code\":\"failed\",\"detail\":\"immediate media drop\"}");
+            return "{\"ok\":true,\"call_id\":\"" + callId + "\"}";
+        };
+        ctrl.dial("+447700900456");
+        assertNull("dial() must not resurrect activeCall when call_ended already fired", ctrl.state().activeCall);
+        assertEquals(2, ctrl.state().callHistory.size());
+        assertEquals("failed", ctrl.state().callHistory.get(0).status);
+    }
+
+    @Test
+    public void hangupDuringRingingDialDoesNotDeadlockAndCancelsCleanly() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        LocalVowifiController ctrl = newRegisteredController(bridge);
+
+        java.util.concurrent.CountDownLatch dialEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch hangupInvoked = new java.util.concurrent.CountDownLatch(1);
+        bridge.hangupHook = hangupInvoked::countDown;
+        bridge.dialHook = (handle, callId, callee) -> {
+            dialEntered.countDown();
+            try {
+                if (!hangupInvoked.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                    return "{\"ok\":false,\"error\":\"timed out waiting for hangup\"}";
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            bridge.events.onEvent("{\"kind\":\"call_ended\",\"call_id\":\"" + callId + "\",\"code\":\"hangup\",\"detail\":\"local_cancel\"}");
+            return "{\"ok\":false,\"error\":\"ims voice cancellation confirmed\"}";
+        };
+
+        java.util.concurrent.ExecutorService exec = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Future<LocalVowifiController.ActiveCall> dialFuture =
+                exec.submit(() -> ctrl.dial("+448000480408"));
+            assertTrue("dial() should enter vowifiDial", dialEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            assertNotNull(ctrl.state().activeCall);
+            assertEquals("DIALING", ctrl.state().activeCall.phase);
+
+            java.util.concurrent.Future<?> hangupFuture = exec.submit(() -> {
+                ctrl.hangup();
+                return null;
+            });
+            // Before fix: hangup() blocked on callOpLock held across vowifiDial() and timed out.
+            hangupFuture.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertEquals(1, bridge.hangupCount.get());
+
+            LocalVowifiController.ActiveCall dialResult =
+                dialFuture.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertNull("locally canceled ringing dial must return null instead of throwing", dialResult);
+            assertNull(ctrl.state().activeCall);
+            assertEquals(1, ctrl.state().callHistory.size());
+            assertEquals("ended", ctrl.state().callHistory.get(0).status);
+        } finally {
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    public void smsPreInsertPreservesSubmittedUntilRpAckAndRegistersSmscFromSim() throws Exception {
+        FakeBridge bridge = new FakeBridge();
+        bridge.simIdentityJson = "{\"ok\":true,\"iccid\":\"8944110000000001\",\"imsi\":\"234330000000001\",\"mcc\":\"234\",\"mnc\":\"33\",\"smsc\":\"+447958879879\"}";
+        UsbReaderArbiter arbiter = new UsbReaderArbiter((k, r) -> new StubTransport(), null, null);
+        arbiter.onAttached(READER_KEY, "Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+        LocalVowifiController ctrl = new LocalVowifiController(null, arbiter, bridge, false);
+
+        ctrl.readSimIdentity(READER_KEY);
+        ctrl.register(READER_KEY, null);
+        JSONObject regCfg = new JSONObject(bridge.lastRegisterConfig.get());
+        assertEquals("+447958879879", regCfg.optString("smsc"));
+
+        bridge.smsHook = (handle, messageId, recipient, body) -> {
+            // SIP 202 Accepted fires synchronously inside vowifiSendSms before returning to Java.
+            bridge.events.onEvent("{\"kind\":\"sms_delivery\",\"message_id\":\"" + messageId + "\",\"state\":\"submitted\"}");
+            return "{\"ok\":true}";
+        };
+
+        LocalVowifiController.LocalSmsRecord sent = ctrl.sendSms("+447700900123", "Hello UK");
+        assertEquals("SIP 202 must remain submitted until RP-ACK arrives", "submitted", sent.state);
+        assertEquals("submitted", ctrl.state().smsMessages.get(0).state);
+
+        // Repeat "submitted" notification must still not falsely mark as "delivered".
+        bridge.events.onEvent("{\"kind\":\"sms_delivery\",\"message_id\":\"" + sent.messageId + "\",\"state\":\"submitted\"}");
+        assertEquals("submitted", ctrl.state().smsMessages.get(0).state);
+
+        // Authoritative RP-ACK transitions state to "delivered".
+        bridge.events.onEvent("{\"kind\":\"sms_delivery\",\"message_id\":\"" + sent.messageId + "\",\"state\":\"delivered\"}");
+        assertEquals("delivered", ctrl.state().smsMessages.get(0).state);
     }
 }

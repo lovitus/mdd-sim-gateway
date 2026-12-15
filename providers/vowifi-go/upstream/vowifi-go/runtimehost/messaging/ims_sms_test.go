@@ -60,6 +60,62 @@ func TestIMSSMSTransportSendsSIPMessage(t *testing.T) {
 	}
 }
 
+func TestIMSSMSTransportUsesAssociatedPhoneIdentityAndUserPhone(t *testing.T) {
+	transport := &fakeSIPRequestTransport{responses: []voiceclient.SIPResponse{{StatusCode: 202, Reason: "Accepted"}}}
+	sms := IMSSMSTransport{
+		Transport: transport,
+		SMSC:      "+447958879879",
+		Profile: voiceclient.IMSProfile{
+			IMPU:            "sip:234330000123456@ims.mnc033.mcc234.3gppnetwork.org",
+			Domain:          "ims.mnc033.mcc234.3gppnetwork.org",
+			UserAgent:       "MDD-VoWiFi/2.4",
+			UserEqualsPhone: true,
+		},
+		Registration: voiceclient.RegistrationBinding{
+			ContactURI:     "sip:ue@192.0.2.10:5060",
+			PublicIdentity: "sip:234330000123456@ims.mnc033.mcc234.3gppnetwork.org",
+			AssociatedURIs: []string{
+				"sip:234330000123456@ims.mnc033.mcc234.3gppnetwork.org",
+				"sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org",
+				"tel:+447700900123",
+			},
+			ServiceRoutes: []string{"<sip:pcscf.ee.ims.example;lr>"},
+		},
+	}
+
+	result, err := sms.SendSMSPart(context.Background(), SMSSendRequest{
+		DeviceID:  "android-local",
+		IMSI:      "234330000123456",
+		Peer:      "+447700900456",
+		MessageID: "uk-sms-1",
+		Part:      SMSPart{PartNo: 1, TotalParts: 1, Text: "Ping UK", Encoding: "gsm7"},
+	})
+	if err != nil || result.State != "accepted" {
+		t.Fatalf("SendSMSPart() result=%+v err=%v", result, err)
+	}
+	if len(transport.requests) != 1 {
+		t.Fatalf("requests=%d", len(transport.requests))
+	}
+	req := transport.requests[0]
+	wantURI := "sip:+447700900456@ims.mnc033.mcc234.3gppnetwork.org;user=phone"
+	if req.URI != wantURI {
+		t.Fatalf("MESSAGE Request-URI=%q, want %q", req.URI, wantURI)
+	}
+	if !strings.Contains(req.Headers["From"], "sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org;user=phone") {
+		t.Fatalf("From header kept temporary IMSI IMPU instead of associated MSISDN URI: %q", req.Headers["From"])
+	}
+	if req.Headers["P-Preferred-Identity"] != "<tel:+447700900123>" {
+		t.Fatalf("P-Preferred-Identity=%q, want <tel:+447700900123>", req.Headers["P-Preferred-Identity"])
+	}
+	if req.Headers["Request-Disposition"] != "no-fork" {
+		t.Fatalf("Request-Disposition=%q, want no-fork", req.Headers["Request-Disposition"])
+	}
+	rpdu, err := ParseSMSRPDU(req.Body)
+	if err != nil || rpdu.Destination != "+447958879879" {
+		t.Fatalf("RP-DATA SMSC=%q err=%v, want +447958879879", rpdu.Destination, err)
+	}
+}
+
 func TestIMSSMSTransportCanDisableStatusReports(t *testing.T) {
 	transport := &fakeSIPRequestTransport{responses: []voiceclient.SIPResponse{{StatusCode: 202, Reason: "Accepted"}}}
 	sms := IMSSMSTransport{

@@ -37,7 +37,7 @@ func (t IMSSMSTransport) SendSMSPart(ctx context.Context, req SMSSendRequest) (S
 		err := errors.New("sms peer is empty")
 		return SMSSendResult{State: "failed", ErrorText: err.Error()}, err
 	}
-	localURI := firstNonEmpty(t.LocalURI, t.Registration.PublicIdentity, t.Profile.IMPU)
+	localURI, preferredIdentity := t.originatingIdentities()
 	if localURI == "" {
 		err := errors.New("IMS SMS local identity is empty")
 		return SMSSendResult{State: "failed", ErrorText: err.Error()}, err
@@ -55,6 +55,7 @@ func (t IMSSMSTransport) SendSMSPart(ctx context.Context, req SMSSendRequest) (S
 		Profile:           t.Profile,
 		Registration:      t.Registration,
 		LocalURI:          localURI,
+		PreferredIdentity: preferredIdentity,
 		ContactURI:        firstNonEmpty(t.ContactURI, t.Registration.ContactURI),
 		RemoteURI:         remoteURI,
 		RemoteTargetURI:   firstNonEmpty(t.RemoteTargetURI, remoteURI),
@@ -152,6 +153,60 @@ func (t IMSSMSTransport) imdnNotifications() []string {
 	return []string{IMSIMDNDispositionPositiveDelivery, IMSIMDNDispositionNegativeDelivery}
 }
 
+func (t IMSSMSTransport) originatingIdentities() (local, preferred string) {
+	if explicit := strings.TrimSpace(t.LocalURI); explicit != "" {
+		if t.Profile.UserEqualsPhone {
+			explicit = addSMSUserPhoneParameter(explicit)
+		}
+		return explicit, explicit
+	}
+	fallback := firstNonEmpty(t.Registration.PublicIdentity, t.Profile.IMPU)
+	var associatedTel string
+	for _, identity := range t.Registration.AssociatedURIs {
+		identity = strings.TrimSpace(identity)
+		if scheme, _, ok := smsPhoneIdentityParts(identity); ok && scheme == "tel" {
+			associatedTel = identity
+			break
+		}
+	}
+	var associatedSIP string
+	for _, identity := range t.Registration.AssociatedURIs {
+		identity = strings.TrimSpace(identity)
+		scheme, user, ok := smsPhoneIdentityParts(identity)
+		if !ok || (scheme != "sip" && scheme != "sips") {
+			continue
+		}
+		if strings.Contains(strings.ToLower(identity), ";user=phone") ||
+			(associatedTel != "" && smsSamePhoneUser(user, associatedTel)) ||
+			strings.HasPrefix(user, "+") {
+			associatedSIP = identity
+			break
+		}
+	}
+	if associatedTel != "" {
+		_, telUser, _ := smsPhoneIdentityParts(associatedTel)
+		domain := firstNonEmpty(t.Domain, t.Profile.Domain, smsDomainFromURI(t.Registration.PublicIdentity), smsDomainFromURI(t.Profile.IMPU))
+		if domain != "" {
+			associatedSIP = "sip:" + telUser + "@" + domain
+		}
+		local = firstNonEmpty(associatedSIP, fallback)
+		if t.Profile.UserEqualsPhone {
+			local = addSMSUserPhoneParameter(local)
+		}
+		return local, associatedTel
+	}
+	if associatedSIP != "" {
+		if t.Profile.UserEqualsPhone {
+			associatedSIP = addSMSUserPhoneParameter(associatedSIP)
+		}
+		return associatedSIP, associatedSIP
+	}
+	if t.Profile.UserEqualsPhone {
+		fallback = addSMSUserPhoneParameter(fallback)
+	}
+	return fallback, fallback
+}
+
 func (t IMSSMSTransport) remoteURI(peer string) string {
 	peer = strings.TrimSpace(peer)
 	if peer == "" {
@@ -159,16 +214,86 @@ func (t IMSSMSTransport) remoteURI(peer string) string {
 	}
 	lower := strings.ToLower(peer)
 	if strings.HasPrefix(lower, "sip:") || strings.HasPrefix(lower, "sips:") || strings.HasPrefix(lower, "tel:") {
+		if t.Profile.UserEqualsPhone && !strings.HasPrefix(lower, "tel:") {
+			return addSMSUserPhoneParameter(peer)
+		}
 		return peer
 	}
 	if strings.Contains(peer, "@") {
-		return "sip:" + peer
+		uri := "sip:" + peer
+		if t.Profile.UserEqualsPhone {
+			uri = addSMSUserPhoneParameter(uri)
+		}
+		return uri
 	}
 	domain := firstNonEmpty(t.Domain, t.Profile.Domain, smsDomainFromURI(t.Registration.PublicIdentity), smsDomainFromURI(t.Profile.IMPU))
 	if domain == "" {
 		return "tel:" + peer
 	}
-	return "sip:" + peer + "@" + domain
+	uri := "sip:" + peer + "@" + domain
+	if t.Profile.UserEqualsPhone {
+		uri = addSMSUserPhoneParameter(uri)
+	}
+	return uri
+}
+
+func smsPhoneIdentityParts(identity string) (scheme, user string, ok bool) {
+	identity = strings.TrimSpace(identity)
+	schemeEnd := strings.IndexByte(identity, ':')
+	if schemeEnd <= 0 {
+		return "", "", false
+	}
+	scheme = strings.ToLower(identity[:schemeEnd])
+	if scheme != "sip" && scheme != "sips" && scheme != "tel" {
+		return "", "", false
+	}
+	user = identity[schemeEnd+1:]
+	if scheme == "sip" || scheme == "sips" {
+		if at := strings.IndexByte(user, '@'); at >= 0 {
+			user = user[:at]
+		}
+	} else if end := strings.IndexAny(user, ";?"); end >= 0 {
+		user = user[:end]
+	}
+	user = strings.TrimSpace(user)
+	digits := strings.TrimPrefix(user, "+")
+	if digits == "" || strings.IndexFunc(digits, func(r rune) bool {
+		return !strings.ContainsRune("0123456789#*ABCD", r)
+	}) >= 0 {
+		return "", "", false
+	}
+	return scheme, user, true
+}
+
+func smsSamePhoneUser(user, identity string) bool {
+	_, other, ok := smsPhoneIdentityParts(identity)
+	return ok && strings.EqualFold(strings.TrimPrefix(user, "+"), strings.TrimPrefix(other, "+"))
+}
+
+func addSMSUserPhoneParameter(uri string) string {
+	uri = strings.TrimSpace(uri)
+	lower := strings.ToLower(uri)
+	schemeEnd := strings.IndexByte(uri, ':')
+	if schemeEnd < 0 || (lower[:schemeEnd] != "sip" && lower[:schemeEnd] != "sips") {
+		return uri
+	}
+	if strings.Contains(lower[schemeEnd+1:], ";user=phone") {
+		return uri
+	}
+	userEnd := strings.IndexByte(uri[schemeEnd+1:], '@')
+	if userEnd < 0 {
+		userEnd = len(uri) - schemeEnd - 1
+	}
+	user := strings.TrimPrefix(uri[schemeEnd+1:schemeEnd+1+userEnd], "+")
+	if user == "" || strings.IndexFunc(user, func(r rune) bool {
+		return !strings.ContainsRune("0123456789#*ABCD", r)
+	}) >= 0 {
+		return uri
+	}
+	if query := strings.IndexByte(uri, '?'); query >= 0 {
+		return uri[:query] + ";user=phone" + uri[query:]
+	}
+	return uri + ";user=phone"
 }
 
 func smsCallID(req SMSSendRequest) string {

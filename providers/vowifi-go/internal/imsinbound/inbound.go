@@ -95,6 +95,7 @@ type Handler struct {
 	sink                 EventSink
 	Server               *voicehost.IMSInboundWireServer
 	calls                *ims.IncomingCallController
+	outboundCalls        map[string]*OutboundCallBinding
 	callAvailability     func() bool
 	preferredCodec       media.Codec
 	cancel               context.CancelFunc
@@ -118,8 +119,10 @@ func NewHandler(service *messaging.Service, tracker *MessageTracker, sink EventS
 		done:    make(chan struct{}),
 	}
 	inbound.Server = &voicehost.IMSInboundWireServer{
-		MessageHandler:  voicehost.IMSMessageHandlerFunc(inbound.HandleMessage),
-		ProfileSnapshot: inbound.registeredProfile,
+		MessageHandler:        voicehost.IMSMessageHandlerFunc(inbound.HandleMessage),
+		ByeHandler:            voicehost.IMSByeHandlerFunc(inbound.handleOutboundBye),
+		OutboundDialogHandler: inbound,
+		ProfileSnapshot:       inbound.registeredProfile,
 	}
 	return inbound, nil
 }
@@ -131,7 +134,7 @@ func NewTestHandlerWithCalls(calls *ims.IncomingCallController) *Handler {
 }
 
 func (inbound *Handler) Tracker() *MessageTracker { return inbound.tracker }
-func (inbound *Handler) Done() <-chan struct{}     { return inbound.done }
+func (inbound *Handler) Done() <-chan struct{}    { return inbound.done }
 
 func (inbound *Handler) ConfigureVoice(stack *usernet.Stack, localIP, contactURI, localTag, userAgent string, profile voiceclient.IMSProfile, binding voiceclient.RegistrationBinding, carrier voiceclient.SIPRequestTransport) error {
 	if inbound == nil || stack == nil || carrier == nil || strings.TrimSpace(binding.ContactURI) == "" {
@@ -166,6 +169,8 @@ func (inbound *Handler) ConfigureVoice(stack *usernet.Stack, localIP, contactURI
 	inbound.Server.LocalTag = localTag
 	inbound.Server.UserAgent = userAgent
 	inbound.Server.ResponseHeaders = ResponseNetworkHeaders(profile)
+	inbound.Server.ByeHandler = voicehost.IMSByeHandlerFunc(inbound.handleOutboundBye)
+	inbound.Server.OutboundDialogHandler = inbound
 	controller.SetCarrierTerminator(inbound.Server)
 	if inbound.callAvailability != nil {
 		controller.SetAvailability(inbound.callAvailability)
@@ -256,6 +261,131 @@ func (inbound *Handler) RejectCall(callID string) error {
 		return ims.ErrIncomingCallNotFound
 	}
 	return calls.Reject(callID)
+}
+
+// OutboundCallBinding couples an outbound SIP Call-ID to imsinbound.Handler so
+// incoming SIP BYE, UPDATE, and in-dialog re-INVITE requests from the carrier
+// reach the established outbound dialog rather than returning 481 or 486.
+type OutboundCallBinding struct {
+	handler     *Handler
+	callID      string
+	agent       *voicehost.IMSOutboundAgent
+	call        *ims.MediaCall
+	byeObserved bool
+	released    bool
+}
+
+func (inbound *Handler) TrackOutboundCall(callID string, agent *voicehost.IMSOutboundAgent) *OutboundCallBinding {
+	callID = strings.TrimSpace(callID)
+	if inbound == nil || callID == "" || agent == nil {
+		return nil
+	}
+	binding := &OutboundCallBinding{
+		handler: inbound,
+		callID:  callID,
+		agent:   agent,
+	}
+	inbound.mu.Lock()
+	if inbound.outboundCalls == nil {
+		inbound.outboundCalls = make(map[string]*OutboundCallBinding)
+	}
+	inbound.outboundCalls[callID] = binding
+	inbound.mu.Unlock()
+	return binding
+}
+
+func (b *OutboundCallBinding) Attach(call *ims.MediaCall) {
+	if b == nil || b.handler == nil || call == nil {
+		return
+	}
+	b.handler.mu.Lock()
+	if b.released {
+		b.handler.mu.Unlock()
+		return
+	}
+	b.call = call
+	byeAlreadyObserved := b.byeObserved
+	b.handler.mu.Unlock()
+
+	call.SetOnEnd(b.Release)
+	if byeAlreadyObserved {
+		call.ObserveRemoteBye()
+	}
+}
+
+func (b *OutboundCallBinding) Release() {
+	if b == nil || b.handler == nil {
+		return
+	}
+	b.handler.mu.Lock()
+	b.released = true
+	if current, ok := b.handler.outboundCalls[b.callID]; ok && current == b {
+		delete(b.handler.outboundCalls, b.callID)
+	}
+	b.handler.mu.Unlock()
+}
+
+func (inbound *Handler) lookupOutboundBinding(callID string) *OutboundCallBinding {
+	if inbound == nil {
+		return nil
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return nil
+	}
+	inbound.mu.Lock()
+	defer inbound.mu.Unlock()
+	return inbound.outboundCalls[callID]
+}
+
+func (inbound *Handler) handleOutboundBye(_ context.Context, req voicehost.IMSByeRequest) (voicehost.IMSByeResult, error) {
+	callID := strings.TrimSpace(req.CallID)
+	if inbound == nil || callID == "" {
+		return voicehost.IMSByeResult{}, nil
+	}
+	inbound.mu.Lock()
+	binding := inbound.outboundCalls[callID]
+	if binding == nil {
+		inbound.mu.Unlock()
+		return voicehost.IMSByeResult{}, nil
+	}
+	binding.byeObserved = true
+	call := binding.call
+	agent := binding.agent
+	delete(inbound.outboundCalls, callID)
+	inbound.mu.Unlock()
+
+	if call != nil {
+		call.ObserveRemoteBye()
+	} else if agent != nil {
+		agent.ObserveRemoteBye(callID)
+	}
+	return voicehost.IMSByeResult{
+		Handled:    true,
+		StatusCode: 200,
+		Reason:     "OK",
+	}, nil
+}
+
+func (inbound *Handler) HandleOutboundUpdate(ctx context.Context, req voicehost.InboundDialogRequest) (voicehost.InboundCallResult, bool, error) {
+	binding := inbound.lookupOutboundBinding(req.CallID)
+	if binding == nil || binding.agent == nil {
+		return voicehost.InboundCallResult{}, false, nil
+	}
+	return binding.agent.HandleInboundUpdate(ctx, req)
+}
+
+func (inbound *Handler) HandleOutboundReinvite(ctx context.Context, req voicehost.InboundCallRequest) (voicehost.InboundCallResult, bool, error) {
+	binding := inbound.lookupOutboundBinding(req.CallID)
+	if binding == nil || binding.agent == nil {
+		return voicehost.InboundCallResult{}, false, nil
+	}
+	return binding.agent.HandleInboundReinvite(ctx, req)
+}
+
+func (inbound *Handler) AckOutboundCall(_ context.Context, info voicehost.DialogInfo) bool {
+	binding := inbound.lookupOutboundBinding(info.CallID)
+	return binding != nil && binding.agent != nil && binding.agent.HasDialog(info.CallID)
 }
 
 func (inbound *Handler) HandleSIPIncoming(ctx context.Context, request voiceclient.SIPIncomingRequest) []voiceclient.SIPIncomingResponse {

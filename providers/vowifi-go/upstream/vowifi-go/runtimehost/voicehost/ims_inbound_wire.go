@@ -15,24 +15,25 @@ import (
 )
 
 type IMSInboundWireServer struct {
-	Agent            *IMSInboundAgent
-	CarrierTransport voiceclient.SIPRequestTransport
-	Profile          voiceclient.IMSProfile
-	Registration     voiceclient.RegistrationBinding
-	MessageHandler   IMSMessageHandler
-	InfoHandler      IMSInfoHandler
-	ByeHandler       IMSByeHandler
-	ContactURI       string
-	LocalTag         string
-	UserAgent        string
-	ResponseHeaders  map[string]string
-	ProfileSnapshot  func() voiceclient.IMSProfile
-	ReadTimeout      time.Duration
-	TransactionTTL   time.Duration
-	InviteFinalT1    time.Duration
-	InviteFinalT2    time.Duration
-	Reliable1xxT1    time.Duration
-	Reliable1xxT2    time.Duration
+	Agent                 *IMSInboundAgent
+	CarrierTransport      voiceclient.SIPRequestTransport
+	Profile               voiceclient.IMSProfile
+	Registration          voiceclient.RegistrationBinding
+	MessageHandler        IMSMessageHandler
+	InfoHandler           IMSInfoHandler
+	ByeHandler            IMSByeHandler
+	OutboundDialogHandler IMSOutboundDialogHandler
+	ContactURI            string
+	LocalTag              string
+	UserAgent             string
+	ResponseHeaders       map[string]string
+	ProfileSnapshot       func() voiceclient.IMSProfile
+	ReadTimeout           time.Duration
+	TransactionTTL        time.Duration
+	InviteFinalT1         time.Duration
+	InviteFinalT2         time.Duration
+	Reliable1xxT1         time.Duration
+	Reliable1xxT2         time.Duration
 
 	mu                    sync.Mutex
 	transactions          map[string]imsInboundWireTransaction
@@ -214,6 +215,9 @@ func (s *IMSInboundWireServer) handleRequest(ctx context.Context, req voiceclien
 		responses, err = s.handleInvite(ctx, req, key, emit)
 	case "ACK":
 		s.stopInviteFinalRetransmission(req)
+		if s != nil && s.OutboundDialogHandler != nil && s.OutboundDialogHandler.AckOutboundCall(ctx, DialogInfo{CallID: wireCallID(req)}) {
+			return nil, nil
+		}
 		if s == nil || s.Agent == nil {
 			return nil, ErrIMSInboundAgentNotReady
 		}
@@ -451,16 +455,33 @@ func (s *IMSInboundWireServer) handleMessage(ctx context.Context, req voiceclien
 }
 
 func (s *IMSInboundWireServer) handleUpdate(ctx context.Context, req voiceclient.SIPIncomingRequest) ([]IMSInboundWireResponse, error) {
-	if s == nil || s.Agent == nil {
-		return []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(503, "Service Unavailable"))}, ErrIMSInboundAgentNotReady
-	}
-	result, err := s.Agent.HandleInboundUpdate(ctx, InboundDialogRequest{
+	dialogReq := InboundDialogRequest{
 		CallID:  wireCallID(req),
 		CSeq:    wireCSeq(req),
 		RawSDP:  append([]byte(nil), req.Body...),
 		Headers: cloneSIPHeaders(req.Headers),
 		RAck:    firstVoiceHeader(req.Headers, "RAck"),
-	})
+	}
+	if s != nil && s.OutboundDialogHandler != nil {
+		if result, handled, err := s.OutboundDialogHandler.HandleOutboundUpdate(ctx, dialogReq); handled {
+			final := wireResponse(inboundStatusCode(result.StatusCode, 500), firstVoiceNonEmpty(result.Reason, "Server Internal Error"))
+			if result.Accepted {
+				final.StatusCode = inboundStatusCode(result.StatusCode, 200)
+				final.Reason = firstVoiceNonEmpty(result.Reason, "OK")
+				final.Body = append([]byte(nil), result.RawSDP...)
+				if len(final.Body) > 0 {
+					final.Headers["Content-Type"] = "application/sdp"
+				}
+				final.Headers["Contact"] = "<" + s.contactURI() + ">"
+			}
+			applyInboundWireResultHeaders(final.Headers, result.Headers)
+			return []IMSInboundWireResponse{s.withResponseHeaders(final)}, err
+		}
+	}
+	if s == nil || s.Agent == nil {
+		return []IMSInboundWireResponse{s.withResponseHeaders(wireResponse(503, "Service Unavailable"))}, ErrIMSInboundAgentNotReady
+	}
+	result, err := s.Agent.HandleInboundUpdate(ctx, dialogReq)
 	final := wireResponse(inboundStatusCode(result.StatusCode, 500), firstVoiceNonEmpty(result.Reason, "Server Internal Error"))
 	if result.Accepted {
 		final.StatusCode = inboundStatusCode(result.StatusCode, 200)
@@ -632,10 +653,7 @@ func (s *IMSInboundWireServer) handleInvite(ctx context.Context, req voiceclient
 }
 
 func (s *IMSInboundWireServer) handleInviteFinal(ctx context.Context, req voiceclient.SIPIncomingRequest, onProvisional func(InboundCallResult) error) (IMSInboundWireResponse, error) {
-	if s == nil || s.Agent == nil {
-		return s.applyResponseToTag(req, s.withResponseHeaders(wireResponse(503, "Service Unavailable"))), ErrIMSInboundAgentNotReady
-	}
-	result, err := s.Agent.HandleInboundInvite(ctx, InboundCallRequest{
+	inviteReq := InboundCallRequest{
 		CallID:          wireCallID(req),
 		CallerURI:       wireHeaderURI(req, "From"),
 		CalleeURI:       wireCalleeURI(req),
@@ -645,7 +663,16 @@ func (s *IMSInboundWireServer) handleInviteFinal(ctx context.Context, req voicec
 		RawSDP:          append([]byte(nil), req.Body...),
 		Headers:         cloneSIPHeaders(req.Headers),
 		onProvisional:   onProvisional,
-	})
+	}
+	if s != nil && s.OutboundDialogHandler != nil {
+		if result, handled, err := s.OutboundDialogHandler.HandleOutboundReinvite(ctx, inviteReq); handled {
+			return s.applyResponseToTag(req, s.inviteResultResponse(result, 500, "Server Internal Error")), err
+		}
+	}
+	if s == nil || s.Agent == nil {
+		return s.applyResponseToTag(req, s.withResponseHeaders(wireResponse(503, "Service Unavailable"))), ErrIMSInboundAgentNotReady
+	}
+	result, err := s.Agent.HandleInboundInvite(ctx, inviteReq)
 	response := s.applyResponseToTag(req, s.inviteResultResponse(result, 500, "Server Internal Error"))
 	if err == nil && result.Accepted && response.StatusCode >= 200 && response.StatusCode < 300 {
 		s.storeCarrierDialog(req)

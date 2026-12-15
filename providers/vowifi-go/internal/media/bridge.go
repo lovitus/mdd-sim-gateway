@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	SampleRate     = 8000
-	FrameSamples   = 160
-	PCMFrameBytes  = FrameSamples * 2
-	FrameDuration  = 20 * time.Millisecond
-	defaultRTCPGap = 5 * time.Second
+	SampleRate                   = 8000
+	FrameSamples                 = 160
+	PCMFrameBytes                = FrameSamples * 2
+	FrameDuration                = 20 * time.Millisecond
+	defaultRTCPGap               = 5 * time.Second
+	maxConsecutiveEncodeFailures = 25
 )
 
 var (
@@ -99,6 +100,7 @@ type Stats struct {
 	BrowserFramesAccepted uint64
 	BrowserFramesStale    uint64
 	BrowserFramesDropped  uint64
+	EncodeFramesDropped   uint64
 	SilenceFramesSent     uint64
 	RTPPacketsSent        uint64
 	RTPPacketsReceived    uint64
@@ -136,25 +138,26 @@ type Bridge struct {
 	clockStart time.Time
 	clockBase  uint32
 
-	mu              sync.Mutex
-	rtpWriteMu      sync.Mutex
-	txBuf           []byte
-	rtpReadMu       sync.Mutex
-	dtmfMu          sync.Mutex
-	sendEnabled     bool
-	receiveEnabled  bool
-	mediaRevision   uint64
-	sendAfter       time.Time
-	stats           Stats
-	remoteSeen      bool
-	remoteSequence  uint16
-	remoteCycles    uint32
-	remoteSSRC      uint32
-	sentOctets      uint32
-	previousSilence bool
-	peerReadyOnce   sync.Once
-	shutdownOnce    sync.Once
-	closeOutputOnce sync.Once
+	mu                        sync.Mutex
+	rtpWriteMu                sync.Mutex
+	txBuf                     []byte
+	consecutiveEncodeFailures int
+	rtpReadMu                 sync.Mutex
+	dtmfMu                    sync.Mutex
+	sendEnabled               bool
+	receiveEnabled            bool
+	mediaRevision             uint64
+	sendAfter                 time.Time
+	stats                     Stats
+	remoteSeen                bool
+	remoteSequence            uint16
+	remoteCycles              uint32
+	remoteSSRC                uint32
+	sentOctets                uint32
+	previousSilence           bool
+	peerReadyOnce             sync.Once
+	shutdownOnce              sync.Once
+	closeOutputOnce           sync.Once
 }
 
 func Open(ctx context.Context, stack *usernet.Stack, config Config) (*Bridge, error) {
@@ -272,6 +275,44 @@ func (bridge *Bridge) LocalEndpoints() (rtpAddress, rtcpAddress net.Addr, err er
 		return nil, nil, ErrClosed
 	}
 	return bridge.rtpConn.LocalAddr(), bridge.rtcpConn.LocalAddr(), nil
+}
+
+// ConfigureNegotiatedMedia updates the active audio codec, payload type, and
+// AMR format parameters from the peer's SDP answer before SetRemote opens the
+// RTP send/receive gate.
+func (bridge *Bridge) ConfigureNegotiatedMedia(codec Codec, payloadType uint8, amrNB AMRNBConfig, amrWB AMRWBConfig) error {
+	if bridge == nil || bridge.ctx.Err() != nil {
+		return ErrClosed
+	}
+	if codec != CodecPCMU && codec != CodecPCMA && codec != CodecAMR && codec != CodecAMRWB {
+		return fmt.Errorf("%w: codec must be PCMU, PCMA, AMR, or AMR-WB", ErrInvalidConfig)
+	}
+	if payloadType != codec.PayloadType() && (payloadType < 96 || payloadType > 127) {
+		return fmt.Errorf("%w: invalid negotiated audio payload", ErrInvalidConfig)
+	}
+	nextFrames, err := openFrameCodec(codec, amrNB, amrWB)
+	if err != nil {
+		return err
+	}
+	bridge.rtpWriteMu.Lock()
+	defer bridge.rtpWriteMu.Unlock()
+	bridge.rtpReadMu.Lock()
+	defer bridge.rtpReadMu.Unlock()
+	bridge.mu.Lock()
+	if bridge.ctx.Err() != nil {
+		bridge.mu.Unlock()
+		nextFrames.Close()
+		return ErrClosed
+	}
+	oldFrames := bridge.frames
+	bridge.codec = codec
+	bridge.payloadType = payloadType
+	bridge.frames = nextFrames
+	bridge.mu.Unlock()
+	if oldFrames != nil {
+		oldFrames.Close()
+	}
+	return nil
 }
 
 // SetRemote applies an SDP answer without reopening local sockets. Re-INVITE
@@ -474,9 +515,23 @@ func (bridge *Bridge) writeRTP(frame PCMFrame, silence bool) bool {
 	bridge.mu.Unlock()
 	payload, err := bridge.frames.EncodePCM(frame.Data)
 	if err != nil {
-		bridge.fail(fmt.Errorf("encode RTP audio: %w", err))
-		return false
+		if errors.Is(err, ErrClosed) || errors.Is(err, ErrInvalidConfig) {
+			bridge.fail(fmt.Errorf("encode RTP audio: %w", err))
+			return false
+		}
+		bridge.consecutiveEncodeFailures++
+		if bridge.consecutiveEncodeFailures >= maxConsecutiveEncodeFailures {
+			bridge.fail(fmt.Errorf("encode RTP audio (%d consecutive frames): %w", bridge.consecutiveEncodeFailures, err))
+			return false
+		}
+		bridge.mu.Lock()
+		bridge.timestamp += bridge.codec.RTPFrameSamples()
+		bridge.previousSilence = true
+		bridge.stats.EncodeFramesDropped++
+		bridge.mu.Unlock()
+		return true
 	}
+	bridge.consecutiveEncodeFailures = 0
 	bridge.mu.Lock()
 	sequence, timestamp := bridge.sequence, bridge.timestamp
 	marker := bridge.stats.RTPPacketsSent == 0 || (!silence && bridge.previousSilence)
@@ -540,7 +595,7 @@ func (bridge *Bridge) SendDTMF(ctx context.Context, signal string, durationMS in
 	if bridge == nil || bridge.ctx.Err() != nil {
 		return ErrClosed
 	}
-	if payload < 96 || payload > 127 || payload == bridge.payloadType {
+	if payload < 96 || payload > 127 {
 		return fmt.Errorf("%w: invalid negotiated telephone-event payload", ErrInvalidConfig)
 	}
 	if ctx == nil {
@@ -549,6 +604,11 @@ func (bridge *Bridge) SendDTMF(ctx context.Context, signal string, durationMS in
 	bridge.dtmfMu.Lock()
 	defer bridge.dtmfMu.Unlock()
 	bridge.mu.Lock()
+	audioPayload := bridge.payloadType
+	if payload == audioPayload {
+		bridge.mu.Unlock()
+		return fmt.Errorf("%w: invalid negotiated telephone-event payload", ErrInvalidConfig)
+	}
 	bridge.advanceClockLocked()
 	peer, timestamp := bridge.rtpPeer, bridge.timestamp
 	enabled := bridge.mediaRevision == revision && bridge.sendEnabled
