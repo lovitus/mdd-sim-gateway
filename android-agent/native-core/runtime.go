@@ -52,6 +52,7 @@ type VoWiFiRegisterConfig struct {
 	UserEqualsPhone   bool     `json:"user_equals_phone,omitempty"`
 	SIPNetwork        string   `json:"sip_network,omitempty"`
 	Codec             string               `json:"codec,omitempty"`
+	MTU               int                  `json:"mtu,omitempty"`
 	MediaBufferMS     int                  `json:"media_buffer_ms,omitempty"`
 	DnsServers        []string             `json:"dns_servers,omitempty"`
 	ProxyURL          string               `json:"proxy_url,omitempty"`
@@ -67,10 +68,11 @@ type Runtime struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	apduMu sync.Mutex
-	mu     sync.Mutex
-	vowifi *mobilevowifi.Client
-	closed bool
+	apduMu    sync.Mutex
+	mu        sync.Mutex
+	vowifi    *mobilevowifi.Client
+	lastSimID *SIMIdentity
+	closed    bool
 }
 
 func NewRuntime(apdu ApduTransport, audio AudioSink, events EventSink, dnsFn DnsResolveFunc, dnsServers []string) *Runtime {
@@ -161,7 +163,29 @@ func (s *synchronizedApdu) Transmit(command []byte) ([]byte, error) {
 }
 
 func (r *Runtime) ReadSIMIdentity() (SIMIdentity, error) {
-	return ReadSIMIdentity(r.lockedApdu())
+	simID, err := ReadSIMIdentity(r.lockedApdu())
+	if err == nil && r != nil {
+		cp := simID
+		cp.IMPU = append([]string(nil), simID.IMPU...)
+		r.mu.Lock()
+		r.lastSimID = &cp
+		r.mu.Unlock()
+	}
+	return simID, err
+}
+
+func (r *Runtime) cachedSIMIdentity() *SIMIdentity {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastSimID == nil {
+		return nil
+	}
+	cp := *r.lastSimID
+	cp.IMPU = append([]string(nil), r.lastSimID.IMPU...)
+	return &cp
 }
 
 func (r *Runtime) EsimListProfiles() (*EsimInventory, error) {
@@ -212,54 +236,61 @@ func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status,
 	}
 	// If offline SIM identity was not pre-supplied, extract EF_IMSI, EF_AD, EF_MSISDN, EF_SPN, EF_GID1, EF_GID2, EF_UST/EF_IST via APDU.
 	if strings.TrimSpace(cfg.IMSI) == "" || strings.TrimSpace(cfg.MCC) == "" || strings.TrimSpace(cfg.MNC) == "" {
-		simID, err := r.ReadSIMIdentity()
-		if err != nil {
+		if _, err := r.ReadSIMIdentity(); err != nil {
 			return mobilevowifi.Status{}, fmt.Errorf("read local SIM EF identity: %w", err)
 		}
-		if cfg.IMSI == "" {
-			cfg.IMSI = simID.IMSI
-		}
-		if cfg.MCC == "" {
-			cfg.MCC = simID.MCC
-		}
-		if cfg.MNC == "" {
-			cfg.MNC = simID.MNC
-		}
-		if cfg.HPLMN == "" && simID.MCC != "" && simID.MNC != "" {
-			cfg.HPLMN = simID.MCC + simID.MNC
-		}
-		if cfg.ICCID == "" {
-			cfg.ICCID = simID.ICCID
-		}
-		if cfg.CardID == "" {
-			cfg.CardID = simID.ICCID
-		}
-		if cfg.EFSPN == "" {
-			cfg.EFSPN = simID.SPN
-		}
-		if cfg.EFGID1 == "" {
-			cfg.EFGID1 = simID.GID1
-		}
-		if cfg.EFGID2 == "" {
-			cfg.EFGID2 = simID.GID2
-		}
-		if cfg.EPDGAddress == "" {
-			cfg.EPDGAddress = simID.EPDGFQDN
-		}
-		if cfg.AccessNetworkInfo == "" {
-			cfg.AccessNetworkInfo = simID.PANI
-		}
-		if cfg.AccessType == "" {
-			cfg.AccessType = simID.AccessType
-		}
-		if cfg.IMPI == "" && simID.IMPI != "" {
-			cfg.IMPI = simID.IMPI
-		}
-		if cfg.IMSDomain == "" && simID.IMSDomain != "" {
-			cfg.IMSDomain = simID.IMSDomain
-		}
-		if cfg.IMPU == "" && len(simID.IMPU) > 0 {
-			cfg.IMPU = simID.IMPU[0]
+	}
+	if simID := r.cachedSIMIdentity(); simID != nil {
+		reqICCID := strings.TrimSpace(cfg.ICCID)
+		reqIMSI := strings.TrimSpace(cfg.IMSI)
+		sameCard := (reqICCID == "" || simID.ICCID == "" || reqICCID == simID.ICCID) &&
+			(reqIMSI == "" || simID.IMSI == "" || reqIMSI == simID.IMSI)
+		if sameCard {
+			if cfg.IMSI == "" {
+				cfg.IMSI = simID.IMSI
+			}
+			if cfg.MCC == "" {
+				cfg.MCC = simID.MCC
+			}
+			if cfg.MNC == "" {
+				cfg.MNC = simID.MNC
+			}
+			if cfg.HPLMN == "" && simID.MCC != "" && simID.MNC != "" {
+				cfg.HPLMN = simID.MCC + simID.MNC
+			}
+			if cfg.ICCID == "" {
+				cfg.ICCID = simID.ICCID
+			}
+			if cfg.CardID == "" {
+				cfg.CardID = simID.ICCID
+			}
+			if cfg.EFSPN == "" {
+				cfg.EFSPN = simID.SPN
+			}
+			if cfg.EFGID1 == "" {
+				cfg.EFGID1 = simID.GID1
+			}
+			if cfg.EFGID2 == "" {
+				cfg.EFGID2 = simID.GID2
+			}
+			if cfg.EPDGAddress == "" {
+				cfg.EPDGAddress = simID.EPDGFQDN
+			}
+			if cfg.AccessNetworkInfo == "" {
+				cfg.AccessNetworkInfo = simID.PANI
+			}
+			if cfg.AccessType == "" {
+				cfg.AccessType = simID.AccessType
+			}
+			if cfg.IMPI == "" && simID.IMPI != "" {
+				cfg.IMPI = simID.IMPI
+			}
+			if cfg.IMSDomain == "" && simID.IMSDomain != "" {
+				cfg.IMSDomain = simID.IMSDomain
+			}
+			if cfg.IMPU == "" && len(simID.IMPU) > 0 {
+				cfg.IMPU = simID.IMPU[0]
+			}
 		}
 	}
 
@@ -276,6 +307,9 @@ func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status,
 		return mobilevowifi.Status{}, errors.New("runtime closed")
 	}
 	old := r.vowifi
+	if old != nil {
+		client.CarryRetryStateFrom(old)
+	}
 	r.vowifi = client
 	r.mu.Unlock()
 
@@ -433,6 +467,7 @@ func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
 		UserEqualsPhone:   cfg.UserEqualsPhone,
 		SIPNetwork:        cfg.SIPNetwork,
 		Codec:             cfg.Codec,
+		MTU:               cfg.MTU,
 		MediaBufferMS:     cfg.MediaBufferMS,
 		ProxyURL:          cfg.ProxyURL,
 		ProxyProfile:      cfg.ProxyProfile,

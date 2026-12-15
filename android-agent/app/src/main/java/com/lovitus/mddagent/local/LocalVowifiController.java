@@ -20,12 +20,70 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Offline local VoWiFi & SIP SMS controller over a LOCAL_OWNED USB CCID reader
- * backed by libmddmobile.so (providers/vowifi-go).
+ * backed by libmddmobile.so (providers/vowifi-go), including single-owner
+ * exponential-backoff reconnect and tunnel/IMS health supervision.
  */
 public final class LocalVowifiController {
+    public static final long[] BACKOFF_STEPS_MS = {
+        2_000L, 4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 120_000L
+    };
+    public static final long HEALTH_POLL_INTERVAL_MS = 25_000L;
+    public static final long STABLE_WINDOW_MS = 60_000L;
+    public static final long NETWORK_CHANGE_DEBOUNCE_MS = 1_000L;
+
+    public interface ReconnectScheduler {
+        interface Cancellable {
+            void cancel();
+        }
+
+        long nowMs();
+
+        Cancellable schedule(long delayMs, Runnable task);
+
+        default void shutdown() {}
+    }
+
+    private static final class DefaultReconnectScheduler implements ReconnectScheduler {
+        private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "mdd-local-vowifi-supervisor");
+            t.setDaemon(true);
+            return t;
+        });
+
+        @Override
+        public long nowMs() {
+            return System.currentTimeMillis();
+        }
+
+        @Override
+        public Cancellable schedule(long delayMs, Runnable task) {
+            try {
+                ScheduledFuture<?> f = executor.schedule(task, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+                return () -> f.cancel(false);
+            } catch (RejectedExecutionException ignored) {
+                return () -> {};
+            }
+        }
+
+        @Override
+        public void shutdown() {
+            executor.shutdownNow();
+        }
+    }
+
+    public static long computeBackoffDelayMs(int attempt, long carrierHoldoffMs) {
+        int idx = Math.max(0, Math.min(Math.max(1, attempt) - 1, BACKOFF_STEPS_MS.length - 1));
+        return Math.max(BACKOFF_STEPS_MS[idx], Math.max(0L, carrierHoldoffMs));
+    }
+
     public enum RegistrationState {
         STOPPED,
         REGISTERING,
@@ -284,13 +342,18 @@ public final class LocalVowifiController {
         public final List<LocalCallRecord> callHistory;
         public final List<LocalSmsRecord> smsMessages;
         public final String activeProxyName;
+        public final boolean desiredRegistered;
+        public final boolean reconnecting;
+        public final int reconnectAttempt;
+        public final long nextRetryAtMs;
 
         State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
               String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
               boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
               ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
               LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
-              List<LocalSmsRecord> smsMessages, String activeProxyName) {
+              List<LocalSmsRecord> smsMessages, String activeProxyName,
+              boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs) {
             this.readerKey = readerKey;
             this.registrationState = registrationState;
             this.statusCode = statusCode;
@@ -310,6 +373,10 @@ public final class LocalVowifiController {
             this.callHistory = Collections.unmodifiableList(callHistory);
             this.smsMessages = Collections.unmodifiableList(smsMessages);
             this.activeProxyName = activeProxyName == null ? "" : activeProxyName;
+            this.desiredRegistered = desiredRegistered;
+            this.reconnecting = reconnecting;
+            this.reconnectAttempt = reconnectAttempt;
+            this.nextRetryAtMs = nextRetryAtMs;
         }
     }
 
@@ -350,16 +417,29 @@ public final class LocalVowifiController {
     private Overrides overrides = Overrides.defaults();
     private String lastOverridesEncoded = "";
     private final File overridesFile;
+    private final File sessionFile;
+    private String lastSessionEncoded = "";
     private final LocalHistoryStore historyStore;
     private final LocalProxyPoolStore proxyPoolStore;
+    private final ReconnectScheduler scheduler;
     private volatile java.util.function.BooleanSupplier externalCallBusyCheck;
     private boolean callOperationInFlight;
+
+    private boolean desiredRegistered;
+    private String desiredReaderKey = "";
+    private int reconnectAttempt;
+    private long nextRetryAtMs;
+    private long registeredSinceMs;
+    private long opGeneration;
+    private boolean shuttingDown;
+    private ReconnectScheduler.Cancellable retryTimer;
+    private ReconnectScheduler.Cancellable healthTimer;
 
     public LocalVowifiController(Context context,
                                  UsbReaderArbiter arbiter,
                                  UsbReaderArbiter.CoreBridgeClient bridge,
                                  boolean hardwareAudioEnabled) {
-        this(context, arbiter, bridge, hardwareAudioEnabled, null);
+        this(context, arbiter, bridge, hardwareAudioEnabled, null, null, null);
     }
 
     public LocalVowifiController(Context context,
@@ -367,7 +447,7 @@ public final class LocalVowifiController {
                                  UsbReaderArbiter.CoreBridgeClient bridge,
                                  boolean hardwareAudioEnabled,
                                  LocalHistoryStore customHistoryStore) {
-        this(context, arbiter, bridge, hardwareAudioEnabled, customHistoryStore, null);
+        this(context, arbiter, bridge, hardwareAudioEnabled, customHistoryStore, null, null);
     }
 
     public LocalVowifiController(Context context,
@@ -376,17 +456,32 @@ public final class LocalVowifiController {
                                  boolean hardwareAudioEnabled,
                                  LocalHistoryStore customHistoryStore,
                                  LocalProxyPoolStore customProxyPoolStore) {
+        this(context, arbiter, bridge, hardwareAudioEnabled, customHistoryStore, customProxyPoolStore, null);
+    }
+
+    public LocalVowifiController(Context context,
+                                 UsbReaderArbiter arbiter,
+                                 UsbReaderArbiter.CoreBridgeClient bridge,
+                                 boolean hardwareAudioEnabled,
+                                 LocalHistoryStore customHistoryStore,
+                                 LocalProxyPoolStore customProxyPoolStore,
+                                 ReconnectScheduler customScheduler) {
         this.appContext = context == null ? null : context.getApplicationContext();
         this.arbiter = arbiter;
         this.bridge = bridge;
         this.hardwareAudioEnabled = hardwareAudioEnabled;
         this.overridesFile = this.appContext == null ? null
             : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-overrides-v1.json");
+        // Persist desired registration across OS service restarts only in real hardware runtime.
+        this.sessionFile = (this.appContext == null || !hardwareAudioEnabled) ? null
+            : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-session-v1.json");
         this.historyStore = customHistoryStore != null ? customHistoryStore
             : (this.appContext == null ? LocalHistoryStore.inMemory() : new LocalHistoryStore(this.appContext));
         this.proxyPoolStore = customProxyPoolStore != null ? customProxyPoolStore
             : (this.appContext == null ? LocalProxyPoolStore.inMemory() : new LocalProxyPoolStore(this.appContext));
+        this.scheduler = customScheduler != null ? customScheduler : new DefaultReconnectScheduler();
         loadOverrides();
+        loadSessionIntent();
         loadHistory();
     }
 
@@ -489,17 +584,70 @@ public final class LocalVowifiController {
         return bridge.vowifiResolveCarrierCompat(config == null ? "{}" : config.toString());
     }
 
+    private void loadSessionIntent() {
+        if (sessionFile == null || !sessionFile.exists()) return;
+        try (FileInputStream in = new FileInputStream(sessionFile);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[512];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (out.size() + n > 8 * 1024) return;
+                out.write(buf, 0, n);
+            }
+            String raw = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            JSONObject obj = new JSONObject(raw);
+            synchronized (stateLock) {
+                desiredRegistered = obj.optBoolean("desired_registered", false);
+                desiredReaderKey = obj.optString("reader_key", "").trim();
+                lastSessionEncoded = raw;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveSessionIntentLocked() {
+        if (sessionFile == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("desired_registered", desiredRegistered);
+            obj.put("reader_key", desiredReaderKey == null ? "" : desiredReaderKey);
+            String encoded = obj.toString();
+            if (encoded.equals(lastSessionEncoded)) return;
+            File parent = sessionFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            try (FileOutputStream fos = new FileOutputStream(sessionFile)) {
+                fos.write(encoded.getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            }
+            lastSessionEncoded = encoded;
+        } catch (Exception ignored) {
+        }
+    }
+
+    public boolean isDesiredRegistered() {
+        synchronized (stateLock) {
+            return desiredRegistered && !shuttingDown;
+        }
+    }
+
     public State state() {
         synchronized (stateLock) {
             boolean muted = audioBridge != null && audioBridge.isMuted();
             LocalAudioBridge.AudioRoute route = audioBridge == null
                 ? LocalAudioBridge.AudioRoute.EARPIECE : audioBridge.getAudioRoute();
+            boolean reconnecting = desiredRegistered && !shuttingDown
+                && regState != RegistrationState.REGISTERED;
+            String effectiveKey = !readerKey.isEmpty() ? readerKey : desiredReaderKey;
             return new State(
-                readerKey, regState, statusCode, failedLayer, failureDetail,
+                effectiveKey, regState, statusCode, failedLayer, failureDetail,
                 tunnelReady, imsRegistered, voiceAvailable, messagingAvailable,
                 localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
                 muted, route, new ArrayList<>(callHistory), new ArrayList<>(smsMessages),
-                activeProxyName
+                activeProxyName, desiredRegistered && !shuttingDown, reconnecting,
+                reconnectAttempt, nextRetryAtMs
             );
         }
     }
@@ -551,18 +699,168 @@ public final class LocalVowifiController {
         return parsed;
     }
 
+    public void onNetworkChanged() {
+        updateDnsServers();
+        boolean triggerRetry = false;
+        synchronized (stateLock) {
+            if (!shuttingDown && desiredRegistered && !desiredReaderKey.isEmpty()
+                    && activeCall == null && pendingIncoming == null && !callOperationInFlight
+                    && regState == RegistrationState.FAILED) {
+                cancelRetryTimerLocked();
+                reconnectAttempt = 0;
+                long delay = NETWORK_CHANGE_DEBOUNCE_MS;
+                nextRetryAtMs = scheduler.nowMs() + delay;
+                final long expectedGen = opGeneration;
+                final String targetKey = desiredReaderKey;
+                retryTimer = scheduler.schedule(delay, () -> runScheduledRetry(targetKey, expectedGen));
+                triggerRetry = true;
+            }
+        }
+        if (triggerRetry) {
+            notifyListeners();
+        }
+    }
+
+    public void onLocalReaderAvailable(String key) {
+        if (key == null || key.isEmpty()) return;
+        try {
+            SimIdentity sim = readSimIdentity(key);
+            boolean shouldStart = false;
+            synchronized (stateLock) {
+                if (shuttingDown) return;
+                if (sim.pinRequired) {
+                    return;
+                }
+                if (overrides.autoRegisterOnLocal
+                        || (desiredRegistered && (desiredReaderKey.isEmpty() || key.equals(desiredReaderKey)))) {
+                    if (regState != RegistrationState.REGISTERED && regState != RegistrationState.REGISTERING) {
+                        desiredRegistered = true;
+                        desiredReaderKey = key;
+                        reconnectAttempt = 0;
+                        saveSessionIntentLocked();
+                        shouldStart = true;
+                    }
+                }
+            }
+            if (shouldStart) {
+                try {
+                    attemptRegister(key, null, false);
+                } catch (Exception ignored) {
+                    // Exponential-backoff retry is already armed by attemptRegister when retryable.
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void retryNow() {
+        final String targetKey;
+        final long expectedGen;
+        synchronized (stateLock) {
+            if (shuttingDown) return;
+            targetKey = !desiredReaderKey.isEmpty() ? desiredReaderKey : readerKey;
+            if (targetKey == null || targetKey.isEmpty() || regState == RegistrationState.REGISTERING) {
+                return;
+            }
+            cancelRetryTimerLocked();
+            desiredRegistered = true;
+            desiredReaderKey = targetKey;
+            reconnectAttempt = 0;
+            nextRetryAtMs = 0L;
+            opGeneration++;
+            expectedGen = opGeneration;
+            saveSessionIntentLocked();
+        }
+        notifyListeners();
+        scheduler.schedule(0L, () -> runScheduledRetry(targetKey, expectedGen));
+    }
+
     public State register(String key, Overrides customOverrides) throws Exception {
+        return attemptRegister(key, customOverrides, true);
+    }
+
+    private State attemptRegister(String key, Overrides customOverrides, boolean manual) throws Exception {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("USB reader key required");
+        }
         if (customOverrides != null) {
             saveOverrides(customOverrides);
         }
-        long handle = ensureRuntime(key);
+        final long gen;
+        synchronized (stateLock) {
+            if (shuttingDown) {
+                throw new IllegalStateException("Local VoWiFi controller shut down");
+            }
+            if (manual) {
+                cancelRetryTimerLocked();
+                cancelHealthTimerLocked();
+                desiredRegistered = true;
+                desiredReaderKey = key;
+                reconnectAttempt = 0;
+                nextRetryAtMs = 0L;
+                registeredSinceMs = 0L;
+                opGeneration++;
+                saveSessionIntentLocked();
+            } else {
+                if (!desiredRegistered || !key.equals(desiredReaderKey)) {
+                    return state();
+                }
+                if (regState == RegistrationState.REGISTERING || activeCall != null
+                        || pendingIncoming != null || callOperationInFlight) {
+                    return state();
+                }
+            }
+            gen = opGeneration;
+        }
+
+        if (!manual && arbiter != null) {
+            UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(key);
+            if (snap == null || !snap.attached || snap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                synchronized (stateLock) {
+                    if (gen == opGeneration) {
+                        cancelRetryTimerLocked();
+                        nextRetryAtMs = 0L;
+                    }
+                }
+                notifyListeners();
+                return state();
+            }
+            if (snap.barrierActive || snap.activeApduClass == UsbReaderArbiter.ApduClass.EUICC_WRITE) {
+                synchronized (stateLock) {
+                    if (gen == opGeneration && desiredRegistered) {
+                        long deferMs = computeBackoffDelayMs(Math.max(1, reconnectAttempt), 0L);
+                        nextRetryAtMs = scheduler.nowMs() + deferMs;
+                        retryTimer = scheduler.schedule(deferMs, () -> runScheduledRetry(key, gen));
+                    }
+                }
+                notifyListeners();
+                return state();
+            }
+        }
+
+        long handle;
+        try {
+            handle = ensureRuntime(key);
+        } catch (Exception runtimeErr) {
+            handleAttemptFailure(key, gen, "tunnel", "runtime_init_failed",
+                runtimeErr.getMessage() == null ? "Failed to open USB reader runtime" : runtimeErr.getMessage(), 0L);
+            if (manual) throw runtimeErr;
+            return state();
+        }
         updateDnsServers();
 
         synchronized (stateLock) {
+            if (gen != opGeneration || !desiredRegistered) {
+                return state();
+            }
+            cancelRetryTimerLocked();
+            nextRetryAtMs = 0L;
             regState = RegistrationState.REGISTERING;
-            statusCode = "registering";
-            failedLayer = "";
-            failureDetail = "";
+            statusCode = reconnectAttempt > 0 ? "reconnecting" : "registering";
+            if (manual) {
+                failedLayer = "";
+                failureDetail = "";
+            }
         }
         notifyListeners();
 
@@ -579,22 +877,25 @@ public final class LocalVowifiController {
                 // Fall back to Go-side EF readback during VoWiFiRegister if pre-read fails.
             }
         }
+        if (sim.pinRequired) {
+            IOException pinErr = new IOException("SIM PIN unlock required before local VoWiFi registration");
+            handleAttemptFailure(key, gen, "sim", "pin_required", pinErr.getMessage(), 0L);
+            if (manual) throw pinErr;
+            return state();
+        }
         LocalProxyPoolStore.ResolvedRoute localRoute;
         try {
             localRoute = proxyPoolStore.resolveForCard(sim.iccid, "");
         } catch (Exception routeErr) {
-            synchronized (stateLock) {
-                regState = RegistrationState.FAILED;
-                statusCode = "proxy_binding_invalid";
-                failedLayer = "proxy";
-                failureDetail = routeErr.getMessage() == null ? "Invalid local proxy binding" : routeErr.getMessage();
-                activeProxyName = "";
-            }
-            notifyListeners();
-            throw routeErr;
+            handleAttemptFailure(key, gen, "proxy", "proxy_binding_invalid",
+                routeErr.getMessage() == null ? "Invalid local proxy binding" : routeErr.getMessage(), 0L);
+            if (manual) throw routeErr;
+            return state();
         }
         synchronized (stateLock) {
-            activeProxyName = localRoute.isDirect() ? "" : localRoute.profile.name;
+            if (gen == opGeneration) {
+                activeProxyName = localRoute.isDirect() ? "" : localRoute.profile.name;
+            }
         }
         notifyListeners();
 
@@ -634,37 +935,227 @@ public final class LocalVowifiController {
             cfg.put("dns_servers", new JSONArray(MddCoreBridge.activeDnsServersJson(appContext)));
         }
 
-        String raw = bridge.vowifiRegister(handle, cfg.toString());
-        JSONObject resp = parseJson(raw, "Local VoWiFi registration failed");
+        final String raw;
+        final JSONObject resp;
+        try {
+            raw = bridge.vowifiRegister(handle, cfg.toString());
+            resp = parseJson(raw, "Local VoWiFi registration failed");
+        } catch (Exception regEx) {
+            handleAttemptFailure(key, gen, "tunnel", "register_exception",
+                regEx.getMessage() == null ? "Local VoWiFi registration failed" : regEx.getMessage(), 0L);
+            if (manual) throw regEx;
+            return state();
+        }
+
+        synchronized (stateLock) {
+            if (gen != opGeneration || !desiredRegistered) {
+                return state();
+            }
+        }
+
         if (!resp.optBoolean("ok", false)) {
             String err = resp.optString("error", "Local VoWiFi registration failed");
-            synchronized (stateLock) {
-                regState = RegistrationState.FAILED;
-                statusCode = "failed";
-                failureDetail = err;
+            JSONObject stObj = resp.optJSONObject("status");
+            String errCode = stObj != null ? stObj.optString("code", "failed") : "failed";
+            String errLayer = stObj != null ? stObj.optString("failed_layer", "") : "";
+            long holdoffMs = parseRetryAfterHoldoffMs(stObj);
+            handleAttemptFailure(key, gen, errLayer, errCode, err, holdoffMs);
+            if (manual) {
+                throw new IOException(err);
             }
-            notifyListeners();
-            throw new IOException(err);
+            return state();
         }
         applyStatusJson(resp.optJSONObject("status"));
         return state();
     }
 
-    public void unregisterForReader(String key) {
+    private void runScheduledRetry(String key, long expectedGen) {
         synchronized (stateLock) {
-            if (key != null && !key.isEmpty() && !key.equals(readerKey)) {
+            if (shuttingDown || !desiredRegistered || expectedGen != opGeneration || !key.equals(desiredReaderKey)) {
+                return;
+            }
+            if (regState == RegistrationState.REGISTERED || regState == RegistrationState.REGISTERING
+                    || activeCall != null || pendingIncoming != null || callOperationInFlight) {
                 return;
             }
         }
-        unregister();
+        try {
+            attemptRegister(key, null, false);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isNonRetryableCode(String code, SimIdentity sim) {
+        if (sim != null && sim.pinRequired) return true;
+        if (code == null) return false;
+        switch (code) {
+            case "proxy_binding_invalid":
+            case "pin_required":
+            case "identity_invalid":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void handleAttemptFailure(String key, long gen, String layer, String code, String detail, long holdoffMs) {
+        synchronized (stateLock) {
+            if (gen != opGeneration || shuttingDown) {
+                return;
+            }
+            cancelHealthTimerLocked();
+            regState = RegistrationState.FAILED;
+            statusCode = (code == null || code.isEmpty()) ? "failed" : code;
+            failedLayer = layer == null ? "" : layer;
+            failureDetail = detail == null ? "" : detail;
+            imsRegistered = false;
+            tunnelReady = false;
+            voiceAvailable = false;
+            messagingAvailable = false;
+            registeredSinceMs = 0L;
+            if ("proxy_binding_invalid".equals(statusCode)) {
+                activeProxyName = "";
+            }
+            if (isNonRetryableCode(statusCode, simIdentity)) {
+                cancelRetryTimerLocked();
+                desiredRegistered = false;
+                nextRetryAtMs = 0L;
+                reconnectAttempt = 0;
+                saveSessionIntentLocked();
+            } else if (desiredRegistered && key.equals(desiredReaderKey)) {
+                scheduleReconnectLocked(holdoffMs);
+            }
+        }
+        notifyListeners();
+    }
+
+    private void scheduleReconnectLocked(long holdoffMs) {
+        if (shuttingDown || !desiredRegistered || desiredReaderKey.isEmpty()) {
+            return;
+        }
+        if (activeCall != null || pendingIncoming != null || callOperationInFlight) {
+            nextRetryAtMs = 0L;
+            return;
+        }
+        if (arbiter != null) {
+            UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(desiredReaderKey);
+            if (snap != null && (!snap.attached || snap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED)) {
+                cancelRetryTimerLocked();
+                nextRetryAtMs = 0L;
+                return;
+            }
+        }
+        cancelRetryTimerLocked();
+        reconnectAttempt++;
+        long delayMs = computeBackoffDelayMs(reconnectAttempt, holdoffMs);
+        nextRetryAtMs = scheduler.nowMs() + delayMs;
+        final String targetKey = desiredReaderKey;
+        final long expectedGen = opGeneration;
+        retryTimer = scheduler.schedule(delayMs, () -> runScheduledRetry(targetKey, expectedGen));
+    }
+
+    private void armHealthPollLocked() {
+        cancelHealthTimerLocked();
+        if (shuttingDown || !desiredRegistered || regState != RegistrationState.REGISTERED) {
+            return;
+        }
+        final long expectedGen = opGeneration;
+        healthTimer = scheduler.schedule(HEALTH_POLL_INTERVAL_MS, () -> runHealthPoll(expectedGen));
+    }
+
+    private void runHealthPoll(long expectedGen) {
+        synchronized (stateLock) {
+            if (shuttingDown || !desiredRegistered || expectedGen != opGeneration
+                    || regState != RegistrationState.REGISTERED) {
+                return;
+            }
+        }
+        refreshStatus();
+        synchronized (stateLock) {
+            if (!shuttingDown && desiredRegistered && expectedGen == opGeneration
+                    && regState == RegistrationState.REGISTERED) {
+                armHealthPollLocked();
+            }
+        }
+    }
+
+    private void cancelRetryTimerLocked() {
+        if (retryTimer != null) {
+            retryTimer.cancel();
+            retryTimer = null;
+        }
+    }
+
+    private void cancelHealthTimerLocked() {
+        if (healthTimer != null) {
+            healthTimer.cancel();
+            healthTimer = null;
+        }
+    }
+
+    private long parseRetryAfterHoldoffMs(JSONObject statusObj) {
+        if (statusObj == null) return 0L;
+        JSONObject health = statusObj.optJSONObject("health");
+        if (health == null) return 0L;
+        String untilIso = health.optString("ims_retry_after_until", "").trim();
+        if (untilIso.isEmpty()) return 0L;
+        try {
+            long untilMs = java.time.Instant.parse(untilIso).toEpochMilli();
+            return Math.max(0L, untilMs - scheduler.nowMs());
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    public void unregisterForReader(String key) {
+        boolean clearIntent = false;
+        if (arbiter != null && key != null && !key.isEmpty()) {
+            UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(key);
+            if (snap != null && snap.ownerMode == UsbReaderArbiter.OwnerMode.REMOTE_SHARED) {
+                clearIntent = true;
+            }
+        }
+        synchronized (stateLock) {
+            String current = !readerKey.isEmpty() ? readerKey : desiredReaderKey;
+            if (key != null && !key.isEmpty() && !key.equals(current)) {
+                return;
+            }
+        }
+        teardownInternal(clearIntent, false);
     }
 
     public void unregister() {
+        teardownInternal(true, false);
+    }
+
+    /**
+     * Shuts down active native resources and timers on Service onDestroy without
+     * wiping persisted desired-registration session state on disk.
+     */
+    public void shutdown() {
+        teardownInternal(false, true);
+    }
+
+    private void teardownInternal(boolean clearDesiredIntent, boolean permanentShutdown) {
         long oldHandle;
         LocalAudioBridge oldAudio;
         List<LocalCallRecord> callsSnap = null;
         List<LocalSmsRecord> smsSnap = null;
         synchronized (stateLock) {
+            opGeneration++;
+            cancelRetryTimerLocked();
+            cancelHealthTimerLocked();
+            nextRetryAtMs = 0L;
+            registeredSinceMs = 0L;
+            if (clearDesiredIntent) {
+                desiredRegistered = false;
+                desiredReaderKey = "";
+                reconnectAttempt = 0;
+                saveSessionIntentLocked();
+            }
+            if (permanentShutdown) {
+                shuttingDown = true;
+            }
             oldHandle = runtimeHandle;
             runtimeHandle = 0;
             oldAudio = audioBridge;
@@ -687,6 +1178,9 @@ public final class LocalVowifiController {
             activeProxyName = "";
             failedLayer = "";
             failureDetail = "";
+        }
+        if (permanentShutdown) {
+            scheduler.shutdown();
         }
         if (oldAudio != null) {
             oldAudio.close();
@@ -970,7 +1464,7 @@ public final class LocalVowifiController {
                 existing = runtimeHandle;
             }
             if (existing > 0) {
-                unregister();
+                teardownInternal(false, false);
             }
             final String boundReader = key;
             MddCoreBridge.ApduCallbacks apdu = cmd ->
@@ -1074,15 +1568,40 @@ public final class LocalVowifiController {
                             tunnelReady = true;
                             voiceAvailable = true;
                             messagingAvailable = true;
+                            failedLayer = "";
                             failureDetail = "";
+                            if (registeredSinceMs <= 0L) {
+                                registeredSinceMs = scheduler.nowMs();
+                            }
+                            nextRetryAtMs = 0L;
+                            cancelRetryTimerLocked();
+                            armHealthPollLocked();
                         } else if ("failed".equalsIgnoreCase(st) || "error".equalsIgnoreCase(st)) {
+                            cancelHealthTimerLocked();
+                            if (registeredSinceMs > 0L && scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
+                                reconnectAttempt = 0;
+                            }
+                            registeredSinceMs = 0L;
                             regState = RegistrationState.FAILED;
                             imsRegistered = false;
+                            tunnelReady = false;
                             voiceAvailable = false;
                             messagingAvailable = false;
                             failureDetail = ev.optString("detail", statusCode);
+                            if (isNonRetryableCode(statusCode, simIdentity)) {
+                                desiredRegistered = false;
+                                nextRetryAtMs = 0L;
+                                reconnectAttempt = 0;
+                                saveSessionIntentLocked();
+                            } else if (desiredRegistered) {
+                                scheduleReconnectLocked(0L);
+                            }
                         } else if ("stopped".equalsIgnoreCase(st)) {
-                            regState = RegistrationState.STOPPED;
+                            cancelHealthTimerLocked();
+                            registeredSinceMs = 0L;
+                            if (!desiredRegistered) {
+                                regState = RegistrationState.STOPPED;
+                            }
                             imsRegistered = false;
                             tunnelReady = false;
                             voiceAvailable = false;
@@ -1132,6 +1651,10 @@ public final class LocalVowifiController {
                             audioToClose = true;
                             historyChanged = true;
                         }
+                        if (desiredRegistered && regState == RegistrationState.FAILED && nextRetryAtMs == 0L
+                                && activeCall == null && pendingIncoming == null) {
+                            scheduleReconnectLocked(0L);
+                        }
                         break;
                     }
                     case "sms_received": {
@@ -1160,7 +1683,23 @@ public final class LocalVowifiController {
                         break;
                     }
                     case "error": {
-                        failureDetail = ev.optString("detail", ev.optString("code"));
+                        String errCode = ev.optString("code", "tunnel_fault");
+                        statusCode = errCode.isEmpty() ? "tunnel_fault" : errCode;
+                        failedLayer = "tunnel";
+                        failureDetail = ev.optString("detail", statusCode);
+                        cancelHealthTimerLocked();
+                        if (registeredSinceMs > 0L && scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
+                            reconnectAttempt = 0;
+                        }
+                        registeredSinceMs = 0L;
+                        regState = RegistrationState.FAILED;
+                        imsRegistered = false;
+                        tunnelReady = false;
+                        voiceAvailable = false;
+                        messagingAvailable = false;
+                        if (desiredRegistered) {
+                            scheduleReconnectLocked(0L);
+                        }
                         break;
                     }
                     default:
@@ -1201,12 +1740,50 @@ public final class LocalVowifiController {
             localIp = st.optString("local_ip");
             epdgAddress = st.optString("epdg_address");
             String stateStr = st.optString("state");
-            if (imsRegistered || "registered".equalsIgnoreCase(stateStr)) {
+            JSONObject health = st.optJSONObject("health");
+            boolean dpdDead = health != null && health.optBoolean("dpd_dead", false);
+            boolean imsRecovering = health != null && health.optBoolean("ims_recovering", false);
+            boolean pcscfRebindNeeded = "peer_pcscf_changed".equals(statusCode);
+            boolean degradedRunning = "running".equalsIgnoreCase(stateStr)
+                && (!tunnelReady || dpdDead || pcscfRebindNeeded || (!imsRegistered && !imsRecovering));
+
+            if (imsRegistered && tunnelReady && !dpdDead && !pcscfRebindNeeded
+                    && !"failed".equalsIgnoreCase(stateStr)) {
                 regState = RegistrationState.REGISTERED;
-            } else if ("failed".equalsIgnoreCase(stateStr) || !failedLayer.isEmpty()) {
+                if (registeredSinceMs <= 0L) {
+                    registeredSinceMs = scheduler.nowMs();
+                } else if (scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
+                    reconnectAttempt = 0;
+                }
+                nextRetryAtMs = 0L;
+                cancelRetryTimerLocked();
+                armHealthPollLocked();
+            } else if ("failed".equalsIgnoreCase(stateStr) || !failedLayer.isEmpty() || degradedRunning) {
+                cancelHealthTimerLocked();
+                if (registeredSinceMs > 0L && scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
+                    reconnectAttempt = 0;
+                }
+                registeredSinceMs = 0L;
                 regState = RegistrationState.FAILED;
+                imsRegistered = false;
+                voiceAvailable = false;
+                messagingAvailable = false;
+                if (failureDetail.isEmpty()) {
+                    if (dpdDead) failureDetail = "SWu tunnel DPD liveness lost";
+                    else if (pcscfRebindNeeded) failureDetail = "Carrier P-CSCF changed; re-establishing tunnel";
+                    else if (!tunnelReady) failureDetail = "SWu tunnel disconnected";
+                    else failureDetail = "IMS registration lost (" + statusCode + ")";
+                }
+                long holdoffMs = parseRetryAfterHoldoffMs(st);
+                if (desiredRegistered && nextRetryAtMs == 0L) {
+                    scheduleReconnectLocked(holdoffMs);
+                }
             } else if ("stopped".equalsIgnoreCase(stateStr)) {
-                regState = RegistrationState.STOPPED;
+                cancelHealthTimerLocked();
+                registeredSinceMs = 0L;
+                if (!desiredRegistered) {
+                    regState = RegistrationState.STOPPED;
+                }
             } else {
                 regState = RegistrationState.REGISTERING;
             }

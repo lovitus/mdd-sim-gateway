@@ -11,11 +11,15 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
+	"github.com/boa-z/vowifi-go/runtimehost"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 )
 
 // TestLocalProxyPoolIsolatesFakeIPHostDNSAndRoutesIKEOverSingBox reproduces the
@@ -275,5 +279,269 @@ func startTestUpstreamSOCKS5(t *testing.T) (string, int, *atomic.Int32, func()) 
 	return host, port, &udpHits, func() {
 		_ = ln.Close()
 		_ = errors.New("")
+	}
+}
+
+type pmtuCeilingEndpoint struct {
+	maxBytes int
+	tx       chan<- []byte
+	rx       <-chan []byte
+	closed   <-chan struct{}
+	closeFn  func()
+}
+
+func newPMTUCeilingPipe(maxBytes int) (*pmtuCeilingEndpoint, *pmtuCeilingEndpoint) {
+	aToB := make(chan []byte, 64)
+	bToA := make(chan []byte, 64)
+	closed := make(chan struct{})
+	var once sync.Once
+	closeFn := func() { once.Do(func() { close(closed) }) }
+	return &pmtuCeilingEndpoint{maxBytes: maxBytes, tx: aToB, rx: bToA, closed: closed, closeFn: closeFn},
+		&pmtuCeilingEndpoint{maxBytes: maxBytes, tx: bToA, rx: aToB, closed: closed, closeFn: closeFn}
+}
+
+func (p *pmtuCeilingEndpoint) Send(ctx context.Context, pkt []byte) error {
+	select {
+	case <-p.closed:
+		return errors.New("pmtu pipe closed")
+	default:
+	}
+	// Simulate outer tunnel PMTU blackhole (ESP + NAT-T UDP + Shadowsocks/WireGuard):
+	// inner IPv6 packets larger than maxBytes are silently dropped on the path.
+	if p.maxBytes > 0 && len(pkt) > p.maxBytes {
+		return nil
+	}
+	cp := append([]byte(nil), pkt...)
+	select {
+	case p.tx <- cp:
+		return nil
+	case <-p.closed:
+		return errors.New("pmtu pipe closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *pmtuCeilingEndpoint) Receive(ctx context.Context) ([]byte, error) {
+	select {
+	case pkt := <-p.rx:
+		return pkt, nil
+	case <-p.closed:
+		return nil, errors.New("pmtu pipe closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (p *pmtuCeilingEndpoint) Close(context.Context) error {
+	p.closeFn()
+	return nil
+}
+
+// TestDefaultTunnelMTUPreventsProxiedIPv6TCPBlackholeAndEmitsFaultState reproduces:
+// 1. Real-device "initial IMS REGISTER: EOF" where default 1400-byte inner IPv6 TCP
+//    SIP REGISTER segments were blackholed over IPsec ESP + Shadowsocks + WireGuard
+//    (<=1280 inner PMTU ceiling).
+// 2. Tunnel fault propagation in observeStack emitting EventRegistrationState("failed")
+//    so mobile supervisors transition out of REGISTERED and schedule backoff reconnect.
+// 3. Retry state carryover rotating PDN family and GeoDNS ePDG candidate offset across
+//    consecutive retry clients, plus table-driven Status.RequiresRecovery classification.
+func TestDefaultTunnelMTUPreventsProxiedIPv6TCPBlackholeAndEmitsFaultState(t *testing.T) {
+	var evMu sync.Mutex
+	var events []Event
+	client, err := NewClient(Config{
+		IMSI:    "234330000000001",
+		MCC:     "234",
+		MNC:     "33",
+		SIMAuth: fakeSIMAuth{},
+		OnEvent: func(ev Event) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if client.EffectiveMTU() != DefaultTunnelMTU {
+		t.Fatalf("expected default EffectiveMTU=%d, got %d", DefaultTunnelMTU, client.EffectiveMTU())
+	}
+
+	if ikev2.DefaultIKEFragmentMTU > 1152 {
+		t.Errorf("expected DefaultIKEFragmentMTU <= 1152 for proxied outer PMTU headroom, got %d", ikev2.DefaultIKEFragmentMTU)
+	}
+
+	// Real-device outer PMTU (e.g. 1352B over WireGuard/VPN) minus ~252B of
+	// outer IP/UDP + sing-box AEAD + SWu ESP + IMS ipsec-3gpp ESP leaves ~1100B
+	// for inner IPv6 packets even though RFC 8200 requires link MTU >= 1280.
+	uePipe, pcscfPipe := newPMTUCeilingPipe(1100)
+	ueStack, err := usernet.Open(context.Background(), uePipe, usernet.Config{
+		Addresses: []netip.Addr{netip.MustParseAddr("2001:db8::2")},
+		MTU:       client.cfg.MTU,
+	})
+	if err != nil {
+		t.Fatalf("open ueStack: %v", err)
+	}
+	defer func() { _ = ueStack.Close(context.Background()) }()
+
+	pcscfStack, err := usernet.Open(context.Background(), pcscfPipe, usernet.Config{
+		Addresses: []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+		MTU:       1500,
+	})
+	if err != nil {
+		t.Fatalf("open pcscfStack: %v", err)
+	}
+	defer func() { _ = pcscfStack.Close(context.Background()) }()
+
+	sipListener, err := pcscfStack.Listen(context.Background(), "tcp6", "[2001:db8::1]:5060")
+	if err != nil {
+		t.Fatalf("pcscf Listen: %v", err)
+	}
+	defer sipListener.Close()
+
+	const largeSIPBytes = 2400
+	largeReplyPayload := []byte("SIP/2.0 200 OK\r\nX-Service-Route: " + strings.Repeat("S", 1900) + "\r\nContent-Length: 0\r\n\r\n")
+	serverDone := make(chan error, 1)
+	go func() {
+		srvConn, aErr := sipListener.Accept()
+		if aErr != nil {
+			serverDone <- aErr
+			return
+		}
+		defer srvConn.Close()
+		_ = srvConn.SetDeadline(time.Now().Add(2 * time.Second))
+		got := make([]byte, largeSIPBytes)
+		if _, rErr := io.ReadFull(srvConn, got); rErr != nil {
+			serverDone <- rErr
+			return
+		}
+		_, wErr := srvConn.Write(largeReplyPayload)
+		serverDone <- wErr
+	}()
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dialCancel()
+	ueConn, err := ueStack.DialContext(dialCtx, "tcp6", "[2001:db8::1]:5060")
+	if err != nil {
+		t.Fatalf("ueStack DialContext: %v", err)
+	}
+	_ = ueConn.SetDeadline(time.Now().Add(2 * time.Second))
+	largeRegister := []byte(strings.Repeat("R", largeSIPBytes))
+	if _, err := ueConn.Write(largeRegister); err != nil {
+		_ = ueConn.Close()
+		t.Fatalf("write large SIP REGISTER over 1100-ceiling tunnel: %v", err)
+	}
+	reply := make([]byte, len(largeReplyPayload))
+	if _, err := io.ReadFull(ueConn, reply); err != nil {
+		_ = ueConn.Close()
+		t.Fatalf("initial IMS REGISTER blackholed over 1100-ceiling tunnel (MTU=%d): %v", client.cfg.MTU, err)
+	}
+	_ = ueConn.Close()
+	if srvErr := <-serverDone; srvErr != nil {
+		t.Fatalf("P-CSCF server read failed: %v", srvErr)
+	}
+	if !strings.HasPrefix(string(reply), "SIP/2.0 200 OK") {
+		t.Fatalf("unexpected SIP reply: %q", string(reply))
+	}
+
+	// Verify observeStack emits EventRegistrationState(State="failed") when tunnel faults.
+	rt := &mobileRuntime{
+		stack:        ueStack,
+		localIP:      "2001:db8::2",
+		pdnFamily:    "v6",
+		epdgAddress:  "epdg.epc.mnc033.mcc234.pub.3gppnetwork.org",
+		closeTimeout: time.Second,
+	}
+	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{Registered: true})
+	client.mu.Lock()
+	client.runtime = rt
+	client.state = "running"
+	client.code = "ready"
+	client.mu.Unlock()
+
+	obsDone := make(chan struct{})
+	go func() {
+		client.observeStack(rt)
+		close(obsDone)
+	}()
+	_ = uePipe.Close(context.Background())
+	select {
+	case <-obsDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observeStack did not return after tunnel pipe fault")
+	}
+
+	evMu.Lock()
+	sawRegFailed := false
+	for _, ev := range events {
+		if ev.Kind == EventRegistrationState && ev.State == "failed" {
+			sawRegFailed = true
+			break
+		}
+	}
+	evMu.Unlock()
+	if !sawRegFailed {
+		t.Fatalf("expected EventRegistrationState(state=failed) on mid-session tunnel fault, got events=%+v", events)
+	}
+
+	// Verify CarryRetryStateFrom rotates PDN family & candidateOffset across retry clients:
+	// 1) For explicit PDNFamily="auto" (3-family order: v6 -> dual -> v4), attempt=3 advances to (v6, candidateOffset=1).
+	c1, err := NewClient(Config{IMSI: "234330000000001", MCC: "234", MNC: "33", PDNFamily: "auto", SIMAuth: fakeSIMAuth{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.mu.Lock()
+	c1.endpointAttempt = 3
+	c1.observedPCSCF = []string{"[2001:db8::9]:5060"}
+	c1.mu.Unlock()
+
+	c2, err := NewClient(Config{IMSI: "234330000000001", MCC: "234", MNC: "33", PDNFamily: "auto", SIMAuth: fakeSIMAuth{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.CarryRetryStateFrom(c1)
+	fam, offset := c2.NextAttemptSelection()
+	if fam != "v6" || offset != 1 {
+		t.Fatalf("expected CarryRetryStateFrom(auto) to advance to (v6, candidateOffset=1), got (%q, %d)", fam, offset)
+	}
+
+	// 2) For carriercompat-pinned 234-33 (PDNFamily="v6"), every single retry rotates candidateOffset directly (attempt=1 -> offset=1).
+	c3, err := NewClient(Config{IMSI: "234330000000001", MCC: "234", MNC: "33", SIMAuth: fakeSIMAuth{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3.mu.Lock()
+	c3.endpointAttempt = 1
+	c3.mu.Unlock()
+	c4, err := NewClient(Config{IMSI: "234330000000001", MCC: "234", MNC: "33", SIMAuth: fakeSIMAuth{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c4.CarryRetryStateFrom(c3)
+	famPinned, offPinned := c4.NextAttemptSelection()
+	if famPinned != "v6" || offPinned != 1 {
+		t.Fatalf("expected CarryRetryStateFrom(234-33 v6) to rotate directly to (v6, candidateOffset=1), got (%q, %d)", famPinned, offPinned)
+	}
+
+	// Table-driven Status.RequiresRecovery verification.
+	cases := []struct {
+		name string
+		st   Status
+		want bool
+		code string
+	}{
+		{name: "healthy_running", st: Status{State: "running", Code: "ready", TunnelReady: true, IMSRegistered: true, Health: &RuntimeHealth{IMSRegistered: true}}, want: false},
+		{name: "stopped", st: Status{State: "stopped", Code: "stopped"}, want: false},
+		{name: "ims_in_tunnel_recovering", st: Status{State: "running", TunnelReady: true, IMSRegistered: false, Health: &RuntimeHealth{IMSRecovering: true}}, want: false},
+		{name: "runtime_failed", st: Status{State: "failed", Code: "tunnel_fault"}, want: true, code: "tunnel_fault"},
+		{name: "dpd_dead", st: Status{State: "running", TunnelReady: true, IMSRegistered: true, Health: &RuntimeHealth{DPDDead: true}}, want: true, code: "dpd_dead"},
+		{name: "pcscf_rebind", st: Status{State: "running", Code: "peer_pcscf_changed", TunnelReady: true, IMSRegistered: false}, want: true, code: "peer_pcscf_changed"},
+		{name: "ims_expired_unregistered", st: Status{State: "running", Code: "ims_expired", TunnelReady: true, IMSRegistered: false, Health: &RuntimeHealth{IMSRegistered: false, IMSRecovering: false}}, want: true, code: "ims_expired"},
+	}
+	for _, tc := range cases {
+		got, gotCode := tc.st.RequiresRecovery()
+		if got != tc.want || (tc.want && gotCode != tc.code) {
+			t.Fatalf("%s: RequiresRecovery()=(%v, %q), want (%v, %q)", tc.name, got, gotCode, tc.want, tc.code)
+		}
 	}
 }

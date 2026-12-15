@@ -74,7 +74,8 @@ final class AgentDiagnostics {
         if(lv!=null){
             LocalVowifiController.State st=lv.state();
             lvSummary=st.registrationState.name().toLowerCase(Locale.ROOT);
-            if(!st.failedLayer.isEmpty())lvSummary+=" ("+st.failedLayer+")";
+            if(st.reconnecting&&st.reconnectAttempt>0)lvSummary+=" (retry #"+st.reconnectAttempt+")";
+            else if(!st.failedLayer.isEmpty())lvSummary+=" ("+st.failedLayer+")";
             localCalls=st.callHistory.size();
             localSms=st.smsMessages.size();
         }

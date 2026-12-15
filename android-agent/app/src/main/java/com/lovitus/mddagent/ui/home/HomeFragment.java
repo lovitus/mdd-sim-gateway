@@ -202,6 +202,10 @@ public final class HomeFragment extends Fragment {
                     bridge.refreshLineNumbers(true);
                     bridge.syncMessages();
                     if (bridge.service() != null) bridge.service().syncAttachedUsbWithArbiter(false);
+                    LocalVowifiController lvRefresh = bridge.localVowifi();
+                    if (lvRefresh != null && lvRefresh.state().reconnecting) {
+                        lvRefresh.retryNow();
+                    }
                     refreshState();
                 }
             });
@@ -430,7 +434,13 @@ public final class HomeFragment extends Fragment {
                 homeConnection.setText(getString(R.string.local_vowifi_registered, lvState.localIp));
                 homeConnection.setTextColor(ThemeTokens.ok(c));
             } else if (lvState != null && lvState.registrationState == LocalVowifiController.RegistrationState.REGISTERING) {
-                homeConnection.setText(R.string.local_vowifi_registering);
+                homeConnection.setText(lvState.reconnectAttempt > 0
+                    ? getString(R.string.local_vowifi_reconnecting_attempt, lvState.reconnectAttempt)
+                    : getString(R.string.local_vowifi_registering));
+                homeConnection.setTextColor(ThemeTokens.warning(c));
+            } else if (lvState != null && lvState.reconnecting && lvState.nextRetryAtMs > 0) {
+                homeConnection.setText(getString(R.string.local_vowifi_reconnecting_notif,
+                    Math.max(1, lvState.reconnectAttempt)));
                 homeConnection.setTextColor(ThemeTokens.warning(c));
             } else if (lvState != null && lvState.registrationState == LocalVowifiController.RegistrationState.FAILED) {
                 homeConnection.setText(getString(R.string.local_vowifi_failed, lvState.failureDetail));

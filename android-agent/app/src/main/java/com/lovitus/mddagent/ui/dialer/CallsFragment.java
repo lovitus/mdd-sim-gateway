@@ -77,6 +77,7 @@ public final class CallsFragment extends Fragment {
     private StatusBadgeView localEgressBadge;
     private TextView localStatusText;
     private MaterialButton localRegButton;
+    private MaterialButton localStopButton;
 
     private String builtModeKey = "";
     private boolean recentCallsLoaded;
@@ -88,6 +89,13 @@ public final class CallsFragment extends Fragment {
         @Override
         public void run() {
             updateLocalCallTimer();
+            if (localControlCard != null && bridge != null && getContext() != null) {
+                LocalVowifiController lv = bridge.localVowifi();
+                LocalVowifiController.State st = lv == null ? null : lv.state();
+                if (st != null && st.reconnecting && st.nextRetryAtMs > 0) {
+                    updateLocalControlCard(getContext(), lv, st);
+                }
+            }
             timerHandler.postDelayed(this, 1000L);
         }
     };
@@ -138,6 +146,7 @@ public final class CallsFragment extends Fragment {
         localEgressBadge = null;
         localStatusText = null;
         localRegButton = null;
+        localStopButton = null;
     }
 
     public void captureDraft() {
@@ -191,6 +200,7 @@ public final class CallsFragment extends Fragment {
         localEgressBadge = null;
         localStatusText = null;
         localRegButton = null;
+        localStopButton = null;
         recentCallsLoaded = false;
 
         builtModeKey = computeModeKey();
@@ -396,10 +406,15 @@ public final class CallsFragment extends Fragment {
         localControlCard.addView(localHdr);
         localStatusText = ThemeTokens.text(c, "", 13f);
         localControlCard.addView(localStatusText);
+        LinearLayout localBtnRow = ThemeTokens.horizontalRow(c, 8, 0);
         localRegButton = ThemeTokens.tonalButton(c, getString(R.string.local_vowifi_register), 0);
-        LinearLayout.LayoutParams lrlp = new LinearLayout.LayoutParams(-1, -2);
-        lrlp.topMargin = ThemeTokens.dp(c, 8);
-        localControlCard.addView(localRegButton, lrlp);
+        ThemeTokens.addWeighted(localBtnRow, localRegButton, 0);
+        localStopButton = ThemeTokens.outlinedButton(c, getString(R.string.local_vowifi_stop_retry));
+        localStopButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(-2, -2);
+        stopLp.setMarginStart(ThemeTokens.dp(c, 8));
+        localBtnRow.addView(localStopButton, stopLp);
+        localControlCard.addView(localBtnRow);
         content.addView(localControlCard);
 
         // Dialpad Card
@@ -675,11 +690,32 @@ public final class CallsFragment extends Fragment {
             localRegButton.setText(R.string.local_vowifi_unregister);
             localRegButton.setEnabled(true);
             localRegButton.setOnClickListener(v -> bridge.ioExecutor().execute(lv::unregister));
+            if (localStopButton != null) localStopButton.setVisibility(View.GONE);
         } else if (lvState.registrationState == LocalVowifiController.RegistrationState.REGISTERING) {
-            localStatusText.setText(R.string.local_vowifi_registering);
+            String regText = lvState.reconnectAttempt > 0
+                ? getString(R.string.local_vowifi_reconnecting_attempt, lvState.reconnectAttempt)
+                : getString(R.string.local_vowifi_registering);
+            localStatusText.setText(regText);
             localStatusText.setTextColor(ThemeTokens.warning(c));
-            localRegButton.setText(R.string.local_vowifi_registering);
+            localRegButton.setText(regText);
             localRegButton.setEnabled(false);
+            if (localStopButton != null) {
+                localStopButton.setVisibility(View.VISIBLE);
+                localStopButton.setOnClickListener(v -> bridge.ioExecutor().execute(lv::unregister));
+            }
+        } else if (lvState.reconnecting && lvState.nextRetryAtMs > 0) {
+            long remainSec = Math.max(1L, (lvState.nextRetryAtMs - System.currentTimeMillis() + 999L) / 1000L);
+            String errPart = lvState.failureDetail.isEmpty() ? lvState.statusCode : lvState.failureDetail;
+            localStatusText.setText(getString(R.string.local_vowifi_reconnecting_wait,
+                Math.max(1, lvState.reconnectAttempt), remainSec, errPart));
+            localStatusText.setTextColor(ThemeTokens.warning(c));
+            localRegButton.setText(R.string.local_vowifi_retry_now);
+            localRegButton.setEnabled(true);
+            localRegButton.setOnClickListener(v -> lv.retryNow());
+            if (localStopButton != null) {
+                localStopButton.setVisibility(View.VISIBLE);
+                localStopButton.setOnClickListener(v -> bridge.ioExecutor().execute(lv::unregister));
+            }
         } else {
             localStatusText.setText(lvState.failureDetail.isEmpty()
                 ? getString(R.string.local_vowifi_stopped)
@@ -691,10 +727,15 @@ public final class CallsFragment extends Fragment {
                 try {
                     lv.register(localReader.readerKey, null);
                 } catch (Exception e) {
+                    LocalVowifiController.State cur = lv.state();
+                    if (cur != null && cur.reconnecting && cur.nextRetryAtMs > 0) {
+                        return;
+                    }
                     android.app.Activity act = getActivity();
                     if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
                 }
             }));
+            if (localStopButton != null) localStopButton.setVisibility(View.GONE);
         }
     }
 

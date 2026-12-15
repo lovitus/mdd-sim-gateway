@@ -145,6 +145,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.CloseTimeout <= 0 {
 		cfg.CloseTimeout = 5 * time.Second
 	}
+	if cfg.MTU == 0 {
+		cfg.MTU = DefaultTunnelMTU
+	}
 	if cfg.MediaBufferMS == 0 {
 		cfg.MediaBufferMS = DefaultMediaBufferMS
 	}
@@ -186,6 +189,61 @@ func NewClient(cfg Config) (*Client, error) {
 		pcmBuf:          make([]byte, DefaultPCMFrameBytes),
 		resampleScratch: make([]byte, 0, DefaultPCMFrameBytes*2),
 	}, nil
+}
+
+// EffectiveMTU returns the configured inner userspace stack MTU.
+func (c *Client) EffectiveMTU() int {
+	if c == nil {
+		return 0
+	}
+	return c.cfg.MTU
+}
+
+func (c *Client) proxyIdentityKey() string {
+	if c == nil {
+		return ""
+	}
+	if c.cfg.ProxyProfile != nil {
+		return "profile:" + strings.TrimSpace(c.cfg.ProxyProfile.ID) + "|" +
+			strings.TrimSpace(c.cfg.ProxyProfile.Type) + "|" +
+			strings.TrimSpace(c.cfg.ProxyProfile.Server) + "|" +
+			fmt.Sprintf("%d", c.cfg.ProxyProfile.Port) + "|" +
+			strings.TrimSpace(c.cfg.ProxyProfile.Value)
+	}
+	return "url:" + strings.TrimSpace(c.cfg.ProxyURL)
+}
+
+// CarryRetryStateFrom preserves ePDG candidate/PDN-family rotation progress and
+// peer-observed P-CSCF hints across consecutive retry clients for the same SIM
+// and egress configuration.
+func (c *Client) CarryRetryStateFrom(prev *Client) {
+	if c == nil || prev == nil || c == prev {
+		return
+	}
+	if prev.cfg.IMSI != c.cfg.IMSI || prev.cfg.EPDGAddress != c.cfg.EPDGAddress ||
+		prev.proxyIdentityKey() != c.proxyIdentityKey() {
+		return
+	}
+	prev.mu.Lock()
+	attempt := prev.endpointAttempt
+	observed := append([]string(nil), prev.observedPCSCF...)
+	prev.mu.Unlock()
+
+	c.mu.Lock()
+	c.endpointAttempt = attempt
+	if len(observed) > 0 && len(c.observedPCSCF) == 0 {
+		c.observedPCSCF = observed
+	}
+	c.mu.Unlock()
+}
+
+// NextAttemptSelection previews the PDN family and GeoDNS candidate offset that
+// the next Register call will try.
+func (c *Client) NextAttemptSelection() (pdnFamily string, candidateOffset uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fam, off, _ := c.selectFamilyLocked(c.endpointAttempt)
+	return fam, off
 }
 
 func parseCodec(value string) (media.Codec, error) {
@@ -941,14 +999,25 @@ func (c *Client) handleRemoteCallEnd(active *activeCallState, reason string) {
 func (c *Client) observeStack(rt *mobileRuntime) {
 	rt.core.ObserveStack(rt.stack, func(err error) {
 		code := tunnelFaultCode(err)
+		shouldEmitRegFailed := false
+		var bridgeToClose *clientproxy.Bridge
 		c.mu.Lock()
 		if c.runtime == rt && c.state == "running" {
 			c.state = "failed"
 			c.code = code
 			c.failedLayer = "tunnel"
 			c.failureDetail = err.Error()
+			bridgeToClose = rt.proxyBridge
+			rt.proxyBridge = nil
+			shouldEmitRegFailed = true
 		}
 		c.mu.Unlock()
+		if bridgeToClose != nil {
+			_ = bridgeToClose.Close()
+		}
+		if shouldEmitRegFailed {
+			c.emitEvent(Event{Kind: EventRegistrationState, State: "failed", Code: code, Detail: err.Error()})
+		}
 		c.emitEvent(Event{Kind: EventError, Code: code, Detail: err.Error()})
 	})
 }

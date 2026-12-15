@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
@@ -311,5 +314,171 @@ func TestResolveVoWiFiCarrierCompatAndRegisterOverridePrecedence(t *testing.T) {
 	applied := mobilevowifi.ApplyCarrierCompat(mc)
 	if applied.EPDGAddress != "epdg.custom.example" || applied.Codec != "AMR-WB" || applied.PDNFamily != "dual" || applied.SIPNetwork != "tcp" || !applied.UserEqualsPhone {
 		t.Fatalf("explicit overrides must win in ApplyCarrierCompat, got %+v", applied)
+	}
+}
+
+func startRejectingEPDGUDP(t *testing.T) (*net.UDPConn, *atomic.Int32) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, src, rErr := conn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if n < 28 {
+				continue
+			}
+			hits.Add(1)
+			req := buf[:n]
+			nonESP := len(req) >= 32 && req[0] == 0 && req[1] == 0 && req[2] == 0 && req[3] == 0
+			ikeHdr := req
+			if nonESP {
+				ikeHdr = req[4:]
+			}
+			if len(ikeHdr) < 28 {
+				continue
+			}
+			notifyPayload := []byte{
+				0x00, 0x00, 0x00, 0x08,
+				0x01, 0x00, 0x00, 0x0E, // NO_PROPOSAL_CHOSEN
+			}
+			resp := make([]byte, 28+len(notifyPayload))
+			copy(resp[0:8], ikeHdr[0:8])
+			binary.BigEndian.PutUint64(resp[8:16], 0x9988776655443322)
+			resp[16] = 41
+			resp[17] = 0x20
+			resp[18] = 34
+			resp[19] = 0x20
+			copy(resp[20:24], ikeHdr[20:24])
+			binary.BigEndian.PutUint32(resp[24:28], uint32(len(resp)))
+			copy(resp[28:], notifyPayload)
+			if nonESP {
+				resp = append([]byte{0, 0, 0, 0}, resp...)
+			}
+			_, _ = conn.WriteToUDP(resp, src)
+		}
+	}()
+	return conn, &hits
+}
+
+func TestVoWiFiRegisterPreservesCachedSIMIdentityAndRotatesCandidateAcrossRetries(t *testing.T) {
+	imsiBytes, err := simauth.EncodeUSIMIMSI("234330000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	impiBytes, err := simauth.EncodeISIMIdentityString("234330000000001@ims.mnc033.mcc234.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainBytes, err := simauth.EncodeISIMIdentityString("ims.mnc033.mcc234.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	impuBytes, err := simauth.EncodeISIMIdentityString("sip:234330000000001@ims.mnc033.mcc234.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	impuRec, err := simauth.PadISIMIdentityRecord(impuBytes, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := &mockSIMCard{
+		files: map[string][]byte{
+			"mf:2FE2":   {0x98, 0x44, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99, 0x19},
+			"usim:6F07": imsiBytes,
+			"usim:6FAD": {0x00, 0x00, 0x00, 0x02},
+			"isim:6F07": {0x01},
+			"isim:6F02": impiBytes,
+			"isim:6F03": domainBytes,
+			"isim:6F04": impuRec,
+		},
+	}
+
+	// outerudp binds UDP 4500 when given an FQDN; use two distinct loopback IPs if available,
+	// or test PDNFamily rotation + candidateOffset rotation via Runtime.vowifi.NextAttemptSelection()
+	// across consecutive VoWiFiRegister retries when Java supplies pre-cached IMSI/MCC/MNC!
+	epdgConn, epdgHits := startRejectingEPDGUDP(t)
+	defer epdgConn.Close()
+
+	rt := NewRuntime(card, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		return []string{"127.0.0.1"}, nil
+	}, nil)
+	defer rt.Close()
+
+	// Step 1: Pre-read SIM identity (mimicking AgentService.onLocalReaderAvailable).
+	simID, err := rt.ReadSIMIdentity()
+	if err != nil {
+		t.Fatalf("ReadSIMIdentity: %v", err)
+	}
+	if simID.IMPI == "" || simID.EPDGFQDN == "" {
+		t.Fatalf("expected ISIM IMPI and derived EPDGFQDN, got %+v", simID)
+	}
+
+	// Step 2a: Consecutive Java-style retries for 234-33 (carriercompat pins PDNFamily="v6"),
+	// so every retry advances GeoDNS candidateOffset directly: (v6, 1) -> (v6, 2) -> (v6, 3).
+	for i, wantOff := range []uint64{1, 2, 3} {
+		_, regErr := rt.VoWiFiRegister(VoWiFiRegisterConfig{
+			ICCID:       simID.ICCID,
+			IMSI:        simID.IMSI,
+			MCC:         simID.MCC,
+			MNC:         simID.MNC,
+			EPDGAddress: epdgConn.LocalAddr().String(),
+		})
+		if regErr == nil {
+			t.Fatalf("attempt %d unexpectedly succeeded against rejecting ePDG", i+1)
+		}
+		rt.mu.Lock()
+		activeClient := rt.vowifi
+		rt.mu.Unlock()
+		if activeClient == nil {
+			t.Fatalf("attempt %d left nil vowifi client", i+1)
+		}
+		gotFam, gotOff := activeClient.NextAttemptSelection()
+		if gotFam != "v6" || gotOff != wantOff {
+			t.Fatalf("after pinned retry #%d: NextAttemptSelection()=(%q, %d), want (\"v6\", %d)",
+				i+1, gotFam, gotOff, wantOff)
+		}
+	}
+
+	// Step 2b: Explicit VoWiFiUnregister resets carried retry state; subsequent explicit PDNFamily="auto"
+	// retries rotate across (v6,0) -> (dual,0) -> (v4,0) -> (v6,1).
+	_ = rt.VoWiFiUnregister()
+	wantAutoAfter := []struct {
+		fam    string
+		offset uint64
+	}{
+		{fam: "dual", offset: 0},
+		{fam: "v4", offset: 0},
+		{fam: "v6", offset: 1},
+	}
+	for i, want := range wantAutoAfter {
+		_, regErr := rt.VoWiFiRegister(VoWiFiRegisterConfig{
+			ICCID:       simID.ICCID,
+			IMSI:        simID.IMSI,
+			MCC:         simID.MCC,
+			MNC:         simID.MNC,
+			PDNFamily:   "auto",
+			EPDGAddress: epdgConn.LocalAddr().String(),
+		})
+		if regErr == nil {
+			t.Fatalf("auto attempt %d unexpectedly succeeded against rejecting ePDG", i+1)
+		}
+		rt.mu.Lock()
+		activeClient := rt.vowifi
+		rt.mu.Unlock()
+		gotFam, gotOff := activeClient.NextAttemptSelection()
+		if gotFam != want.fam || gotOff != want.offset {
+			t.Fatalf("after auto retry #%d: NextAttemptSelection()=(%q, %d), want (%q, %d)",
+				i+1, gotFam, gotOff, want.fam, want.offset)
+		}
+	}
+	if epdgHits.Load() < 6 {
+		t.Fatalf("expected >=6 IKE attempts against ePDG across 6 retries, got %d", epdgHits.Load())
 	}
 }

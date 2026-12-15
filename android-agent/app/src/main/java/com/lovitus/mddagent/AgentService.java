@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class AgentService extends Service {
     public static final String START="com.lovitus.mddagent.START", RESTORE="com.lovitus.mddagent.RESTORE", PAUSE="com.lovitus.mddagent.PAUSE";
     public static final String ACTION_HANGUP="com.lovitus.mddagent.HANGUP", ACTION_TOGGLE_MUTE="com.lovitus.mddagent.TOGGLE_MUTE", ACTION_DECLINE_INCOMING="com.lovitus.mddagent.DECLINE_INCOMING", ACTION_COPY_OTP="com.lovitus.mddagent.COPY_OTP";
+    public static final String ACTION_LOCAL_VOWIFI_KEEPALIVE="com.lovitus.mddagent.LOCAL_VOWIFI_KEEPALIVE", ACTION_LOCAL_VOWIFI_STOP="com.lovitus.mddagent.LOCAL_VOWIFI_STOP";
     static volatile AgentService activeInstance;
     public final class LocalBinder extends Binder {AgentService service(){return AgentService.this;}}
     final ScheduledExecutorService loop=Executors.newSingleThreadScheduledExecutor();
@@ -51,7 +52,7 @@ public final class AgentService extends Service {
     private final String process=Json.id();
     private ConnectivityManager connectivity;private ConnectivityManager.NetworkCallback networkCallback;
     private ConfigStore store;private volatile JSONObject config;private volatile GatewayApi api;private volatile Link observer,agent;private volatile ReaderHub hub;
-    private volatile boolean destroyed,available,sharing,online;volatile boolean readerLinkOnline;private boolean foreground;
+    private volatile boolean destroyed,available,sharing,online;volatile boolean readerLinkOnline;private boolean foreground;private boolean localKeepaliveStarted;
     volatile JSONObject snapshot=Json.obj("lines",new JSONArray(),"messages",new JSONArray(),"cellular_calls",new JSONArray());
     private JSONArray catalogNumbers=new JSONArray();
     private GatewayApi numbersRequest;
@@ -151,6 +152,25 @@ public final class AgentService extends Service {
             );
             return available?START_STICKY:START_NOT_STICKY;
         }
+        if(ACTION_LOCAL_VOWIFI_KEEPALIVE.equals(action)){
+            LocalVowifiController lv=localVowifi;
+            if(lv!=null&&shouldKeepLocalVowifiAlive(lv.state())){
+                localKeepaliveStarted=true;
+                promote(false);
+                return START_STICKY;
+            }
+            localKeepaliveStarted=false;
+            if(!available){
+                if(foreground){stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;}
+                stopSelf();
+            }
+            return available?START_STICKY:START_NOT_STICKY;
+        }
+        if(ACTION_LOCAL_VOWIFI_STOP.equals(action)){
+            final LocalVowifiController lv=localVowifi;
+            if(lv!=null)io.execute(lv::unregister);
+            return available?START_STICKY:START_NOT_STICKY;
+        }
         if(intent==null||START.equals(action)||RESTORE.equals(action)){
             try{
                 if(call!=null&&call.busy())return START_STICKY;
@@ -162,13 +182,24 @@ public final class AgentService extends Service {
                 ConfigStore.intent(()->{try{JSONObject loaded=explicit?store.update(current->current.put("available",true)):store.load();main.post(()->{
                     if(destroyed||expected!=configurationEpoch)return;
                     configurationLoaded=true;intentSaving=false;config=loaded;sharing=loaded.optBoolean("share");
-                    if(!loaded.optBoolean("available")){available=false;connection=UiText.of(R.string.paused);readerStatus=UiText.of(sharing?R.string.sharing_paused:R.string.sharing_off);stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();return;}
+                    if(!loaded.optBoolean("available")){
+                        available=false;connection=UiText.of(R.string.paused);readerStatus=UiText.of(sharing?R.string.sharing_paused:R.string.sharing_off);
+                        LocalVowifiController lv=localVowifi;
+                        if(lv!=null&&shouldKeepLocalVowifiAlive(lv.state())){
+                            localKeepaliveStarted=true;
+                            promote(false);
+                        }else{
+                            localKeepaliveStarted=false;
+                            stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();
+                        }
+                        changed();return;
+                    }
                     try{configure();startHealth();}
                     catch(Exception e){connection=UiText.of(R.string.settings_unavailable);changed();}
                 });}catch(Exception e){main.post(()->{if(destroyed||expected!=configurationEpoch)return;intentSaving=false;available=false;connection=UiText.of(R.string.settings_unavailable);stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();});}});
             }catch(Exception failure){intentSaving=false;connection=UiText.of(R.string.availability_failed);available=false;stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();}
         }
-        return available?START_STICKY:START_NOT_STICKY;
+        return (available||localKeepaliveStarted)?START_STICKY:START_NOT_STICKY;
     }
     private void startHealth(){
         if(healthTask!=null)healthTask.cancel(false);
@@ -315,10 +346,7 @@ public final class AgentService extends Service {
                     try{
                         LocalVowifiController lv=localVowifi;
                         if(lv!=null){
-                            lv.readSimIdentity(readerKey);
-                            if(lv.getOverrides().autoRegisterOnLocal){
-                                lv.register(readerKey,null);
-                            }
+                            lv.onLocalReaderAvailable(readerKey);
                         }
                     }catch(Exception ignored){}
                     main.post(AgentService.this::changed);
@@ -381,6 +409,7 @@ public final class AgentService extends Service {
                 }
             }
         }
+        boolean keepLocal=shouldKeepLocalVowifiAlive(st);
         if(st.activeCall!=null||call!=null){
             if(!promote(true)&&st.activeCall!=null&&call==null){
                 io.execute(()->{
@@ -391,13 +420,35 @@ public final class AgentService extends Service {
                     }
                 });
             }
-        }else if(available){
+        }else if(available||keepLocal){
+            if(keepLocal&&!available&&!localKeepaliveStarted&&getBaseContext()!=null){
+                try{
+                    startService(new Intent(this,AgentService.class).setAction(ACTION_LOCAL_VOWIFI_KEEPALIVE));
+                    localKeepaliveStarted=true;
+                }catch(RuntimeException ignored){}
+            }
             promote(false);
-        }else if(foreground){
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            foreground=false;
+        }else{
+            if(foreground){
+                if(getBaseContext()!=null)stopForeground(STOP_FOREGROUND_REMOVE);
+                foreground=false;
+            }
+            if(localKeepaliveStarted){
+                localKeepaliveStarted=false;
+                if(getBaseContext()!=null)stopSelf();
+            }
         }
         changed();
+    }
+
+    boolean shouldKeepLocalVowifiAlive(LocalVowifiController.State st){
+        if(st==null||!st.desiredRegistered)return false;
+        UsbReaderArbiter current=arbiter;
+        if(current==null)return true;
+        for(UsbReaderArbiter.ReaderSnapshot snap:current.snapshots()){
+            if(snap.attached&&snap.state==UsbReaderArbiter.ReaderState.LOCAL_OWNED)return true;
+        }
+        return false;
     }
 
     public void setTestServices(UsbPreferences prefs,UsbReaderArbiter customArbiter,
@@ -409,6 +460,10 @@ public final class AgentService extends Service {
         }
         if(customEsim!=null)this.localEsim=customEsim;
         if(customVowifi!=null){
+            LocalVowifiController prev=this.localVowifi;
+            if(prev!=null&&prev!=customVowifi){
+                prev.shutdown();
+            }
             this.localVowifi=customVowifi;
             seedLocalSmsIds(customVowifi.state().smsMessages);
             this.localVowifi.setExternalCallBusyCheck(()->this.call!=null);
@@ -790,6 +845,19 @@ public final class AgentService extends Service {
                 .setCategory(Notification.CATEGORY_CALL)
                 .addAction(new Notification.Action.Builder(null,getString(R.string.hangup),hangupPi).build())
                 .addAction(new Notification.Action.Builder(null,getString(muted?R.string.unmute:R.string.mute),mutePi).build());
+        }else if(!available&&lvState!=null&&lvState.desiredRegistered){
+            String localSummary;
+            if(lvState.imsRegistered){
+                localSummary=getString(R.string.local_vowifi_registered,lvState.localIp);
+            }else if(lvState.reconnectAttempt>0){
+                localSummary=getString(R.string.local_vowifi_reconnecting_notif,lvState.reconnectAttempt);
+            }else{
+                localSummary=getString(R.string.local_vowifi_registering);
+            }
+            PendingIntent stopLocalPi=PendingIntent.getService(this,12,new Intent(this,AgentService.class).setAction(ACTION_LOCAL_VOWIFI_STOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+            b.setContentText(localSummary)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .addAction(new Notification.Action.Builder(null,getString(R.string.local_vowifi_unregister),stopLocalPi).build());
         }else{
             String idleSummary=connection.render(this)+(sharing?" · "+getString(usbAccess!=null&&usbAccess.waiting()?R.string.reader_usb_wait_permission:R.string.readers_shared_suffix):"");
             PendingIntent pausePi=PendingIntent.getService(this,1,new Intent(this,AgentService.class).setAction(PAUSE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
@@ -1217,7 +1285,7 @@ public final class AgentService extends Service {
     }
     private void networkChanged(){
         if(localEsim!=null)localEsim.updateDnsServers();
-        if(localVowifi!=null)localVowifi.updateDnsServers();
+        if(localVowifi!=null)localVowifi.onNetworkChanged();
         if(!available)return;Link o=observer,a=agent;if(o!=null)o.networkChanged();if(a!=null)a.networkChanged();RemoteCall c=call;if(c!=null&&c.audio!=null)c.audio.networkChanged();
     }
     private void closeLinks(){if(usbAccess!=null)usbAccess.cancel();if(loginTimer!=null)loginTimer.cancel(false);if(observer!=null)observer.close();if(agent!=null)agent.close();observer=agent=null;online=false;readerLinkOnline=false;}
@@ -1254,7 +1322,7 @@ public final class AgentService extends Service {
         try{unregisterReceiver(readerWakeReceiver);}catch(Exception ignored){}
         ReaderHub old=hub;if(old!=null)readerIO.execute(old::close);
         if(localEsim!=null)localEsim.closeRuntime();
-        if(localVowifi!=null)localVowifi.unregister();
+        if(localVowifi!=null)localVowifi.shutdown();
         if(arbiter!=null)arbiter.shutdown();
         usbArbiterIO.shutdownNow();
         loop.shutdownNow();io.shutdownNow();controlIO.shutdownNow();readerIO.shutdown();super.onDestroy();

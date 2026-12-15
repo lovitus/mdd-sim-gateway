@@ -514,6 +514,11 @@
 <string name="local_vowifi_unregister">注销本地 VoWiFi</string>
 <string name="local_vowifi_registered">本地 VoWiFi 已注册（%1$s）</string>
 <string name="local_vowifi_registering">正在注册本地 VoWiFi…</string>
+<string name="local_vowifi_reconnecting_attempt">正在重连本地 VoWiFi（第 %1$d 次）…</string>
+<string name="local_vowifi_reconnecting_wait">本地 VoWiFi 已断开 — %2$d 秒后进行第 %1$d 次自动重连：%3$s</string>
+<string name="local_vowifi_reconnecting_notif">本地 VoWiFi 自动重连中（#%1$d）…</string>
+<string name="local_vowifi_retry_now">立即重试</string>
+<string name="local_vowifi_stop_retry">停止</string>
 <string name="local_vowifi_stopped">本地 VoWiFi 已停止</string>
 <string name="local_vowifi_failed">本地 VoWiFi 失败：%1$s</string>
 <string name="local_vowifi_settings_section">本地 VoWiFi 运营商参数覆盖</string>

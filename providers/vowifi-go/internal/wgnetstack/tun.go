@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -44,6 +45,12 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+// tunnelEncapsulationHeadroom reserves inner TCP MSS budget for stacked VoWiFi
+// headers (IPv6 40B + TCP 20B + IMS ipsec-3gpp ESP up to 72B + SWu ePDG ESP/NAT-T
+// up to 77B + outer proxy AEAD/WireGuard/UDP/IP up to 111B = 320B) while keeping
+// the virtual NIC link MTU >= 1280 as required by RFC 8200 / gVisor IPv6.
+const tunnelEncapsulationHeadroom = 320
+
 type netTun struct {
 	ep           *channel.Endpoint
 	stack        *stack.Stack
@@ -51,6 +58,7 @@ type netTun struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	mtu          int
+	tcpMSS       uint16
 	dnsServers   []netip.Addr
 	hasV4, hasV6 bool
 }
@@ -70,14 +78,29 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device,
 			cancel()
 		}
 	}()
+	linkMTU := mtu
+	for _, ip := range localAddresses {
+		if ip.Is6() && linkMTU < header.IPv6MinimumMTU {
+			linkMTU = header.IPv6MinimumMTU
+			break
+		}
+	}
+	clampMSS := header.TCPDefaultMSS
+	if mtu-tunnelEncapsulationHeadroom > clampMSS {
+		clampMSS = mtu - tunnelEncapsulationHeadroom
+	}
+	if clampMSS > header.TCPMaximumMSS {
+		clampMSS = header.TCPMaximumMSS
+	}
 	dev := &netTun{
-		ep:         channel.New(1024, uint32(mtu), ""),
+		ep:         channel.New(1024, uint32(linkMTU), ""),
 		stack:      stack.New(opts),
 		events:     make(chan tun.Event, 10),
 		ctx:        ctx,
 		cancel:     cancel,
 		dnsServers: dnsServers,
-		mtu:        mtu,
+		mtu:        linkMTU,
+		tcpMSS:     uint16(clampMSS),
 	}
 	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
@@ -146,6 +169,7 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	clampTCPMSS(buf[0][offset:offset+n], tun.tcpMSS, false)
 	sizes[0] = n
 	return 1, nil
 }
@@ -160,6 +184,7 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 		if len(packet) == 0 {
 			continue
 		}
+		packet = clampTCPMSS(packet, tun.tcpMSS, true)
 
 		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
 		switch packet[0] >> 4 {
@@ -189,6 +214,105 @@ func (tun *netTun) Close() error {
 
 func (tun *netTun) MTU() (int, error) {
 	return tun.mtu, nil
+}
+
+// clampTCPMSS lowers the TCP MSS option on SYN and SYN-ACK packets in both
+// directions (equivalent to Linux xt_TCPMSS) so neither gVisor nor the remote
+// carrier P-CSCF emits inner IPv6/IPv4 TCP segments that exceed the outer
+// ESP + proxy + WireGuard/VPN PMTU ceiling.
+func clampTCPMSS(packet []byte, maxMSS uint16, cloneOnMutate bool) []byte {
+	if maxMSS == 0 || len(packet) < header.IPv4MinimumSize+header.TCPMinimumSize {
+		return packet
+	}
+	var (
+		srcAddr, dstAddr tcpip.Address
+		tcpStart, tcpEnd int
+	)
+	switch packet[0] >> 4 {
+	case 4:
+		ip4 := header.IPv4(packet)
+		if !ip4.IsValid(len(packet)) || ip4.TransportProtocol() != header.TCPProtocolNumber || ip4.FragmentOffset() != 0 {
+			return packet
+		}
+		ihl := int(ip4.HeaderLength())
+		totalLen := int(ip4.TotalLength())
+		if ihl < header.IPv4MinimumSize || totalLen > len(packet) || totalLen-ihl < header.TCPMinimumSize {
+			return packet
+		}
+		srcAddr, dstAddr = ip4.SourceAddress(), ip4.DestinationAddress()
+		tcpStart, tcpEnd = ihl, totalLen
+	case 6:
+		if len(packet) < header.IPv6MinimumSize+header.TCPMinimumSize {
+			return packet
+		}
+		ip6 := header.IPv6(packet)
+		if ip6.TransportProtocol() != header.TCPProtocolNumber {
+			return packet
+		}
+		payloadLen := int(ip6.PayloadLength())
+		end := header.IPv6MinimumSize + payloadLen
+		if payloadLen < header.TCPMinimumSize || end > len(packet) {
+			return packet
+		}
+		srcAddr, dstAddr = ip6.SourceAddress(), ip6.DestinationAddress()
+		tcpStart, tcpEnd = header.IPv6MinimumSize, end
+	default:
+		return packet
+	}
+
+	tcpHdr := header.TCP(packet[tcpStart:tcpEnd])
+	if (tcpHdr.Flags() & header.TCPFlagSyn) == 0 {
+		return packet
+	}
+	dataOff := int(tcpHdr.DataOffset())
+	if dataOff < header.TCPMinimumSize || dataOff > len(tcpHdr) {
+		return packet
+	}
+	payload := tcpHdr[dataOff:]
+	payloadXsum := checksum.Checksum(payload, 0)
+	if !tcpHdr.IsChecksumValid(srcAddr, dstAddr, payloadXsum, uint16(len(payload))) {
+		return packet
+	}
+
+	opts := tcpHdr[header.TCPMinimumSize:dataOff]
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == header.TCPOptionEOL {
+			break
+		}
+		if kind == header.TCPOptionNOP {
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		optLen := int(opts[i+1])
+		if optLen < 2 || i+optLen > len(opts) {
+			break
+		}
+		if kind == header.TCPOptionMSS && optLen == header.TCPOptionMSSLength {
+			curMSS := binary.BigEndian.Uint16(opts[i+2 : i+4])
+			if curMSS <= maxMSS {
+				return packet
+			}
+			if cloneOnMutate {
+				cloned := make([]byte, len(packet))
+				copy(cloned, packet)
+				packet = cloned
+				tcpHdr = header.TCP(packet[tcpStart:tcpEnd])
+				opts = tcpHdr[header.TCPMinimumSize:dataOff]
+			}
+			binary.BigEndian.PutUint16(opts[i+2:i+4], maxMSS)
+			tcpHdr.SetChecksum(0)
+			xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, srcAddr, dstAddr, uint16(len(tcpHdr)))
+			xsum = checksum.Combine(xsum, payloadXsum)
+			tcpHdr.SetChecksum(^tcpHdr.CalculateChecksum(xsum))
+			return packet
+		}
+		i += optLen
+	}
+	return packet
 }
 
 func (tun *netTun) BatchSize() int {

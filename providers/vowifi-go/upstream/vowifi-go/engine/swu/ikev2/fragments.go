@@ -12,7 +12,7 @@ import (
 
 const (
 	encryptedFragmentBodyHeaderLength = 4
-	DefaultIKEFragmentMTU             = 1280
+	DefaultIKEFragmentMTU             = 1152
 	MaxIKEFragments                   = 16
 	DefaultReassemblyTTL              = 5 * time.Second
 )

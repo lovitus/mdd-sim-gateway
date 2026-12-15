@@ -23,6 +23,10 @@ const (
 	DefaultFrameSamples  = 160
 	DefaultPCMFrameBytes = DefaultFrameSamples * 2
 	DefaultMediaBufferMS = 200
+	// DefaultTunnelMTU matches Core's proxiedProviderMTU (1280, RFC 8200 IPv6
+	// minimum link MTU) so inner SIP/TCP segments never exceed outer path MTU
+	// when encapsulated in IPsec ESP + NAT-T UDP + embedded proxy/VPN tunnels.
+	DefaultTunnelMTU = 1280
 )
 
 var (
@@ -178,6 +182,41 @@ type Status struct {
 	AssociatedURIs        []string       `json:"associated_uris,omitempty"`
 	Rekey                 *RekeyStatus   `json:"rekey,omitempty"`
 	Health                *RuntimeHealth `json:"health,omitempty"`
+}
+
+// RequiresRecovery reports whether the current mobile VoWiFi status indicates a
+// failed or degraded tunnel/IMS session that requires supervisor re-registration,
+// mirroring vowifiipc.Snapshot.RequiresIdleRecovery.
+func (s Status) RequiresRecovery() (bool, string) {
+	switch strings.ToLower(strings.TrimSpace(s.State)) {
+	case "failed":
+		if strings.TrimSpace(s.Code) != "" {
+			return true, strings.TrimSpace(s.Code)
+		}
+		return true, "runtime_failed"
+	case "running":
+		if !s.TunnelReady {
+			if strings.TrimSpace(s.Code) != "" {
+				return true, strings.TrimSpace(s.Code)
+			}
+			return true, "tunnel_unready"
+		}
+		if s.Health != nil && s.Health.DPDDead {
+			return true, "dpd_dead"
+		}
+		if strings.TrimSpace(s.Code) == "peer_pcscf_changed" {
+			return true, "peer_pcscf_changed"
+		}
+		if !s.IMSRegistered && (s.Health == nil || !s.Health.IMSRecovering) {
+			if strings.TrimSpace(s.Code) != "" && strings.TrimSpace(s.Code) != "ready" {
+				return true, strings.TrimSpace(s.Code)
+			}
+			return true, "ims_unregistered"
+		}
+		return false, ""
+	default:
+		return false, ""
+	}
 }
 
 // CarrierCompatResult captures specificity-scored carrier profile defaults for
