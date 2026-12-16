@@ -85,14 +85,16 @@ func (ws *windowsDesktopWorkspace) buildProxyPoolSection() fyne.CanvasObject {
 	subtitle.Wrapping = fyne.TextWrapWord
 
 	imeiRow := container.NewBorder(nil, nil, nil, ws.proxyGenIMEIBtn, ws.proxyIMEIEntry)
-	poolHeader := container.NewBorder(nil, nil, guiLabel("本地代理池（内置 sing-box 出站）", true), ws.proxyAddBtn)
+	poolHeader := container.NewBorder(nil, nil, guiInlineLabel("本地代理池（内置 sing-box 出站）", true), ws.proxyAddBtn, nil)
 
 	return container.NewVBox(
 		guiLabel("本地代理池与 SIM (ICCID) 出口/IMEI 绑定", true),
 		subtitle,
-		container.NewBorder(nil, nil, guiLabel("目标 SIM (ICCID):", false), nil, ws.proxyCardSelect),
-		container.NewBorder(nil, nil, guiLabel("绑定代理出口:", false), nil, ws.proxyEgressSelect),
-		container.NewBorder(nil, nil, guiLabel("注册 IMEI:", false), nil, imeiRow),
+		widget.NewForm(
+			widget.NewFormItem("目标 SIM (ICCID)", ws.proxyCardSelect),
+			widget.NewFormItem("绑定代理出口", ws.proxyEgressSelect),
+			widget.NewFormItem("注册 IMEI", imeiRow),
+		),
 		container.NewHBox(ws.proxySaveBindingBtn),
 		ws.proxyStatusLabel,
 		ws.proxySavedBindingsBox,
@@ -561,10 +563,12 @@ func (ws *windowsDesktopWorkspace) showProxyProfileModal(existing *clientproxy.P
 	passEntry.SetPlaceHolder("密码（可选）")
 
 	socksBox := container.NewVBox(
-		container.NewBorder(nil, nil, guiLabel("服务器:", false), nil, srvEntry),
-		container.NewBorder(nil, nil, guiLabel("端口:", false), nil, portEntry),
-		container.NewBorder(nil, nil, guiLabel("用户名:", false), nil, userEntry),
-		container.NewBorder(nil, nil, guiLabel("密码:", false), nil, passEntry),
+		widget.NewForm(
+			widget.NewFormItem("服务器", srvEntry),
+			widget.NewFormItem("端口", portEntry),
+			widget.NewFormItem("用户名", userEntry),
+			widget.NewFormItem("密码", passEntry),
+		),
 	)
 
 	typeSelect := widget.NewSelect([]string{desktopProxyTypeLabelNode, desktopProxyTypeLabelSOCKS5}, func(sel string) {
@@ -666,12 +670,14 @@ func (ws *windowsDesktopWorkspace) showProxyProfileModal(existing *clientproxy.P
 		title = "编辑本地代理"
 	}
 	body := container.NewVBox(
-		container.NewBorder(nil, nil, guiLabel("代理类型:", false), nil, typeSelect),
-		container.NewBorder(nil, nil, guiLabel("名称:", false), nil, nameEntry),
+		widget.NewForm(
+			widget.NewFormItem("代理类型", typeSelect),
+			widget.NewFormItem("名称", nameEntry),
+		),
 		nodeBox,
 		socksBox,
 		feedbackLbl,
-		container.NewBorder(nil, nil, inlineTestBtn, container.NewHBox(cancelBtn, saveBtn)),
+		container.NewBorder(nil, nil, inlineTestBtn, container.NewHBox(cancelBtn, saveBtn), nil),
 	)
 	dlg = dialog.NewCustomWithoutButtons(title, body, ws.ctrl.window)
 	dlg.Resize(fyne.NewSize(540, 390))

@@ -22,6 +22,9 @@ func (ws *windowsDesktopWorkspace) initCommsWidgets() {
 		opt, ok := ws.lineOptionByLabel[label]
 		if ok {
 			ws.selectedLineID = opt.LineID
+			if !ws.suppressSelectRender.Load() {
+				ws.userSelectedLine = true
+			}
 		}
 		ws.mu.Unlock()
 		if !ws.suppressSelectRender.Load() && ws.comms != nil {
@@ -165,7 +168,7 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 		ws.comms.MarkAllSMSRead()
 	})
 	smsCard := container.NewVBox(
-		container.NewBorder(nil, nil, guiLabel("短信收发", true), container.NewHBox(newSMSBtn, markReadBtn), nil),
+		container.NewBorder(nil, nil, guiInlineLabel("短信收发", true), container.NewHBox(newSMSBtn, markReadBtn), nil),
 		guiLabel("会话列表", true),
 		ws.convoListBox,
 		widget.NewSeparator(),
@@ -253,19 +256,52 @@ func (ws *windowsDesktopWorkspace) updateActiveCallLabelFromEngine() {
 	ws.activeCallLabel.SetText(formatActiveCallSummary(st.ActiveCall, time.Now()))
 }
 
+func formatDesktopLineOptionLabel(opt desktopLineOption) string {
+	parts := []string{firstNonEmpty(opt.Name, opt.LineID)}
+	if msisdn := strings.TrimSpace(opt.MSISDN); msisdn != "" && !strings.Contains(parts[0], msisdn) {
+		parts = append(parts, msisdn)
+	}
+	if cardID := strings.TrimSpace(opt.CardID); cardID != "" {
+		parts = append(parts, middleRedactedICCID(cardID))
+	}
+	status := "[未就绪]"
+	switch {
+	case !opt.Enabled:
+		status = "[已禁用]"
+	case opt.VoWiFiReady && opt.CellularCall:
+		status = "[VoWiFi+4G 就绪]"
+	case opt.VoWiFiReady:
+		status = "[VoWiFi 就绪]"
+	case opt.CellularCall:
+		status = "[4G 就绪]"
+	case opt.VoWiFiSMS || opt.CellularSMS:
+		status = "[短信就绪]"
+	}
+	return strings.Join(parts, " · ") + " " + status
+}
+
 func (ws *windowsDesktopWorkspace) renderCommsViews(st desktopCommsState) {
 	ws.suppressSelectRender.Store(true)
 	defer ws.suppressSelectRender.Store(false)
 
-	// Lines selector update (preserve selection without thrashing).
+	// Lines selector update (preserve explicit user selection; otherwise prefer a ready line).
 	lineLabels := make([]string, 0, len(st.Lines))
 	newMap := make(map[string]desktopLineOption, len(st.Lines))
 	selectedLabel := ""
 	ws.mu.Lock()
+	if !st.Authenticated {
+		ws.userSelectedLine = false
+		ws.selectedLineID = ""
+	}
 	curLineID := ws.selectedLineID
+	userPicked := ws.userSelectedLine
 	ws.mu.Unlock()
 	for _, opt := range st.Lines {
-		label := fmt.Sprintf("%s (%s)", opt.Name, opt.LineID)
+		baseLabel := formatDesktopLineOptionLabel(opt)
+		label := baseLabel
+		if _, exists := newMap[label]; exists {
+			label = fmt.Sprintf("%s (%s)", baseLabel, opt.LineID)
+		}
 		lineLabels = append(lineLabels, label)
 		newMap[label] = opt
 		if opt.LineID == curLineID {
@@ -282,6 +318,17 @@ func (ws *windowsDesktopWorkspace) renderCommsViews(st desktopCommsState) {
 		ws.mu.Lock()
 		ws.selectedLineID = newMap[selectedLabel].LineID
 		ws.mu.Unlock()
+	} else if !userPicked {
+		curOpt := newMap[selectedLabel]
+		firstOpt := newMap[lineLabels[0]]
+		curReady := curOpt.Enabled && (curOpt.VoWiFiReady || curOpt.CellularCall)
+		firstReady := firstOpt.Enabled && (firstOpt.VoWiFiReady || firstOpt.CellularCall)
+		if !curReady && firstReady {
+			selectedLabel = lineLabels[0]
+			ws.mu.Lock()
+			ws.selectedLineID = firstOpt.LineID
+			ws.mu.Unlock()
+		}
 	}
 	ws.mu.Lock()
 	ws.lineOptionByLabel = newMap

@@ -2559,3 +2559,166 @@ func TestGuiWindowsLocalProxyPoolDPAPIIMEIBindingAndUDPProbe(t *testing.T) {
 		t.Fatal("expected SaveBinding to fail closed rather than overwrite corrupt DPAPI file")
 	}
 }
+
+func TestGuiWindowsCommsLayoutNoOverlapLiveDiagnosticsAndReadyLineSelection(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer srv.Close()
+
+	pipeStub := &testLocalPipeStub{}
+	pipeStub.status.Readers = []localReaderStatus{{
+		ReaderName:   "Test USB Smart Card Reader 0",
+		ATRPresent:   true,
+		CardPresent:  true,
+		CardID:       "8944300000000009876",
+		SharingState: "local",
+	}}
+
+	ctrl, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, pipeStub)
+	defer cleanup()
+	ws.setProxyPoolStore(newDPAPIProxyPoolStore(filepath.Join(t.TempDir(), "proxy-pool.dpapi"), protectUserDPAPI, unprotectUserDPAPI))
+	ws.refreshLocalStatusNow(t.Context())
+
+	// 1. Seed initial unauthenticated snapshot so ctrl.lastSnapshotValue is populated.
+	doFyneUIAndWait(func() {
+		window.Resize(fyne.NewSize(820, 640))
+		ctrl.renderSnapshot(map[string]any{
+			"service": map[string]any{"state": "running", "installed": true},
+		})
+	})
+	if !strings.Contains(ctrl.diagnosticText, `"operator_authenticated": false`) {
+		t.Fatalf("expected initial unauthenticated diagnostics, got: %s", ctrl.diagnosticText)
+	}
+
+	// 2. Authenticate and apply a WSS snapshot with an offline line sorted alphabetically
+	// before a VoWiFi-ready line, WITHOUT calling ctrl.renderSnapshot again.
+	ws.comms.mu.Lock()
+	ws.comms.authenticated = true
+	ws.comms.username = "operator1"
+	ws.comms.wsState = "connected"
+	ws.comms.mu.Unlock()
+	ws.comms.applyBrowserSnapshot(browserSnapshot{
+		Type: "browser.snapshot",
+		At:   time.Now().UTC(),
+		Catalog: linecatalog.Snapshot{
+			Lines: []linecatalog.Line{
+				{
+					ID:      "line-alpha",
+					Name:    "Alpha Offline",
+					Enabled: true,
+					CardID:  "8944110000000001111",
+				},
+				{
+					ID:      "line-zulu",
+					Name:    "Zulu Ready",
+					Enabled: true,
+					CardID:  "8944300000000009876",
+					SIM:     linecatalog.SIMConfig{MSISDN: "+447700900123"},
+				},
+			},
+		},
+		Lines: []browserLineProjection{
+			{
+				LineID: "line-alpha",
+				Operations: map[string]state.Readiness{
+					"vowifi_call": {Ready: false},
+					"vowifi_sms":  {Ready: false},
+				},
+			},
+			{
+				LineID: "line-zulu",
+				Operations: map[string]state.Readiness{
+					"vowifi_call": {Ready: true},
+					"vowifi_sms":  {Ready: true},
+				},
+			},
+		},
+	})
+
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+		_ = test.LaidOutObjects(window.Content())
+	})
+
+	// 3. Verify live diagnostics refreshed without needing another loadSnapshot().
+	if !strings.Contains(ctrl.diagnosticText, `"operator_authenticated": true`) ||
+		!strings.Contains(ctrl.diagnosticText, `"line_count": 2`) {
+		t.Errorf("LIVE_DIAGNOSTICS: diagnosticText remained stale after login/WSS snapshot:\n%s", ctrl.diagnosticText)
+	}
+
+	// 4. Verify ready-first line auto-selection and rich dropdown formatting.
+	ws.mu.Lock()
+	selectedID := ws.selectedLineID
+	ws.mu.Unlock()
+	if selectedID != "line-zulu" {
+		t.Errorf("READY_LINE_SELECT: expected ready line 'line-zulu' auto-selected over offline 'line-alpha', got %q", selectedID)
+	}
+	for _, want := range []string{"Zulu Ready", "+447700900123", "894430…9876", "[VoWiFi 就绪]"} {
+		if !strings.Contains(ws.lineSelect.Selected, want) {
+			t.Errorf("READY_LINE_SELECT: lineSelect label %q missing %q", ws.lineSelect.Selected, want)
+		}
+	}
+	if ws.callBtn.Disabled() {
+		t.Error("READY_LINE_SELECT: call button stayed disabled despite auto-selecting a VoWiFi-ready line")
+	}
+
+	// 5. Verify header operator chip does not collapse or overlap unreadSMSBtn.
+	var chipMinW, chipRight, smsLeft float32
+	doFyneUIAndWait(func() {
+		chipMinW = ws.operatorChip.MinSize().Width
+		drv := fyne.CurrentApp().Driver()
+		chipPos := drv.AbsolutePositionForObject(ws.operatorChip)
+		smsPos := drv.AbsolutePositionForObject(ws.unreadSMSBtn)
+		chipRight = chipPos.X + ws.operatorChip.Size().Width
+		smsLeft = smsPos.X
+	})
+	if ws.operatorChip.Wrapping != fyne.TextWrapOff || chipMinW < 80 || chipRight > smsLeft+1 {
+		t.Errorf("HEADER_OVERLAP: operatorChip collapsed or overlapped unreadSMSBtn (wrapping=%v minW=%.1f chipRight=%.1f smsLeft=%.1f)",
+			ws.operatorChip.Wrapping, chipMinW, chipRight, smsLeft)
+	}
+
+	// 6. Verify '设备与4G' proxy pool form label does not overlap proxyCardSelect.
+	var proxySelectX float32
+	doFyneUIAndWait(func() {
+		ws.tabsRef.Select(ws.devicesTab)
+		window.Resize(fyne.NewSize(820, 640))
+		_ = test.LaidOutObjects(window.Content())
+		proxySelectX = fyne.CurrentApp().Driver().AbsolutePositionForObject(ws.proxyCardSelect).X
+	})
+	if proxySelectX < 80 {
+		t.Errorf("PROXY_FORM_OVERLAP: proxyCardSelect started at X=%.1f, overlapping left label", proxySelectX)
+	}
+
+	// 7. Verify '连接与服务' tab does not nest VScroll inside VScroll and savedInfo is not collapsed.
+	var scrollCount int
+	var countScrolls func(fyne.CanvasObject)
+	countScrolls = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		switch typed := obj.(type) {
+		case *container.Scroll:
+			scrollCount++
+			countScrolls(typed.Content)
+		case *fyne.Container:
+			for _, child := range typed.Objects {
+				countScrolls(child)
+			}
+		}
+	}
+	var savedInfoH float32
+	doFyneUIAndWait(func() {
+		ws.tabsRef.Select(ws.connectionTab)
+		window.Resize(fyne.NewSize(820, 640))
+		_ = test.LaidOutObjects(window.Content())
+		countScrolls(ws.connectionTab.Content)
+		savedInfoH = ctrl.savedInfo.Size().Height
+	})
+	if scrollCount != 1 {
+		t.Errorf("NESTED_VSCROLL: expected exactly 1 Scroll container in connectionTab, got %d", scrollCount)
+	}
+	if savedInfoH < 40 {
+		t.Errorf("NESTED_VSCROLL: ctrl.savedInfo collapsed to height %.1f", savedInfoH)
+	}
+}

@@ -97,6 +97,7 @@ type desktopLineOption struct {
 	LineID       string
 	Name         string
 	CardID       string
+	MSISDN       string
 	Enabled      bool
 	VoWiFiReady  bool
 	VoWiFiSMS    bool
@@ -327,16 +328,38 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		projByLine[lp.LineID] = lp
 	}
 
+	modemMSISDNByCard := make(map[string]string)
+	for _, dev := range e.devices {
+		if dev.ObservedOnly || dev.Modem == nil {
+			continue
+		}
+		cardID := strings.TrimSpace(dev.Modem.SIM.ICCID)
+		if cardID == "" || modemMSISDNByCard[cardID] != "" {
+			continue
+		}
+		for _, num := range dev.Modem.SIM.MSISDNs {
+			if clean := strings.TrimSpace(num); clean != "" {
+				modemMSISDNByCard[cardID] = clean
+				break
+			}
+		}
+	}
+
 	var lines []desktopLineOption
 	for _, line := range e.catalog.Lines {
 		if line.Deleted {
 			continue
 		}
 		lp := projByLine[line.ID]
+		msisdn := strings.TrimSpace(line.SIM.MSISDN)
+		if msisdn == "" {
+			msisdn = modemMSISDNByCard[strings.TrimSpace(line.CardID)]
+		}
 		lines = append(lines, desktopLineOption{
 			LineID:       line.ID,
 			Name:         firstNonEmpty(line.Name, line.ID),
 			CardID:       line.CardID,
+			MSISDN:       msisdn,
 			Enabled:      line.Enabled,
 			VoWiFiReady:  lp.Operations["vowifi_call"].Ready,
 			VoWiFiSMS:    lp.Operations["vowifi_sms"].Ready,
@@ -344,7 +367,28 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 			CellularSMS:  lp.Operations["cellular_sms"].Ready,
 		})
 	}
-	sort.Slice(lines, func(i, j int) bool { return lines[i].Name < lines[j].Name })
+	lineSortRank := func(o desktopLineOption) int {
+		switch {
+		case o.Enabled && (o.VoWiFiReady || o.CellularCall):
+			return 0
+		case o.Enabled && (o.VoWiFiSMS || o.CellularSMS):
+			return 1
+		case o.Enabled:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(lines, func(i, j int) bool {
+		ri, rj := lineSortRank(lines[i]), lineSortRank(lines[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if lines[i].Name != lines[j].Name {
+			return lines[i].Name < lines[j].Name
+		}
+		return lines[i].LineID < lines[j].LineID
+	})
 
 	var callCopy *activeCallSession
 	mediaEventCount := 0

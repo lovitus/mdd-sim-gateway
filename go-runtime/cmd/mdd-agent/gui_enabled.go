@@ -60,6 +60,7 @@ type guiController struct {
 	desktopHooks      desktopViewHooks
 	buildVersion      string
 	versionSkewBanner *widget.Label
+	lastSnapshotValue map[string]any
 }
 
 type guiServiceClient interface {

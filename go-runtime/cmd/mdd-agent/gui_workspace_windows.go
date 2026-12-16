@@ -31,6 +31,7 @@ type windowsDesktopWorkspace struct {
 	localStatusErr        string
 	lastAudioEnumAt       time.Time
 	selectedLineID        string
+	userSelectedLine      bool
 	selectedCallMode      string
 	selectedSMSMode       string
 	selectedConvoKey      string
@@ -226,6 +227,7 @@ func (ws *windowsDesktopWorkspace) setLocalOps(ops localOpsPipeClient) {
 
 func (ws *windowsDesktopWorkspace) initWidgets() {
 	ws.operatorChip = guiStatus("未登录（Local-Only）", widget.MediumImportance)
+	ws.operatorChip.Wrapping = fyne.TextWrapOff
 	ws.unreadSMSBtn = widget.NewButton("未读短信: 0", func() {
 		if ws.comms != nil {
 			ws.comms.markAllSMSReadSilent()
@@ -246,10 +248,9 @@ func (ws *windowsDesktopWorkspace) initWidgets() {
 	ws.incomingReject = widget.NewButtonWithIcon("拒接", theme.CancelIcon(), ws.rejectBannerCall)
 	ws.incomingReject.Importance = widget.DangerImportance
 	ws.incomingBanner = container.NewBorder(
-		nil, nil,
-		container.NewVBox(ws.incomingTitle, ws.incomingDetail),
+		nil, widget.NewSeparator(), nil,
 		container.NewHBox(ws.incomingAnswer, ws.incomingReject),
-		widget.NewSeparator(),
+		container.NewVBox(ws.incomingTitle, ws.incomingDetail),
 	)
 	ws.incomingBanner.Hide()
 
@@ -403,7 +404,7 @@ func (ws *windowsDesktopWorkspace) buildConnectionTab() fyne.CanvasObject {
 		ws.ctrl.summary,
 		ws.ctrl.connection,
 		widget.NewSeparator(),
-		ws.ctrl.buildSettingsPanel(),
+		ws.ctrl.buildSettingsContent(),
 	))
 }
 
@@ -497,6 +498,9 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 	ws.renderCommsViews(st)
 	ws.renderDevicesViews(st, ls, lsErr)
 	ws.renderProxyPoolSection(ls)
+	if ws.ctrl != nil {
+		ws.ctrl.refreshDiagnosticsNow()
+	}
 }
 
 func (ws *windowsDesktopWorkspace) refreshLocalStatusAsync() {

@@ -239,7 +239,7 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 			})
 			guardObjs = append(guardObjs,
 				container.NewGridWithColumns(2, cellChk, connChk, flightChk, roamChk),
-				container.NewBorder(nil, nil, guiLabel("APN 配置:", false), apnBtn, apnEntry),
+				container.NewBorder(nil, nil, guiInlineLabel("APN 配置:", false), apnBtn, apnEntry),
 				widget.NewSeparator(),
 			)
 		}

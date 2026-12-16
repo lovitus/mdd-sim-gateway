@@ -67,6 +67,13 @@ func guiLabel(text string, bold bool) *widget.Label {
 	return label
 }
 
+func guiInlineLabel(text string, bold bool) *widget.Label {
+	label := widget.NewLabel(text)
+	label.Wrapping = fyne.TextWrapOff
+	label.TextStyle.Bold = bold
+	return label
+}
+
 func guiStatus(text string, importance widget.Importance) *widget.Label {
 	label := guiLabel(text, true)
 	label.Importance = importance
@@ -124,14 +131,18 @@ func (controller *guiController) buildOverviewPanel() fyne.CanvasObject {
 	))
 }
 
-func (controller *guiController) buildSettingsPanel() fyne.CanvasObject {
+func (controller *guiController) buildSettingsContent() fyne.CanvasObject {
 	edit := controller.actionButton("修改连接配置", theme.SettingsIcon(), controller.editConnection)
 	edit.Importance = widget.HighImportance
-	return container.NewVScroll(container.NewVBox(
+	return container.NewVBox(
 		controller.runningInfo, guiLabel("下次启动配置", true), controller.savedStatus, controller.savedInfo,
 		container.NewHBox(edit), widget.NewSeparator(), guiLabel("运行管理", true), controller.buttons(),
 		controller.rawModes,
-	))
+	)
+}
+
+func (controller *guiController) buildSettingsPanel() fyne.CanvasObject {
+	return container.NewVScroll(controller.buildSettingsContent())
 }
 
 func (controller *guiController) buildDiagnosticsPanel() fyne.CanvasObject {
@@ -263,6 +274,7 @@ func (controller *guiController) exportDiagnosticsZip() {
 	if controller == nil || controller.window == nil {
 		return
 	}
+	controller.refreshDiagnosticsNow()
 	diagText := controller.diagnosticText
 	if strings.TrimSpace(diagText) == "" {
 		diagText = guiDiagnostic(map[string]any{})
@@ -340,7 +352,7 @@ func (controller *guiController) content() fyne.CanvasObject {
 		rightControls = append(rightControls, hooks.headerControls()...)
 	}
 	rightControls = append(rightControls, web, refresh)
-	topBar := container.NewBorder(nil, nil, guiLabel("MDD Agent", true), container.NewHBox(rightControls...), nil)
+	topBar := container.NewBorder(nil, nil, guiInlineLabel("MDD Agent", true), container.NewHBox(rightControls...), nil)
 	headerItems := []fyne.CanvasObject{topBar, controller.versionSkewBanner}
 	if hooks != nil {
 		if banner := hooks.headerBanner(); banner != nil {
@@ -524,11 +536,27 @@ func (controller *guiController) renderSnapshot(value map[string]any) {
 	controller.devices.Objects = rows
 	controller.devices.Refresh()
 	controller.renderRawModes(value)
+	controller.lastSnapshotValue = value
 	if controller.desktopHooks != nil {
 		controller.desktopHooks.onSnapshot(value)
 	}
-	controller.diagnosticText = controller.buildDiagnosticText(value)
-	controller.details.SetText(controller.diagnosticText)
+	controller.refreshDiagnosticsNow()
+}
+
+func (controller *guiController) refreshDiagnosticsNow() {
+	if controller == nil || controller.details == nil {
+		return
+	}
+	value := controller.lastSnapshotValue
+	if value == nil {
+		return
+	}
+	next := controller.buildDiagnosticText(value)
+	if next == controller.diagnosticText {
+		return
+	}
+	controller.diagnosticText = next
+	controller.details.SetText(next)
 }
 
 func (controller *guiController) buildDiagnosticText(value map[string]any) string {
