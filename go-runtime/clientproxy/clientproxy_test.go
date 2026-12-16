@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +30,8 @@ func TestValidateAndGenerateIMEITable(t *testing.T) {
 		imei    string
 		wantErr bool
 	}{
-		{"empty_allowed", "", false},
+		{"empty_rejected", "", true},
+		{"preset_default", PresetDefaultIMEI, false},
 		{"valid_luhn_1", "358240051111110", false},
 		{"valid_luhn_2", "490154203237518", false},
 		{"bad_checksum", "358240051111111", true},
@@ -78,12 +80,8 @@ func TestPoolConfigResolveForCardAndFailClosedTable(t *testing.T) {
 	cfg := PoolConfig{
 		Version:        1,
 		DefaultIMEI:    "490154203237518",
-		DefaultProxyID: ModeDirect,
+		DefaultProxyID: "uk-ss",
 		Profiles:       []Profile{ssNode, socksNode},
-		IMEIBindings: map[string]string{
-			"358240051111110": "uk-ss",
-			"490154203237518": ModeDirect,
-		},
 		CardBindings: map[string]CardBinding{
 			"8944300000000000001": {
 				CardID:  "8944300000000000001",
@@ -94,30 +92,76 @@ func TestPoolConfigResolveForCardAndFailClosedTable(t *testing.T) {
 				CardID:  "8944300000000000002",
 				ProxyID: "deleted-profile",
 			},
+			"8944300000000000003": {
+				CardID:  "8944300000000000003",
+				IMEI:    "358240051111110",
+				ProxyID: ModeDirect,
+			},
 		},
 	}
 
-	// 1. Unknown card falls back to DefaultIMEI + ModeDirect (nil profile).
+	// 0. Fresh DefaultPoolConfig always resolves PresetDefaultIMEI + ModeDirect, and RemoveCardBinding("") restores it.
+	fresh := DefaultPoolConfig()
+	if defIMEI, defPID, defProf, err := fresh.ResolveForCard("8944000000000000000", ""); err != nil || defIMEI != PresetDefaultIMEI || defPID != ModeDirect || defProf != nil {
+		t.Fatalf("fresh default resolution mismatch: imei=%q pid=%q prof=%v err=%v", defIMEI, defPID, defProf, err)
+	}
+	if err := fresh.SaveBinding("", "490154203237518", ModeDirect); err != nil {
+		t.Fatalf("SaveBinding(custom default): %v", err)
+	}
+	if !fresh.RemoveCardBinding("") {
+		t.Fatal("expected RemoveCardBinding(\"\") to report change when resetting custom DefaultIMEI")
+	}
+	if defIMEI, defPID, _, err := fresh.ResolveForCard("8944000000000000000", ""); err != nil || defIMEI != PresetDefaultIMEI || defPID != ModeDirect {
+		t.Fatalf("reset default resolution mismatch: imei=%q pid=%q err=%v", defIMEI, defPID, err)
+	}
+
+	// 1. Unknown card falls back to DefaultIMEI + DefaultProxyID ("uk-ss").
 	imei, pid, prof, err := cfg.ResolveForCard("8901999999999999999", "")
-	if err != nil || imei != "490154203237518" || pid != ModeDirect || prof != nil {
-		t.Fatalf("default direct resolution mismatch: imei=%q pid=%q prof=%v err=%v", imei, pid, prof, err)
+	if err != nil || imei != "490154203237518" || pid != "uk-ss" || prof == nil || prof.ID != "uk-ss" {
+		t.Fatalf("default fallback resolution mismatch: imei=%q pid=%q prof=%v err=%v", imei, pid, prof, err)
 	}
 
-	// 2. Card 1 resolves its saved IMEI, and IMEIBindings[imei] ("uk-ss") takes precedence.
+	// 2. Card 1 resolves strictly by ICCID ("uk-socks") + its custom registration IMEI.
 	imei, pid, prof, err = cfg.ResolveForCard("8944300000000000001", "")
-	if err != nil || imei != "358240051111110" || pid != "uk-ss" || prof == nil || prof.ID != "uk-ss" {
-		t.Fatalf("IMEI proxy binding resolution mismatch: imei=%q pid=%q prof=%v err=%v", imei, pid, prof, err)
+	if err != nil || imei != "358240051111110" || pid != "uk-socks" || prof == nil || prof.ID != "uk-socks" {
+		t.Fatalf("ICCID proxy binding resolution mismatch: imei=%q pid=%q prof=%v err=%v", imei, pid, prof, err)
 	}
 
-	// 3. Deleted/missing bound profile fails closed instead of leaking direct.
+	// 3. Explicit per-ICCID Direct overrides non-direct DefaultProxyID even with shared IMEI.
+	imei, pid, prof, err = cfg.ResolveForCard("8944300000000000003", "")
+	if err != nil || imei != "358240051111110" || pid != ModeDirect || prof != nil {
+		t.Fatalf("explicit per-ICCID Direct override mismatch: imei=%q pid=%q prof=%v err=%v", imei, pid, prof, err)
+	}
+
+	// 4. Deleted/missing bound profile fails closed instead of leaking direct.
 	_, _, prof, err = cfg.ResolveForCard("8944300000000000002", "")
 	if !errors.Is(err, ErrProfileNotFound) || prof != nil {
 		t.Fatalf("expected fail-closed ErrProfileNotFound, got prof=%v err=%v", prof, err)
 	}
 
-	// 4. Invalid explicit IMEI rejected cleanly.
+	// 5. Invalid explicit IMEI rejected cleanly.
 	if _, _, _, err := cfg.ResolveForCard("8944300000000000001", "12345"); !errors.Is(err, ErrInvalidIMEI) {
 		t.Fatalf("expected ErrInvalidIMEI, got %v", err)
+	}
+
+	// 6. Legacy v1 JSON containing imei_bindings migrates one-way onto matching card_bindings/default_proxy_id and drops imei_bindings on marshal.
+	legacyJSON := `{"version":1,"default_imei":"490154203237518","default_proxy_id":"direct","profiles":[{"id":"uk-socks","name":"UK SOCKS5","type":"socks5","server":"203.0.113.11","port":1080}],"imei_bindings":{"358240051111110":"uk-socks","490154203237518":"uk-socks"},"card_bindings":{"8944300000000000009":{"card_id":"8944300000000000009","imei":"358240051111110","proxy_id":"direct"}}}`
+	var migrated PoolConfig
+	if err := json.Unmarshal([]byte(legacyJSON), &migrated); err != nil {
+		t.Fatalf("legacy Unmarshal: %v", err)
+	}
+	if _, gotPID, gotProf, err := migrated.ResolveForCard("8944300000000000009", ""); err != nil || gotPID != "uk-socks" || gotProf == nil {
+		t.Fatalf("legacy card migration mismatch: pid=%q prof=%v err=%v", gotPID, gotProf, err)
+	}
+	if _, gotDefPID, gotDefProf, err := migrated.ResolveForCard("8999999999999999999", ""); err != nil || gotDefPID != "uk-socks" || gotDefProf == nil {
+		t.Fatalf("legacy default migration mismatch: pid=%q prof=%v err=%v", gotDefPID, gotDefProf, err)
+	}
+	remarshaled, err := json.Marshal(migrated)
+	if err != nil {
+		t.Fatalf("Marshal migrated: %v", err)
+	}
+	if strings.Contains(string(remarshaled), "imei_bindings") {
+		t.Fatalf("migrated PoolConfig must not re-serialize legacy imei_bindings: %s", string(remarshaled))
 	}
 }
 
@@ -537,12 +581,12 @@ func TestPoolConfigMutationsInUseGuardAndRemoveBinding(t *testing.T) {
 		t.Fatalf("DeleteProfile unbound deProf: %v", err)
 	}
 
-	if !cfg.RemoveIMEIBinding(imei) {
-		t.Fatal("expected RemoveIMEIBinding to report change")
+	if !cfg.RemoveCardBinding(cardID) {
+		t.Fatal("expected RemoveCardBinding to report change")
 	}
 	_, resolvedID, resolvedProf, err := cfg.ResolveForCard(cardID, "")
 	if err != nil || resolvedID != ModeDirect || resolvedProf != nil {
-		t.Fatalf("expected card binding reset to direct after RemoveIMEIBinding, got id=%q prof=%v err=%v", resolvedID, resolvedProf, err)
+		t.Fatalf("expected card binding reset to direct after RemoveCardBinding, got id=%q prof=%v err=%v", resolvedID, resolvedProf, err)
 	}
 	if err := cfg.DeleteProfile(ukProf.ID); err != nil {
 		t.Fatalf("expected DeleteProfile ukProf to succeed after unbind, got %v", err)

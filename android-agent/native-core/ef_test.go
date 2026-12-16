@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/boa-z/vowifi-go/runtimehost/simauth"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/mobilevowifi"
 )
 
@@ -318,6 +319,9 @@ func TestResolveVoWiFiCarrierCompatAndRegisterOverridePrecedence(t *testing.T) {
 	mc := toMobileConfig(cfg, nil)
 	if mc.HPLMN != "310410" || mc.EFSPN != "Cricket" || mc.EFGID1 != "2A" || mc.EFGID2 != "5301" {
 		t.Fatalf("unexpected toMobileConfig EF mapping: %+v", mc)
+	}
+	if mc.IMEI != clientproxy.PresetDefaultIMEI {
+		t.Fatalf("expected empty cfg.IMEI to default to PresetDefaultIMEI %q, got %q", clientproxy.PresetDefaultIMEI, mc.IMEI)
 	}
 	applied := mobilevowifi.ApplyCarrierCompat(mc)
 	if applied.EPDGAddress != "epdg.custom.example" || applied.Codec != "AMR-WB" || applied.PDNFamily != "dual" || applied.SIPNetwork != "tcp" || !applied.UserEqualsPhone {

@@ -17,6 +17,12 @@ import (
 const (
 	PoolConfigVersion = 1
 	ModeDirect        = "direct"
+	// PresetDefaultIMEI is the built-in 15-digit Luhn-valid smartphone IMEI
+	// (GSMA BABT TAC 35824005 + non-zero SNR 643809 + check digit 6) used for
+	// 3GPP VoWiFi registration (IKEv2 DEVICE_IDENTITY 41101 and IMS SIP
+	// +sip.instance) whenever a local SIM (ICCID) has not been assigned a
+	// custom registration IMEI.
+	PresetDefaultIMEI = "358240056438096"
 
 	ProfileTypeSOCKS5 = "socks5"
 	ProfileTypeNode   = "node"
@@ -28,7 +34,7 @@ const (
 var (
 	ErrInvalidProfile  = errors.New("invalid proxy profile configuration")
 	ErrProfileNotFound = errors.New("bound proxy profile was not found in local proxy pool")
-	ErrProfileInUse    = errors.New("proxy profile is currently bound to a local IMEI or SIM card")
+	ErrProfileInUse    = errors.New("proxy profile is currently bound to a local SIM (ICCID) or default local egress")
 	ErrInvalidIMEI     = errors.New("IMEI must be 15 digits with a valid Luhn check digit")
 )
 
@@ -45,8 +51,11 @@ type Profile struct {
 	Value    string `json:"value,omitempty"` // ss://, socks5://, trojan://, vless://, vmess://, or sing-box outbound JSON (1..4 hops)
 }
 
-// CardBinding persists the client-local IMEI and proxy selection for a SIM card
-// in Local Mode (defaulting to ModeDirect when ProxyID is empty or "direct").
+// CardBinding persists the client-local egress selection ("direct" or Profile.ID)
+// and per-SIM 15-digit registration IMEI override for a SIM card (keyed by
+// ICCID / CardID) in Local Mode. When IMEI is empty on a card binding,
+// ResolveForCard falls back to DefaultIMEI / PresetDefaultIMEI so every VoWiFi
+// registration always carries a valid 15-digit Luhn IMEI.
 type CardBinding struct {
 	CardID  string `json:"card_id,omitempty"`
 	IMEI    string `json:"imei,omitempty"`
@@ -55,23 +64,65 @@ type CardBinding struct {
 
 // PoolConfig is persisted locally on Android (EncryptedJsonStore) and Windows
 // Desktop (current-user DPAPI) without touching server-shared reader flows.
+// Egress routing is bound strictly to ICCID (CardBindings) with DefaultProxyID
+// as fallback for unmatched SIMs; every ICCID registers with a mandatory
+// 15-digit IMEI (custom per-ICCID override or DefaultIMEI / PresetDefaultIMEI),
+// and IMEI never indexes or overrides egress routing.
 type PoolConfig struct {
 	Version        int                    `json:"version"`
 	DefaultIMEI    string                 `json:"default_imei,omitempty"`
 	DefaultProxyID string                 `json:"default_proxy_id,omitempty"`
 	Profiles       []Profile              `json:"profiles,omitempty"`
-	IMEIBindings   map[string]string      `json:"imei_bindings,omitempty"` // IMEI -> ProxyID ("direct" or Profile.ID)
 	CardBindings   map[string]CardBinding `json:"card_bindings,omitempty"` // ICCID/CardID -> CardBinding
 }
 
 func DefaultPoolConfig() PoolConfig {
 	return PoolConfig{
 		Version:        PoolConfigVersion,
+		DefaultIMEI:    PresetDefaultIMEI,
 		DefaultProxyID: ModeDirect,
 		Profiles:       []Profile{},
-		IMEIBindings:   map[string]string{},
 		CardBindings:   map[string]CardBinding{},
 	}
+}
+
+// UnmarshalJSON decodes PoolConfig and performs one-way migration from older v1
+// configs that persisted legacy imei_bindings alongside card_bindings/default_imei.
+func (c *PoolConfig) UnmarshalJSON(data []byte) error {
+	type poolConfigAlias PoolConfig
+	var wire struct {
+		poolConfigAlias
+		LegacyIMEIBindings map[string]string `json:"imei_bindings,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	rawDefaultIMEI := strings.TrimSpace(wire.poolConfigAlias.DefaultIMEI)
+	*c = PoolConfig(wire.poolConfigAlias)
+	c.Normalize()
+	if len(wire.LegacyIMEIBindings) > 0 {
+		legacy := make(map[string]string, len(wire.LegacyIMEIBindings))
+		for k, v := range wire.LegacyIMEIBindings {
+			trimmed := strings.TrimSpace(k)
+			if trimmed != "" {
+				legacy[trimmed] = normalizeProxyID(v)
+			}
+		}
+		for cid, cb := range c.CardBindings {
+			if normalizeProxyID(cb.ProxyID) == ModeDirect && cb.IMEI != "" {
+				if legacyPID, ok := legacy[cb.IMEI]; ok && legacyPID != ModeDirect {
+					cb.ProxyID = legacyPID
+					c.CardBindings[cid] = cb
+				}
+			}
+		}
+		if normalizeProxyID(c.DefaultProxyID) == ModeDirect && rawDefaultIMEI != "" {
+			if legacyPID, ok := legacy[rawDefaultIMEI]; ok && legacyPID != ModeDirect {
+				c.DefaultProxyID = legacyPID
+			}
+		}
+	}
+	return nil
 }
 
 func (c *PoolConfig) Normalize() {
@@ -79,20 +130,12 @@ func (c *PoolConfig) Normalize() {
 		c.Version = PoolConfigVersion
 	}
 	c.DefaultIMEI = strings.TrimSpace(c.DefaultIMEI)
-	c.DefaultProxyID = normalizeProxyID(c.DefaultProxyID)
-	if c.IMEIBindings == nil {
-		c.IMEIBindings = map[string]string{}
+	if c.DefaultIMEI == "" {
+		c.DefaultIMEI = PresetDefaultIMEI
 	}
+	c.DefaultProxyID = normalizeProxyID(c.DefaultProxyID)
 	if c.CardBindings == nil {
 		c.CardBindings = map[string]CardBinding{}
-	}
-	for k, v := range c.IMEIBindings {
-		trimmed := strings.TrimSpace(k)
-		if trimmed == "" {
-			delete(c.IMEIBindings, k)
-			continue
-		}
-		c.IMEIBindings[trimmed] = normalizeProxyID(v)
 	}
 	for k, v := range c.CardBindings {
 		trimmed := strings.TrimSpace(k)
@@ -136,13 +179,9 @@ func (c PoolConfig) Clone() PoolConfig {
 		DefaultIMEI:    c.DefaultIMEI,
 		DefaultProxyID: c.DefaultProxyID,
 		Profiles:       make([]Profile, len(c.Profiles)),
-		IMEIBindings:   make(map[string]string, len(c.IMEIBindings)),
 		CardBindings:   make(map[string]CardBinding, len(c.CardBindings)),
 	}
 	copy(out.Profiles, c.Profiles)
-	for k, v := range c.IMEIBindings {
-		out.IMEIBindings[k] = v
-	}
 	for k, v := range c.CardBindings {
 		out.CardBindings[k] = v
 	}
@@ -156,11 +195,6 @@ func (c PoolConfig) IsProfileBound(id string) bool {
 	}
 	if normalizeProxyID(c.DefaultProxyID) == id {
 		return true
-	}
-	for _, bound := range c.IMEIBindings {
-		if normalizeProxyID(bound) == id {
-			return true
-		}
 	}
 	for _, cb := range c.CardBindings {
 		if normalizeProxyID(cb.ProxyID) == id {
@@ -221,16 +255,15 @@ func (c *PoolConfig) SaveBinding(cardID, imei, proxyID string) error {
 	cardID = strings.TrimSpace(cardID)
 	imei = strings.TrimSpace(imei)
 	proxyID = normalizeProxyID(proxyID)
-	if err := ValidateIMEI(imei); err != nil {
-		return err
+	if imei != "" {
+		if err := ValidateIMEI(imei); err != nil {
+			return err
+		}
 	}
 	if proxyID != ModeDirect {
 		if _, ok := c.FindProfile(proxyID); !ok {
 			return ErrProfileNotFound
 		}
-	}
-	if imei != "" {
-		c.IMEIBindings[imei] = proxyID
 	}
 	if cardID != "" {
 		c.CardBindings[cardID] = CardBinding{
@@ -239,81 +272,65 @@ func (c *PoolConfig) SaveBinding(cardID, imei, proxyID string) error {
 			ProxyID: proxyID,
 		}
 	} else {
-		c.DefaultIMEI = imei
+		if imei == "" {
+			c.DefaultIMEI = PresetDefaultIMEI
+		} else {
+			c.DefaultIMEI = imei
+		}
 		c.DefaultProxyID = proxyID
 	}
 	return nil
 }
 
-func (c *PoolConfig) RemoveIMEIBinding(imei string) bool {
+// RemoveCardBinding deletes the saved ICCID binding (or resets the default
+// local binding to Direct + PresetDefaultIMEI when cardID is empty).
+func (c *PoolConfig) RemoveCardBinding(cardID string) bool {
 	c.Normalize()
-	imei = strings.TrimSpace(imei)
-	if imei == "" {
-		return false
-	}
-	changed := false
-	if _, ok := c.IMEIBindings[imei]; ok {
-		delete(c.IMEIBindings, imei)
-		changed = true
-	}
-	if c.DefaultIMEI == imei && c.DefaultProxyID != ModeDirect {
+	cardID = strings.TrimSpace(cardID)
+	if cardID == "" {
+		changed := c.DefaultIMEI != PresetDefaultIMEI || normalizeProxyID(c.DefaultProxyID) != ModeDirect
+		c.DefaultIMEI = PresetDefaultIMEI
 		c.DefaultProxyID = ModeDirect
-		changed = true
+		return changed
 	}
-	for k, cb := range c.CardBindings {
-		if cb.IMEI == imei && cb.ProxyID != ModeDirect {
-			cb.ProxyID = ModeDirect
-			c.CardBindings[k] = cb
-			changed = true
-		}
+	if _, ok := c.CardBindings[cardID]; ok {
+		delete(c.CardBindings, cardID)
+		return true
 	}
-	return changed
+	return false
 }
 
-// ResolveForCard resolves the effective local IMEI and bound proxy profile for
-// a local SIM card. If a non-direct proxy ID is bound but missing from Profiles,
-// it fails closed with ErrProfileNotFound instead of falling back to direct.
+// ResolveForCard resolves the mandatory 15-digit local registration IMEI and
+// bound egress proxy profile strictly by SIM ICCID (CardID), with
+// DefaultProxyID and DefaultIMEI / PresetDefaultIMEI as fallback for unmatched
+// cards. IMEI never indexes or overrides egress routing. If a non-direct proxy
+// ID is bound but missing from Profiles, it fails closed with
+// ErrProfileNotFound instead of falling back to direct.
 func (c PoolConfig) ResolveForCard(cardID, explicitIMEI string) (effectiveIMEI string, proxyID string, profile *Profile, err error) {
 	c.Normalize()
 	cardID = strings.TrimSpace(cardID)
 	explicitIMEI = strings.TrimSpace(explicitIMEI)
 
 	cardBind, hasCard := c.CardBindings[cardID]
-	cardSpecificIMEI := ""
 	switch {
 	case explicitIMEI != "":
-		cardSpecificIMEI = explicitIMEI
 		effectiveIMEI = explicitIMEI
 	case hasCard && cardBind.IMEI != "":
-		cardSpecificIMEI = cardBind.IMEI
 		effectiveIMEI = cardBind.IMEI
-	default:
+	case c.DefaultIMEI != "":
 		effectiveIMEI = c.DefaultIMEI
+	default:
+		effectiveIMEI = PresetDefaultIMEI
 	}
-	if effectiveIMEI != "" {
-		if err := ValidateIMEI(effectiveIMEI); err != nil {
-			return "", "", nil, err
-		}
+	if err := ValidateIMEI(effectiveIMEI); err != nil {
+		return "", "", nil, err
 	}
 
-	proxyID = ""
-	if cardSpecificIMEI != "" {
-		if bound, ok := c.IMEIBindings[cardSpecificIMEI]; ok && bound != "" {
-			proxyID = bound
-		}
+	if hasCard {
+		proxyID = normalizeProxyID(cardBind.ProxyID)
+	} else {
+		proxyID = normalizeProxyID(c.DefaultProxyID)
 	}
-	if proxyID == "" && hasCard && cardBind.ProxyID != "" {
-		proxyID = cardBind.ProxyID
-	}
-	if proxyID == "" && effectiveIMEI != "" {
-		if bound, ok := c.IMEIBindings[effectiveIMEI]; ok && bound != "" {
-			proxyID = bound
-		}
-	}
-	if proxyID == "" {
-		proxyID = c.DefaultProxyID
-	}
-	proxyID = normalizeProxyID(proxyID)
 	if proxyID == ModeDirect {
 		return effectiveIMEI, ModeDirect, nil, nil
 	}
@@ -327,12 +344,9 @@ func (c PoolConfig) ResolveForCard(cardID, explicitIMEI string) (effectiveIMEI s
 	return effectiveIMEI, proxyID, prof, nil
 }
 
-// ValidateIMEI checks that imei is empty or a 15-digit Luhn-valid IMEI.
+// ValidateIMEI checks that imei is a non-empty 15-digit Luhn-valid IMEI.
 func ValidateIMEI(imei string) error {
 	imei = strings.TrimSpace(imei)
-	if imei == "" {
-		return nil
-	}
 	if len(imei) != 15 {
 		return ErrInvalidIMEI
 	}

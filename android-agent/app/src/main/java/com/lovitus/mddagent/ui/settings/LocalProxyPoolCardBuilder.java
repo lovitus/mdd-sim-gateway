@@ -8,6 +8,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.text.InputType;
 import android.view.View;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -31,11 +32,11 @@ import com.lovitus.mddagent.ui.common.ThemeTokens;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 /**
- * Material 3 Local Proxy Pool & Per-IMEI/SIM Proxy Binding UI card for SettingsFragment.
+ * Material 3 Local Proxy Pool & Per-SIM (ICCID) Egress / Registration IMEI Binding UI card for SettingsFragment.
  */
 final class LocalProxyPoolCardBuilder {
     private LocalProxyPoolCardBuilder() {}
@@ -62,47 +63,38 @@ final class LocalProxyPoolCardBuilder {
         subLp.bottomMargin = ThemeTokens.dp(c, 8);
         card.addView(subtitle, subLp);
 
-        // 1. Current Local SIM / IMEI -> Proxy Binding Box
+        // 1. Current Local SIM (ICCID) -> Egress & Mandatory Registration IMEI Binding Box
         LinearLayout bindBox = ThemeTokens.slateCard(c);
-        String cardTargetText;
+
+        List<String> targetCardIds = new ArrayList<>();
+        List<String> targetCardLabels = new ArrayList<>();
         if (!activeCardId.isEmpty()) {
             String carrierTag = (sim.efSpn != null && !sim.efSpn.trim().isEmpty()) ? (sim.efSpn.trim() + " · ") : "";
-            cardTargetText = c.getString(R.string.local_proxy_card_target, carrierTag + UiLabels.middleIccid(activeCardId));
-        } else {
-            cardTargetText = c.getString(R.string.local_proxy_default_target);
+            targetCardIds.add(activeCardId);
+            targetCardLabels.add(c.getString(R.string.local_proxy_card_target, carrierTag + UiLabels.middleIccid(activeCardId)));
         }
-        TextView targetLbl = ThemeTokens.text(c, cardTargetText, 12.5f);
-        targetLbl.setTypeface(null, Typeface.BOLD);
-        bindBox.addView(targetLbl);
-
-        LocalProxyPoolStore.CardBinding currentCardBind = activeCardId.isEmpty() ? null : snap.cardBindings.get(activeCardId);
-        String cardSpecificImei = (currentCardBind != null && !currentCardBind.imei.isEmpty())
-            ? currentCardBind.imei : "";
-        String initialImei = !cardSpecificImei.isEmpty() ? cardSpecificImei : snap.defaultImei;
-        String initialProxyId;
-        if (!cardSpecificImei.isEmpty() && snap.imeiBindings.containsKey(cardSpecificImei)) {
-            initialProxyId = snap.imeiBindings.get(cardSpecificImei);
-        } else if (currentCardBind != null && !currentCardBind.proxyId.isEmpty()) {
-            initialProxyId = currentCardBind.proxyId;
-        } else if (!initialImei.isEmpty() && snap.imeiBindings.containsKey(initialImei)) {
-            initialProxyId = snap.imeiBindings.get(initialImei);
-        } else {
-            initialProxyId = snap.defaultProxyId;
+        List<String> extraSavedIds = new ArrayList<>();
+        for (String cid : snap.cardBindings.keySet()) {
+            if (!cid.isEmpty() && !cid.equals(activeCardId)) {
+                extraSavedIds.add(cid);
+            }
         }
+        Collections.sort(extraSavedIds);
+        for (String cid : extraSavedIds) {
+            targetCardIds.add(cid);
+            targetCardLabels.add(c.getString(R.string.local_proxy_saved_card_target, UiLabels.middleIccid(cid)));
+        }
+        targetCardIds.add("");
+        targetCardLabels.add(c.getString(R.string.local_proxy_default_target));
 
-        LinearLayout imeiRow = ThemeTokens.horizontalRow(c, 4, 4);
-        LinearLayout imeiWrap = new LinearLayout(c);
-        imeiWrap.setOrientation(LinearLayout.VERTICAL);
-        EditText imeiInput = ThemeTokens.outlinedInput(c, imeiWrap, 0, R.string.local_proxy_imei_hint,
-            InputType.TYPE_CLASS_NUMBER, true, initialImei);
-        imeiRow.addView(imeiWrap, new LinearLayout.LayoutParams(0, -2, 1f));
+        int initialCardIdx = !activeCardId.isEmpty() ? 0 : (targetCardIds.size() - 1);
 
-        MaterialButton genImeiBtn = ThemeTokens.outlinedButton(c, c.getString(R.string.local_proxy_generate_imei));
-        genImeiBtn.setOnClickListener(v -> imeiInput.setText(LocalProxyPoolStore.generateValidImei()));
-        LinearLayout.LayoutParams genLp = new LinearLayout.LayoutParams(-2, -2);
-        genLp.setMarginStart(ThemeTokens.dp(c, 8));
-        imeiRow.addView(genImeiBtn, genLp);
-        bindBox.addView(imeiRow);
+        Spinner targetCardSpinner = new Spinner(c);
+        ArrayAdapter<String> cardAdapter = new ArrayAdapter<>(c, android.R.layout.simple_spinner_item, targetCardLabels);
+        cardAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        targetCardSpinner.setAdapter(cardAdapter);
+        targetCardSpinner.setSelection(initialCardIdx, false);
+        bindBox.addView(targetCardSpinner, new LinearLayout.LayoutParams(-1, -2));
 
         TextView egressLbl = ThemeTokens.text(c, c.getString(R.string.local_proxy_egress_label), 12f);
         egressLbl.setTextColor(ThemeTokens.textSecondary(c));
@@ -114,33 +106,69 @@ final class LocalProxyPoolCardBuilder {
         List<String> optionLabels = new ArrayList<>();
         optionIds.add(LocalProxyPoolStore.MODE_DIRECT);
         optionLabels.add(c.getString(R.string.local_proxy_direct_option));
-        int selectedIdx = 0;
         for (int i = 0; i < snap.profiles.size(); i++) {
             LocalProxyPoolStore.ProxyProfile p = snap.profiles.get(i);
             optionIds.add(p.id);
             optionLabels.add(p.name + " (" + p.redactedSummary() + ")");
-            if (p.id.equals(initialProxyId)) {
-                selectedIdx = optionIds.size() - 1;
-            }
         }
 
         Spinner proxySpinner = new Spinner(c);
         ArrayAdapter<String> spAdapter = new ArrayAdapter<>(c, android.R.layout.simple_spinner_item, optionLabels);
         spAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         proxySpinner.setAdapter(spAdapter);
-        proxySpinner.setSelection(selectedIdx, false);
         bindBox.addView(proxySpinner, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout imeiRow = ThemeTokens.horizontalRow(c, 6, 4);
+        LinearLayout imeiWrap = new LinearLayout(c);
+        imeiWrap.setOrientation(LinearLayout.VERTICAL);
+        EditText imeiInput = ThemeTokens.outlinedInput(c, imeiWrap, 0, R.string.local_proxy_imei_hint,
+            InputType.TYPE_CLASS_NUMBER, true, "");
+        imeiRow.addView(imeiWrap, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        MaterialButton genImeiBtn = ThemeTokens.outlinedButton(c, c.getString(R.string.local_proxy_generate_imei));
+        genImeiBtn.setOnClickListener(v -> imeiInput.setText(LocalProxyPoolStore.generateValidImei()));
+        LinearLayout.LayoutParams genLp = new LinearLayout.LayoutParams(-2, -2);
+        genLp.setMarginStart(ThemeTokens.dp(c, 8));
+        imeiRow.addView(genImeiBtn, genLp);
+        bindBox.addView(imeiRow);
+
+        Runnable syncFormForSelectedCard = () -> {
+            int cIdx = Math.max(0, Math.min(targetCardIds.size() - 1, targetCardSpinner.getSelectedItemPosition()));
+            String chosenCard = targetCardIds.get(cIdx);
+            LocalProxyPoolStore.CardBinding cb = chosenCard.isEmpty() ? null : snap.cardBindings.get(chosenCard);
+            String boundImei = (cb != null && !cb.imei.isEmpty()) ? cb.imei : snap.defaultImei;
+            String boundProxy = cb != null ? cb.proxyId : snap.defaultProxyId;
+            imeiInput.setText(boundImei);
+            int pIdx = optionIds.indexOf(boundProxy);
+            proxySpinner.setSelection(pIdx >= 0 ? pIdx : 0, false);
+        };
+        syncFormForSelectedCard.run();
+        targetCardSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            private boolean first = true;
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (first) {
+                    first = false;
+                    return;
+                }
+                syncFormForSelectedCard.run();
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
 
         MaterialButton saveBindBtn = ThemeTokens.tonalButton(c, c.getString(R.string.local_proxy_save_binding), 0);
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(-1, -2);
         sblp.topMargin = ThemeTokens.dp(c, 8);
         saveBindBtn.setOnClickListener(v -> {
+            int cIdx = Math.max(0, Math.min(targetCardIds.size() - 1, targetCardSpinner.getSelectedItemPosition()));
+            String chosenCardId = targetCardIds.get(cIdx);
             String enteredImei = imeiInput.getText().toString().trim();
             int idx = Math.max(0, Math.min(optionIds.size() - 1, proxySpinner.getSelectedItemPosition()));
             String chosenProxyId = optionIds.get(idx);
             bridge.ioExecutor().execute(() -> {
                 try {
-                    poolStore.saveLocalBinding(activeCardId, enteredImei, chosenProxyId);
+                    poolStore.saveLocalBinding(chosenCardId, enteredImei, chosenProxyId);
                     Activity act = host.getActivity();
                     if (act != null) {
                         act.runOnUiThread(() -> {
@@ -159,35 +187,63 @@ final class LocalProxyPoolCardBuilder {
         });
         bindBox.addView(saveBindBtn, sblp);
 
-        // Display saved IMEI -> Proxy bindings table
-        if (!snap.imeiBindings.isEmpty()) {
+        // Display saved SIM (ICCID) -> Egress & Registration IMEI bindings table
+        boolean hasDefaultBinding = !LocalProxyPoolStore.MODE_DIRECT.equals(snap.defaultProxyId)
+            || !LocalProxyPoolStore.PRESET_DEFAULT_IMEI.equals(snap.defaultImei);
+        if (!snap.cardBindings.isEmpty() || hasDefaultBinding) {
             TextView savedHdr = ThemeTokens.text(c, c.getString(R.string.local_proxy_saved_bindings_label), 11.5f);
             savedHdr.setTextColor(ThemeTokens.textSecondary(c));
             LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(-1, -2);
             shLp.topMargin = ThemeTokens.dp(c, 8);
             bindBox.addView(savedHdr, shLp);
 
-            for (Map.Entry<String, String> entry : snap.imeiBindings.entrySet()) {
-                final String boundImei = entry.getKey();
-                final String boundPid = entry.getValue();
-                LocalProxyPoolStore.ProxyProfile prof = snap.findProfile(boundPid);
-                String targetDesc = LocalProxyPoolStore.MODE_DIRECT.equals(boundPid)
+            List<String> sortedCardIds = new ArrayList<>(snap.cardBindings.keySet());
+            Collections.sort(sortedCardIds);
+            for (final String boundCardId : sortedCardIds) {
+                LocalProxyPoolStore.CardBinding cb = snap.cardBindings.get(boundCardId);
+                if (cb == null) continue;
+                LocalProxyPoolStore.ProxyProfile prof = snap.findProfile(cb.proxyId);
+                String targetDesc = LocalProxyPoolStore.MODE_DIRECT.equals(cb.proxyId)
                     ? c.getString(R.string.local_proxy_direct_tag)
-                    : (prof != null ? prof.name : ("Missing: " + boundPid));
+                    : (prof != null ? prof.name : ("Missing: " + cb.proxyId));
+                String effectiveCardImei = cb.imei.isEmpty() ? snap.defaultImei : cb.imei;
+                String imeiSuffix = " · IMEI " + effectiveCardImei;
 
                 LinearLayout row = ThemeTokens.horizontalRow(c, 4, 2);
-                TextView tv = ThemeTokens.text(c, "IMEI " + boundImei + " → " + targetDesc, 12f);
+                TextView tv = ThemeTokens.text(c, "ICCID " + UiLabels.middleIccid(boundCardId) + " → " + targetDesc + imeiSuffix, 12f);
                 tv.setTypeface(Typeface.MONOSPACE);
                 row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
 
                 MaterialButton delBind = ThemeTokens.chip(c, 0, c.getString(R.string.esim_remove),
                     ThemeTokens.textSecondary(c), ThemeTokens.bgCard(c), ThemeTokens.strokeCard(c), () ->
                         bridge.ioExecutor().execute(() -> {
-                            poolStore.removeImeiBinding(boundImei);
+                            poolStore.removeCardBinding(boundCardId);
                             Activity act = host.getActivity();
                             if (act != null) act.runOnUiThread(() -> { if (host.isAdded()) onReload.run(); });
                         }));
                 row.addView(delBind);
+                bindBox.addView(row);
+            }
+            if (hasDefaultBinding) {
+                LocalProxyPoolStore.ProxyProfile defProf = snap.findProfile(snap.defaultProxyId);
+                String defDesc = LocalProxyPoolStore.MODE_DIRECT.equals(snap.defaultProxyId)
+                    ? c.getString(R.string.local_proxy_direct_tag)
+                    : (defProf != null ? defProf.name : ("Missing: " + snap.defaultProxyId));
+                String defImeiSuffix = " · IMEI " + snap.defaultImei;
+
+                LinearLayout row = ThemeTokens.horizontalRow(c, 4, 2);
+                TextView tv = ThemeTokens.text(c, c.getString(R.string.local_proxy_default_short) + " → " + defDesc + defImeiSuffix, 12f);
+                tv.setTypeface(Typeface.MONOSPACE);
+                row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                MaterialButton delDef = ThemeTokens.chip(c, 0, c.getString(R.string.esim_remove),
+                    ThemeTokens.textSecondary(c), ThemeTokens.bgCard(c), ThemeTokens.strokeCard(c), () ->
+                        bridge.ioExecutor().execute(() -> {
+                            poolStore.removeCardBinding("");
+                            Activity act = host.getActivity();
+                            if (act != null) act.runOnUiThread(() -> { if (host.isAdded()) onReload.run(); });
+                        }));
+                row.addView(delDef);
                 bindBox.addView(row);
             }
         }

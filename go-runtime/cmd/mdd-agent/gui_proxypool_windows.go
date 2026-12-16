@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	desktopProxyDefaultCardLabel = "默认本地模式绑定（未指定读卡器 SIM）"
+	desktopProxyDefaultCardLabel = "默认本地模式（未匹配 SIM）"
 	desktopProxyDirectOption     = "直连（本机网络 / 系统 VPN）"
 	desktopProxyTypeLabelNode    = "节点链接 / JSON (sing-box)"
 	desktopProxyTypeLabelSOCKS5  = "SOCKS5"
@@ -56,7 +56,7 @@ func (ws *windowsDesktopWorkspace) initProxyPoolWidgets() {
 	ws.proxyCardSelect.Selected = desktopProxyDefaultCardLabel
 
 	ws.proxyIMEIEntry = widget.NewEntry()
-	ws.proxyIMEIEntry.SetPlaceHolder("本地注册 IMEI（15 位数字，可选）")
+	ws.proxyIMEIEntry.SetPlaceHolder("该 ICCID 注册使用的 15 位 IMEI（留空回退预置默认 IMEI）")
 
 	ws.proxyGenIMEIBtn = widget.NewButton("生成 IMEI", func() {
 		if imei, err := clientproxy.GenerateValidIMEI(); err == nil {
@@ -67,7 +67,7 @@ func (ws *windowsDesktopWorkspace) initProxyPoolWidgets() {
 	ws.proxyEgressSelect = widget.NewSelect([]string{desktopProxyDirectOption}, nil)
 	ws.proxyEgressSelect.Selected = desktopProxyDirectOption
 
-	ws.proxySaveBindingBtn = widget.NewButtonWithIcon("保存本地 IMEI 与代理绑定", theme.DocumentSaveIcon(), ws.saveLocalProxyBinding)
+	ws.proxySaveBindingBtn = widget.NewButtonWithIcon("保存该 SIM (ICCID) 绑定", theme.DocumentSaveIcon(), ws.saveLocalProxyBinding)
 	ws.proxySaveBindingBtn.Importance = widget.HighImportance
 
 	ws.proxyAddBtn = widget.NewButtonWithIcon("+ 添加代理", theme.ContentAddIcon(), func() {
@@ -88,11 +88,11 @@ func (ws *windowsDesktopWorkspace) buildProxyPoolSection() fyne.CanvasObject {
 	poolHeader := container.NewBorder(nil, nil, guiLabel("本地代理池（内置 sing-box 出站）", true), ws.proxyAddBtn)
 
 	return container.NewVBox(
-		guiLabel("本地代理池与本地模式 IMEI 代理绑定", true),
+		guiLabel("本地代理池与 SIM (ICCID) 出口/IMEI 绑定", true),
 		subtitle,
-		container.NewBorder(nil, nil, guiLabel("目标 SIM / 读卡器:", false), nil, ws.proxyCardSelect),
-		container.NewBorder(nil, nil, guiLabel("本地 IMEI:", false), nil, imeiRow),
+		container.NewBorder(nil, nil, guiLabel("目标 SIM (ICCID):", false), nil, ws.proxyCardSelect),
 		container.NewBorder(nil, nil, guiLabel("绑定代理出口:", false), nil, ws.proxyEgressSelect),
+		container.NewBorder(nil, nil, guiLabel("注册 IMEI:", false), nil, imeiRow),
 		container.NewHBox(ws.proxySaveBindingBtn),
 		ws.proxyStatusLabel,
 		ws.proxySavedBindingsBox,
@@ -184,36 +184,24 @@ func (ws *windowsDesktopWorkspace) syncProxyBindingFormForSelectedCard(selectedL
 func resolveFormBindingState(snap clientproxy.PoolConfig, cardID string) (string, string) {
 	snap.Normalize()
 	cardID = strings.TrimSpace(cardID)
-	cb, hasCard := snap.CardBindings[cardID]
-	cardSpecificIMEI := ""
-	if hasCard && cb.IMEI != "" {
-		cardSpecificIMEI = cb.IMEI
-	}
-	initialIMEI := snap.DefaultIMEI
-	if cardSpecificIMEI != "" {
-		initialIMEI = cardSpecificIMEI
-	}
-	initialProxyID := ""
-	if cardSpecificIMEI != "" {
-		if bound, ok := snap.IMEIBindings[cardSpecificIMEI]; ok && bound != "" {
-			initialProxyID = bound
+	if cardID != "" {
+		if cb, hasCard := snap.CardBindings[cardID]; hasCard {
+			proxyID := cb.ProxyID
+			if proxyID == "" {
+				proxyID = clientproxy.ModeDirect
+			}
+			imei := cb.IMEI
+			if imei == "" {
+				imei = snap.DefaultIMEI
+			}
+			return imei, proxyID
 		}
 	}
-	if initialProxyID == "" && hasCard && cb.ProxyID != "" {
-		initialProxyID = cb.ProxyID
+	proxyID := snap.DefaultProxyID
+	if proxyID == "" {
+		proxyID = clientproxy.ModeDirect
 	}
-	if initialProxyID == "" && initialIMEI != "" {
-		if bound, ok := snap.IMEIBindings[initialIMEI]; ok && bound != "" {
-			initialProxyID = bound
-		}
-	}
-	if initialProxyID == "" {
-		initialProxyID = snap.DefaultProxyID
-	}
-	if initialProxyID == "" {
-		initialProxyID = clientproxy.ModeDirect
-	}
-	return initialIMEI, initialProxyID
+	return snap.DefaultIMEI, proxyID
 }
 
 func (ws *windowsDesktopWorkspace) renderProxyPoolSection(ls *localStatusResponse) {
@@ -232,6 +220,7 @@ func (ws *windowsDesktopWorkspace) renderProxyPoolSection(ls *localStatusRespons
 	}
 	cards := []cardChoice{{CardID: "", Label: desktopProxyDefaultCardLabel}}
 	seenCards := map[string]bool{}
+	attachedCards := []cardChoice{}
 	if ls != nil {
 		for _, r := range ls.Readers {
 			cid := strings.TrimSpace(r.CardID)
@@ -239,11 +228,27 @@ func (ws *windowsDesktopWorkspace) renderProxyPoolSection(ls *localStatusRespons
 				continue
 			}
 			seenCards[cid] = true
-			cards = append(cards, cardChoice{
+			choice := cardChoice{
 				CardID: cid,
 				Label:  fmt.Sprintf("SIM %s (%s)", middleRedactedICCID(cid), r.ReaderName),
-			})
+			}
+			cards = append(cards, choice)
+			attachedCards = append(attachedCards, choice)
 		}
+	}
+	savedCardIDs := make([]string, 0, len(snap.CardBindings))
+	for cid := range snap.CardBindings {
+		if cid != "" && !seenCards[cid] {
+			savedCardIDs = append(savedCardIDs, cid)
+		}
+	}
+	sort.Strings(savedCardIDs)
+	for _, cid := range savedCardIDs {
+		seenCards[cid] = true
+		cards = append(cards, cardChoice{
+			CardID: cid,
+			Label:  fmt.Sprintf("已保存 SIM %s", middleRedactedICCID(cid)),
+		})
 	}
 
 	digestBytes, _ := json.Marshal(struct {
@@ -276,9 +281,9 @@ func (ws *windowsDesktopWorkspace) renderProxyPoolSection(ls *localStatusRespons
 	cardLabels := make([]string, 0, len(cards))
 	cardIDByLabel := make(map[string]string, len(cards))
 	selectedCardLabel := desktopProxyDefaultCardLabel
-	if prevCardID == "" && len(cards) == 2 {
+	if prevCardID == "" && len(attachedCards) == 1 {
 		// Automatically target the single inserted local PC/SC SIM card when present.
-		selectedCardLabel = cards[1].Label
+		selectedCardLabel = attachedCards[0].Label
 	}
 	for _, c := range cards {
 		cardLabels = append(cardLabels, c.Label)
@@ -335,37 +340,58 @@ func (ws *windowsDesktopWorkspace) renderProxyPoolSection(ls *localStatusRespons
 	}
 	ws.suppressProxySelect.Store(false)
 
-	// 3. Render saved IMEI -> Proxy bindings.
+	// 3. Render saved SIM (ICCID) -> Egress & Registration IMEI bindings.
 	bindingRows := []fyne.CanvasObject{}
-	if len(snap.IMEIBindings) > 0 {
-		bindingRows = append(bindingRows, guiLabel("已保存的 IMEI → 代理绑定：", true))
-		imeis := make([]string, 0, len(snap.IMEIBindings))
-		for k := range snap.IMEIBindings {
-			imeis = append(imeis, k)
+	hasDefaultBinding := snap.DefaultProxyID != clientproxy.ModeDirect || snap.DefaultIMEI != clientproxy.PresetDefaultIMEI
+	if len(snap.CardBindings) > 0 || hasDefaultBinding {
+		bindingRows = append(bindingRows, guiLabel("已保存的 SIM (ICCID) 绑定：", true))
+		describeTarget := func(pid string) string {
+			if pid == "" || pid == clientproxy.ModeDirect {
+				return desktopProxyDirectOption
+			}
+			if prof, ok := snap.FindProfile(pid); ok {
+				return fmt.Sprintf("代理: %s (%s)", prof.Name, prof.RedactedSummary())
+			}
+			return fmt.Sprintf("缺失代理 (%s · 失败关闭)", pid)
 		}
-		sort.Strings(imeis)
-		for _, imeiKey := range imeis {
-			boundIMEI := imeiKey
-			boundPID := snap.IMEIBindings[boundIMEI]
-			targetDesc := desktopProxyDirectOption
-			if boundPID != clientproxy.ModeDirect {
-				if prof, ok := snap.FindProfile(boundPID); ok {
-					targetDesc = fmt.Sprintf("代理: %s (%s)", prof.Name, prof.RedactedSummary())
-				} else {
-					targetDesc = fmt.Sprintf("缺失代理 (%s · 失败关闭)", boundPID)
-				}
+		cardKeys := make([]string, 0, len(snap.CardBindings))
+		for k := range snap.CardBindings {
+			cardKeys = append(cardKeys, k)
+		}
+		sort.Strings(cardKeys)
+		for _, cid := range cardKeys {
+			boundCardID := cid
+			cb := snap.CardBindings[boundCardID]
+			imeiDesc := snap.DefaultIMEI + " (默认预置)"
+			if cb.IMEI != "" {
+				imeiDesc = cb.IMEI
 			}
 			rmBtn := widget.NewButton("移除", func() {
-				if err := ws.getProxyPoolStore().RemoveIMEIBinding(boundIMEI); err != nil {
+				if err := ws.getProxyPoolStore().RemoveCardBinding(boundCardID); err != nil {
 					ws.setProxyStatus("移除绑定失败："+err.Error(), widget.DangerImportance)
 					return
 				}
-				ws.setProxyStatus("已移除 IMEI "+boundIMEI+" 的代理绑定（已恢复直连）", widget.MediumImportance)
+				ws.setProxyStatus("已移除 SIM "+middleRedactedICCID(boundCardID)+" 的本地绑定（已恢复默认）", widget.MediumImportance)
 				ws.invalidateProxyPoolRender()
 			})
 			bindingRows = append(bindingRows, container.NewBorder(
 				nil, nil, nil, rmBtn,
-				guiLabel(fmt.Sprintf("IMEI %s → %s", boundIMEI, targetDesc), false),
+				guiLabel(fmt.Sprintf("ICCID %s → 出口: %s · 注册 IMEI: %s", middleRedactedICCID(boundCardID), describeTarget(cb.ProxyID), imeiDesc), false),
+			))
+		}
+		if hasDefaultBinding {
+			defImeiDesc := snap.DefaultIMEI
+			rmDefBtn := widget.NewButton("移除", func() {
+				if err := ws.getProxyPoolStore().RemoveCardBinding(""); err != nil {
+					ws.setProxyStatus("重置默认绑定失败："+err.Error(), widget.DangerImportance)
+					return
+				}
+				ws.setProxyStatus("已重置默认本地模式绑定（已恢复直连与预置默认 IMEI）", widget.MediumImportance)
+				ws.invalidateProxyPoolRender()
+			})
+			bindingRows = append(bindingRows, container.NewBorder(
+				nil, nil, nil, rmDefBtn,
+				guiLabel(fmt.Sprintf("默认（未匹配 SIM） → 出口: %s · 注册 IMEI: %s", describeTarget(snap.DefaultProxyID), defImeiDesc), false),
 			))
 		}
 	}
@@ -402,7 +428,7 @@ func (ws *windowsDesktopWorkspace) renderProxyPoolSection(ls *localStatusRespons
 				err := ws.getProxyPoolStore().DeleteProfile(prof.ID)
 				if err != nil {
 					if errors.Is(err, clientproxy.ErrProfileInUse) {
-						ws.setProxyStatus("该代理当前已绑定到本地 IMEI 或 SIM 卡，请先切换为直连后再删除。", widget.WarningImportance)
+						ws.setProxyStatus("该代理当前已绑定到本地 SIM (ICCID) 或默认出口，请先切换为直连或移除绑定后再删除。", widget.WarningImportance)
 					} else {
 						ws.setProxyStatus("删除代理失败："+err.Error(), widget.DangerImportance)
 					}
@@ -667,7 +693,6 @@ func (ws *windowsDesktopWorkspace) diagnosticProxyPoolSummary() map[string]any {
 	return map[string]any{
 		"ok":                 true,
 		"profile_count":      len(snap.Profiles),
-		"imei_binding_count": len(snap.IMEIBindings),
 		"card_binding_count": len(snap.CardBindings),
 		"default_is_direct":  defaultMode == clientproxy.ModeDirect,
 	}

@@ -2439,6 +2439,9 @@ func TestGuiWindowsLocalProxyPoolDPAPIIMEIBindingAndUDPProbe(t *testing.T) {
 	if _, err := os.Stat(dpapiPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected zero idle writes before mutation, stat err=%v", err)
 	}
+	if got := strings.TrimSpace(ws.proxyIMEIEntry.Text); got != clientproxy.PresetDefaultIMEI {
+		t.Fatalf("expected initial proxyIMEIEntry to pre-fill PresetDefaultIMEI %q, got %q", clientproxy.PresetDefaultIMEI, got)
+	}
 
 	// Tap "+ 添加代理" to verify modal opens cleanly, then dismiss.
 	doFyneUIAndWait(func() {
@@ -2537,8 +2540,8 @@ func TestGuiWindowsLocalProxyPoolDPAPIIMEIBindingAndUDPProbe(t *testing.T) {
 	if err := reloaded.DeleteProfile(ukProf.ID); !errors.Is(err, clientproxy.ErrProfileInUse) {
 		t.Fatalf("expected ErrProfileInUse deleting bound profile, got %v", err)
 	}
-	if err := reloaded.RemoveIMEIBinding(genIMEI); err != nil {
-		t.Fatalf("RemoveIMEIBinding: %v", err)
+	if err := reloaded.RemoveCardBinding("8944110000000002420"); err != nil {
+		t.Fatalf("RemoveCardBinding: %v", err)
 	}
 	if err := reloaded.DeleteProfile(ukProf.ID); err != nil {
 		t.Fatalf("DeleteProfile after unbind: %v", err)

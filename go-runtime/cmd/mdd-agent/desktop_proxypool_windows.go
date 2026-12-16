@@ -17,8 +17,9 @@ import (
 )
 
 // dpapiProxyPoolStore persists the Windows Desktop client-local proxy pool and
-// per-IMEI / per-SIM Local Mode proxy bindings encrypted under the current
-// interactive Windows user's SID via DPAPI (%APPDATA%\MDD\local-proxy-pool.dpapi).
+// per-SIM (ICCID) Local Mode egress + 15-digit registration IMEI (with built-in
+// preset default IMEI) bindings encrypted under the current interactive Windows
+// user's SID via DPAPI (%APPDATA%\MDD\local-proxy-pool.dpapi).
 // It never touches HKLM, agent.json, or server-shared reader routing, performs
 // zero idle writes when unchanged, and fails closed if existing encrypted state
 // cannot be decrypted or parsed.
@@ -235,7 +236,7 @@ func (s *dpapiProxyPoolStore) SaveBinding(cardID, imei, proxyID string) error {
 	return s.commitLocked(next)
 }
 
-func (s *dpapiProxyPoolStore) RemoveIMEIBinding(imei string) error {
+func (s *dpapiProxyPoolStore) RemoveCardBinding(cardID string) error {
 	if s == nil {
 		return errors.New("local proxy pool store unavailable")
 	}
@@ -245,7 +246,7 @@ func (s *dpapiProxyPoolStore) RemoveIMEIBinding(imei string) error {
 		return err
 	}
 	next := s.cached.Clone()
-	if !next.RemoveIMEIBinding(imei) {
+	if !next.RemoveCardBinding(cardID) {
 		return nil
 	}
 	return s.commitLocked(next)

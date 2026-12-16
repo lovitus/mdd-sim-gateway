@@ -23,12 +23,23 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Encrypted local proxy pool and per-SIM / per-IMEI proxy binding store for
- * Local Mode VoWiFi (LOCAL_OWNED USB reader). Remote reader sharing (REMOTE_SHARED)
- * continues to use server-side routing unchanged.
+ * Encrypted local proxy pool and per-SIM (ICCID) Local Mode egress + mandatory
+ * 15-digit registration IMEI binding store for Local Mode VoWiFi (LOCAL_OWNED
+ * USB reader). Egress routing is bound strictly to ICCID (with default fallback
+ * for unmatched SIMs); every ICCID registers with a 15-digit Luhn IMEI (custom
+ * per-ICCID override or default / built-in {@link #PRESET_DEFAULT_IMEI}), and
+ * IMEI never indexes or overrides egress routing. Remote reader sharing
+ * (REMOTE_SHARED) continues to use server-side routing unchanged.
  */
 public final class LocalProxyPoolStore {
     public static final String MODE_DIRECT = "direct";
+    /**
+     * Built-in 15-digit Luhn-valid smartphone IMEI (GSMA BABT TAC 35824005 +
+     * non-zero SNR 643809 + check digit 6) used for 3GPP VoWiFi registration
+     * (IKEv2 DEVICE_IDENTITY 41101 and IMS SIP +sip.instance) whenever a local
+     * SIM (ICCID) has not been assigned a custom registration IMEI.
+     */
+    public static final String PRESET_DEFAULT_IMEI = "358240056438096";
     public static final String TYPE_SOCKS5 = "socks5";
     public static final String TYPE_NODE = "node";
 
@@ -225,17 +236,15 @@ public final class LocalProxyPoolStore {
         public final String defaultImei;
         public final String defaultProxyId;
         public final List<ProxyProfile> profiles;
-        public final Map<String, String> imeiBindings;
         public final Map<String, CardBinding> cardBindings;
 
         Snapshot(String defaultImei, String defaultProxyId,
                  List<ProxyProfile> profiles,
-                 Map<String, String> imeiBindings,
                  Map<String, CardBinding> cardBindings) {
-            this.defaultImei = trim(defaultImei);
+            String normDefImei = trim(defaultImei);
+            this.defaultImei = normDefImei.isEmpty() ? PRESET_DEFAULT_IMEI : normDefImei;
             this.defaultProxyId = normalizeProxyId(defaultProxyId);
             this.profiles = Collections.unmodifiableList(profiles);
-            this.imeiBindings = Collections.unmodifiableMap(imeiBindings);
             this.cardBindings = Collections.unmodifiableMap(cardBindings);
         }
 
@@ -265,7 +274,7 @@ public final class LocalProxyPoolStore {
 
     public Snapshot snapshot() {
         JSONObject root = store.snapshot();
-        String defImei = root.optString("default_imei");
+        String rawDefImei = trim(root.optString("default_imei"));
         String defProxy = normalizeProxyId(root.optString("default_proxy_id", MODE_DIRECT));
 
         List<ProxyProfile> profiles = new ArrayList<>();
@@ -277,14 +286,14 @@ public final class LocalProxyPoolStore {
             }
         }
 
-        Map<String, String> imeiMap = new LinkedHashMap<>();
-        JSONObject imeiObj = root.optJSONObject("imei_bindings");
-        if (imeiObj != null) {
-            Iterator<String> keys = imeiObj.keys();
+        Map<String, String> legacyImeiMap = new LinkedHashMap<>();
+        JSONObject legacyImeiObj = root.optJSONObject("imei_bindings");
+        if (legacyImeiObj != null) {
+            Iterator<String> keys = legacyImeiObj.keys();
             while (keys.hasNext()) {
                 String k = trim(keys.next());
                 if (!k.isEmpty()) {
-                    imeiMap.put(k, normalizeProxyId(imeiObj.optString(k)));
+                    legacyImeiMap.put(k, normalizeProxyId(legacyImeiObj.optString(k)));
                 }
             }
         }
@@ -296,12 +305,26 @@ public final class LocalProxyPoolStore {
             while (keys.hasNext()) {
                 String k = trim(keys.next());
                 if (!k.isEmpty()) {
-                    cardMap.put(k, CardBinding.fromJson(k, cardObj.optJSONObject(k)));
+                    CardBinding cb = CardBinding.fromJson(k, cardObj.optJSONObject(k));
+                    // One-way migration from older v1 encrypted files that stored egress only under imei_bindings.
+                    if (MODE_DIRECT.equals(cb.proxyId) && !cb.imei.isEmpty()) {
+                        String migrated = legacyImeiMap.get(cb.imei);
+                        if (migrated != null && !MODE_DIRECT.equals(migrated)) {
+                            cb = new CardBinding(cb.cardId, cb.imei, migrated);
+                        }
+                    }
+                    cardMap.put(k, cb);
                 }
             }
         }
+        if (MODE_DIRECT.equals(defProxy) && !rawDefImei.isEmpty()) {
+            String migratedDef = legacyImeiMap.get(rawDefImei);
+            if (migratedDef != null && !MODE_DIRECT.equals(migratedDef)) {
+                defProxy = migratedDef;
+            }
+        }
 
-        return new Snapshot(defImei, defProxy, profiles, imeiMap, cardMap);
+        return new Snapshot(rawDefImei, defProxy, profiles, cardMap);
     }
 
     public void upsertProfile(ProxyProfile profile) throws IOException {
@@ -335,9 +358,6 @@ public final class LocalProxyPoolStore {
         if (id.isEmpty()) return false;
         Snapshot snap = snapshot();
         if (id.equals(snap.defaultProxyId)) return true;
-        for (String bound : snap.imeiBindings.values()) {
-            if (id.equals(bound)) return true;
-        }
         for (CardBinding cb : snap.cardBindings.values()) {
             if (id.equals(cb.proxyId)) return true;
         }
@@ -348,7 +368,7 @@ public final class LocalProxyPoolStore {
         String id = trim(profileId);
         if (id.isEmpty()) return;
         if (isProfileBound(id)) {
-            throw new IOException("This proxy is currently bound to a local IMEI or SIM. Switch the binding to Direct first.");
+            throw new IOException("This proxy is currently bound to a local SIM (ICCID) or default local egress. Switch the binding to Direct or remove it first.");
         }
         store.update(root -> {
             JSONArray arr = root.optJSONArray("profiles");
@@ -380,60 +400,50 @@ public final class LocalProxyPoolStore {
             throw new IOException("Selected proxy does not exist in local proxy pool");
         }
         store.update(root -> {
-            if (!cleanImei.isEmpty()) {
-                JSONObject imeiObj = root.optJSONObject("imei_bindings");
-                if (imeiObj == null) imeiObj = new JSONObject();
-                imeiObj.put(cleanImei, cleanProxy);
-                root.put("imei_bindings", imeiObj);
-            }
+            root.remove("imei_bindings");
             if (!cleanCard.isEmpty()) {
                 JSONObject cardObj = root.optJSONObject("card_bindings");
                 if (cardObj == null) cardObj = new JSONObject();
                 cardObj.put(cleanCard, new CardBinding(cleanCard, cleanImei, cleanProxy).toJson());
                 root.put("card_bindings", cardObj);
             } else {
-                root.put("default_imei", cleanImei);
+                root.put("default_imei", cleanImei.isEmpty() ? PRESET_DEFAULT_IMEI : cleanImei);
                 root.put("default_proxy_id", cleanProxy);
             }
             return true;
         });
     }
 
-    public void removeImeiBinding(String imei) {
-        String cleanImei = trim(imei);
-        if (cleanImei.isEmpty()) return;
+    public void removeCardBinding(String cardId) {
+        String cleanCard = trim(cardId);
         store.update(root -> {
-            boolean changed = false;
-            JSONObject imeiObj = root.optJSONObject("imei_bindings");
-            if (imeiObj != null && imeiObj.has(cleanImei)) {
-                imeiObj.remove(cleanImei);
-                root.put("imei_bindings", imeiObj);
-                changed = true;
-            }
-            if (cleanImei.equals(trim(root.optString("default_imei")))
-                && !MODE_DIRECT.equals(normalizeProxyId(root.optString("default_proxy_id")))) {
-                root.put("default_proxy_id", MODE_DIRECT);
-                changed = true;
+            boolean changed = root.remove("imei_bindings") != null;
+            if (cleanCard.isEmpty()) {
+                String curDefImei = trim(root.optString("default_imei"));
+                String effDefImei = curDefImei.isEmpty() ? PRESET_DEFAULT_IMEI : curDefImei;
+                if (!PRESET_DEFAULT_IMEI.equals(effDefImei)
+                    || !MODE_DIRECT.equals(normalizeProxyId(root.optString("default_proxy_id")))) {
+                    root.put("default_imei", PRESET_DEFAULT_IMEI);
+                    root.put("default_proxy_id", MODE_DIRECT);
+                    changed = true;
+                }
+                return changed;
             }
             JSONObject cardObj = root.optJSONObject("card_bindings");
-            if (cardObj != null) {
-                Iterator<String> keys = cardObj.keys();
-                while (keys.hasNext()) {
-                    String k = keys.next();
-                    JSONObject cb = cardObj.optJSONObject(k);
-                    if (cb != null && cleanImei.equals(trim(cb.optString("imei")))
-                        && !MODE_DIRECT.equals(normalizeProxyId(cb.optString("proxy_id")))) {
-                        cb.put("proxy_id", MODE_DIRECT);
-                        changed = true;
-                    }
-                }
+            if (cardObj != null && cardObj.has(cleanCard)) {
+                cardObj.remove(cleanCard);
+                root.put("card_bindings", cardObj);
+                changed = true;
             }
             return changed;
         });
     }
 
     /**
-     * Resolves the effective IMEI and proxy profile for Local Mode VoWiFi.
+     * Resolves the mandatory 15-digit registration IMEI and bound egress proxy
+     * profile strictly by SIM ICCID (CardID), falling back to default / built-in
+     * {@link #PRESET_DEFAULT_IMEI} when not customized per-card. IMEI never
+     * indexes or overrides egress routing.
      * Mirrors clientproxy.PoolConfig.ResolveForCard (fail-closed if a bound
      * non-direct profile is missing).
      */
@@ -443,35 +453,21 @@ public final class LocalProxyPoolStore {
         String cleanExplicit = trim(explicitImei);
 
         CardBinding cb = cleanCard.isEmpty() ? null : snap.cardBindings.get(cleanCard);
-        String cardSpecificImei = "";
         String effectiveImei;
         if (!cleanExplicit.isEmpty()) {
-            cardSpecificImei = cleanExplicit;
             effectiveImei = cleanExplicit;
         } else if (cb != null && !cb.imei.isEmpty()) {
-            cardSpecificImei = cb.imei;
             effectiveImei = cb.imei;
-        } else {
+        } else if (!snap.defaultImei.isEmpty()) {
             effectiveImei = snap.defaultImei;
+        } else {
+            effectiveImei = PRESET_DEFAULT_IMEI;
         }
-        if (!effectiveImei.isEmpty() && !isValidImei(effectiveImei)) {
+        if (!isValidImei(effectiveImei)) {
             throw new IOException("Invalid configured local IMEI: " + effectiveImei);
         }
 
-        String proxyId = "";
-        if (!cardSpecificImei.isEmpty() && snap.imeiBindings.containsKey(cardSpecificImei)) {
-            proxyId = snap.imeiBindings.get(cardSpecificImei);
-        }
-        if (proxyId.isEmpty() && cb != null && !cb.proxyId.isEmpty()) {
-            proxyId = cb.proxyId;
-        }
-        if (proxyId.isEmpty() && !effectiveImei.isEmpty() && snap.imeiBindings.containsKey(effectiveImei)) {
-            proxyId = snap.imeiBindings.get(effectiveImei);
-        }
-        if (proxyId.isEmpty()) {
-            proxyId = snap.defaultProxyId;
-        }
-        proxyId = normalizeProxyId(proxyId);
+        String proxyId = normalizeProxyId(cb != null ? cb.proxyId : snap.defaultProxyId);
         if (MODE_DIRECT.equals(proxyId)) {
             return new ResolvedRoute(effectiveImei, MODE_DIRECT, null);
         }
@@ -520,7 +516,6 @@ public final class LocalProxyPoolStore {
 
     public static boolean isValidImei(String raw) {
         String s = trim(raw);
-        if (s.isEmpty()) return true;
         if (s.length() != 15) return false;
         int sum = 0;
         for (int i = 0; i < 15; i++) {

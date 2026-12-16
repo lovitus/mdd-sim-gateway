@@ -913,7 +913,9 @@ public final class LocalVowifiController {
         cfg.put("line_id", "local:" + key);
         cfg.put("device_id", "android-local");
         cfg.put("codec", ov.codec);
-        if (!localRoute.effectiveImei.isEmpty()) cfg.put("imei", localRoute.effectiveImei);
+        cfg.put("imei", localRoute.effectiveImei.isEmpty()
+            ? LocalProxyPoolStore.PRESET_DEFAULT_IMEI
+            : localRoute.effectiveImei);
         if (!localRoute.isDirect() && localRoute.profile != null) {
             cfg.put("proxy_profile", localRoute.profile.toClientProxyJson());
         }

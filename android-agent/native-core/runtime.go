@@ -440,6 +440,10 @@ func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
 	if cardID == "" {
 		cardID = iccid
 	}
+	imei := strings.TrimSpace(cfg.IMEI)
+	if imei == "" {
+		imei = clientproxy.PresetDefaultIMEI
+	}
 	out := mobilevowifi.Config{
 		LineID:            cfg.LineID,
 		DeviceID:          cfg.DeviceID,
@@ -452,7 +456,7 @@ func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
 		EFSPN:             cfg.EFSPN,
 		EFGID1:            cfg.EFGID1,
 		EFGID2:            cfg.EFGID2,
-		IMEI:              cfg.IMEI,
+		IMEI:              imei,
 		SMSC:              cfg.SMSC,
 		EPDGAddress:       cfg.EPDGAddress,
 		PCSCF:             cfg.PCSCF,

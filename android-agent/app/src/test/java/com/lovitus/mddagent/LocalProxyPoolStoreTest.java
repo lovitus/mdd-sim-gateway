@@ -30,7 +30,8 @@ public class LocalProxyPoolStoreTest {
     @Test
     public void imeiLuhnValidationTableAndGeneratorProduceValidCheckDigits() {
         Object[][] cases = new Object[][]{
-            {"", true},
+            {"", false},
+            {LocalProxyPoolStore.PRESET_DEFAULT_IMEI, true},
             {VALID_IMEI_1, true},
             {VALID_IMEI_2, true},
             {"  " + VALID_IMEI_2 + " ", true},
@@ -98,10 +99,11 @@ public class LocalProxyPoolStoreTest {
         EncryptedJsonStore rawStore = new EncryptedJsonStore(mem, "test-proxy-pool");
         LocalProxyPoolStore pool = new LocalProxyPoolStore(rawStore);
 
-        // 1. Default route is Direct with empty IMEI
+        // 1. Default route is Direct with built-in preset 15-digit registration IMEI
         LocalProxyPoolStore.ResolvedRoute def = pool.resolveForCard(CARD_UK, "");
         assertTrue(def.isDirect());
-        assertEquals("", def.effectiveImei);
+        assertEquals(LocalProxyPoolStore.PRESET_DEFAULT_IMEI, def.effectiveImei);
+        assertTrue(LocalProxyPoolStore.isValidImei(def.effectiveImei));
 
         // 2. Add two proxy profiles
         LocalProxyPoolStore.ProxyProfile ukProf = new LocalProxyPoolStore.ProxyProfile(
@@ -136,11 +138,32 @@ public class LocalProxyPoolStoreTest {
         pool.deleteProfile("prof-de"); // Unbound profile deletes cleanly
         assertNull(pool.snapshot().findProfile("prof-de"));
 
-        // Removing the IMEI binding resets matching card binding to Direct so deletion is unblocked, then re-bind
-        pool.removeImeiBinding(VALID_IMEI_2);
+        // Removing the ICCID binding resets CARD_UK to default Direct so deletion is unblocked, then re-bind
+        pool.removeCardBinding(CARD_UK);
         assertTrue(pool.resolveForCard(CARD_UK, "").isDirect());
         assertFalse(pool.isProfileBound("prof-uk"));
         pool.saveLocalBinding(CARD_UK, VALID_IMEI_2, "prof-uk");
+
+        // Legacy v1 encrypted store with imei_bindings migrates one-way onto matching card_bindings
+        rawStore.update(root -> {
+            JSONObject legacyImei = new JSONObject();
+            legacyImei.put(VALID_IMEI_2, "prof-uk");
+            root.put("imei_bindings", legacyImei);
+            JSONObject cards = new JSONObject();
+            JSONObject c = new JSONObject();
+            c.put("card_id", CARD_UK);
+            c.put("imei", VALID_IMEI_2);
+            c.put("proxy_id", LocalProxyPoolStore.MODE_DIRECT);
+            cards.put(CARD_UK, c);
+            root.put("card_bindings", cards);
+            return true;
+        });
+        LocalProxyPoolStore.ResolvedRoute migrated = pool.resolveForCard(CARD_UK, "");
+        assertFalse(migrated.isDirect());
+        assertEquals("prof-uk", migrated.proxyId);
+        // Next save strips legacy imei_bindings key completely
+        pool.saveLocalBinding(CARD_UK, VALID_IMEI_2, "prof-uk");
+        assertFalse(rawStore.snapshot().has("imei_bindings"));
 
         // 5. Corrupt/external removal of a bound profile must fail closed without falling back to Direct
         rawStore.update(root -> {
