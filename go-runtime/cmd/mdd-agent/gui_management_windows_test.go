@@ -11,14 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentcontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawusb"
+	"golang.org/x/sys/windows/svc"
 )
 
 // Runs inside the restricted ordinary-user process from the real SCM journey.
@@ -253,3 +256,258 @@ func TestManagementPersistedModesReadback(t *testing.T) {
 }
 
 var _ guiServiceClient = managementHTTPClient{}
+
+type failingManagementClient struct{ err error }
+
+func (c failingManagementClient) request(context.Context, *localManagementEdit) (localManagementState, error) {
+	return localManagementState{}, c.err
+}
+
+func TestInstalledServiceGUIElevatedAdminFallbackAndBoundary(t *testing.T) {
+	installedPath := filepath.Join(t.TempDir(), "config.json")
+	installedImage := filepath.Join(filepath.Dir(installedPath), "mdd-agent.exe")
+	installed := managementInstallation{
+		image: installedImage,
+		path:  installedPath,
+		pid:   4242,
+		state: svc.Running,
+	}
+	pipeErr := errors.New("服务没有提供本机管理入口；可能是旧版本或授权尚未加载。未回退读取秘密配置。")
+
+	waitForWindowText := func(t *testing.T, window fyne.Window, substr string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			var found bool
+			doFyneUIAndWait(func() {
+				for _, obj := range test.LaidOutObjects(window.Content()) {
+					if lbl, ok := obj.(*widget.Label); ok && strings.Contains(lbl.Text, substr) {
+						found = true
+					}
+				}
+			})
+			if found {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		var snapshot strings.Builder
+		doFyneUIAndWait(func() {
+			for _, obj := range test.LaidOutObjects(window.Content()) {
+				if lbl, ok := obj.(*widget.Label); ok {
+					snapshot.WriteString(lbl.Text)
+					snapshot.WriteByte('\n')
+				}
+			}
+		})
+		t.Fatalf("timed out waiting for window text %q; got:\n%s", substr, snapshot.String())
+	}
+
+	t.Run("elevated-exact-service-fallback", func(t *testing.T) {
+		application := test.NewApp()
+		defer application.Quit()
+		window := application.NewWindow("Elevated Fallback")
+		defer window.Close()
+
+		expectedCfg := testConfig(t)
+		expectedCfg.Agent.ID = "win-agent-elevated-fallback"
+		expectedCfg.configPath = installedPath
+
+		var targetChecked, configLoaded atomic.Int32
+		type startCall struct {
+			cfg    config
+			path   string
+			client guiServiceClient
+		}
+		started := make(chan startCall, 1)
+
+		hooks := installedServiceGUIHooks{
+			installedService: func() (managementInstallation, error) { return installed, nil },
+			newClient:        func(managementInstallation) guiServiceClient { return failingManagementClient{err: pipeErr} },
+			isElevatedAdmin:  func() bool { return true },
+			checkTarget: func(path string, installing bool) error {
+				targetChecked.Add(1)
+				if installing || !sameWindowsPath(path, installedPath) {
+					return errors.New("unexpected target check")
+				}
+				return nil
+			},
+			loadConfig: func(path string) (config, error) {
+				configLoaded.Add(1)
+				if !sameWindowsPath(path, installedPath) {
+					return config{}, errors.New("unexpected config path")
+				}
+				return expectedCfg, nil
+			},
+			relaunchElevated: func() error { return errors.New("unexpected relaunch") },
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var handled bool
+		doFyneUIAndWait(func() {
+			handled = showInstalledServiceGUIWithHooks(ctx, window, "", func(cfg config, path string, client guiServiceClient) {
+				started <- startCall{cfg: cfg, path: path, client: client}
+			}, hooks)
+		})
+		if !handled {
+			t.Fatal("installed service unexpectedly fell through to setup")
+		}
+
+		select {
+		case got := <-started:
+			if got.client != nil {
+				t.Fatal("elevated fallback must attach with nil serviceClient (loopback standaloneLocalOpsClient)")
+			}
+			if !sameWindowsPath(got.path, installedPath) || got.cfg.Agent.ID != expectedCfg.Agent.ID {
+				t.Fatalf("unexpected fallback start payload: path=%q agent=%q", got.path, got.cfg.Agent.ID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ELEVATED_FALLBACK: elevated administrator launching exact service GUI stayed blocked instead of opening workspace")
+		}
+		if targetChecked.Load() != 1 || configLoaded.Load() != 1 {
+			t.Fatalf("expected 1 target check and 1 config load, got target=%d load=%d", targetChecked.Load(), configLoaded.Load())
+		}
+	})
+
+	t.Run("elevated-mismatched-binary-refused", func(t *testing.T) {
+		application := test.NewApp()
+		defer application.Quit()
+		window := application.NewWindow("Elevated Mismatch")
+		defer window.Close()
+
+		var configLoaded, startCalled atomic.Int32
+		hooks := installedServiceGUIHooks{
+			installedService: func() (managementInstallation, error) { return installed, nil },
+			newClient:        func(managementInstallation) guiServiceClient { return failingManagementClient{err: pipeErr} },
+			isElevatedAdmin:  func() bool { return true },
+			checkTarget:      func(string, bool) error { return errors.New("现有 Windows 服务使用不同的程序或配置") },
+			loadConfig: func(string) (config, error) {
+				configLoaded.Add(1)
+				return config{}, nil
+			},
+			relaunchElevated: func() error { return errors.New("unexpected relaunch") },
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var handled bool
+		doFyneUIAndWait(func() {
+			handled = showInstalledServiceGUIWithHooks(ctx, window, "", func(config, string, guiServiceClient) {
+				startCalled.Add(1)
+			}, hooks)
+		})
+		if !handled {
+			t.Fatal("installed service unexpectedly fell through to setup")
+		}
+
+		waitForWindowText(t, window, "原服务正在运行；本机管理连接未成功。")
+		if configLoaded.Load() != 0 || startCalled.Load() != 0 {
+			t.Fatalf("mismatched binary must not load config or start workspace: load=%d start=%d", configLoaded.Load(), startCalled.Load())
+		}
+		doFyneUIAndWait(func() {
+			for _, obj := range test.LaidOutObjects(window.Content()) {
+				if btn, ok := obj.(*widget.Button); ok && btn.Text == "以管理员身份打开" && !btn.Hidden {
+					t.Fatal("already-elevated process must not show UAC relaunch button")
+				}
+			}
+		})
+	})
+
+	t.Run("elevated-mismatched-config-refused", func(t *testing.T) {
+		application := test.NewApp()
+		defer application.Quit()
+		window := application.NewWindow("Elevated Config Mismatch")
+		defer window.Close()
+
+		var configLoaded, startCalled atomic.Int32
+		hooks := installedServiceGUIHooks{
+			installedService: func() (managementInstallation, error) { return installed, nil },
+			newClient:        func(managementInstallation) guiServiceClient { return failingManagementClient{err: pipeErr} },
+			isElevatedAdmin:  func() bool { return true },
+			checkTarget:      func(string, bool) error { return nil },
+			loadConfig: func(string) (config, error) {
+				configLoaded.Add(1)
+				return config{}, nil
+			},
+			relaunchElevated: func() error { return errors.New("unexpected relaunch") },
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		otherPath := filepath.Join(filepath.Dir(installedPath), "other.json")
+		var handled bool
+		doFyneUIAndWait(func() {
+			handled = showInstalledServiceGUIWithHooks(ctx, window, otherPath, func(config, string, guiServiceClient) {
+				startCalled.Add(1)
+			}, hooks)
+		})
+		if !handled {
+			t.Fatal("installed service unexpectedly fell through to setup")
+		}
+
+		waitForWindowText(t, window, "指定配置与现有服务不一致")
+		if configLoaded.Load() != 0 || startCalled.Load() != 0 {
+			t.Fatalf("mismatched config must not load config or start workspace: load=%d start=%d", configLoaded.Load(), startCalled.Load())
+		}
+	})
+
+	t.Run("ordinary-user-never-reads-config-and-shows-elevate", func(t *testing.T) {
+		application := test.NewApp()
+		defer application.Quit()
+		window := application.NewWindow("Ordinary User Boundary")
+		defer window.Close()
+
+		var configLoaded, startCalled, relaunchCalls atomic.Int32
+		hooks := installedServiceGUIHooks{
+			installedService: func() (managementInstallation, error) { return installed, nil },
+			newClient:        func(managementInstallation) guiServiceClient { return failingManagementClient{err: pipeErr} },
+			isElevatedAdmin:  func() bool { return false },
+			checkTarget:      func(string, bool) error { return nil },
+			loadConfig: func(string) (config, error) {
+				configLoaded.Add(1)
+				return config{}, nil
+			},
+			relaunchElevated: func() error {
+				relaunchCalls.Add(1)
+				return errors.New("user_cancelled_uac")
+			},
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var handled bool
+		doFyneUIAndWait(func() {
+			handled = showInstalledServiceGUIWithHooks(ctx, window, "", func(config, string, guiServiceClient) {
+				startCalled.Add(1)
+			}, hooks)
+		})
+		if !handled {
+			t.Fatal("installed service unexpectedly fell through to setup")
+		}
+
+		waitForWindowText(t, window, "原服务正在运行；本机管理连接未成功。")
+		if configLoaded.Load() != 0 || startCalled.Load() != 0 {
+			t.Fatalf("SECURITY_BOUNDARY: ordinary user must never load config or bypass management pipe: load=%d start=%d", configLoaded.Load(), startCalled.Load())
+		}
+
+		var elevateBtn *widget.Button
+		doFyneUIAndWait(func() {
+			for _, obj := range test.LaidOutObjects(window.Content()) {
+				if btn, ok := obj.(*widget.Button); ok && btn.Text == "以管理员身份打开" && !btn.Hidden {
+					elevateBtn = btn
+				}
+			}
+		})
+		if elevateBtn == nil {
+			t.Fatal("ORDINARY_USER_UX: expected visible '以管理员身份打开' button when management pipe is unavailable")
+		}
+		doFyneUIAndWait(func() {
+			test.Tap(elevateBtn)
+		})
+		if relaunchCalls.Load() != 1 {
+			t.Fatalf("expected 1 elevated relaunch call, got %d", relaunchCalls.Load())
+		}
+		waitForWindowText(t, window, "以管理员身份打开失败或已取消：user_cancelled_uac")
+	})
+}

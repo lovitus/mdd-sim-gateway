@@ -18,11 +18,25 @@ type windowsGUILock struct {
 	handle windows.Handle
 }
 
+var activeWindowsGUILock struct {
+	mu    sync.Mutex
+	scope string
+	lock  *windowsGUILock
+}
+
 func (l *windowsGUILock) Close() error {
 	l.mu.Lock()
 	h := l.handle
 	l.handle = 0
 	l.mu.Unlock()
+
+	activeWindowsGUILock.mu.Lock()
+	if activeWindowsGUILock.lock == l {
+		activeWindowsGUILock.lock = nil
+		activeWindowsGUILock.scope = ""
+	}
+	activeWindowsGUILock.mu.Unlock()
+
 	if h == 0 {
 		return nil
 	}
@@ -45,7 +59,45 @@ func acquireGUIInstanceLock(scopeKey string) (io.Closer, error) {
 		}
 		return nil, fmt.Errorf("create GUI instance mutex: %w", err)
 	}
-	return &windowsGUILock{handle: handle}, nil
+	lock := &windowsGUILock{handle: handle}
+	activeWindowsGUILock.mu.Lock()
+	activeWindowsGUILock.scope = scopeKey
+	activeWindowsGUILock.lock = lock
+	activeWindowsGUILock.mu.Unlock()
+	return lock, nil
+}
+
+// releaseActiveWindowsGUILock temporarily releases the single-instance mutex so
+// an elevated child relaunched via UAC ("runas") can acquire it immediately.
+// If relaunch fails or is cancelled by the user, calling restore re-acquires it.
+func releaseActiveWindowsGUILock() (restore func()) {
+	activeWindowsGUILock.mu.Lock()
+	lock := activeWindowsGUILock.lock
+	scope := activeWindowsGUILock.scope
+	activeWindowsGUILock.lock = nil
+	activeWindowsGUILock.scope = ""
+	activeWindowsGUILock.mu.Unlock()
+
+	if lock == nil {
+		return func() {}
+	}
+	_ = lock.Close()
+	return func() {
+		if reacquired, err := acquireGUIInstanceLock(scope); err == nil {
+			if winLock, ok := reacquired.(*windowsGUILock); ok {
+				lock.mu.Lock()
+				winLock.mu.Lock()
+				lock.handle = winLock.handle
+				winLock.handle = 0
+				winLock.mu.Unlock()
+				lock.mu.Unlock()
+				activeWindowsGUILock.mu.Lock()
+				activeWindowsGUILock.scope = scope
+				activeWindowsGUILock.lock = lock
+				activeWindowsGUILock.mu.Unlock()
+			}
+		}
+	}
 }
 
 func showGUIAlreadyRunningNotice(message string) {

@@ -117,5 +117,5 @@ try {
 } finally {
   clearTimeout(timeout); socket?.close(); chrome.kill('SIGTERM')
   await new Promise(resolve => { if (chrome.exitCode !== null) { resolve(); return }; const timer=setTimeout(()=>{chrome.kill('SIGKILL');resolve()},2000);chrome.once('exit',()=>{clearTimeout(timer);resolve()}) })
-  await new Promise(resolve => server.close(resolve)); fs.rmSync(profile, { recursive: true, force: true })
+  await new Promise(resolve => server.close(resolve)); fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }
