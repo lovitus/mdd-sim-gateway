@@ -9,6 +9,7 @@ on:
       - 'android-agent/**'
       - 'providers/vowifi-go/**'
       - 'go-runtime/clientproxy/**'
+      - 'go-runtime/clientnotify/**'
       - 'go-runtime/third_party/euicc-go/**'
       - 'VERSION'
       - 'tools/publish-release*'
@@ -21,6 +22,7 @@ on:
       - 'android-agent/**'
       - 'providers/vowifi-go/**'
       - 'go-runtime/clientproxy/**'
+      - 'go-runtime/clientnotify/**'
       - 'go-runtime/third_party/euicc-go/**'
       - 'VERSION'
       - 'tools/publish-release*'
@@ -204,8 +206,8 @@ jobs:
       - name: Mobile state and existing Agent boundaries
         run: |
           set -o pipefail
-          go -C go-runtime test -json -race -count=1 -timeout 3m ./internal/core ./agentlink | tee android-core.jsonl
-          go -C go-runtime vet ./internal/core ./agentlink
+          go -C go-runtime test -json -race -count=1 -timeout 3m ./internal/core ./agentlink ./clientproxy/... ./clientnotify/... | tee android-core.jsonl
+          go -C go-runtime vet ./internal/core ./agentlink ./clientproxy/... ./clientnotify/...
           go -C providers/vowifi-go test -race -count=1 -timeout 3m ./mobilevowifi/... ./internal/media/...
           go -C providers/vowifi-go vet ./mobilevowifi/...
           go -C android-agent/native-core test -race -count=1 -timeout 3m ./...

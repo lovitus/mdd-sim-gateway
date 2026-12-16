@@ -26,6 +26,10 @@ public final class NotificationActionReceiver extends BroadcastReceiver {
                 cm.setPrimaryClip(ClipData.newPlainText("OTP", otp.trim()));
                 Toast.makeText(context.getApplicationContext(), R.string.copied_toast, Toast.LENGTH_SHORT).show();
             }
+            String unreadKey = intent.getStringExtra("sms_unread_key");
+            if (unreadKey != null && !unreadKey.isEmpty() && AgentService.activeInstance != null) {
+                AgentService.activeInstance.markSmsKeyRead(unreadKey);
+            }
             return;
         }
         if (AgentService.ACTION_DECLINE_INCOMING.equals(action)) {

@@ -6,6 +6,8 @@ import android.widget.LinearLayout;
 
 import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.local.LocalEsimController;
+import com.lovitus.mddagent.local.LocalNotificationDispatcher;
+import com.lovitus.mddagent.local.LocalNotificationStore;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.usb.UsbPreferences;
 import com.lovitus.mddagent.usb.UsbReaderArbiter;
@@ -145,4 +147,21 @@ public interface AppBridge {
     void loadRemoteConversations(Consumer<JSONArray> onLoaded, Consumer<String> onError);
     long accountEpoch();
     boolean messageBusy();
+
+    // Permissions & background keepalive readiness
+    boolean hasNotificationPermission();
+    boolean isIgnoringBatteryOptimizations();
+    void requestNotificationPermissionOrSettings();
+
+    // Unread SMS & missed-call badges
+    int missedCallCount();
+    int unreadSmsCount();
+    int unreadSmsCountForLocalThread(String peer);
+    int unreadSmsCountForRemoteThread(String lineId, String transport, String peer);
+    void markLocalSmsThreadRead(String peer);
+    void markAllSmsRead();
+
+    // Outbound notifications (Telegram & Email)
+    LocalNotificationStore localNotificationStore();
+    LocalNotificationDispatcher localNotificationDispatcher();
 }

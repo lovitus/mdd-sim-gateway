@@ -407,6 +407,14 @@ Acceptance scope / remaining action: Table-driven precedence/fail-closed/Luhn un
 
 Resolution (implementation_evidence): Client-local embedded sing-box proxy pool and per-SIM (ICCID) Local Mode egress + mandatory 15-digit registration IMEI (with built-in preset default IMEI) binding implemented across Android and Windows Desktop (gui && windows) with fail-closed missing/dead-proxy guards, Fake-IP host DNS isolation, curated GPL-3.0-or-later notices, and GitHub Hosted CI + physical Android USB OTG verification.
 
+### ANDROID_NOTIFICATIONS_AND_ATTENTION
+
+**State: completed; release relevance: current.** Android startup background-keepalive and notification permission guidance (POST_NOTIFICATIONS + REQUEST_IGNORE_BATTERY_OPTIMIZATIONS with Home readiness banner and Settings status), local and remote CATEGORY_MISSED_CALL alerts, Keystore-encrypted UnreadAttentionStore driving Material 3 red numeric bottom-tab badges on Calls and Messages plus per-thread unread pills and Mark all read, and local outbound Telegram Bot API + SMTP Email (Implicit TLS 465 / fail-closed STARTTLS 587 / AUTH PLAIN+LOGIN) forwarding via go-runtime/clientnotify over raw UTF-8 JNI mdd_notify_deliver with Direct or LocalProxyPoolStore sing-box routing, fail-closed missing-proxy guards, remote-event opt-in (default off), 60s fault cooldown, 1-tap Test buttons, and a 20-entry redacted delivery log.
+
+Acceptance scope / remaining action: Go clientnotify race/TLS/STARTTLS/CRLF/SOCKS5 tests, Android JVM table-driven UnreadAndNotificationStoreTest, Android API 28/35 instrumentation TabBadgeAndPermissionTest (manifest battery permission + missed-call/incoming-SMS tab badge lifecycle) and existing 14-screenshot UI journeys execute on GitHub Hosted CI, paired with physical Android 13 fresh-install startup permission prompt, Settings UI, and non-paid Local VoWiFi smoke verification; live paid SMS/call carrier endurance remains separately gated.
+
+Resolution (implementation_evidence): Android startup notification and background-keepalive permission guidance, missed-call and unread-SMS bottom-tab red numeric badges, and local outbound Telegram & SMTP Email forwarding with Direct/Local Proxy Pool egress implemented with GitHub Hosted CI Red-to-Green qualification and physical Android 13 smoke verification.
+
 ## Preserved historical evidence
 
 ### H-LINUX-BEARER

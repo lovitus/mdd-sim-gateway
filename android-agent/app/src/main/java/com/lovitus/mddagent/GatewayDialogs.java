@@ -378,6 +378,11 @@ final class GatewayDialogs {
             host.showError(activity.getString(R.string.connect_first));
             return;
         }
+        if (peer != null && !peer.trim().isEmpty()) {
+            service.markRemoteSmsThreadRead(lineId, transport, peer);
+        } else {
+            service.markRemoteSmsLineRead(lineId, transport);
+        }
         closeHistory();
         long account = service.accountEpoch();
         long epoch = ++historyEpoch;

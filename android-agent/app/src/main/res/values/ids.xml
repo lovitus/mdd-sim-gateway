@@ -54,4 +54,7 @@
   <item type="id" name="esim_download_btn" />
   <item type="id" name="esim_profile_list" />
   <item type="id" name="esim_notifications_list" />
+  <item type="id" name="home_permission_card" />
+  <item type="id" name="message_mark_all_read" />
+  <item type="id" name="outbound_notify_card" />
 </resources>

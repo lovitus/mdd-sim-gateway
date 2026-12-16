@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.PowerManager;
 import com.lovitus.mddagent.local.LocalEsimNotificationStore;
+import com.lovitus.mddagent.local.LocalNotificationStore;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import org.json.JSONObject;
@@ -55,6 +56,17 @@ final class AgentDiagnostics {
             service==null?null:service.localVowifi(),
             service==null?null:service.notificationStore()
         );
+        LocalNotificationStore notifyStore=service==null?null:service.localNotificationStore();
+        if(notifyStore!=null){
+            LocalNotificationStore.Snapshot ns=notifyStore.snapshot();
+            result.put("outbound_notifications",R.string.diagnostics_outbound_notify,
+                "TG:"+(ns.telegram.enabled?"on":"off")+" / Email:"+(ns.email.enabled?"on":"off")
+                    +(ns.forwardRemoteEvents?" (+remote)":""));
+        }
+        result.put("unread_attention",R.string.diagnostics_unread_attention,
+            String.format(Locale.ROOT,"%d / %d",
+                service==null?0:service.missedCallCount(),
+                service==null?0:service.unreadSmsCount()));
         return result;
     }
     static void populateControllerFacts(AgentDiagnostics result,UsbReaderArbiter arbiter,

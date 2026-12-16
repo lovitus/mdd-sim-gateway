@@ -60,6 +60,7 @@ public final class MessagesFragment extends Fragment {
 
     private EditText inboxSearch;
     private TextView inboxStatus;
+    private MaterialButton markAllReadBtn;
     private LinearLayout inboxItems;
 
     private JSONArray conversations = new JSONArray();
@@ -107,6 +108,7 @@ public final class MessagesFragment extends Fragment {
         messageList = null;
         inboxSearch = null;
         inboxStatus = null;
+        markAllReadBtn = null;
         inboxItems = null;
     }
 
@@ -150,6 +152,7 @@ public final class MessagesFragment extends Fragment {
         messageList = null;
         inboxSearch = null;
         inboxStatus = null;
+        markAllReadBtn = null;
         inboxItems = null;
         messageViewKey = "";
         messageOperationView = "";
@@ -227,10 +230,21 @@ public final class MessagesFragment extends Fragment {
         sblp.bottomMargin = ThemeTokens.dp(c, 6);
         content.addView(searchBar, sblp);
 
+        LinearLayout statusRow = ThemeTokens.horizontalRow(c, 0, 6);
         inboxStatus = ThemeTokens.text(c, "", 12f);
         inboxStatus.setId(R.id.message_inbox_status);
-        inboxStatus.setPadding(ThemeTokens.dp(c, 4), 0, ThemeTokens.dp(c, 4), ThemeTokens.dp(c, 6));
-        content.addView(inboxStatus);
+        inboxStatus.setPadding(ThemeTokens.dp(c, 4), 0, ThemeTokens.dp(c, 4), 0);
+        statusRow.addView(inboxStatus, new LinearLayout.LayoutParams(0, -2, 1));
+
+        markAllReadBtn = ThemeTokens.chip(c, 0, getString(R.string.mark_all_read),
+            ThemeTokens.error(c), ThemeTokens.errorBg(c), ThemeTokens.errorStroke(c), () -> {
+                bridge.markAllSmsRead();
+                renderInbox();
+            });
+        markAllReadBtn.setId(R.id.message_mark_all_read);
+        markAllReadBtn.setVisibility(View.GONE);
+        statusRow.addView(markAllReadBtn);
+        content.addView(statusRow);
 
         messageOperations = new LinearLayout(c);
         messageOperations.setId(R.id.message_operations);
@@ -492,11 +506,12 @@ public final class MessagesFragment extends Fragment {
                 list.sort((a, b) -> Long.compare(b.observedAtMs, a.observedAtMs));
                 LocalVowifiController.LocalSmsRecord last = list.get(0);
                 if (!(peer + " " + last.body + " local vowifi").toLowerCase(Locale.ROOT).contains(query)) continue;
+                int localUnread = bridge.unreadSmsCountForLocalThread(peer);
                 entries.add(new ThreadEntry(
                     last.observedAtMs,
                     buildConversationCard(c, peer, last.body,
                         DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(last.observedAtMs)),
-                        list.size(), getString(R.string.local_vowifi_sms_label),
+                        list.size(), localUnread, getString(R.string.local_vowifi_sms_label),
                         () -> openLocalThreadDialog(c, peer, list))));
             }
         }
@@ -521,12 +536,14 @@ public final class MessagesFragment extends Fragment {
             final String transport = conv.optString("transport");
             long ts = UiLabels.parseTimestampMs(last.optString("received_at",
                 last.optString("observed_at", last.optString("created_at"))));
+            int remoteUnread = bridge.unreadSmsCountForRemoteThread(lineId, transport, peer);
             entries.add(new ThreadEntry(
                 ts,
                 buildConversationCard(c, peer,
                     body.isEmpty() ? UiLabels.messageEvent(c, last) : body,
                     UiLabels.messageTime(c, last),
                     conv.optInt("count"),
+                    remoteUnread,
                     chipStr,
                     () -> bridge.openConversationThreadDialog(lineId, transport, peer, peer))));
         }
@@ -536,6 +553,10 @@ public final class MessagesFragment extends Fragment {
             inboxItems.addView(te.view);
         }
         int visible = entries.size();
+
+        if (markAllReadBtn != null) {
+            markAllReadBtn.setVisibility(bridge.unreadSmsCount() > 0 ? View.VISIBLE : View.GONE);
+        }
 
         if (inboxStatus != null) {
             if (!bridge.isOnline() && visible == 0) {
@@ -560,8 +581,9 @@ public final class MessagesFragment extends Fragment {
     }
 
     private View buildConversationCard(Context c, String peer, String previewBody, String timeLabel,
-                                       int count, String chipStr, Runnable onClick) {
-        LinearLayout cardRow = ThemeTokens.card(c, ThemeTokens.bgCard(c), ThemeTokens.strokeCard(c), 12, 11, 8);
+                                       int count, int unreadCount, String chipStr, Runnable onClick) {
+        LinearLayout cardRow = ThemeTokens.card(c, ThemeTokens.bgCard(c),
+            unreadCount > 0 ? ThemeTokens.errorStroke(c) : ThemeTokens.strokeCard(c), 12, 11, 8);
         LinearLayout outer = new LinearLayout(c);
         outer.setOrientation(LinearLayout.HORIZONTAL);
         outer.setGravity(Gravity.TOP);
@@ -594,12 +616,28 @@ public final class MessagesFragment extends Fragment {
         at.setTextColor(ThemeTokens.textSecondary(c));
         at.setSingleLine(true);
         top.addView(at, new LinearLayout.LayoutParams(-2, -2));
+        if (unreadCount > 0) {
+            TextView unreadPill = new TextView(c);
+            unreadPill.setText(String.valueOf(Math.min(unreadCount, 99)));
+            unreadPill.setTextSize(11f);
+            unreadPill.setTypeface(null, Typeface.BOLD);
+            unreadPill.setTextColor(0xFFFFFFFF);
+            unreadPill.setGravity(Gravity.CENTER);
+            unreadPill.setContentDescription(getString(R.string.unread_badge_label, unreadCount));
+            unreadPill.setBackground(ThemeTokens.rounded(c, 0xFFB3261E, 0xFFB3261E, 999, 0));
+            unreadPill.setPadding(ThemeTokens.dp(c, 7), ThemeTokens.dp(c, 1), ThemeTokens.dp(c, 7), ThemeTokens.dp(c, 1));
+            unreadPill.setMinWidth(ThemeTokens.dp(c, 20));
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-2, -2);
+            ulp.setMarginStart(ThemeTokens.dp(c, 6));
+            top.addView(unreadPill, ulp);
+        }
         stack.addView(top);
 
         TextView preview = ThemeTokens.text(c, previewBody, 14f);
         preview.setMaxLines(2);
         preview.setEllipsize(TextUtils.TruncateAt.END);
         preview.setTextColor(ThemeTokens.textPrimary(c));
+        if (unreadCount > 0) preview.setTypeface(null, Typeface.BOLD);
         stack.addView(preview);
 
         TextView chip = ThemeTokens.text(c, chipStr, 11f);
@@ -621,6 +659,10 @@ public final class MessagesFragment extends Fragment {
     }
 
     private void openLocalThreadDialog(Context c, String peer, List<LocalVowifiController.LocalSmsRecord> items) {
+        if (bridge != null) {
+            bridge.markLocalSmsThreadRead(peer);
+            renderInbox();
+        }
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(ThemeTokens.dp(c, 14), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 14), ThemeTokens.dp(c, 10));

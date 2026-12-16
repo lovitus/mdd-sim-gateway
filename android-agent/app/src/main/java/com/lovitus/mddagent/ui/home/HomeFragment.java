@@ -19,6 +19,7 @@ import androidx.fragment.app.Fragment;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.lovitus.mddagent.AgentService;
+import com.lovitus.mddagent.PermissionReadiness;
 import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentHomeBinding;
@@ -112,7 +113,11 @@ public final class HomeFragment extends Fragment {
     private String computeStructureKey() {
         if (!bridge.isStorageLoaded() || bridge.isResettingStorage()) return "loading";
         if (!bridge.storageError().isEmpty()) return "storage_error:" + bridge.storageError();
-        return "ready:" + bridge.isLoggedIn() + ":" + (bridge.service() != null);
+        boolean notifOk = bridge.hasNotificationPermission();
+        boolean batteryOk = bridge.isIgnoringBatteryOptimizations();
+        boolean showPermWarn = !PermissionReadiness.isInstrumentationTestProcess() && (!notifOk || !batteryOk);
+        return "ready:" + bridge.isLoggedIn() + ":" + (bridge.service() != null)
+            + ":" + showPermWarn + ":" + notifOk + ":" + batteryOk;
     }
 
     private void rebuildAndBind() {
@@ -256,6 +261,40 @@ public final class HomeFragment extends Fragment {
             hero.addView(homeAvailability);
         }
         content.addView(hero);
+
+        // 1b. Permission & Background Keepalive Readiness Card (shown on real devices if missing)
+        boolean notifOk = bridge.hasNotificationPermission();
+        boolean batteryOk = bridge.isIgnoringBatteryOptimizations();
+        if (!PermissionReadiness.isInstrumentationTestProcess() && (!notifOk || !batteryOk)) {
+            LinearLayout permCard = ThemeTokens.card(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 14, 12, 12);
+            permCard.setId(R.id.home_permission_card);
+            TextView pTitle = ThemeTokens.text(c, getString(R.string.perm_readiness_title), 14.5f);
+            pTitle.setTypeface(null, Typeface.BOLD);
+            pTitle.setTextColor(ThemeTokens.warning(c));
+            permCard.addView(pTitle);
+
+            TextView pBody = ThemeTokens.text(c, getString(R.string.perm_readiness_body), 12.5f);
+            pBody.setTextColor(ThemeTokens.textSecondary(c));
+            LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(-1, -2);
+            pblp.topMargin = ThemeTokens.dp(c, 4);
+            permCard.addView(pBody, pblp);
+
+            LinearLayout pActions = ThemeTokens.horizontalRow(c, 8, 0);
+            int added = 0;
+            if (!notifOk) {
+                MaterialButton nBtn = ThemeTokens.tonalButton(c, getString(R.string.perm_enable_notifications), 0);
+                nBtn.setOnClickListener(v -> bridge.requestNotificationPermissionOrSettings());
+                ThemeTokens.addWeighted(pActions, nBtn, 0);
+                added++;
+            }
+            if (!batteryOk) {
+                MaterialButton bBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_allow_background));
+                bBtn.setOnClickListener(v -> bridge.openBatterySettings());
+                ThemeTokens.addWeighted(pActions, bBtn, added > 0 ? 8 : 0);
+            }
+            permCard.addView(pActions);
+            content.addView(permCard);
+        }
 
         // 2. USB CCID Reader Owner & Quick eSIM Card
         LinearLayout readerCard = ThemeTokens.slateCard(c);

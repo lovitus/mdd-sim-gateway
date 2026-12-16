@@ -75,6 +75,9 @@ public final class SettingsFragment extends Fragment {
         String localCard = (lv == null || lv.state().simIdentity == null) ? "" : lv.state().simIdentity.iccid;
         return (bridge.usbPreferences() != null) + "|"
             + (lv != null) + "|"
+            + (bridge.localNotificationStore() != null) + "|"
+            + bridge.hasNotificationPermission() + "|"
+            + bridge.isIgnoringBatteryOptimizations() + "|"
             + localCard + "|"
             + bridge.isLoggedIn() + "|"
             + bridge.savedConfig().optString("server");
@@ -366,7 +369,10 @@ public final class SettingsFragment extends Fragment {
             content.addView(lvCard);
         }
 
-        // 4. Device & Diagnostics Card
+        // 3b. Outbound Notifications (Telegram & Email) — available in both Local & Online modes
+        LocalNotificationCardBuilder.addCard(this, c, content, bridge, this::render);
+
+        // 4. Device, Permissions & Diagnostics Card
         LinearLayout devCard = ThemeTokens.surfaceCard(c);
         devCard.addView(ThemeTokens.sectionTitle(c, R.string.device_section));
         devCard.addView(ThemeTokens.text(c, versionLabel(c), 14f));
@@ -377,16 +383,36 @@ public final class SettingsFragment extends Fragment {
         rev.setTextColor(ThemeTokens.textSecondary(c));
         devCard.addView(rev);
 
-        LinearLayout devBtns = ThemeTokens.horizontalRow(c, 8, 0);
-        MaterialButton diagBtn = ThemeTokens.outlinedButton(c, getString(R.string.diagnostics));
-        diagBtn.setId(R.id.diagnostics_open);
-        diagBtn.setOnClickListener(v -> bridge.openDiagnostics());
-        ThemeTokens.addWeighted(devBtns, diagBtn, 0);
+        boolean notifOk = bridge.hasNotificationPermission();
+        TextView notifStatus = ThemeTokens.text(c, getString(notifOk
+            ? R.string.perm_status_notifications_ok : R.string.perm_status_notifications_missing), 12.5f);
+        notifStatus.setTextColor(notifOk ? ThemeTokens.ok(c) : ThemeTokens.warning(c));
+        LinearLayout.LayoutParams nslp = new LinearLayout.LayoutParams(-1, -2);
+        nslp.topMargin = ThemeTokens.dp(c, 6);
+        devCard.addView(notifStatus, nslp);
+
+        boolean batteryOk = bridge.isIgnoringBatteryOptimizations();
+        TextView batStatus = ThemeTokens.text(c, getString(batteryOk
+            ? R.string.perm_status_battery_ok : R.string.perm_status_battery_missing), 12.5f);
+        batStatus.setTextColor(batteryOk ? ThemeTokens.ok(c) : ThemeTokens.warning(c));
+        devCard.addView(batStatus);
+
+        LinearLayout permBtns = ThemeTokens.horizontalRow(c, 8, 0);
+        MaterialButton notifBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_enable_notifications));
+        notifBtn.setOnClickListener(v -> bridge.requestNotificationPermissionOrSettings());
+        ThemeTokens.addWeighted(permBtns, notifBtn, 0);
 
         MaterialButton batBtn = ThemeTokens.outlinedButton(c, getString(R.string.battery));
         batBtn.setOnClickListener(v -> bridge.openBatterySettings());
-        ThemeTokens.addWeighted(devBtns, batBtn, 8);
-        devCard.addView(devBtns);
+        ThemeTokens.addWeighted(permBtns, batBtn, 8);
+        devCard.addView(permBtns);
+
+        MaterialButton diagBtn = ThemeTokens.outlinedButton(c, getString(R.string.diagnostics));
+        diagBtn.setId(R.id.diagnostics_open);
+        diagBtn.setOnClickListener(v -> bridge.openDiagnostics());
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(-1, -2);
+        diagLp.topMargin = ThemeTokens.dp(c, 8);
+        devCard.addView(diagBtn, diagLp);
         content.addView(devCard);
 
         // 5. Account Actions Card

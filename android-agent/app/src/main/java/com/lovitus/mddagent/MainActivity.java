@@ -30,6 +30,8 @@ import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 import com.lovitus.mddagent.databinding.ActivityMainBinding;
 import com.lovitus.mddagent.local.LocalEsimController;
+import com.lovitus.mddagent.local.LocalNotificationDispatcher;
+import com.lovitus.mddagent.local.LocalNotificationStore;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
@@ -84,6 +86,8 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
     private Consumer<String> pendingQrCallback;
     private String pendingAnswerLocalCallId = "";
+    private boolean startupNotifPrompted;
+    private boolean startupBatteryPrompted;
 
     // Test overrides (when service is absent or overridden by instrumentation)
     private UsbPreferences testUsbPrefs;
@@ -137,6 +141,8 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             selectedRoute = state.getInt("route");
             composingMessage = state.getBoolean("compose_message");
             replyBannerPeer = state.getString("reply_peer", "");
+            startupNotifPrompted = state.getBoolean("startup_notif_prompted", false);
+            startupBatteryPrompted = state.getBoolean("startup_battery_prompted", false);
         } else {
             readNotification(getIntent());
         }
@@ -262,6 +268,9 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             int next = tabForMenuId(item.getItemId());
             if (next >= 0 && tab != next) {
                 tab = next;
+                if (next == TAB_MESSAGES && unreadSmsCount() > 0) {
+                    composingMessage = false;
+                }
                 callSurface.setFocusIncoming("");
                 render();
             }
@@ -321,6 +330,9 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
                 pendingAnswerLocalCallId = localCid;
             }
         }
+        if (intent.getBooleanExtra("open_calls", false)) {
+            tab = TAB_CALLS;
+        }
         if (intent.getBooleanExtra("open_messages", false)) {
             tab = TAB_MESSAGES;
             composingMessage = false;
@@ -329,6 +341,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         intent.removeExtra("incoming_event");
         intent.removeExtra("answer_incoming");
         intent.removeExtra("local_call_id");
+        intent.removeExtra("open_calls");
         intent.removeExtra("open_messages");
     }
 
@@ -366,7 +379,29 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        maybePromptStartupPermissions();
         if (service != null) service.readerEnvironmentChanged();
+        updateState();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        updateState();
+    }
+
+    private void maybePromptStartupPermissions() {
+        if (PermissionReadiness.isInstrumentationTestProcess()) return;
+        if (!startupNotifPrompted && Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            startupNotifPrompted = true;
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 21);
+            return;
+        }
+        if (!startupBatteryPrompted && !PermissionReadiness.isIgnoringBatteryOptimizations(this)) {
+            startupBatteryPrompted = true;
+            PermissionReadiness.openBatteryExemptionOrSettings(this, true);
+        }
     }
 
     @Override
@@ -408,6 +443,8 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         state.putString("card", selectedCard);
         state.putInt("route", selectedRoute);
         state.putString("reply_peer", replyBannerPeer);
+        state.putBoolean("startup_notif_prompted", startupNotifPrompted);
+        state.putBoolean("startup_battery_prompted", startupBatteryPrompted);
         super.onSaveInstanceState(state);
     }
 
@@ -661,10 +698,37 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
                 ThemeTokens.dp(this, 12), ThemeTokens.dp(this, 8));
         }
 
+        if (tab == TAB_CALLS && resumed && service != null && service.missedCallCount() > 0) {
+            service.clearMissedCalls();
+        }
         updateReaderBadge();
+        updateCommunicationBadges();
         dialogs.updateToneDialog(service);
         callSurface.update(views.callSurface, service, localVowifi(), tab);
         refreshCurrentFragment();
+    }
+
+    private void updateCommunicationBadges() {
+        if (views == null) return;
+        applyRedCountBadge(R.id.tab_calls, missedCallCount(), R.string.calls, R.string.missed_call_accessibility);
+        applyRedCountBadge(R.id.tab_messages, unreadSmsCount(), R.string.messages, R.string.unread_sms_accessibility);
+    }
+
+    private void applyRedCountBadge(int menuId, int count, int baseLabelRes, int accessibilityRes) {
+        android.view.MenuItem item = views.bottomNavigation.getMenu().findItem(menuId);
+        if (count <= 0) {
+            if (views.bottomNavigation.getBadge(menuId) != null) {
+                views.bottomNavigation.removeBadge(menuId);
+            }
+            if (item != null) item.setContentDescription(getString(baseLabelRes));
+            return;
+        }
+        BadgeDrawable badge = views.bottomNavigation.getOrCreateBadge(menuId);
+        badge.setBackgroundColor(0xFFB3261E);
+        badge.setBadgeTextColor(0xFFFFFFFF);
+        badge.setNumber(Math.min(count, 99));
+        badge.setVisible(true);
+        if (item != null) item.setContentDescription(getString(accessibilityRes, count));
     }
 
     private void updateReaderBadge() {
@@ -837,12 +901,40 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
     @Override
     public void openBatterySettings() {
-        try {
-            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-        } catch (Exception e) {
-            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
-        }
+        PermissionReadiness.openBatteryExemptionOrSettings(this, true);
     }
+
+    @Override
+    public boolean hasNotificationPermission() {
+        return PermissionReadiness.hasNotificationPermission(this);
+    }
+
+    @Override
+    public boolean isIgnoringBatteryOptimizations() {
+        return PermissionReadiness.isIgnoringBatteryOptimizations(this);
+    }
+
+    @Override
+    public void requestNotificationPermissionOrSettings() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (!startupNotifPrompted || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                startupNotifPrompted = true;
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 21);
+                return;
+            }
+        }
+        PermissionReadiness.openAppNotificationSettings(this);
+    }
+
+    @Override public int missedCallCount() { return service == null ? 0 : service.missedCallCount(); }
+    @Override public int unreadSmsCount() { return service == null ? 0 : service.unreadSmsCount(); }
+    @Override public int unreadSmsCountForLocalThread(String peer) { return service == null ? 0 : service.unreadSmsCountForLocalThread(peer); }
+    @Override public int unreadSmsCountForRemoteThread(String lineId, String transport, String peer) { return service == null ? 0 : service.unreadSmsCountForRemoteThread(lineId, transport, peer); }
+    @Override public void markLocalSmsThreadRead(String peer) { if (service != null) service.markLocalSmsThreadRead(peer); }
+    @Override public void markAllSmsRead() { if (service != null) service.markAllSmsRead(); }
+    @Override public LocalNotificationStore localNotificationStore() { return service == null ? null : service.localNotificationStore(); }
+    @Override public LocalNotificationDispatcher localNotificationDispatcher() { return service == null ? null : service.localNotificationDispatcher(); }
 
     @Override
     public void openGatewayBrowser() {

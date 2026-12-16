@@ -53,6 +53,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientnotify"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 )
 
@@ -421,6 +422,25 @@ func mdd_proxy_test(handle C.int64_t, reqJSON *C.char) *C.char {
 		}
 	}
 	return jsonOK(TestProxyProfileStandalone(req.Profile, req.CheckExit, req.DnsServers))
+}
+
+//export mdd_notify_deliver
+func mdd_notify_deliver(reqJSON *C.char) *C.char {
+	defer func() { _ = recover() }()
+	var req clientnotify.DeliverRequest
+	if reqJSON != nil {
+		if raw := C.GoString(reqJSON); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return jsonOK(clientnotify.DeliverResult{
+					OK:      false,
+					Channel: req.Channel,
+					Code:    "invalid_request_json",
+					Error:   err.Error(),
+				})
+			}
+		}
+	}
+	return jsonOK(DeliverNotificationStandalone(req))
 }
 
 //export mdd_vowifi_register

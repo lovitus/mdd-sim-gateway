@@ -840,7 +840,8 @@ public final class CallsFragment extends Fragment {
         mid.addView(peerTv);
 
         TextView sub = ThemeTokens.text(c, routeTag + " · " + UiLabels.callState(c, status) + " · " + timeStr, 11.5f);
-        sub.setTextColor(ThemeTokens.textSecondary(c));
+        sub.setTextColor("missed".equals(status) ? ThemeTokens.error(c) : ThemeTokens.textSecondary(c));
+        if ("missed".equals(status)) sub.setTypeface(null, Typeface.BOLD);
         sub.setSingleLine(true);
         sub.setEllipsize(TextUtils.TruncateAt.END);
         mid.addView(sub);

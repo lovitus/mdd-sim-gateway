@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientnotify"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/mobilevowifi"
 )
@@ -527,5 +528,24 @@ func TestProxyProfileStandalone(profile clientproxy.Profile, checkExit bool, dns
 		HostResolver: resolver,
 		Timeout:      12 * time.Second,
 		CheckExit:    checkExit,
+	})
+}
+
+func DeliverNotificationStandalone(req clientnotify.DeliverRequest) clientnotify.DeliverResult {
+	globalDnsMu.RLock()
+	active := globalDnsBridge
+	globalDnsMu.RUnlock()
+
+	var resolver clientproxy.HostResolveFunc
+	if active != nil {
+		resolver = active.ResolveContext
+	} else if len(req.DnsServers) > 0 {
+		tmpBridge := NewDnsBridge(nil, req.DnsServers)
+		resolver = tmpBridge.ResolveContext
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return clientnotify.Deliver(ctx, req, clientnotify.DeliverOptions{
+		HostResolver: resolver,
 	})
 }
