@@ -38,6 +38,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentreader"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsms"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/boltstore"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/pcscmonitor"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/pintls"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
@@ -103,6 +104,24 @@ func main() {
 		fatalf("usage: mdd-agent <config|doctor|modem-probe|run|gui|status|topology|raw-modes|raw-mode|start|stop|service|service-install|service-uninstall|service-start|service-stop|service-status|service-access>")
 	}
 	command := arguments[0]
+	if command == "capabilities" {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"version":              1,
+			"reader_modes":         true,
+			"local_esim":           true,
+			"local_vowifi":         true,
+			"euicc_downloads":      true,
+			"local_esim_deletions": true,
+			"state_preflight":      true,
+		})
+		return
+	}
+	if command == "state-has-unresolved-local" {
+		if err := runStateHasUnresolvedLocal(arguments[1:], os.Stdout); err != nil {
+			fatalf("state-has-unresolved-local: %v", err)
+		}
+		return
+	}
 	if command == "service-access" {
 		if err := runServiceAccess(arguments[1:], os.Stdout); err != nil {
 			fatalf("service-access: %v", err)
@@ -457,6 +476,15 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 	var modemEventOperator agentmodem.Operator
 	var modemEventCoordinator agentmodem.BackgroundScanCoordinator
 	var modemPolicies *agentpolicy.Manager
+	rescanMonitors := newRescanMonitorFactory(pcscmonitor.Factory{})
+	var readerCoord *localReaderCoordinator
+	if settings.configPath != "" {
+		stateDir := filepath.Join(filepath.Dir(settings.configPath), "state")
+		readerCoord = newLocalReaderCoordinator(stateDir, settings.Agent.ServerURL != "" && settings.Agent.ServerToken != "", settings.Agent.ID, rescanMonitors)
+		if settings.Agent.RawUSBSource || settings.Agent.ModemEnabled {
+			readerCoord.EnableLineageRequirement()
+		}
+	}
 	if modems != nil {
 		modemPINRuntime, _ = modems.(agentmodem.SIMPINRuntime)
 		if provider, ok := modems.(interface {
@@ -620,7 +648,11 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 			if openErr != nil {
 				return nil, openErr
 			}
-			rawCapture, openErr = rawcapture.New(rawcapture.Config{Store: captureStore, Backend: captureBackend})
+			var parentGuard rawcapture.ParentGuard
+			if readerCoord != nil {
+				parentGuard = readerCoord.usbParents
+			}
+			rawCapture, openErr = rawcapture.New(rawcapture.Config{Store: captureStore, Backend: captureBackend, ParentGuard: parentGuard})
 			if openErr != nil {
 				_ = captureStore.Close()
 				return nil, openErr
@@ -670,7 +702,13 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 		}
 		return nil, err
 	}
-	rescanMonitors := newRescanMonitorFactory(pcscmonitor.Factory{})
+	if readerCoord == nil {
+		stateDir := filepath.Join(filepath.Dir(settings.configPath), "state")
+		readerCoord = newLocalReaderCoordinator(stateDir, settings.Agent.ServerURL != "" && settings.Agent.ServerToken != "", settings.Agent.ID, rescanMonitors)
+		if settings.Agent.RawUSBSource || settings.Agent.ModemEnabled {
+			readerCoord.EnableLineageRequirement()
+		}
+	}
 	worker, err := agenthost.New(agenthost.Config{
 		ServerURL: settings.Agent.ServerURL, ServerToken: settings.Agent.ServerToken,
 		AgentID: settings.Agent.ID, HTTPClient: httpClient,
@@ -682,12 +720,13 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 		RawUSBSource:          rawUSBSource, RawUSBImportGuard: rawUSBImportGuard,
 		RawCapture: rawCapture,
 		ModemPINs:  pinRecovery, EUICCDownloads: downloadStore,
-		PINs:           settings.Agent.PINs,
-		PINCredentials: pinCredentials,
-		HostHealth:     hostHealth.Snapshot,
-		RestartHost:    hostRestartCallback(settings, hostMode),
-		ScanEvery:      time.Duration(settings.ScanIntervalMS) * time.Millisecond,
-		Recovery:       recovery.Policy{Base: time.Duration(settings.RetryBaseMS) * time.Millisecond, Cap: time.Duration(settings.RetryCapMS) * time.Millisecond},
+		PINs:              settings.Agent.PINs,
+		PINCredentials:    pinCredentials,
+		HostHealth:        hostHealth.Snapshot,
+		RestartHost:       hostRestartCallback(settings, hostMode),
+		ReaderSharePolicy: readerCoord,
+		ScanEvery:         time.Duration(settings.ScanIntervalMS) * time.Millisecond,
+		Recovery:          recovery.Policy{Base: time.Duration(settings.RetryBaseMS) * time.Millisecond, Cap: time.Duration(settings.RetryCapMS) * time.Millisecond},
 	})
 	if err != nil && operations != nil {
 		if closer, ok := pinRecovery.(interface{ Close() error }); ok {
@@ -700,6 +739,8 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 	}
 	ownershipTransferred = err == nil
 	if err == nil {
+		readerCoord.BindWorker(worker)
+		registerLocalReaderCoordinator(settings.configPath, readerCoord)
 		registerWorkerRescanner(worker, rescanMonitors)
 	}
 	return worker, err
@@ -883,6 +924,85 @@ type rescanMonitorFactory struct {
 	inner   agentreader.MonitorFactory
 	mu      sync.Mutex
 	current *rescanMonitor
+}
+
+func runStateHasUnresolvedLocal(arguments []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("state-has-unresolved-local", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "Agent state directory to inspect read-only")
+	allowLockedDB := fs.Bool("allow-locked-euicc-db", false, "Allow locked euicc-downloads.db during pre-stop inspection (post-stop check must omit this flag)")
+	if err := fs.Parse(arguments); err != nil {
+		return err
+	}
+	dir := strings.TrimSpace(*stateDir)
+	if dir == "" {
+		return errors.New("-state-dir is required")
+	}
+	reasons := inspectUnresolvedLocalStateDirOptions(dir, *allowLockedDB)
+	return json.NewEncoder(stdout).Encode(map[string]any{
+		"unresolved": len(reasons) > 0,
+		"reasons":    reasons,
+	})
+}
+
+func inspectUnresolvedLocalStateDir(dir string) []string {
+	return inspectUnresolvedLocalStateDirOptions(dir, false)
+}
+
+func inspectUnresolvedLocalStateDirOptions(dir string, allowLockedEUICCDB bool) []string {
+	var reasons []string
+
+	modesPath := filepath.Join(dir, "reader-modes.json")
+	if modeReasons, err := inspectReaderModesReadOnly(modesPath); err != nil {
+		reasons = append(reasons, "reader-modes.json is unreadable")
+	} else {
+		reasons = append(reasons, modeReasons...)
+	}
+
+	leasesPath := filepath.Join(dir, "local-call-leases.json")
+	if leaseReasons, err := inspectLocalCallLeasesReadOnly(leasesPath); err != nil {
+		reasons = append(reasons, "local-call-leases.json is unreadable")
+	} else {
+		reasons = append(reasons, leaseReasons...)
+	}
+
+	deletionsPath := filepath.Join(dir, "local-esim-deletions.json")
+	if _, statErr := os.Stat(deletionsPath); statErr == nil {
+		store := openLocalESIMDeleteStore(deletionsPath)
+		dels, _, err := store.ListByEID("")
+		if err != nil {
+			reasons = append(reasons, "local-esim-deletions.json is unreadable")
+		} else {
+			for _, d := range dels {
+				if isLocalESIMDeletionUnresolved(d) {
+					reasons = append(reasons, fmt.Sprintf("local eSIM deletion %q (%s) is unresolved (%s)", d.OperationID, d.EID, d.State))
+				}
+			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		reasons = append(reasons, "local-esim-deletions.json stat failed")
+	}
+
+	downloadsPath := filepath.Join(dir, "euicc-downloads.db")
+	if _, statErr := os.Stat(downloadsPath); statErr == nil {
+		dlStore, openErr := agentsim.OpenDownloadStoreReadOnly(downloadsPath, time.Second)
+		if openErr != nil {
+			if !(allowLockedEUICCDB && boltstore.IsLockTimeout(openErr)) {
+				reasons = append(reasons, "euicc-downloads.db is unreadable")
+			}
+		} else {
+			unresolved, checkErr := dlStore.HasUnresolved("")
+			_ = dlStore.Close()
+			if checkErr != nil {
+				reasons = append(reasons, "euicc-downloads.db unresolved check failed")
+			} else if unresolved {
+				reasons = append(reasons, "euicc-downloads.db has unresolved eUICC download")
+			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		reasons = append(reasons, "euicc-downloads.db stat failed")
+	}
+
+	return reasons
 }
 
 func newRescanMonitorFactory(inner agentreader.MonitorFactory) *rescanMonitorFactory {

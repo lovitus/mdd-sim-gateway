@@ -51,6 +51,7 @@ type Client struct {
 	HealthEvery            time.Duration
 	ReaderMetadataRecovery bool
 	PrepareRestart         func(context.Context, AgentRestartRequest) (func(context.Context) error, error)
+	SessionControl         *ClientSessionController
 }
 
 const maximumConcurrentRequests = 16
@@ -131,6 +132,9 @@ func (client Client) Run(ctx context.Context) (result error) {
 	if client.PrepareRestart != nil {
 		capabilities = append(capabilities, AgentRestartFeature)
 	}
+	if client.SessionControl != nil {
+		capabilities = append(capabilities, ReaderDetachFeature)
+	}
 	if client.DeviceDefaults != nil {
 		capabilities = append(capabilities, deviceDefaultsFeature)
 		reset := func() {
@@ -163,6 +167,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 	readerDiagnosticEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), readerDiagnosticFeature)
 	defaultsEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), deviceDefaultsFeature)
 	restartEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), AgentRestartFeature)
+	readerDetachEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), ReaderDetachFeature)
 	defer socket.CloseNow()
 	socket.SetReadLimit(maximumMessage)
 	if err := client.writeBounded(ctx, socket, envelope{Kind: kindHello, Hello: &client.Hello}); err != nil {
@@ -183,6 +188,22 @@ func (client Client) Run(ctx context.Context) (result error) {
 		client.Connected()
 	}
 	var writes sync.Mutex
+	var activeSess *activeClientSession
+	if client.SessionControl != nil {
+		activeSess = &activeClientSession{
+			processGeneration: client.Hello.ProcessGeneration,
+			detachEnabled:     readerDetachEnabled,
+			closed:            make(chan struct{}),
+			pending:           make(map[string]chan envelope),
+			send: func(sendCtx context.Context, msg envelope) error {
+				writes.Lock()
+				defer writes.Unlock()
+				return client.writeBounded(sendCtx, socket, msg)
+			},
+		}
+		client.SessionControl.attach(activeSess)
+		defer client.SessionControl.detach(activeSess)
+	}
 	reportContext, stopReports := context.WithCancel(ctx)
 	var reportDone chan error
 	var eventDone chan error
@@ -271,6 +292,12 @@ func (client Client) Run(ctx context.Context) (result error) {
 			}
 			if err != nil {
 				return fmt.Errorf("apply modem event acknowledgement: %w", err)
+			}
+			continue
+		}
+		if message.Kind == kindReaderDetachResponse {
+			if activeSess != nil {
+				activeSess.deliverResponse(message)
 			}
 			continue
 		}
@@ -918,10 +945,15 @@ func (client Client) reportHealth(ctx context.Context, socket *websocket.Conn, w
 		if client.HealthReported != nil {
 			client.HealthReported()
 		}
+		var wakeCh <-chan struct{}
+		if client.SessionControl != nil {
+			wakeCh = client.SessionControl.healthWake
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+		case <-wakeCh:
 		}
 	}
 }

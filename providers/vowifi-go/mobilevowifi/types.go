@@ -15,6 +15,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/carriercompat"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/media"
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/swuruntime"
 )
 
@@ -30,13 +31,103 @@ const (
 )
 
 var (
-	ErrInvalidConfig    = errors.New("invalid mobile VoWiFi config")
-	ErrNotRegistered    = errors.New("mobile VoWiFi is not registered")
-	ErrAlreadyRunning   = errors.New("mobile VoWiFi is already running")
-	ErrCallBusy         = errors.New("mobile VoWiFi call already active")
-	ErrCallNotFound     = errors.New("mobile VoWiFi call not found")
-	ErrIncomingNotFound = errors.New("mobile VoWiFi incoming call not found")
+	ErrInvalidConfig              = errors.New("invalid mobile VoWiFi config")
+	ErrNotRegistered              = errors.New("mobile VoWiFi is not registered")
+	ErrAlreadyRunning             = errors.New("mobile VoWiFi is already running")
+	ErrCallBusy                   = errors.New("mobile VoWiFi call already active")
+	ErrCallNotFound               = errors.New("mobile VoWiFi call not found")
+	ErrIncomingNotFound           = errors.New("mobile VoWiFi incoming call not found")
+	ErrCallEndingUnknown          = errors.New("mobile VoWiFi previous call termination is unconfirmed")
+	ErrCallTerminationUnconfirmed = errors.New("mobile VoWiFi call termination could not be confirmed")
 )
+
+type DialOutcomeState string
+
+const (
+	DialOutcomeAccepted            DialOutcomeState = "accepted"
+	DialOutcomeRejected            DialOutcomeState = "rejected"
+	DialOutcomeDispatchedUncertain DialOutcomeState = "dispatched_uncertain"
+	DialOutcomeLocalPrecheckFailed DialOutcomeState = "local_precheck_failed"
+)
+
+type DialResult struct {
+	CallID        string           `json:"call_id"`
+	Outcome       DialOutcomeState `json:"outcome"`
+	SIPCode       int              `json:"sip_code,omitempty"`
+	Reason        string           `json:"reason,omitempty"`
+	RetryAfterMS  int64            `json:"retry_after_ms,omitempty"`
+	EndingUnknown bool             `json:"ending_unknown,omitempty"`
+}
+
+type SMSSendOutcome struct {
+	MessageID          string `json:"message_id"`
+	PartsSubmitted     int    `json:"parts_submitted"`
+	PartsTotal         int    `json:"parts_total"`
+	State              string `json:"state"`
+	DeliveryState      string `json:"delivery_state,omitempty"`
+	PartialFailure     bool   `json:"partial_failure,omitempty"`
+	PossiblyDispatched bool   `json:"possibly_dispatched,omitempty"`
+}
+
+// RegistrationError surfaces structured carrier holdoff and permanence signals
+// so supervisors honor Retry-After and halt loops on permanent rejections.
+type RegistrationError struct {
+	Layer        string
+	Code         string
+	StatusCode   int
+	RetryAfterMS int64
+	Permanent    bool
+	Err          error
+}
+
+func (e *RegistrationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return e.Code
+}
+
+func (e *RegistrationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// AnswerOutcome captures the typed result of answering an incoming call so
+// callers can distinguish confirmed pre-answer rejections or confirmed post-
+// attach cleanup from ambiguous carrier-side outcomes (B6).
+type AnswerOutcome struct {
+	CallID  string `json:"call_id,omitempty"`
+	Outcome string `json:"outcome"` // "accepted" | "pre_answer_failed" | "ended_after_attach_failure" | "ending_unknown"
+}
+
+// SupportedCodecs returns the list of audio codecs compiled into this binary.
+func SupportedCodecs() []string {
+	candidates := []media.Codec{media.CodecAMRWB, media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if media.CodecSupported(c) {
+			out = append(out, string(c))
+		}
+	}
+	return out
+}
+
+// SelfTestCodecs verifies that AMR-WB, AMR-NB, PCMA, and PCMU are all compiled
+// and pass real 20 ms PCM encode -> RTP -> PCM decode round-trips.
+func SelfTestCodecs() error {
+	required := []media.Codec{media.CodecAMRWB, media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
+	for _, c := range required {
+		if err := media.SelfTestCodec(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // AKAResult holds 3GPP USIM/ISIM AKA authentication vectors.
 type AKAResult struct {
@@ -67,25 +158,28 @@ const (
 	EventIncomingCall      EventKind = "incoming_call"
 	EventCallActive        EventKind = "call_active"
 	EventCallEnded         EventKind = "call_ended"
+	EventCallEndingUnknown EventKind = "call_ending_unknown"
 	EventSMSReceived       EventKind = "sms_received"
 	EventSMSDelivery       EventKind = "sms_delivery"
 	EventError             EventKind = "error"
 )
 
 type Event struct {
-	Kind       EventKind `json:"kind"`
-	State      string    `json:"state,omitempty"`
-	Code       string    `json:"code,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	CallID     string    `json:"call_id,omitempty"`
-	Caller     string    `json:"caller,omitempty"`
-	Callee     string    `json:"callee,omitempty"`
-	MessageID  string    `json:"message_id,omitempty"`
-	Sender     string    `json:"sender,omitempty"`
-	Recipient  string    `json:"recipient,omitempty"`
-	Body       string    `json:"body,omitempty"`
-	SIPCode    int       `json:"sip_code,omitempty"`
-	RPCause    int       `json:"rp_cause,omitempty"`
+	Kind           EventKind `json:"kind"`
+	State          string    `json:"state,omitempty"`
+	Code           string    `json:"code,omitempty"`
+	Detail         string    `json:"detail,omitempty"`
+	CallID         string    `json:"call_id,omitempty"`
+	Caller         string    `json:"caller,omitempty"`
+	Callee         string    `json:"callee,omitempty"`
+	MessageID      string    `json:"message_id,omitempty"`
+	Sender         string    `json:"sender,omitempty"`
+	Recipient      string    `json:"recipient,omitempty"`
+	Body           string    `json:"body,omitempty"`
+	SIPCode        int       `json:"sip_code,omitempty"`
+	RPCause        int       `json:"rp_cause,omitempty"`
+	RetryAfterMS   int64     `json:"retry_after_ms,omitempty"`
+	Permanent      bool      `json:"permanent,omitempty"`
 	LocalIP        string    `json:"local_ip,omitempty"`
 	PDNFamily      string    `json:"pdn_family,omitempty"`
 	AssociatedURIs []string  `json:"associated_uris,omitempty"`
@@ -174,8 +268,13 @@ type Status struct {
 	VoiceAvailable        bool           `json:"voice_available"`
 	MessagingAvailable    bool           `json:"messaging_available"`
 	ActiveCallID          string         `json:"active_call_id,omitempty"`
+	EndingCallID          string         `json:"ending_call_id,omitempty"`
+	EndingUnknown         bool           `json:"ending_unknown,omitempty"`
+	UncertainCallID       string         `json:"uncertain_call_id,omitempty"`
 	PendingIncomingCallID string         `json:"pending_incoming_call_id,omitempty"`
 	PendingCaller         string         `json:"pending_caller,omitempty"`
+	RetryAfterMS          int64          `json:"retry_after_ms,omitempty"`
+	PermanentFailure      bool           `json:"permanent_failure,omitempty"`
 	LocalIP               string         `json:"local_ip,omitempty"`
 	PDNFamily             string         `json:"pdn_family,omitempty"`
 	EPDGAddress           string         `json:"epdg_address,omitempty"`

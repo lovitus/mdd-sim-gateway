@@ -77,6 +77,8 @@ const (
 type envelope struct {
 	AgentRestartRequest   *AgentRestartRequest       `json:"agent_restart_request,omitempty"`
 	AgentRestartResult    *AgentRestartResponse      `json:"agent_restart_response,omitempty"`
+	ReaderDetachRequest   *ReaderDetachRequest       `json:"reader_detach_request,omitempty"`
+	ReaderDetachResult    *ReaderDetachResponse      `json:"reader_detach_response,omitempty"`
 	DeviceDefaults        *deviceDefaultsUpdate      `json:"device_defaults,omitempty"`
 	Kind                  string                     `json:"kind"`
 	RequestID             string                     `json:"request_id,omitempty"`
@@ -309,6 +311,8 @@ func countPresentPayloads(message envelope) int {
 	present := []bool{
 		message.AgentRestartRequest != nil,
 		message.AgentRestartResult != nil,
+		message.ReaderDetachRequest != nil,
+		message.ReaderDetachResult != nil,
 		message.DeviceDefaults != nil,
 		message.Hello != nil,
 		message.AKARequest != nil,
@@ -387,6 +391,9 @@ func writeEnvelope(ctx context.Context, socket *websocket.Conn, message envelope
 func (message envelope) validate() error {
 	if message.Kind == kindAgentRestartRequest || message.Kind == kindAgentRestartResponse {
 		return validateAgentRestartEnvelope(message)
+	}
+	if message.Kind == kindReaderDetachRequest || message.Kind == kindReaderDetachResponse {
+		return validateReaderDetachEnvelope(message)
 	}
 	if message.Kind == kindDeviceDefaults {
 		if message.DeviceDefaults == nil {

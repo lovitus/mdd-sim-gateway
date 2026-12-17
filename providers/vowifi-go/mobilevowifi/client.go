@@ -65,18 +65,22 @@ func (a simAuthAdapter) AuthenticateAKA(req swusim.AKAAuthRequest) (swusim.AKARe
 type Client struct {
 	cfg Config
 
-	mu              sync.Mutex
-	state           string
-	code            string
-	failedLayer     string
-	failureDetail   string
-	endpointAttempt uint64
-	selectedFamily  string
-	observedPCSCF   []string
-	peerEpoch       uint64
+	mu               sync.Mutex
+	state            string
+	code             string
+	failedLayer      string
+	failureDetail    string
+	retryAfterMS     int64
+	permanentFailure bool
+	endpointAttempt  uint64
+	selectedFamily   string
+	observedPCSCF    []string
+	peerEpoch        uint64
 
 	runtime         *mobileRuntime
 	activeCall      *activeCallState
+	endingCall      *endingCallState
+	uncertainCallID string
 	pendingDial     *pendingDialState
 	startCancel     context.CancelFunc
 	startDone       chan struct{}
@@ -88,17 +92,29 @@ type Client struct {
 }
 
 type activeCallState struct {
-	callID   string
-	stream   callStream
-	stopPump context.CancelFunc
-	pumpDone chan struct{}
+	callID      string
+	stream      callStream
+	remoteEnded <-chan struct{}
+	stopPump    context.CancelFunc
+	pumpDone    chan struct{}
+}
+
+type endingCallState struct {
+	callID      string
+	stream      callStream
+	remoteEnded <-chan struct{}
+	lastErr     string
+	endMu       sync.Mutex
+	watcherOnce sync.Once
 }
 
 type pendingDialState struct {
-	callID   string
-	cancel   context.CancelFunc
-	done     chan struct{}
-	canceled bool
+	callID      string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	canceled    bool
+	cancelErr   error
+	unconfirmed bool
 }
 
 type mobileRuntime struct {
@@ -354,15 +370,25 @@ func (c *Client) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	status := Status{
-		State:         c.state,
-		Code:          c.code,
-		FailedLayer:   c.failedLayer,
-		FailureDetail: c.failureDetail,
+		State:            c.state,
+		Code:             c.code,
+		FailedLayer:      c.failedLayer,
+		FailureDetail:    c.failureDetail,
+		RetryAfterMS:     c.retryAfterMS,
+		PermanentFailure: c.permanentFailure,
 	}
 	if c.activeCall != nil {
 		status.ActiveCallID = c.activeCall.callID
 	} else if c.pendingDial != nil {
 		status.ActiveCallID = c.pendingDial.callID
+	}
+	if c.endingCall != nil {
+		status.EndingCallID = c.endingCall.callID
+		status.EndingUnknown = true
+	}
+	if c.uncertainCallID != "" {
+		status.UncertainCallID = c.uncertainCallID
+		status.EndingUnknown = true
 	}
 	if c.runtime != nil && (c.state == "running" || c.state == "failed") {
 		if fault := c.runtime.core.Fault(); fault != nil {
@@ -433,11 +459,20 @@ func (c *Client) Register(ctx context.Context) error {
 		c.runtime = nil
 		c.state = "stopping"
 		c.code = "closing_faulted"
+		closeTimeout := c.cfg.CloseTimeout
 		c.mu.Unlock()
 		if active != nil {
-			_, _ = active.stream.End(context.Background())
 			active.stopPump()
 			<-active.pumpDone
+			if closeTimeout <= 0 {
+				closeTimeout = 5 * time.Second
+			}
+			endCtx, endCancel := context.WithTimeout(context.Background(), closeTimeout)
+			confirmed, endErr := c.endStreamWithConfirmation(endCtx, active.callID, active.stream, active.remoteEnded)
+			endCancel()
+			if !confirmed {
+				c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: active.callID, State: "ending_unknown", Code: "ending_unknown", Detail: endErr.Error()})
+			}
 		}
 		_ = rt.Close(context.Background())
 		c.mu.Lock()
@@ -466,6 +501,8 @@ func (c *Client) Register(ctx context.Context) error {
 	c.code = "opening_swu"
 	c.failedLayer = ""
 	c.failureDetail = ""
+	c.retryAfterMS = 0
+	c.permanentFailure = false
 	c.mu.Unlock()
 
 	defer func() {
@@ -502,7 +539,7 @@ func (c *Client) Register(ctx context.Context) error {
 		IMPI: cfg.IMPI, IMPU: cfg.IMPU, IMSDomain: cfg.IMSDomain, AKAAppPreference: cfg.AKAAppPreference,
 	})
 	if err != nil {
-		return c.failStart(regCtx, "sim", "identity_invalid", err)
+		return c.failStartWithMeta(regCtx, "sim", "identity_invalid", 0, 0, true, err)
 	}
 	rt := &mobileRuntime{
 		closeTimeout: cfg.CloseTimeout,
@@ -563,7 +600,7 @@ func (c *Client) Register(ctx context.Context) error {
 			r.Inbound.SetCallAvailability(func() bool {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				return c.state == "running" && c.runtime == rt && c.activeCall == nil && c.pendingDial == nil && rt.core.Fault() == nil && !r.Peer.NeedsRebind()
+				return c.state == "running" && c.runtime == rt && c.activeCall == nil && c.pendingDial == nil && c.endingCall == nil && c.uncertainCallID == "" && rt.core.Fault() == nil && !r.Peer.NeedsRebind()
 			})
 		},
 	})
@@ -572,7 +609,7 @@ func (c *Client) Register(ctx context.Context) error {
 			_ = rt.proxyBridge.Close()
 			rt.proxyBridge = nil
 		}
-		return c.failStart(regCtx, sessErr.Layer, sessErr.Code, sessErr.Err)
+		return c.failStartWithMeta(regCtx, sessErr.Layer, sessErr.Code, sessErr.StatusCode, sessErr.RetryAfter.Milliseconds(), sessErr.Permanent, sessErr.Err)
 	}
 	rt.peer, rt.outer, rt.packetSession, rt.stack = res.Peer, res.Outer, res.PacketSession, res.Stack
 	rt.localIP, rt.messaging, rt.inbound = res.LocalIP, res.Messaging, res.Inbound
@@ -625,6 +662,7 @@ func (c *Client) Unregister(ctx context.Context) error {
 	}
 	rt := c.runtime
 	active := c.activeCall
+	ending := c.endingCall
 	c.activeCall = nil
 	c.runtime = nil
 	c.mu.Unlock()
@@ -650,11 +688,18 @@ func (c *Client) Unregister(ctx context.Context) error {
 
 	var errs []error
 	if active != nil {
-		if _, err := active.stream.End(ctx); err != nil {
-			errs = append(errs, err)
-		}
 		active.stopPump()
 		<-active.pumpDone
+		confirmed, endErr := c.endStreamWithConfirmation(ctx, active.callID, active.stream, active.remoteEnded)
+		if !confirmed {
+			errs = append(errs, endErr)
+			c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: active.callID, State: "ending_unknown", Code: "ending_unknown", Detail: endErr.Error()})
+		}
+	} else if ending != nil {
+		confirmed, endErr := c.endStreamWithConfirmation(ctx, ending.callID, ending.stream, ending.remoteEnded)
+		if !confirmed {
+			errs = append(errs, endErr)
+		}
 	}
 	if rt != nil {
 		if err := rt.Close(ctx); err != nil {
@@ -672,12 +717,22 @@ func (c *Client) Unregister(ctx context.Context) error {
 }
 
 func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error) {
+	res, err := c.DialWithOutcome(ctx, callID, callee)
+	if err != nil {
+		return "", err
+	}
+	return res.CallID, nil
+}
+
+// DialWithOutcome executes at most one outbound INVITE attempt (zero hidden
+// automatic retries) and returns an explicit 4-state paid-call outcome.
+func (c *Client) DialWithOutcome(ctx context.Context, callID, callee string) (DialResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	callee = strings.TrimSpace(callee)
 	if callee == "" {
-		return "", fmt.Errorf("%w: callee is empty", ErrInvalidConfig)
+		return DialResult{CallID: strings.TrimSpace(callID), Outcome: DialOutcomeLocalPrecheckFailed, Reason: "callee is empty"}, fmt.Errorf("%w: callee is empty", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(callID) == "" {
 		callID = "mdd-call-" + rand.Text()
@@ -687,16 +742,24 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 	if c.state != "running" || c.runtime == nil || c.runtime.core.Fault() != nil ||
 		(c.runtime.peer != nil && c.runtime.peer.NeedsRebind()) {
 		c.mu.Unlock()
-		return "", ErrNotRegistered
+		return DialResult{CallID: callID, Outcome: DialOutcomeLocalPrecheckFailed, Reason: ErrNotRegistered.Error()}, ErrNotRegistered
+	}
+	if c.endingCall != nil || c.uncertainCallID != "" {
+		c.mu.Unlock()
+		return DialResult{CallID: callID, Outcome: DialOutcomeLocalPrecheckFailed, EndingUnknown: true, Reason: ErrCallEndingUnknown.Error()}, ErrCallEndingUnknown
 	}
 	if c.activeCall != nil || c.pendingDial != nil {
 		c.mu.Unlock()
-		return "", ErrCallBusy
+		return DialResult{CallID: callID, Outcome: DialOutcomeLocalPrecheckFailed, Reason: ErrCallBusy.Error()}, ErrCallBusy
 	}
 	codec, err := parseCodec(c.cfg.Codec)
 	if err != nil {
 		c.mu.Unlock()
-		return "", err
+		return DialResult{CallID: callID, Outcome: DialOutcomeLocalPrecheckFailed, Reason: err.Error()}, err
+	}
+	closeTimeout := c.cfg.CloseTimeout
+	if closeTimeout <= 0 {
+		closeTimeout = 5 * time.Second
 	}
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	pending := &pendingDialState{
@@ -718,10 +781,10 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 		close(pending.done)
 	}()
 
-	mediaCall, result, err := swuruntime.StartCallWithRecovery(&rt.core, dialCtx, func(reg runtimehost.IMSRegistrationResult) (*ims.MediaCall, bool, voicehost.OutboundCallResult, error) {
+	mediaCall, result, err := swuruntime.SingleAttemptDial(&rt.core, dialCtx, func(reg runtimehost.IMSRegistrationResult) (*ims.MediaCall, bool, voicehost.OutboundCallResult, error) {
 		agent, agentErr := ims.NewOutboundAgent(reg)
 		if agentErr != nil {
-			return nil, false, voicehost.OutboundCallResult{}, agentErr
+			return nil, false, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w", ims.ErrPreInvite, agentErr)
 		}
 		var outboundBinding *imsinbound.OutboundCallBinding
 		if rt.inbound != nil {
@@ -758,34 +821,97 @@ func (c *Client) Dial(ctx context.Context, callID, callee string) (string, error
 	c.mu.Lock()
 	localCanceled := pending.canceled
 	c.mu.Unlock()
-	if localCanceled {
-		if mediaCall != nil {
-			_, _ = mediaCall.End(context.Background())
-		}
-		if err != nil {
-			return "", err
-		}
-		return "", context.Canceled
-	}
-	if err != nil {
-		if mediaCall != nil {
-			_, _ = mediaCall.End(context.Background())
-		}
-		return "", err
-	}
-	if !result.Accepted || mediaCall == nil {
-		return "", fmt.Errorf("call rejected: %s", strings.TrimSpace(result.Reason))
+
+	cleanupEstablished := func(mc *ims.MediaCall) (bool, error) {
+		endCtx, endCancel := context.WithTimeout(context.Background(), closeTimeout)
+		defer endCancel()
+		return c.endStreamWithConfirmation(endCtx, callID, mc, mc.RemoteEnded())
 	}
 
-	if err := c.attachOutboundCall(pending, callID, mediaCall, mediaCall.RemoteEnded()); err != nil {
-		_, _ = mediaCall.End(context.Background())
-		return "", err
+	if localCanceled {
+		if mediaCall != nil {
+			confirmed, endErr := cleanupEstablished(mediaCall)
+			if !confirmed {
+				c.mu.Lock()
+				pending.unconfirmed = true
+				pending.cancelErr = endErr
+				c.mu.Unlock()
+				c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: callID, State: "ending_unknown", Code: "ending_unknown", Detail: endErr.Error()})
+				return DialResult{CallID: callID, Outcome: DialOutcomeDispatchedUncertain, EndingUnknown: true, Reason: endErr.Error()}, endErr
+			}
+			return DialResult{CallID: callID, Outcome: DialOutcomeRejected, Reason: "canceled"}, context.Canceled
+		}
+		if errors.Is(err, ims.ErrPreInvite) {
+			return DialResult{CallID: callID, Outcome: DialOutcomeLocalPrecheckFailed, Reason: err.Error()}, err
+		}
+		if errors.Is(err, voicehost.ErrIMSVoiceCancellationConfirmed) ||
+			(err == nil && !result.Accepted && result.StatusCode >= 300) {
+			return DialResult{CallID: callID, Outcome: DialOutcomeRejected, SIPCode: result.StatusCode, Reason: "canceled"}, context.Canceled
+		}
+		cancelErr := errors.Join(ErrCallTerminationUnconfirmed, err)
+		c.mu.Lock()
+		c.uncertainCallID = callID
+		pending.unconfirmed = true
+		pending.cancelErr = cancelErr
+		c.mu.Unlock()
+		c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: callID, State: "ending_unknown", Code: "ending_unknown", Detail: "cancel_unconfirmed"})
+		return DialResult{CallID: callID, Outcome: DialOutcomeDispatchedUncertain, EndingUnknown: true, Reason: "cancel_unconfirmed"}, cancelErr
+	}
+
+	if err != nil {
+		if mediaCall != nil {
+			confirmed, endErr := cleanupEstablished(mediaCall)
+			if !confirmed {
+				joined := errors.Join(err, endErr)
+				c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: callID, State: "ending_unknown", Code: "ending_unknown", Detail: joined.Error()})
+				return DialResult{CallID: callID, Outcome: DialOutcomeDispatchedUncertain, EndingUnknown: true, SIPCode: result.StatusCode, RetryAfterMS: result.RetryAfter.Milliseconds(), Reason: joined.Error()}, joined
+			}
+			return DialResult{CallID: callID, Outcome: DialOutcomeRejected, SIPCode: result.StatusCode, RetryAfterMS: result.RetryAfter.Milliseconds(), Reason: err.Error()}, err
+		}
+		if errors.Is(err, ims.ErrPreInvite) {
+			return DialResult{CallID: callID, Outcome: DialOutcomeLocalPrecheckFailed, Reason: err.Error()}, err
+		}
+		if errors.Is(err, voicehost.ErrIMSVoiceCancellationConfirmed) {
+			return DialResult{CallID: callID, Outcome: DialOutcomeRejected, SIPCode: result.StatusCode, Reason: firstNonEmpty(result.Reason, "canceled")}, err
+		}
+		// INVITE may have reached the carrier without confirmed rejection or cancellation;
+		// never dereference a nil MediaCall.RemoteEnded().
+		c.mu.Lock()
+		c.uncertainCallID = callID
+		c.mu.Unlock()
+		c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: callID, State: "ending_unknown", Code: "ending_unknown", Detail: err.Error()})
+		return DialResult{CallID: callID, Outcome: DialOutcomeDispatchedUncertain, EndingUnknown: true, SIPCode: result.StatusCode, RetryAfterMS: result.RetryAfter.Milliseconds(), Reason: err.Error()}, err
+	}
+	if !result.Accepted || mediaCall == nil {
+		reason := strings.TrimSpace(result.Reason)
+		return DialResult{
+			CallID:       callID,
+			Outcome:      DialOutcomeRejected,
+			SIPCode:      result.StatusCode,
+			RetryAfterMS: result.RetryAfter.Milliseconds(),
+			Reason:       reason,
+		}, fmt.Errorf("call rejected: %s", reason)
+	}
+
+	if attachErr := c.attachOutboundCall(pending, callID, mediaCall, mediaCall.RemoteEnded()); attachErr != nil {
+		confirmed, endErr := cleanupEstablished(mediaCall)
+		if !confirmed {
+			joined := errors.Join(attachErr, endErr)
+			c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: callID, State: "ending_unknown", Code: "ending_unknown", Detail: joined.Error()})
+			return DialResult{CallID: callID, Outcome: DialOutcomeDispatchedUncertain, EndingUnknown: true, Reason: joined.Error()}, joined
+		}
+		return DialResult{CallID: callID, Outcome: DialOutcomeRejected, Reason: attachErr.Error()}, attachErr
 	}
 	c.emitEvent(Event{Kind: EventCallActive, CallID: callID, Callee: callee})
-	return callID, nil
+	return DialResult{CallID: callID, Outcome: DialOutcomeAccepted, SIPCode: result.StatusCode}, nil
 }
 
 func (c *Client) Answer(ctx context.Context, callID string) error {
+	_, err := c.AnswerWithOutcome(ctx, callID)
+	return err
+}
+
+func (c *Client) AnswerWithOutcome(ctx context.Context, callID string) (AnswerOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -793,11 +919,19 @@ func (c *Client) Answer(ctx context.Context, callID string) error {
 	c.mu.Lock()
 	if c.state != "running" || c.runtime == nil || c.runtime.inbound == nil || c.runtime.core.Fault() != nil {
 		c.mu.Unlock()
-		return ErrNotRegistered
+		return AnswerOutcome{CallID: callID, Outcome: "pre_answer_failed"}, ErrNotRegistered
+	}
+	if c.endingCall != nil || c.uncertainCallID != "" {
+		c.mu.Unlock()
+		return AnswerOutcome{CallID: callID, Outcome: "pre_answer_failed"}, ErrCallEndingUnknown
 	}
 	if c.activeCall != nil || c.pendingDial != nil {
 		c.mu.Unlock()
-		return ErrCallBusy
+		return AnswerOutcome{CallID: callID, Outcome: "pre_answer_failed"}, ErrCallBusy
+	}
+	closeTimeout := c.cfg.CloseTimeout
+	if closeTimeout <= 0 {
+		closeTimeout = 5 * time.Second
 	}
 	rt := c.runtime
 	c.mu.Unlock()
@@ -808,18 +942,28 @@ func (c *Client) Answer(ctx context.Context, callID string) error {
 		}
 	}
 	if callID == "" {
-		return ErrIncomingNotFound
+		return AnswerOutcome{Outcome: "pre_answer_failed"}, ErrIncomingNotFound
 	}
 	call, err := rt.inbound.AnswerCall(ctx, callID, c.cfg.MediaBufferMS)
 	if err != nil {
-		return err
+		if errors.Is(err, ims.ErrIncomingCallNotFound) || errors.Is(err, ims.ErrIncomingCallBusy) || errors.Is(err, ims.ErrIncomingCallEnded) {
+			return AnswerOutcome{CallID: callID, Outcome: "pre_answer_failed"}, err
+		}
+		return AnswerOutcome{CallID: callID, Outcome: "ending_unknown"}, err
 	}
 	if err := c.attachActiveCall(callID, call, call.RemoteEnded()); err != nil {
-		_, _ = call.End(context.Background())
-		return err
+		endCtx, endCancel := context.WithTimeout(context.Background(), closeTimeout)
+		confirmed, endErr := c.endStreamWithConfirmation(endCtx, callID, call, call.RemoteEnded())
+		endCancel()
+		if !confirmed {
+			joined := errors.Join(err, endErr)
+			c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: callID, State: "ending_unknown", Code: "ending_unknown", Detail: joined.Error()})
+			return AnswerOutcome{CallID: callID, Outcome: "ending_unknown"}, joined
+		}
+		return AnswerOutcome{CallID: callID, Outcome: "ended_after_attach_failure"}, err
 	}
 	c.emitEvent(Event{Kind: EventCallActive, CallID: callID})
-	return nil
+	return AnswerOutcome{CallID: callID, Outcome: "accepted"}, nil
 }
 
 func (c *Client) Reject(callID string) error {
@@ -857,14 +1001,31 @@ func (c *Client) Hangup(ctx context.Context, callID string) error {
 			c.mu.Unlock()
 			return ErrCallNotFound
 		}
+		// Install stable endingCall BEFORE clearing activeCall so there is zero
+		// admission gap and repeated BYE retries share one watcher state (H3).
+		c.installOrReuseEndingLocked(active.callID, active.stream, active.remoteEnded)
 		c.activeCall = nil
 		c.mu.Unlock()
 
-		_, err := active.stream.End(ctx)
 		active.stopPump()
 		<-active.pumpDone
+		confirmed, endErr := c.endStreamWithConfirmation(ctx, active.callID, active.stream, active.remoteEnded)
+		if !confirmed {
+			c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: active.callID, State: "ending_unknown", Code: "ending_unknown", Detail: endErr.Error()})
+			return endErr
+		}
 		c.emitEvent(Event{Kind: EventCallEnded, CallID: active.callID, Code: "hangup", Detail: "local_hangup"})
-		return err
+		return nil
+	}
+	ending := c.endingCall
+	if ending != nil && (callID == "" || ending.callID == callID) {
+		c.mu.Unlock()
+		confirmed, endErr := c.endStreamWithConfirmation(ctx, ending.callID, ending.stream, ending.remoteEnded)
+		if !confirmed {
+			return endErr
+		}
+		c.emitEvent(Event{Kind: EventCallEnded, CallID: ending.callID, Code: "hangup", Detail: "local_hangup"})
+		return nil
 	}
 	pending := c.pendingDial
 	if pending != nil && (callID == "" || pending.callID == callID) {
@@ -878,6 +1039,16 @@ func (c *Client) Hangup(ctx context.Context, callID string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		c.mu.Lock()
+		unconfirmed := pending.unconfirmed
+		cancelErr := pending.cancelErr
+		c.mu.Unlock()
+		if unconfirmed {
+			if cancelErr == nil {
+				cancelErr = ErrCallTerminationUnconfirmed
+			}
+			return cancelErr
+		}
 		if !alreadyCanceled {
 			c.emitEvent(Event{Kind: EventCallEnded, CallID: pending.callID, Code: "hangup", Detail: "local_cancel"})
 		}
@@ -885,6 +1056,24 @@ func (c *Client) Hangup(ctx context.Context, callID string) error {
 	}
 	c.mu.Unlock()
 	return ErrCallNotFound
+}
+
+// ClearUncertainCall explicitly clears a retained unconfirmed/uncertain call
+// ownership lock after operator verification (or manual recovery).
+func (c *Client) ClearUncertainCall(callID string) bool {
+	callID = strings.TrimSpace(callID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cleared := false
+	if c.uncertainCallID != "" && (callID == "" || c.uncertainCallID == callID) {
+		c.uncertainCallID = ""
+		cleared = true
+	}
+	if c.endingCall != nil && (callID == "" || c.endingCall.callID == callID) {
+		c.endingCall = nil
+		cleared = true
+	}
+	return cleared
 }
 
 func (c *Client) SendDTMF(ctx context.Context, callID, signal string, durationMS int) error {
@@ -907,12 +1096,19 @@ func (c *Client) SendDTMF(ctx context.Context, callID, signal string, durationMS
 }
 
 func (c *Client) SendSMS(ctx context.Context, messageID, recipient, body string) error {
+	_, err := c.SendSMSWithResult(ctx, messageID, recipient, body)
+	return err
+}
+
+// SendSMSWithResult submits SMS segments and returns exact multipart segment
+// counts so callers can distinguish partial paid submissions from clean failures.
+func (c *Client) SendSMSWithResult(ctx context.Context, messageID, recipient, body string) (SMSSendOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	recipient = strings.TrimSpace(recipient)
 	if recipient == "" || body == "" {
-		return fmt.Errorf("%w: SMS recipient and body are required", ErrInvalidConfig)
+		return SMSSendOutcome{MessageID: strings.TrimSpace(messageID), State: "failed"}, fmt.Errorf("%w: SMS recipient and body are required", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(messageID) == "" {
 		messageID = "mdd-sms-" + rand.Text()
@@ -921,18 +1117,27 @@ func (c *Client) SendSMS(ctx context.Context, messageID, recipient, body string)
 	if c.state != "running" || c.runtime == nil || c.runtime.core.Fault() != nil ||
 		(c.runtime.peer != nil && c.runtime.peer.NeedsRebind()) {
 		c.mu.Unlock()
-		return ErrNotRegistered
+		return SMSSendOutcome{MessageID: messageID, State: "failed"}, ErrNotRegistered
 	}
 	rt := c.runtime
 	c.mu.Unlock()
 
 	reg, _ := rt.core.RegistrationSnapshot()
 	if !reg.Registered || reg.SMSTransport == nil {
-		return ErrNotRegistered
+		return SMSSendOutcome{MessageID: messageID, State: "failed"}, ErrNotRegistered
 	}
 	rt.messaging.SetSMSTransport(reg.SMSTransport)
-	_, err := rt.messaging.SendSMSWithOptions(ctx, recipient, body, messaging.SendOptions{MessageID: messageID})
-	return err
+	out, err := rt.messaging.SendSMSWithOptions(ctx, recipient, body, messaging.SendOptions{MessageID: messageID})
+	res := SMSSendOutcome{
+		MessageID:          firstNonEmpty(out.MessageID, messageID),
+		PartsSubmitted:     out.Parts,
+		PartsTotal:         out.PartsTotal,
+		State:              out.State,
+		DeliveryState:      out.DeliveryState,
+		PartialFailure:     out.Parts > 0 && (err != nil || strings.EqualFold(out.State, "failed") || strings.EqualFold(out.State, "uncertain")),
+		PossiblyDispatched: out.PossiblyDispatched || out.Parts > 0,
+	}
+	return res, err
 }
 
 // PushUplinkPCM buffers and writes 8 kHz (or 16 kHz downsampled 2:1) S16LE mono
@@ -1027,10 +1232,11 @@ func (c *Client) attachActiveCall(callID string, stream callStream, remoteEnded 
 func (c *Client) attachOutboundCall(pending *pendingDialState, callID string, stream callStream, remoteEnded <-chan struct{}) error {
 	pumpCtx, stopPump := context.WithCancel(context.Background())
 	active := &activeCallState{
-		callID:   callID,
-		stream:   stream,
-		stopPump: stopPump,
-		pumpDone: make(chan struct{}),
+		callID:      callID,
+		stream:      stream,
+		remoteEnded: remoteEnded,
+		stopPump:    stopPump,
+		pumpDone:    make(chan struct{}),
 	}
 	c.mu.Lock()
 	if pending != nil && pending.canceled {
@@ -1122,14 +1328,105 @@ func (c *Client) handleMediaCallFault(active *activeCallState, mediaErr error) {
 		closeTimeout = 5 * time.Second
 	}
 	endCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
-	_, _ = active.stream.End(endCtx)
+	confirmed, endErr := c.endStreamWithConfirmation(endCtx, active.callID, active.stream, active.remoteEnded)
 	cancel()
 
 	detail := "media_fault"
 	if mediaErr != nil && strings.TrimSpace(mediaErr.Error()) != "" {
 		detail = mediaErr.Error()
 	}
+	if !confirmed {
+		c.emitEvent(Event{Kind: EventCallEndingUnknown, CallID: active.callID, State: "ending_unknown", Code: "ending_unknown", Detail: detail + "; " + endErr.Error()})
+		return
+	}
 	c.emitEvent(Event{Kind: EventCallEnded, CallID: active.callID, Code: "failed", Detail: detail})
+}
+
+func isChannelClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) installOrReuseEndingLocked(callID string, stream callStream, remoteEnded <-chan struct{}) *endingCallState {
+	if c.endingCall != nil && c.endingCall.callID == callID && c.endingCall.stream == stream {
+		return c.endingCall
+	}
+	ending := &endingCallState{
+		callID:      callID,
+		stream:      stream,
+		remoteEnded: remoteEnded,
+	}
+	c.endingCall = ending
+	return ending
+}
+
+func (c *Client) endStreamWithConfirmation(ctx context.Context, callID string, stream callStream, remoteEnded <-chan struct{}) (bool, error) {
+	if stream == nil || isChannelClosed(remoteEnded) {
+		c.mu.Lock()
+		if c.endingCall != nil && c.endingCall.callID == callID {
+			c.endingCall = nil
+		}
+		c.mu.Unlock()
+		return true, nil
+	}
+	c.mu.Lock()
+	ending := c.installOrReuseEndingLocked(callID, stream, remoteEnded)
+	c.mu.Unlock()
+
+	ending.endMu.Lock()
+	defer ending.endMu.Unlock()
+
+	if isChannelClosed(remoteEnded) {
+		c.mu.Lock()
+		if c.endingCall == ending {
+			c.endingCall = nil
+		}
+		c.mu.Unlock()
+		return true, nil
+	}
+	res, err := stream.End(ctx)
+	if (err == nil && res.Accepted) || isChannelClosed(remoteEnded) {
+		c.mu.Lock()
+		if c.endingCall == ending {
+			c.endingCall = nil
+		}
+		c.mu.Unlock()
+		return true, nil
+	}
+	var endErr error
+	if err != nil {
+		endErr = fmt.Errorf("%w: %w", ErrCallTerminationUnconfirmed, err)
+	} else {
+		endErr = fmt.Errorf("%w: %d %s", ErrCallTerminationUnconfirmed, res.StatusCode, strings.TrimSpace(res.Reason))
+	}
+	c.mu.Lock()
+	if c.endingCall == ending {
+		ending.lastErr = endErr.Error()
+	}
+	c.mu.Unlock()
+	if remoteEnded != nil {
+		ending.watcherOnce.Do(func() {
+			go func(watched *endingCallState, ch <-chan struct{}) {
+				<-ch
+				c.mu.Lock()
+				if c.endingCall == watched {
+					c.endingCall = nil
+					c.mu.Unlock()
+					c.emitEvent(Event{Kind: EventCallEnded, CallID: watched.callID, Code: "ended", Detail: "remote_ended"})
+					return
+				}
+				c.mu.Unlock()
+			}(ending, remoteEnded)
+		})
+	}
+	return false, endErr
 }
 
 func (c *Client) observeStack(rt *mobileRuntime) {
@@ -1159,18 +1456,42 @@ func (c *Client) observeStack(rt *mobileRuntime) {
 }
 
 func (c *Client) failStart(regCtx context.Context, layer, code string, err error) error {
+	return c.failStartWithMeta(regCtx, layer, code, 0, 0, false, err)
+}
+
+func (c *Client) failStartWithMeta(regCtx context.Context, layer, code string, statusCode int, retryAfterMS int64, permanent bool, err error) error {
+	if retryAfterMS < 0 {
+		retryAfterMS = 0
+	}
 	c.mu.Lock()
-	if regCtx == nil || regCtx.Err() == nil && c.state == "starting" {
+	if regCtx == nil || (regCtx.Err() == nil && c.state == "starting") {
 		c.state = "failed"
 		c.code = code
 		c.failedLayer = layer
 		c.failureDetail = err.Error()
+		c.retryAfterMS = retryAfterMS
+		c.permanentFailure = permanent
 	}
 	c.mu.Unlock()
 	if regCtx == nil || regCtx.Err() == nil {
-		c.emitEvent(Event{Kind: EventRegistrationState, State: "failed", Code: code, Detail: err.Error()})
+		c.emitEvent(Event{
+			Kind:         EventRegistrationState,
+			State:        "failed",
+			Code:         code,
+			SIPCode:      statusCode,
+			RetryAfterMS: retryAfterMS,
+			Permanent:    permanent,
+			Detail:       err.Error(),
+		})
 	}
-	return err
+	return &RegistrationError{
+		Layer:        layer,
+		Code:         code,
+		StatusCode:   statusCode,
+		RetryAfterMS: retryAfterMS,
+		Permanent:    permanent,
+		Err:          err,
+	}
 }
 
 func (c *Client) observePeerPCSCF(epoch uint64, addresses []string) {

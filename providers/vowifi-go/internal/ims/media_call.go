@@ -19,7 +19,13 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 )
 
-var ErrMediaNegotiation = errors.New("IMS media negotiation failed")
+var (
+	ErrMediaNegotiation = errors.New("IMS media negotiation failed")
+	// ErrPreInvite marks failures that occurred before any SIP INVITE was
+	// transmitted to the carrier, allowing callers to distinguish local
+	// precheck failures from uncertain post-dispatch SIP failures.
+	ErrPreInvite = errors.New("pre-invite local setup failed")
+)
 
 const mediaCleanupTimeout = 5 * time.Second
 
@@ -68,16 +74,20 @@ func StartMediaCall(
 	request voicehost.OutboundCallRequest,
 ) (*MediaCall, voicehost.OutboundCallResult, error) {
 	if agent == nil {
-		return nil, voicehost.OutboundCallResult{}, ErrVoiceNotReady
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w", ErrPreInvite, ErrVoiceNotReady)
 	}
 	if stack == nil {
-		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: userspace stack is nil", ErrMediaNegotiation)
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w: userspace stack is nil", ErrPreInvite, ErrMediaNegotiation)
 	}
 	if strings.TrimSpace(request.CallID) == "" {
-		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: Call-ID is empty", ErrMediaNegotiation)
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w: Call-ID is empty", ErrPreInvite, ErrMediaNegotiation)
 	}
 	if config.LocalRTP == "" || config.LocalRTCP == "" {
-		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: local RTP and RTCP endpoints are required", ErrMediaNegotiation)
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w: local RTP and RTCP endpoints are required", ErrPreInvite, ErrMediaNegotiation)
+	}
+	offeredCodecs := offeredAudioCodecs(config.Codec)
+	if len(offeredCodecs) == 0 {
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w: no compiled audio codec available for %q", ErrPreInvite, ErrMediaNegotiation, config.Codec)
 	}
 	lifetime := config.Lifetime
 	if lifetime == nil {
@@ -85,10 +95,10 @@ func StartMediaCall(
 	}
 	bridge, err := media.Open(lifetime, stack, media.Config{
 		LocalRTP: config.LocalRTP, LocalRTCP: config.LocalRTCP,
-		Codec: config.Codec, BufferMS: config.BufferMS,
+		Codec: offeredCodecs[0], BufferMS: config.BufferMS,
 	})
 	if err != nil {
-		return nil, voicehost.OutboundCallResult{}, err
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w", ErrPreInvite, err)
 	}
 	closeBridge := true
 	defer func() {
@@ -97,10 +107,9 @@ func StartMediaCall(
 		}
 	}()
 
-	offeredCodecs := offeredAudioCodecs(config.Codec)
 	localSDP, err := mediaOfferWithCodecs(bridge, offeredCodecs)
 	if err != nil {
-		return nil, voicehost.OutboundCallResult{}, err
+		return nil, voicehost.OutboundCallResult{}, fmt.Errorf("%w: %w", ErrPreInvite, err)
 	}
 	localSDP.Payloads = append(localSDP.Payloads, voicehost.DefaultRTPDTMFPayloadType)
 	sdpCodecs := make([]voicehost.SDPCodec, 0, len(offeredCodecs)+1)
@@ -322,16 +331,24 @@ func (call *MediaCall) Stats() media.Stats {
 }
 
 func offeredAudioCodecs(preferred media.Codec) []media.Codec {
+	var candidates []media.Codec
 	switch preferred {
 	case media.CodecAMRWB:
-		return []media.Codec{media.CodecAMRWB, media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
+		candidates = []media.Codec{media.CodecAMRWB, media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
 	case media.CodecAMR:
-		return []media.Codec{media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
+		candidates = []media.Codec{media.CodecAMR, media.CodecPCMA, media.CodecPCMU}
 	case media.CodecPCMA:
-		return []media.Codec{media.CodecPCMA}
+		candidates = []media.Codec{media.CodecPCMA}
 	default:
-		return []media.Codec{media.CodecPCMU}
+		candidates = []media.Codec{media.CodecPCMU}
 	}
+	supported := make([]media.Codec, 0, len(candidates))
+	for _, c := range candidates {
+		if media.CodecSupported(c) {
+			supported = append(supported, c)
+		}
+	}
+	return supported
 }
 
 func mediaOffer(bridge *media.Bridge, codec media.Codec) (voicehost.SDPInfo, error) {

@@ -62,6 +62,7 @@ type Config struct {
 	PINCredentials        PINCredentialStore
 	HostHealth            func() agentlink.AgentHostFact
 	RestartHost           func(context.Context) error
+	ReaderSharePolicy     ReaderSharePolicy
 	ScanEvery             time.Duration
 	Recovery              recovery.Policy
 }
@@ -80,9 +81,11 @@ type Worker struct {
 	modems         *modemTopologyState
 	manager        *agentsim.Manager
 	modemCycleMu   sync.Mutex
+	rawModeMu      sync.Mutex
 	staleAfter     time.Duration
 	coreConnection agentcontrol.CoreConnection
 	eventScanner   *agentevents.Scanner
+	sessionControl *agentlink.ClientSessionController
 }
 
 func New(config Config) (*Worker, error) {
@@ -149,7 +152,7 @@ func New(config Config) (*Worker, error) {
 	if config.Modems == nil {
 		modems.observe(agentmodem.Observation{Condition: agentmodem.ConditionDisabled})
 	}
-	worker := &Worker{config: config, topology: &topologyState{}, modems: modems, staleAfter: staleAfter}
+	worker := &Worker{config: config, topology: &topologyState{}, modems: modems, staleAfter: staleAfter, sessionControl: agentlink.NewClientSessionController()}
 	if config.ModemEvents != nil {
 		eventEvery := config.ScanEvery
 		if eventEvery < 2*time.Second {
@@ -207,6 +210,12 @@ func (worker *Worker) Run(ctx context.Context, ready func()) error {
 	if err != nil {
 		return err
 	}
+	if worker.config.ReaderSharePolicy != nil {
+		policy := worker.config.ReaderSharePolicy
+		manager.SetExclusiveReaderPolicy(func(readerName string) bool {
+			return !policy.AllowCoreShare(readerName)
+		})
+	}
 	worker.topology.observe(agentreader.Observation{Condition: agentreader.MonitorStarting})
 	worker.mu.Lock()
 	worker.manager = manager
@@ -225,10 +234,10 @@ func (worker *Worker) Run(ctx context.Context, ready func()) error {
 		worker.mu.Unlock()
 	}()
 	reader := agentreader.Worker{
-		Monitors: worker.config.Monitors, Sessions: manager, ScanInterval: worker.config.ScanEvery,
+		Monitors: worker.config.Monitors, Sessions: decoratedSessionRunner{worker: worker, inner: manager}, ScanInterval: worker.config.ScanEvery,
 		Recovery: worker.config.Recovery,
 	}
-	reader.Observed = worker.topology.observe
+	reader.Observed = worker.observeDecoratedReaders
 	reader.SessionFailed = worker.topology.sessionFailed
 	runContext, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -432,9 +441,11 @@ func (worker *Worker) runAgentLink(ctx context.Context, manager *agentsim.Manage
 			}
 		}
 		var healthySince atomic.Int64
-		health := func() agentlink.TopologySnapshot { return reportTopology(worker.Topology()) }
+		health := func() agentlink.TopologySnapshot { return reportTopology(worker.coreTopology(worker.Topology())) }
 		if rawUSB != nil {
-			health = func() agentlink.TopologySnapshot { return rawUSB.Topology(reportTopology(worker.Topology())) }
+			health = func() agentlink.TopologySnapshot {
+				return rawUSB.Topology(reportTopology(worker.coreTopology(worker.Topology())))
+			}
 		}
 		var prepareRestart func(context.Context, agentlink.AgentRestartRequest) (func(context.Context) error, error)
 		if worker.config.RestartHost != nil {
@@ -505,17 +516,19 @@ func (worker *Worker) runAgentLink(ctx context.Context, manager *agentsim.Manage
 			modems = dataCoordinatedModems{worker: worker, data: data}
 			authenticator = dataCoordinatedAuthenticator{worker: worker, data: data}
 		}
+		simGate := coreSharedSIMGate{worker: worker, manager: manager}
 		err := (agentlink.Client{
 			URL: worker.config.ServerURL, Token: worker.config.ServerToken,
 			Hello:      agentlink.Hello{SchemaVersion: agentlink.SchemaVersion, AgentID: worker.config.AgentID, ProcessGeneration: generation},
 			HTTPClient: worker.config.HTTPClient, Authenticator: authenticator, Modems: modems,
 			SMSSessionFencing: worker.config.Operations != nil, Media: media,
-			Data: dataExecutor, Policies: policyExecutor, DeviceDefaults: bindDefaults, DeviceDefaultsReset: resetDefaults, RawUSB: rawUSB, EUICC: manager,
-			ReaderReadback: manager, Recovery: recoveryExecutor,
+			Data: dataExecutor, Policies: policyExecutor, DeviceDefaults: bindDefaults, DeviceDefaultsReset: resetDefaults, RawUSB: rawUSB, EUICC: simGate,
+			ReaderReadback: simGate, Recovery: recoveryExecutor,
 			HostHealth: worker.config.HostHealth != nil,
 			PIN:        pinExecutor, PINConfiguration: worker.config.PINCredentials != nil,
 			Provision: provision,
-			Downloads: manager, Discovery: manager, Notifications: manager,
+			Downloads: simGate, Discovery: simGate, Notifications: simGate,
+			SessionControl:   worker.sessionControl,
 			Events:           modemEvents,
 			OperationTimeout: 30 * time.Second,
 			Connected:        func() { worker.setCoreConnection("connected", time.Time{}) },
@@ -632,7 +645,7 @@ func (worker *Worker) AuthenticateAKA(ctx context.Context, request agentlink.AKA
 		worker.mu.RLock()
 		manager := worker.manager
 		worker.mu.RUnlock()
-		if manager == nil {
+		if manager == nil || !worker.coreShareAllowedForGeneration(manager, request.SessionGeneration) {
 			response.Failure = &agentlink.RemoteError{Kind: "not_ready", Code: "card_session_replaced", Retryable: true}
 			return response
 		}
@@ -810,6 +823,10 @@ func (worker *Worker) executeHardwareSIMPIN(ctx context.Context, request agentli
 		worker.mu.RUnlock()
 		if manager == nil {
 			response.Failure = &agentlink.RemoteError{Kind: "not_ready", Code: "sim_pin_reader_unavailable", Retryable: true}
+			return response
+		}
+		if worker.config.ReaderSharePolicy != nil && !worker.config.ReaderSharePolicy.AllowCoreShare(request.ReaderName) {
+			response.Failure = &agentlink.RemoteError{Kind: "conflict", Code: "sim_pin_session_replaced"}
 			return response
 		}
 		return manager.ExecuteSIMPIN(ctx, request)
@@ -1182,8 +1199,31 @@ func (worker *Worker) SetRawMode(pair rawcapture.Pair, raw bool) error {
 	if worker.config.RawCapture == nil {
 		return errors.New("raw mode is unavailable")
 	}
+	// H11: Serialize the whole mode change (parent preflight reservation,
+	// durable raw/adapted write, and preflight commit/abort) so an adapted
+	// selection can never run between a raw request's durable write and its
+	// preflight commit and leave an orphaned committed parent fence.
+	worker.rawModeMu.Lock()
+	defer worker.rawModeMu.Unlock()
+	if worker.config.ReaderSharePolicy != nil {
+		if err := worker.config.ReaderSharePolicy.AllowRawModeChange(pair, raw); err != nil {
+			return err
+		}
+	}
+	type rawPreflightLifecycle interface {
+		CommitRawModePreflight(rawcapture.Pair)
+		AbortRawModePreflight(rawcapture.Pair)
+	}
 	if raw {
-		return worker.config.RawCapture.SetRaw(pair)
+		err := worker.config.RawCapture.SetRaw(pair)
+		if lc, ok := worker.config.ReaderSharePolicy.(rawPreflightLifecycle); ok {
+			if err != nil {
+				lc.AbortRawModePreflight(pair)
+			} else {
+				lc.CommitRawModePreflight(pair)
+			}
+		}
+		return err
 	}
 	return worker.config.RawCapture.SetAdapted(pair)
 }

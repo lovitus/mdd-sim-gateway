@@ -5,7 +5,8 @@
 package media
 
 /*
-#cgo pkg-config: opencore-amrnb
+#cgo !windows pkg-config: opencore-amrnb
+#cgo windows LDFLAGS: -lopencore-amrnb -lstdc++ -lm
 #include <opencore-amrnb/interf_dec.h>
 #include <opencore-amrnb/interf_enc.h>
 

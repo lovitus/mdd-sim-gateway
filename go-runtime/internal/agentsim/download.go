@@ -37,8 +37,13 @@ func (job *downloadJob) update(update func(*agentlink.EUICCDownloadJob)) agentli
 	return cloneDownloadJob(job.status)
 }
 
-func (manager *Manager) ExecuteEUICCDownload(_ context.Context,
+func (manager *Manager) ExecuteEUICCDownload(ctx context.Context,
 	request agentlink.EUICCDownloadRequest) agentlink.EUICCDownloadResponse {
+	return manager.ExecuteEUICCDownloadWithProxy(ctx, request, nil)
+}
+
+func (manager *Manager) ExecuteEUICCDownloadWithProxy(_ context.Context,
+	request agentlink.EUICCDownloadRequest, proxyCfg *ProxySOCKS5) agentlink.EUICCDownloadResponse {
 	result := agentlink.EUICCDownloadResponse{
 		OperationID: request.OperationID, SessionGeneration: request.SessionGeneration,
 		EID: request.EID, Action: request.Action,
@@ -61,7 +66,7 @@ func (manager *Manager) ExecuteEUICCDownload(_ context.Context,
 	}
 	switch request.Action {
 	case agentlink.EUICCDownloadStart:
-		return manager.startEUICCDownload(current, request, result)
+		return manager.startEUICCDownload(current, request, proxyCfg, result)
 	case agentlink.EUICCDownloadStatus:
 		return manager.statusEUICCDownload(request, result)
 	case agentlink.EUICCDownloadCancel:
@@ -73,7 +78,7 @@ func (manager *Manager) ExecuteEUICCDownload(_ context.Context,
 }
 
 func (manager *Manager) startEUICCDownload(current *session, request agentlink.EUICCDownloadRequest,
-	result agentlink.EUICCDownloadResponse) agentlink.EUICCDownloadResponse {
+	proxyCfg *ProxySOCKS5, result agentlink.EUICCDownloadResponse) agentlink.EUICCDownloadResponse {
 	digest := downloadRequestDigest(request)
 	now := time.Now().UTC()
 	manager.downloadMu.Lock()
@@ -89,7 +94,11 @@ func (manager *Manager) startEUICCDownload(current *session, request agentlink.E
 	}
 	for _, active := range manager.downloads {
 		status := active.snapshot()
-		if active.sessionGeneration == request.SessionGeneration && !downloadTerminal(status.State) {
+		if (active.sessionGeneration == request.SessionGeneration || active.eid == request.EID) && downloadUnresolved(status.State) {
+			if status.State == agentlink.EUICCDownloadUncertain {
+				result.Failure = failure("conflict", "euicc_download_uncertain_pending", false)
+				return result
+			}
 			result.Failure = failure("conflict", "euicc_download_already_running", true)
 			return result
 		}
@@ -105,6 +114,8 @@ func (manager *Manager) startEUICCDownload(current *session, request agentlink.E
 		if err != nil {
 			if errors.Is(err, ErrDownloadConflict) {
 				result.Failure = failure("conflict", "euicc_download_operation_conflict", false)
+			} else if errors.Is(err, ErrDownloadUnresolved) {
+				result.Failure = failure("conflict", "euicc_download_uncertain_pending", false)
 			} else {
 				result.Failure = failure("failed", "euicc_download_state_unavailable", false)
 			}
@@ -139,8 +150,78 @@ func (manager *Manager) startEUICCDownload(current *session, request agentlink.E
 	jobSnapshot := job.snapshot()
 	manager.recordLatestDownloadLocked(request.EID, request.OperationID, jobSnapshot)
 	result.Job = &jobSnapshot
-	go manager.runEUICCDownload(jobContext, current, request, job)
+	if manager.activeDownloadOps == nil {
+		manager.activeDownloadOps = make(map[string]int)
+	}
+	manager.activeDownloadOps[request.OperationID]++
+	manager.activeDownloadWorkers.Add(1)
+	go manager.runEUICCDownload(jobContext, current, request, proxyCfg, job)
 	return result
+}
+
+// QueryEUICCDownloadStatus performs a read-only download status lookup bound
+// to (operationID, eid) without requiring the original PC/SC SessionGeneration
+// to remain active (e.g. after successful installation triggers a card refresh).
+func (manager *Manager) QueryEUICCDownloadStatus(operationID, eid, sessionGeneration string) agentlink.EUICCDownloadResponse {
+	result := agentlink.EUICCDownloadResponse{
+		OperationID:       operationID,
+		SessionGeneration: sessionGeneration,
+		EID:               eid,
+		Action:            agentlink.EUICCDownloadStatus,
+	}
+	req := agentlink.EUICCDownloadRequest{
+		OperationID:       operationID,
+		SessionGeneration: sessionGeneration,
+		EID:               eid,
+		Action:            agentlink.EUICCDownloadStatus,
+	}
+	if req.SessionGeneration == "" {
+		req.SessionGeneration = "post-refresh"
+	}
+	if err := req.Validate(); err != nil {
+		result.Failure = failure("rejected", "invalid_euicc_download_request", false)
+		return result
+	}
+	resp := manager.statusEUICCDownload(req, result)
+	if resp.Job != nil {
+		return resp
+	}
+	manager.downloadMu.Lock()
+	latest, ok := manager.latestDownloads[eid]
+	manager.downloadMu.Unlock()
+	if ok && latest.OperationID == operationID {
+		job := cloneDownloadJob(latest.Job)
+		result.Failure = nil
+		result.Job = &job
+		return result
+	}
+	return resp
+}
+
+// CancelEUICCDownloadByOperation cancels an active download bound to
+// (operationID, eid) without requiring the original PC/SC SessionGeneration to
+// remain active (e.g. if card refresh already replaced SessionGeneration) (H7).
+func (manager *Manager) CancelEUICCDownloadByOperation(operationID, eid, sessionGeneration string) agentlink.EUICCDownloadResponse {
+	result := agentlink.EUICCDownloadResponse{
+		OperationID:       operationID,
+		SessionGeneration: sessionGeneration,
+		EID:               eid,
+		Action:            agentlink.EUICCDownloadCancel,
+	}
+	req := agentlink.EUICCDownloadRequest{
+		OperationID:       operationID,
+		SessionGeneration: sessionGeneration,
+		EID:               eid,
+		Action:            agentlink.EUICCDownloadCancel,
+	}
+	if req.SessionGeneration == "" {
+		req.SessionGeneration = "post-refresh"
+	}
+	if err := req.Validate(); err != nil {
+		result.Failure = failure("rejected", "invalid_euicc_download_request", false)
+		return result
+	}
+	return manager.cancelEUICCDownload(req, result)
 }
 
 func (manager *Manager) statusEUICCDownload(request agentlink.EUICCDownloadRequest,
@@ -203,8 +284,39 @@ func (manager *Manager) cancelEUICCDownload(request agentlink.EUICCDownloadReque
 	return result
 }
 
+// SetDownloadExecutorForTest overrides the SM-DP+ download execution hook in tests.
+func (manager *Manager) SetDownloadExecutorForTest(fn func(context.Context, Card, agentlink.EUICCDownloadRequest, []byte, *ProxySOCKS5, func(agentlink.EUICCDownloadStage), func(*agentlink.EUICCDownloadMetadata)) error) {
+	if manager == nil {
+		return
+	}
+	manager.downloadMu.Lock()
+	manager.downloadExecHook = fn
+	manager.downloadMu.Unlock()
+}
+
+// SetBeforeDownloadStoreMarkForTest registers a hook invoked right before
+// DownloadStore.Mark persists a terminal download outcome in tests (B5).
+func (manager *Manager) SetBeforeDownloadStoreMarkForTest(fn func(string, agentlink.EUICCDownloadJob)) {
+	if manager == nil {
+		return
+	}
+	manager.downloadMu.Lock()
+	manager.beforeMarkHook = fn
+	manager.downloadMu.Unlock()
+}
+
 func (manager *Manager) runEUICCDownload(ctx context.Context, current *session,
-	request agentlink.EUICCDownloadRequest, job *downloadJob) {
+	request agentlink.EUICCDownloadRequest, proxyCfg *ProxySOCKS5, job *downloadJob) {
+	defer func() {
+		manager.downloadMu.Lock()
+		if manager.activeDownloadOps[request.OperationID] <= 1 {
+			delete(manager.activeDownloadOps, request.OperationID)
+		} else {
+			manager.activeDownloadOps[request.OperationID]--
+		}
+		manager.downloadMu.Unlock()
+		manager.activeDownloadWorkers.Add(-1)
+	}()
 	defer job.cancel()
 	current.operation.Lock()
 	defer current.operation.Unlock()
@@ -221,29 +333,30 @@ func (manager *Manager) runEUICCDownload(ctx context.Context, current *session,
 			agentlink.EUICCDownloadStageQueued, "card_session_replaced", nil)
 		return
 	}
+	target, unique := findSecureElement(current.secureElements, request.EID)
+	if !unique {
+		manager.finishDownload(request, job, agentlink.EUICCDownloadFailed,
+			agentlink.EUICCDownloadStageQueued, "euicc_identity_changed", nil)
+		return
+	}
+	// Run pre-download identity verification inside a short WinSCard transaction
+	// and release it before SM-DP+ HTTPS network I/O begins (Windows resets cards
+	// held in an idle SCardBeginTransaction for >5s).
 	if err := current.card.BeginTransaction(); err != nil {
 		manager.finishDownload(request, job, agentlink.EUICCDownloadFailed,
 			agentlink.EUICCDownloadStageQueued, "pcsc_transaction_failed", nil)
 		return
 	}
-	transactionOpen := true
-	endTransaction := func() error {
-		if !transactionOpen {
-			return nil
-		}
-		transactionOpen = false
-		return current.card.EndTransaction()
-	}
-	target, unique := findSecureElement(current.secureElements, request.EID)
-	if !unique {
-		_ = endTransaction()
+	opCtx := withChannelCloseFail(ctx, func() { current.invalidateLocked(true) })
+	live, inspectErr := inspectEUICCWithAID(opCtx, current.card, target.aid)
+	preEndErr := current.card.EndTransaction()
+	if preEndErr != nil {
+		current.invalidateLocked(true)
 		manager.finishDownload(request, job, agentlink.EUICCDownloadFailed,
-			agentlink.EUICCDownloadStageQueued, "euicc_identity_changed", nil)
+			agentlink.EUICCDownloadStageQueued, "pcsc_transaction_release_failed", nil)
 		return
 	}
-	live, err := inspectEUICCWithAID(ctx, current.card, target.aid)
-	if err != nil || live == nil || live.EID != request.EID || !live.ProfileDownload {
-		_ = endTransaction()
+	if inspectErr != nil || live == nil || live.EID != request.EID || !live.ProfileDownload {
 		if contextErr := ctx.Err(); contextErr != nil {
 			state, code := agentlink.EUICCDownloadCanceled, "download_canceled"
 			if errors.Is(contextErr, context.DeadlineExceeded) {
@@ -262,36 +375,50 @@ func (manager *Manager) runEUICCDownload(ctx context.Context, current *session,
 		status.UpdatedAt = time.Now().UTC()
 	})
 	manager.updateLatestDownload(request.EID, request.OperationID, runningStatus)
-	err = manager.downloadProfile(ctx, current.card, request, target.aid,
-		func(next agentlink.EUICCDownloadStage) {
-			stage = next
-			progressStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
-				status.State, status.Stage, status.Code = agentlink.EUICCDownloadRunning, next, ""
-				status.UpdatedAt = time.Now().UTC()
-			})
-			manager.updateLatestDownload(request.EID, request.OperationID, progressStatus)
-		},
-		func(metadata *agentlink.EUICCDownloadMetadata) {
-			metaStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
-				status.Metadata = metadata
-				status.UpdatedAt = time.Now().UTC()
-			})
-			manager.updateLatestDownload(request.EID, request.OperationID, metaStatus)
+	onProgress := func(next agentlink.EUICCDownloadStage) {
+		stage = next
+		progressStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
+			status.State, status.Stage, status.Code = agentlink.EUICCDownloadRunning, next, ""
+			status.UpdatedAt = time.Now().UTC()
 		})
-	endErr := endTransaction()
-	if err == nil && endErr == nil {
-		current.requestRefresh()
+		manager.updateLatestDownload(request.EID, request.OperationID, progressStatus)
+	}
+	onMetadata := func(metadata *agentlink.EUICCDownloadMetadata) {
+		metaStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
+			status.Metadata = metadata
+			status.UpdatedAt = time.Now().UTC()
+		})
+		manager.updateLatestDownload(request.EID, request.OperationID, metaStatus)
+	}
+	manager.downloadMu.Lock()
+	execHook := manager.downloadExecHook
+	manager.downloadMu.Unlock()
+	var err error
+	if execHook != nil {
+		err = execHook(opCtx, current.card, request, target.aid, proxyCfg, onProgress, onMetadata)
+	} else if proxyCfg != nil {
+		err = downloadEUICCProfileWithOptions(opCtx, current.card, request, target.aid, proxyCfg, func() {
+			current.invalidateLocked(true)
+		}, onProgress, onMetadata)
+	} else {
+		err = manager.downloadProfile(opCtx, current.card, request, target.aid, onProgress, onMetadata)
+	}
+	if err == nil {
+		// B5: Invalidate the pre-install card session synchronously BEFORE
+		// marking durable completion so no call lease can ever admit against the
+		// old session generation during/after download completion.
+		current.invalidateLocked(false)
 		manager.finishDownload(request, job, agentlink.EUICCDownloadCompleted,
 			agentlink.EUICCDownloadStageCompleted, "", job.snapshot().Metadata)
 		return
 	}
 	if stage == agentlink.EUICCDownloadStageInstall {
-		current.requestRefresh()
+		current.invalidateLocked(true)
 		manager.finishDownload(request, job, agentlink.EUICCDownloadUncertain, stage,
 			"euicc_download_install_uncertain", job.snapshot().Metadata)
 		return
 	}
-	state, code := agentlink.EUICCDownloadFailed, downloadErrorCode(errors.Join(err, endErr))
+	state, code := agentlink.EUICCDownloadFailed, downloadErrorCode(err)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		state, code = agentlink.EUICCDownloadCanceled, "download_canceled"
 	} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -303,22 +430,33 @@ func (manager *Manager) runEUICCDownload(ctx context.Context, current *session,
 func (manager *Manager) finishDownload(request agentlink.EUICCDownloadRequest, job *downloadJob,
 	state agentlink.EUICCDownloadState, stage agentlink.EUICCDownloadStage, code string,
 	metadata *agentlink.EUICCDownloadMetadata) {
-	status := job.update(func(status *agentlink.EUICCDownloadJob) {
-		status.State, status.Stage, status.Code = state, stage, code
-		status.Metadata = metadata
-		status.UpdatedAt = time.Now().UTC()
-	})
+	// B5: Build candidate terminal status WITHOUT publishing it onto in-memory
+	// job until DownloadStore.Mark commits durably to Bolt, so maintenance
+	// pruning never releases the fence before durable completion is persisted.
+	candidate := job.snapshot()
+	candidate.State, candidate.Stage, candidate.Code = state, stage, code
+	candidate.Metadata = metadata
+	candidate.UpdatedAt = time.Now().UTC()
 	if manager.downloadStore != nil {
-		if _, err := manager.downloadStore.Mark(request.OperationID, status); err != nil {
-			status = job.update(func(status *agentlink.EUICCDownloadJob) {
+		manager.downloadMu.Lock()
+		hook := manager.beforeMarkHook
+		manager.downloadMu.Unlock()
+		if hook != nil {
+			hook(request.OperationID, cloneDownloadJob(candidate))
+		}
+		if _, err := manager.downloadStore.Mark(request.OperationID, candidate); err != nil {
+			uncertainStatus := job.update(func(status *agentlink.EUICCDownloadJob) {
 				status.State = agentlink.EUICCDownloadUncertain
 				status.Code = "euicc_download_state_unavailable"
 				status.UpdatedAt = time.Now().UTC()
 			})
-			manager.updateLatestDownload(request.EID, request.OperationID, status)
+			manager.updateLatestDownload(request.EID, request.OperationID, uncertainStatus)
 			return
 		}
 		manager.downloadMu.Lock()
+		status := job.update(func(status *agentlink.EUICCDownloadJob) {
+			*status = cloneDownloadJob(candidate)
+		})
 		manager.recordLatestDownloadLocked(request.EID, request.OperationID, status)
 		if downloadTerminal(status.State) {
 			delete(manager.downloads, request.OperationID)
@@ -327,6 +465,9 @@ func (manager *Manager) finishDownload(request agentlink.EUICCDownloadRequest, j
 		return
 	}
 	manager.downloadMu.Lock()
+	status := job.update(func(status *agentlink.EUICCDownloadJob) {
+		*status = cloneDownloadJob(candidate)
+	})
 	manager.recordLatestDownloadLocked(request.EID, request.OperationID, status)
 	if downloadTerminal(status.State) {
 		manager.pruneTerminalDownloadsLocked(maxRetainedTerminalDownloads)
@@ -387,7 +528,7 @@ func (manager *Manager) pruneTerminalDownloadsLocked(limit int) {
 	var terminal []terminalEntry
 	for operationID, job := range manager.downloads {
 		status := job.snapshot()
-		if downloadTerminal(status.State) {
+		if !downloadUnresolved(status.State) {
 			terminal = append(terminal, terminalEntry{
 				operationID: operationID,
 				updatedAt:   status.UpdatedAt,
@@ -422,6 +563,15 @@ func downloadRequestDigest(request agentlink.EUICCDownloadRequest) string {
 		_, _ = hash.Write([]byte(value))
 	}
 	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func downloadUnresolved(state agentlink.EUICCDownloadState) bool {
+	switch state {
+	case agentlink.EUICCDownloadCompleted, agentlink.EUICCDownloadFailed, agentlink.EUICCDownloadCanceled:
+		return false
+	default:
+		return true
+	}
 }
 
 func downloadTerminal(state agentlink.EUICCDownloadState) bool {

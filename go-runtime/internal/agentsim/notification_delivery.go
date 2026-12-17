@@ -25,6 +25,7 @@ const notificationHTTPTimeout = 30 * time.Second
 
 type notificationDeliveryOptions struct {
 	dialContext func(context.Context, string, string) (net.Conn, error)
+	proxyCfg    *ProxySOCKS5
 }
 
 var testNotificationDeliveryDialer func(context.Context, string, string) (net.Conn, error)
@@ -43,13 +44,22 @@ var (
 // POST because a transport failure may happen after the receiver accepted it.
 func deliverEUICCNotification(ctx context.Context, card Card, aid []byte,
 	expected agentlink.EUICCNotificationEntry) (acknowledged bool, removed bool, err error) {
+	wrapped := card
+	if _, ok := card.(*shortTransactionCard); !ok {
+		wrapped = &shortTransactionCard{inner: card}
+	}
+	return deliverEUICCNotificationWithOptions(ctx, wrapped, aid, expected, nil, nil)
+}
+
+func deliverEUICCNotificationWithOptions(ctx context.Context, card Card, aid []byte,
+	expected agentlink.EUICCNotificationEntry, proxyCfg *ProxySOCKS5, onChannelCloseFail func()) (acknowledged bool, removed bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("eUICC library panic: %v", recovered)
 		}
 	}()
 	client, err := lpa.New(&lpa.Options{
-		Channel: &euiccCardChannel{ctx: ctx, card: card}, AID: append([]byte(nil), aid...),
+		Channel: newEUICCCardChannel(ctx, card, onChannelCloseFail), AID: append([]byte(nil), aid...),
 		Timeout: 90 * time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -61,11 +71,21 @@ func deliverEUICCNotification(ctx context.Context, card Card, aid []byte,
 			err = errors.Join(err, closeErr)
 		}
 	}()
-	return deliverEUICCNotificationWithClient(ctx, client, expected)
+	return deliverEUICCNotificationWithClientAndOptions(ctx, client, expected, notificationDeliveryOptions{
+		dialContext: testNotificationDeliveryDialer,
+		proxyCfg:    proxyCfg,
+	})
 }
 
 func deliverEUICCNotificationWithClient(ctx context.Context, client *lpa.Client,
 	expected agentlink.EUICCNotificationEntry) (acknowledged bool, removed bool, err error) {
+	return deliverEUICCNotificationWithClientAndOptions(ctx, client, expected, notificationDeliveryOptions{
+		dialContext: testNotificationDeliveryDialer,
+	})
+}
+
+func deliverEUICCNotificationWithClientAndOptions(ctx context.Context, client *lpa.Client,
+	expected agentlink.EUICCNotificationEntry, opts notificationDeliveryOptions) (acknowledged bool, removed bool, err error) {
 	selected, err := retrieveExpectedNotification(client, expected)
 	if err != nil {
 		return false, false, err
@@ -74,7 +94,7 @@ func deliverEUICCNotificationWithClient(ctx context.Context, client *lpa.Client,
 	if err != nil {
 		return false, false, errors.Join(errNotificationAddress, err)
 	}
-	if err := sendPendingNotification(ctx, client, receiver, selected); err != nil {
+	if err := sendPendingNotificationWithOptions(ctx, client, receiver, selected, opts); err != nil {
 		return false, false, err
 	}
 	acknowledged = true
@@ -95,7 +115,7 @@ func removeEUICCNotification(ctx context.Context, card Card, aid []byte,
 		}
 	}()
 	client, err := lpa.New(&lpa.Options{
-		Channel: &euiccCardChannel{ctx: ctx, card: card}, AID: append([]byte(nil), aid...),
+		Channel: newEUICCCardChannel(ctx, card, nil), AID: append([]byte(nil), aid...),
 		Timeout: 90 * time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -206,31 +226,45 @@ func sendPendingNotificationWithOptions(ctx context.Context, client *lpa.Client,
 		return err
 	}
 	request.Header = client.HTTP.Header()
-	var httpClient http.Client
-	if client.HTTP.Client != nil {
-		httpClient = *client.HTTP.Client
-	}
-	var transport *http.Transport
-	if base, ok := httpClient.Transport.(*http.Transport); ok && base != nil {
-		transport = base.Clone()
-	} else if baseDefault, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = baseDefault.Clone()
+	var httpClient *http.Client
+	if opts.proxyCfg != nil {
+		built, buildErr := buildEUICCHTTPClient(notificationHTTPTimeout, opts.proxyCfg, opts.dialContext)
+		if buildErr != nil {
+			return errors.Join(errNotificationOutcomeUnknown, buildErr)
+		}
+		httpClient = built
 	} else {
-		transport = &http.Transport{}
+		var copied http.Client
+		if client.HTTP.Client != nil {
+			copied = *client.HTTP.Client
+		}
+		var transport *http.Transport
+		if base, ok := copied.Transport.(*http.Transport); ok && base != nil {
+			transport = base.Clone()
+		} else {
+			built, buildErr := buildEUICCHTTPClient(notificationHTTPTimeout, nil, opts.dialContext)
+			if buildErr != nil {
+				return errors.Join(errNotificationOutcomeUnknown, buildErr)
+			}
+			httpClient = built
+		}
+		if httpClient == nil {
+			transport.Proxy = nil
+			transport.DialTLSContext = nil
+			transport.DialTLS = nil
+			if opts.dialContext != nil {
+				transport.DialContext = opts.dialContext
+			} else {
+				transport.DialContext = netguard.PublicDialer(notificationHTTPTimeout, nil)
+			}
+			copied.Transport = transport
+			if copied.Timeout <= 0 || copied.Timeout > notificationHTTPTimeout {
+				copied.Timeout = notificationHTTPTimeout
+			}
+			copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			httpClient = &copied
+		}
 	}
-	transport.Proxy = nil
-	transport.DialTLSContext = nil
-	transport.DialTLS = nil
-	if opts.dialContext != nil {
-		transport.DialContext = opts.dialContext
-	} else {
-		transport.DialContext = netguard.PublicDialer(notificationHTTPTimeout, nil)
-	}
-	httpClient.Transport = transport
-	if httpClient.Timeout <= 0 || httpClient.Timeout > notificationHTTPTimeout {
-		httpClient.Timeout = notificationHTTPTimeout
-	}
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := httpClient.Do(request)
 	if err != nil {
 		return errors.Join(errNotificationOutcomeUnknown, err)

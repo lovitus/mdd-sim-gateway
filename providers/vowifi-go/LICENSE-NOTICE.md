@@ -44,13 +44,19 @@ MDD does not reimplement the AMR codec algorithm. It calls OpenCORE through its
 published narrowband interface and implements only the single-frame RTP
 payload layout specified by RFC 4867.
 
-The Linux AMR-WB media boundary statically links OpenCORE AMR-WB version 0.1.6
-(`libopencore-amrwb-dev`) and VisualOn AMR-WB encoder (`libvo-amrwbenc-dev`),
-both licensed under the Apache License 2.0 (also retained under
-`licenses/opencore-amr-LICENSE`), implementing 3GPP TS 26.173 / TS 26.204
-for wideband 16 kHz AMR-WB behind the same RFC 4867 RTP layout. Android builds
-use Android NDK `AMediaCodec` (`audio/amr-wb`) via `libmediandk` instead of
-OpenCORE/VisualOn native libraries.
+The Linux and Windows AMR-WB media boundaries statically link OpenCORE AMR-WB
+version 0.1.6 (`opencore-amr-0.1.6`, Debian `libopencore-amrwb-dev` on Linux and
+pinned static MinGW build on Windows) and VisualOn AMR-WB encoder version 0.1.3
+(`vo-amrwbenc-0.1.3`, Debian `libvo-amrwbenc-dev` on Linux and pinned static
+MinGW build on Windows), both licensed under the Apache License 2.0 (also
+retained under `licenses/opencore-amr-LICENSE`), implementing 3GPP TS 26.173 /
+TS 26.204 for wideband 16 kHz AMR-WB behind the same RFC 4867 RTP layout.
+Windows Desktop packages ship `mdd-local-vowifi-helper.exe` behind a framed
+stdin/stdout process boundary together with `mdd-local-vowifi-source.tar.gz`
+(containing `providers/vowifi-go`, `go-runtime`, pinned codec source tarballs,
+and `BUILD-SOURCE.sh`) to satisfy the AGPL-3.0 corresponding-source obligation.
+Android builds use Android NDK `AMediaCodec` (`audio/amr-wb`) via `libmediandk`
+instead of OpenCORE/VisualOn native libraries.
 
 The optional SOCKS5 UDP transport uses the MIT-licensed
 `github.com/txthinking/socks5` package, pinned at

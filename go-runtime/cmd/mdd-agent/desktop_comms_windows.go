@@ -52,6 +52,7 @@ func normalizeDialTarget(value string) (string, error) {
 }
 
 type incomingCallItem struct {
+	Source               string // "core" | "local"
 	EventKey             string
 	Mode                 string // "vowifi" | "cellular"
 	LineID               string
@@ -67,6 +68,7 @@ type incomingCallItem struct {
 }
 
 type activeCallSession struct {
+	Source          string // "core" | "local"
 	Mode            string // "vowifi" | "cellular"
 	LineID          string
 	ExpectedCardID  string
@@ -94,38 +96,46 @@ type mediaLeaseResponse struct {
 }
 
 type desktopLineOption struct {
-	LineID       string
-	Name         string
-	CardID       string
-	MSISDN       string
-	Enabled      bool
-	VoWiFiReady  bool
-	VoWiFiSMS    bool
-	CellularCall bool
-	CellularSMS  bool
+	Source            string // "core" | "local"
+	ReaderName        string
+	LineID            string
+	Name              string
+	CardID            string
+	SessionGeneration string
+	MSISDN            string
+	Enabled           bool
+	VoWiFiReady       bool
+	VoWiFiSMS         bool
+	CellularCall      bool
+	CellularSMS       bool
+	LocalState        string
+	LocalDetail       string
 }
 
 type desktopCommsState struct {
-	Authenticated   bool
-	Username        string
-	BaseURL         string
-	SessionExpired  bool
-	StatusBanner    string
-	WSState         string // "disconnected" | "connecting" | "connected" | "expired"
-	UnreadSMSCount  int
-	Lines           []desktopLineOption
-	IncomingCalls   []incomingCallItem
-	ActiveCall      *activeCallSession
-	Devices         []coreDeviceProjection
-	Messages        []providermessages.Record
-	Conversations   []smsConversation
-	PendingSMS      []smsJournalEntry
-	Calls           []callhistory.Record
-	LastSnapshotAt  time.Time
-	LastRefreshAt   time.Time
-	LastRefreshErr  string
-	MediaEventCount int
-	WSSReconnects   int
+	Authenticated    bool
+	Username         string
+	BaseURL          string
+	AuthSessionGen   uint64
+	SessionExpired   bool
+	StatusBanner     string
+	WSState          string // "disconnected" | "connecting" | "connected" | "expired"
+	UnreadSMSCount   int
+	Lines            []desktopLineOption
+	IncomingCalls    []incomingCallItem
+	ActiveCall       *activeCallSession
+	CoreActiveCall   *activeCallSession
+	LocalActiveCalls []activeCallSession
+	Devices          []coreDeviceProjection
+	Messages         []providermessages.Record
+	Conversations    []smsConversation
+	PendingSMS       []smsJournalEntry
+	Calls            []callhistory.Record
+	LastSnapshotAt   time.Time
+	LastRefreshAt    time.Time
+	LastRefreshErr   string
+	MediaEventCount  int
+	WSSReconnects    int
 }
 
 // desktopCommsEngine owns Plane B (Core operator auth, /v1/browser/ws, delta
@@ -153,6 +163,7 @@ type desktopCommsEngine struct {
 	wsDone   chan struct{}
 
 	authenticated  bool
+	authSessionGen uint64
 	sessionExpired bool
 	statusBanner   string
 	wsState        string
@@ -182,12 +193,16 @@ type desktopCommsEngine struct {
 	smsJournal       map[string]*smsJournalEntry
 	smsJournalOrder  []string
 
-	deltaRefreshSem chan struct{}
-	onStateChange   func()
-	bgCtx           context.Context
-	bgCancel        context.CancelFunc
-	bgWG            sync.WaitGroup
-	closed          bool
+	deltaRefreshSem  chan struct{}
+	onStateChange    func()
+	onCoreNewSMS     func(coreNotifyScope, providermessages.Record)
+	onCoreIncoming   func(coreNotifyScope, []incomingCallItem)
+	onCoreAuthChange func(coreNotifyScope)
+	answeredCalls    map[string]bool
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	bgWG             sync.WaitGroup
+	closed           bool
 }
 
 func newDesktopCommsEngine(ctx context.Context, settings config, appInstance fyne.App, audioFactory AudioDeviceFactory, dpapi *dpapiSessionStore, onChange func()) *desktopCommsEngine {
@@ -212,6 +227,7 @@ func newDesktopCommsEngine(ctx context.Context, settings config, appInstance fyn
 		wsState:           "disconnected",
 		seenMessageIDs:    make(map[string]struct{}),
 		seenIncomingCalls: make(map[string]struct{}),
+		answeredCalls:     make(map[string]bool),
 		vowifiStatuses:    make(map[string]vowifiipc.Snapshot),
 		smsJournal:        make(map[string]*smsJournalEntry),
 		deltaRefreshSem:   make(chan struct{}, 1),
@@ -267,12 +283,20 @@ func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
 		oldClient = e.httpClient
 		e.httpClient = client
 	}
+	if changed {
+		e.authSessionGen++
+	}
+	scope := e.coreScopeLocked()
+	onAuth := e.onCoreAuthChange
 	e.mu.Unlock()
 
 	if oldClient != nil {
 		oldClient.CloseIdleConnections()
 	}
 	if changed {
+		if onAuth != nil {
+			onAuth(scope)
+		}
 		e.emitChange()
 	}
 }
@@ -281,6 +305,67 @@ func (e *desktopCommsEngine) SetOnChange(fn func()) {
 	e.mu.Lock()
 	e.onStateChange = fn
 	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) SetCoreAttentionHooks(onNewSMS func(coreNotifyScope, providermessages.Record), onIncoming func(coreNotifyScope, []incomingCallItem)) {
+	e.mu.Lock()
+	e.onCoreNewSMS = onNewSMS
+	e.onCoreIncoming = onIncoming
+	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) SetOnCoreAuthChange(fn func(coreNotifyScope)) {
+	e.mu.Lock()
+	e.onCoreAuthChange = fn
+	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) coreScopeLocked() coreNotifyScope {
+	if !e.authenticated || strings.TrimSpace(e.baseURL) == "" || strings.TrimSpace(e.username) == "" || e.authSessionGen == 0 {
+		return coreNotifyScope{}
+	}
+	return coreNotifyScope{
+		BaseURL:        e.baseURL,
+		Operator:       e.username,
+		AuthSessionGen: e.authSessionGen,
+	}
+}
+
+func (e *desktopCommsEngine) CoreScope() coreNotifyScope {
+	if e == nil {
+		return coreNotifyScope{}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.coreScopeLocked()
+}
+
+func (e *desktopCommsEngine) MarkCallHandled(callID, eventKey string) {
+	e.mu.Lock()
+	e.markCallHandledLocked(callID, eventKey)
+	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) markCallHandledLocked(callID, eventKey string) {
+	if e.answeredCalls == nil {
+		e.answeredCalls = make(map[string]bool)
+	}
+	if strings.TrimSpace(callID) != "" {
+		e.answeredCalls[strings.TrimSpace(callID)] = true
+	}
+	if strings.TrimSpace(eventKey) != "" {
+		e.answeredCalls[strings.TrimSpace(eventKey)] = true
+	}
+}
+
+func (e *desktopCommsEngine) HandledCallsSnapshot() map[string]bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]bool, len(e.answeredCalls))
+	for k, v := range e.answeredCalls {
+		out[k] = v
+	}
+	return out
 }
 
 func (e *desktopCommsEngine) getAudioFactory() AudioDeviceFactory {
@@ -356,6 +441,7 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 			msisdn = modemMSISDNByCard[strings.TrimSpace(line.CardID)]
 		}
 		lines = append(lines, desktopLineOption{
+			Source:       "core",
 			LineID:       line.ID,
 			Name:         firstNonEmpty(line.Name, line.ID),
 			CardID:       line.CardID,
@@ -394,6 +480,9 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 	mediaEventCount := 0
 	if e.activeCall != nil {
 		cp := *e.activeCall
+		if cp.Source == "" {
+			cp.Source = "core"
+		}
 		if e.activeCall.Media != nil {
 			cp.MediaStats = e.activeCall.Media.Stats()
 		}
@@ -425,6 +514,7 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		Authenticated:   e.authenticated,
 		Username:        e.username,
 		BaseURL:         e.baseURL,
+		AuthSessionGen:  e.authSessionGen,
 		SessionExpired:  e.sessionExpired,
 		StatusBanner:    e.statusBanner,
 		WSState:         e.wsState,
@@ -432,6 +522,7 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		Lines:           lines,
 		IncomingCalls:   e.collectIncomingCallsLocked(),
 		ActiveCall:      callCopy,
+		CoreActiveCall:  callCopy,
 		Devices:         append([]coreDeviceProjection(nil), e.devices...),
 		Messages:        append([]providermessages.Record(nil), e.messages...),
 		Conversations:   buildConversations(e.messages),

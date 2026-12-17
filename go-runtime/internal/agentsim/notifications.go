@@ -11,6 +11,11 @@ import (
 // the exact live secure element. It neither sends nor removes notifications.
 func (manager *Manager) ExecuteEUICCNotification(ctx context.Context,
 	request agentlink.EUICCNotificationRequest) agentlink.EUICCNotificationResponse {
+	return manager.ExecuteEUICCNotificationWithProxy(ctx, request, nil)
+}
+
+func (manager *Manager) ExecuteEUICCNotificationWithProxy(ctx context.Context,
+	request agentlink.EUICCNotificationRequest, proxyCfg *ProxySOCKS5) agentlink.EUICCNotificationResponse {
 	result := agentlink.EUICCNotificationResponse{
 		OperationID: request.OperationID, SessionGeneration: request.SessionGeneration, EID: request.EID,
 	}
@@ -45,6 +50,7 @@ func (manager *Manager) ExecuteEUICCNotification(ctx context.Context,
 	}
 	release := func() bool {
 		if err := current.card.EndTransaction(); err != nil {
+			current.invalidateLocked(true)
 			if result.Removed {
 				return true
 			}
@@ -72,7 +78,8 @@ func (manager *Manager) ExecuteEUICCNotification(ctx context.Context,
 		result.Failure = failure("not_ready", "euicc_notification_archive_unavailable", false)
 		return result
 	}
-	live, inspectErr := inspectEUICCWithAID(ctx, current.card, target.aid)
+	opCtx := withChannelCloseFail(ctx, func() { current.invalidateLocked(true) })
+	live, inspectErr := inspectEUICCWithAID(opCtx, current.card, target.aid)
 	liveCapable := live != nil && live.NotificationInventory
 	if request.Action == agentlink.EUICCNotificationDeliver {
 		liveCapable = live != nil && live.NotificationDelivery
@@ -91,7 +98,26 @@ func (manager *Manager) ExecuteEUICCNotification(ctx context.Context,
 		return result
 	}
 	if request.Action == agentlink.EUICCNotificationArchive || request.Action == agentlink.EUICCNotificationReplay {
-		payload, ack, archiveErr := archivedEUICCNotification(ctx, current.card, target.aid, request)
+		if request.Action == agentlink.EUICCNotificationReplay {
+			// Release pre-check WinSCard transaction before SM-DP+ HTTPS replay
+			// to prevent Windows' 5-second idle SCardBeginTransaction card reset.
+			if !release() {
+				return result
+			}
+			payload, ack, archiveErr := archivedEUICCNotificationWithOptions(opCtx, &shortTransactionCard{inner: current.card}, target.aid, request, proxyCfg, func() {
+				current.invalidateLocked(true)
+			})
+			result.Acknowledged = ack
+			if archiveErr != nil {
+				result.Failure = classifyNotificationDeliveryError(ctx, archiveErr, ack)
+				return result
+			}
+			result.Payload, result.Acknowledged = payload, ack
+			return result
+		}
+		payload, ack, archiveErr := archivedEUICCNotificationWithOptions(opCtx, current.card, target.aid, request, nil, func() {
+			current.invalidateLocked(true)
+		})
 		result.Acknowledged = ack
 		if !release() {
 			return result
@@ -104,18 +130,28 @@ func (manager *Manager) ExecuteEUICCNotification(ctx context.Context,
 		return result
 	}
 	if request.Action == agentlink.EUICCNotificationDeliver {
-		acknowledged, removed, deliverErr := manager.deliverNotification(ctx, current.card, target.aid, *request.Expected)
-		result.Acknowledged, result.Removed = acknowledged, removed
+		// Release pre-check WinSCard transaction before HTTPS delivery; per-APDU
+		// short transactions execute inside deliverEUICCNotificationWithOptions.
 		if !release() {
 			return result
 		}
+		var acknowledged, removed bool
+		var deliverErr error
+		if proxyCfg != nil {
+			acknowledged, removed, deliverErr = deliverEUICCNotificationWithOptions(opCtx, &shortTransactionCard{inner: current.card}, target.aid, *request.Expected, proxyCfg, func() {
+				current.invalidateLocked(true)
+			})
+		} else {
+			acknowledged, removed, deliverErr = manager.deliverNotification(opCtx, current.card, target.aid, *request.Expected)
+		}
+		result.Acknowledged, result.Removed = acknowledged, removed
 		if deliverErr != nil {
 			result.Failure = classifyNotificationDeliveryError(ctx, deliverErr, acknowledged)
 		}
 		return result
 	}
 	if request.Action == agentlink.EUICCNotificationRemove {
-		removed, removeErr := manager.removeNotification(ctx, current.card, target.aid, *request.Expected)
+		removed, removeErr := manager.removeNotification(opCtx, current.card, target.aid, *request.Expected)
 		result.Removed = removed
 		if !release() {
 			return result
@@ -125,7 +161,7 @@ func (manager *Manager) ExecuteEUICCNotification(ctx context.Context,
 		}
 		return result
 	}
-	entries, listErr := manager.listNotifications(ctx, current.card, target.aid)
+	entries, listErr := manager.listNotifications(opCtx, current.card, target.aid)
 	if !release() {
 		return result
 	}

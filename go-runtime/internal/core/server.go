@@ -79,6 +79,8 @@ type DeviceDeps struct {
 	euiccProfiles      http.Handler
 	agentRestart       http.Handler
 	agentRestartBusy   func(string) (bool, error)
+	// readerDetachJournal durably records reader-detach drain intent (H12).
+	readerDetachJournal *ReaderDetachJournal
 }
 
 // MediaDeps groups call, SMS, cellular data, and media control dependencies.
@@ -565,6 +567,9 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 			option(server)
 		}
 	}
+	if server.readerDetachJournal == nil {
+		server.readerDetachJournal = NewMemoryReaderDetachJournal()
+	}
 	server.mux.HandleFunc("GET /healthz", server.health)
 	server.mux.HandleFunc("GET /readyz", server.readyz)
 	server.mux.Handle("GET /metrics", server.protect(http.HandlerFunc(server.metrics)))
@@ -743,6 +748,13 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 			if err == nil {
 				server.mux.Handle("POST /v1/agents/{agentID}/restart", server.protect(handler))
 			}
+		}
+	}
+	if server.agentRestartBusy != nil {
+		if detachTarget, ok := server.agents.(interface {
+			SetReaderDetachAuthorizer(agentlink.ReaderDetachAuthorizer)
+		}); ok {
+			detachTarget.SetReaderDetachAuthorizer(server.authorizeReaderDetach)
 		}
 	}
 	if server.systemMaintenance != nil {

@@ -144,12 +144,15 @@ func runGUI(settings config, configPath string) error {
 			controller.desktopHooks.startBackground()
 		}
 		window.SetCloseIntercept(window.Hide)
+		var quitOnce sync.Once
 		quit := func() {
-			if controller.desktopHooks != nil {
-				controller.desktopHooks.onClosed()
-			}
-			cancel()
-			application.Quit()
+			quitOnce.Do(func() {
+				if controller.desktopHooks != nil {
+					controller.desktopHooks.onClosed()
+				}
+				cancel()
+				application.Quit()
+			})
 		}
 		if desk, ok := application.(desktop.App); ok {
 			quitLabel := "退出 GUI（Agent 服务继续运行）"
