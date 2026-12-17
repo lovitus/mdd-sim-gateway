@@ -2,24 +2,31 @@ package agentsim
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/asn1"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/damonto/euicc-go/apdu"
 	"github.com/damonto/euicc-go/bertlv"
+	"github.com/damonto/euicc-go/http/rootci"
 	"github.com/damonto/euicc-go/lpa"
 	sgp22 "github.com/damonto/euicc-go/v2"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/netguard"
+	xproxy "golang.org/x/net/proxy"
 )
 
 var euiccInitialize = []byte{0x80, 0xAA, 0x00, 0x00, 0x0A, 0xA9, 0x08, 0x81, 0x00, 0x82, 0x01, 0x01, 0x83, 0x01, 0x07}
@@ -53,6 +60,9 @@ func mustDecodeAID(value string) []byte {
 // exposing the eSTK product application is probed for the two documented
 // vendor ISD-R AIDs. Other cards retain the standard single-AID path.
 func inspectSecureElements(ctx context.Context, card Card) ([]secureElement, error) {
+	if channelGuardFromContext(ctx) == nil {
+		ctx = withChannelCloseFail(ctx, nil)
+	}
 	estk, err := supportsAID(ctx, card, estkProductAID)
 	if err != nil {
 		return nil, err
@@ -75,15 +85,26 @@ func inspectSecureElements(ctx context.Context, card Card) ([]secureElement, err
 	var failures []error
 	seen := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
+		if isChannelPoisoned(ctx) {
+			failures = append(failures, errEUICCChannelPoisoned)
+			break
+		}
 		supported, err := supportsAID(ctx, card, candidate.aid)
 		if err != nil {
 			failures = append(failures, err)
+			if errors.Is(err, errEUICCChannelPoisoned) || isChannelPoisoned(ctx) {
+				break
+			}
 			continue
 		}
 		if !supported {
 			continue
 		}
 		fact, err := inspectEUICCDetails(ctx, card, candidate.aid, true)
+		if errors.Is(err, errEUICCChannelPoisoned) || isChannelPoisoned(ctx) {
+			failures = append(failures, err)
+			break
+		}
 		if fact == nil {
 			failures = append(failures, err)
 			continue
@@ -109,7 +130,7 @@ func inspectSecureElements(ctx context.Context, card Card) ([]secureElement, err
 }
 
 func supportsAID(ctx context.Context, card Card, aid []byte) (bool, error) {
-	channel := &euiccCardChannel{ctx: ctx, card: card}
+	channel := newEUICCCardChannel(ctx, card, nil)
 	logical, err := channel.OpenLogicalChannel(aid)
 	if err != nil {
 		if errors.Is(err, errEUICCApplicationNotFound) {
@@ -143,7 +164,7 @@ func inspectEUICCDetails(ctx context.Context, card Card, aid []byte, includeInfo
 			err = fmt.Errorf("eUICC library panic: %v", recovered)
 		}
 	}()
-	channel := &euiccCardChannel{ctx: ctx, card: card}
+	channel := newEUICCCardChannel(ctx, card, nil)
 	client, err := lpa.New(&lpa.Options{
 		Channel: channel,
 		AID:     append([]byte(nil), aid...),
@@ -284,7 +305,7 @@ func listEUICCNotifications(ctx context.Context, card Card, aid []byte) (result 
 		}
 	}()
 	client, err := lpa.New(&lpa.Options{
-		Channel: &euiccCardChannel{ctx: ctx, card: card},
+		Channel: newEUICCCardChannel(ctx, card, nil),
 		AID:     append([]byte(nil), aid...), Timeout: 55 * time.Second,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -346,7 +367,7 @@ func discoverEUICCProfiles(ctx context.Context, card Card, request agentlink.EUI
 		return "", nil, err
 	}
 	client, err := lpa.New(&lpa.Options{
-		Channel: &euiccCardChannel{ctx: ctx, card: card},
+		Channel: newEUICCCardChannel(ctx, card, nil),
 		AID:     append([]byte(nil), aid...), Timeout: 55 * time.Second,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -481,14 +502,158 @@ func downloadEUICCProfile(ctx context.Context, card Card, request agentlink.EUIC
 	}
 	activation.IMEI = request.IMEI
 	activation.ConfirmationCode = request.ConfirmationCode
+	return downloadEUICCProfileWithOptions(ctx, card, request, aid, nil, nil, onProgress, onMetadata)
+}
+
+// ProxySOCKS5 configures an ephemeral authenticated loopback SOCKS5 bridge
+// owned by the caller for a single ES10 network operation. Direct fallback is
+// strictly forbidden when ProxySOCKS5 is provided.
+type ProxySOCKS5 struct {
+	Address  string
+	Username string
+	Password string
+}
+
+// buildEUICCHTTPClient constructs an isolated HTTPS client preserving the GSMA
+// Root CI trust store, public-URL/public-IP verification, and redirect refusal
+// across both direct and SOCKS5-proxied paths.
+func buildEUICCHTTPClient(timeout time.Duration, proxyCfg *ProxySOCKS5, customDial func(context.Context, string, string) (net.Conn, error)) (*http.Client, error) {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	var dialFn func(context.Context, string, string) (net.Conn, error)
+	switch {
+	case customDial != nil:
+		dialFn = customDial
+	case proxyCfg != nil:
+		addr := strings.TrimSpace(proxyCfg.Address)
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" {
+			return nil, errors.New("eUICC proxy address must be loopback host:port")
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			return nil, errors.New("eUICC proxy address must be literal loopback")
+		}
+		var auth *xproxy.Auth
+		if proxyCfg.Username != "" || proxyCfg.Password != "" {
+			auth = &xproxy.Auth{User: proxyCfg.Username, Password: proxyCfg.Password}
+		}
+		socksDialer, err := xproxy.SOCKS5("tcp", addr, auth, &net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second})
+		if err != nil {
+			return nil, fmt.Errorf("initialize eUICC SOCKS5 proxy dialer: %w", err)
+		}
+		dialFn = func(ctx context.Context, network, targetAddr string) (net.Conn, error) {
+			targetHost, targetPort, splitErr := net.SplitHostPort(targetAddr)
+			if splitErr != nil || targetHost == "" || targetPort == "" {
+				return nil, errors.New("invalid eUICC destination address")
+			}
+			// Verify destination is publicly routable before dialing via SOCKS5.
+			if _, urlErr := netguard.ValidatePublicURL("https://" + net.JoinHostPort(targetHost, targetPort)); urlErr != nil {
+				return nil, urlErr
+			}
+			ips, resolveErr := net.DefaultResolver.LookupIPAddr(ctx, targetHost)
+			if resolveErr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("resolve public eUICC destination %q: %w", targetHost, resolveErr)
+			}
+			var pinned string
+			for _, candidate := range ips {
+				if !netguard.IsPublicIP(candidate.IP) {
+					return nil, errors.New("eUICC destination resolved to a non-public IP")
+				}
+				if pinned == "" {
+					pinned = candidate.IP.String()
+				}
+			}
+			if pinned == "" {
+				return nil, errors.New("eUICC destination has no public IP")
+			}
+			pinnedAddr := net.JoinHostPort(pinned, targetPort)
+			if cd, ok := socksDialer.(xproxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, pinnedAddr)
+			}
+			type dialResult struct {
+				conn net.Conn
+				err  error
+			}
+			ch := make(chan dialResult, 1)
+			go func() {
+				conn, err := socksDialer.Dial(network, pinnedAddr)
+				ch <- dialResult{conn: conn, err: err}
+			}()
+			select {
+			case <-ctx.Done():
+				go func() {
+					if res := <-ch; res.conn != nil {
+						_ = res.conn.Close()
+					}
+				}()
+				return nil, ctx.Err()
+			case res := <-ch:
+				return res.conn, res.err
+			}
+		}
+	default:
+		dialFn = netguard.PublicDialer(timeout, nil)
+	}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialFn,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig: &tls.Config{
+			RootCAs:    rootci.TrustedRootCAs(),
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+func downloadEUICCProfileWithOptions(ctx context.Context, card Card, request agentlink.EUICCDownloadRequest, aid []byte,
+	proxyCfg *ProxySOCKS5, onChannelCloseFail func(),
+	onProgress func(agentlink.EUICCDownloadStage), onMetadata func(*agentlink.EUICCDownloadMetadata)) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("eUICC library panic: %v", recovered)
+		}
+	}()
+	var activation lpa.ActivationCode
+	if err := activation.UnmarshalText([]byte(request.ActivationCode)); err != nil {
+		return errors.New("invalid activation code")
+	}
+	if activation.SMDP == nil || activation.SMDP.Scheme != "https" || activation.SMDP.Hostname() == "" ||
+		activation.SMDP.User != nil || activation.SMDP.RawQuery != "" || activation.SMDP.Fragment != "" ||
+		activation.SMDP.Path != "" && activation.SMDP.Path != "/" {
+		return errors.New("invalid SM-DP+ address")
+	}
+	if _, err := netguard.ValidatePublicURL(activation.SMDP.String()); err != nil {
+		return errors.New("invalid SM-DP+ address")
+	}
+	activation.IMEI = request.IMEI
+	activation.ConfirmationCode = request.ConfirmationCode
+	httpClient, err := buildEUICCHTTPClient(90*time.Second, proxyCfg, nil)
+	if err != nil {
+		return err
+	}
+	ch := newEUICCCardChannel(ctx, &shortTransactionCard{inner: card}, onChannelCloseFail)
 	client, err := lpa.New(&lpa.Options{
-		Channel: &euiccCardChannel{ctx: ctx, card: card},
+		Channel: ch,
 		AID:     append([]byte(nil), aid...),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		return err
 	}
+	client.HTTP.Client = httpClient
 	defer func() { err = errors.Join(err, client.Close()) }()
 	_, err = client.DownloadProfile(ctx, &activation, &lpa.DownloadOptions{
 		OnProgress: func(stage lpa.DownloadStage) {
@@ -530,7 +695,7 @@ func mutateEUICCProfile(ctx context.Context, card Card, aid []byte, iccid string
 		return err
 	}
 	client, err := lpa.New(&lpa.Options{
-		Channel: &euiccCardChannel{ctx: ctx, card: card},
+		Channel: newEUICCCardChannel(ctx, card, nil),
 		AID:     append([]byte(nil), aid...),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -595,12 +760,122 @@ func numeric(value string) bool {
 	return value != ""
 }
 
+// shortTransactionCard wraps an exclusively owned session Card so each APDU
+// burst acquires and immediately releases its WinSCard transaction, preventing
+// Windows' 5-second idle SCardBeginTransaction card reset during SM-DP+ HTTPS
+// round trips while session.operation.Lock() retains exclusive logical ownership.
+type shortTransactionCard struct {
+	inner Card
+}
+
+func (c *shortTransactionCard) BeginTransaction() error { return nil }
+func (c *shortTransactionCard) EndTransaction() error   { return nil }
+func (c *shortTransactionCard) Close() error            { return c.inner.Close() }
+func (c *shortTransactionCard) Transmit(command []byte) ([]byte, error) {
+	if err := c.inner.BeginTransaction(); err != nil {
+		return nil, err
+	}
+	resp, txErr := c.inner.Transmit(command)
+	endErr := c.inner.EndTransaction()
+	if txErr != nil {
+		return nil, txErr
+	}
+	if endErr != nil {
+		return nil, endErr
+	}
+	return resp, nil
+}
+
+var errEUICCChannelPoisoned = errors.New("eUICC logical channel state poisoned")
+
+type euiccChannelGuard struct {
+	poisoned atomic.Bool
+	once     sync.Once
+	onFail   func()
+}
+
+func (g *euiccChannelGuard) trigger() {
+	if g == nil {
+		return
+	}
+	g.poisoned.Store(true)
+	if g.onFail != nil {
+		g.once.Do(g.onFail)
+	}
+}
+
+type channelCloseFailKey struct{}
+
+func withChannelCloseFail(ctx context.Context, fn func()) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	outer := channelGuardFromContext(ctx)
+	guard := &euiccChannelGuard{
+		onFail: func() {
+			if fn != nil {
+				fn()
+			}
+			if outer != nil {
+				outer.trigger()
+			}
+		},
+	}
+	return context.WithValue(ctx, channelCloseFailKey{}, guard)
+}
+
+func channelGuardFromContext(ctx context.Context) *euiccChannelGuard {
+	if ctx == nil {
+		return nil
+	}
+	guard, _ := ctx.Value(channelCloseFailKey{}).(*euiccChannelGuard)
+	return guard
+}
+
+func isChannelPoisoned(ctx context.Context) bool {
+	if g := channelGuardFromContext(ctx); g != nil {
+		return g.poisoned.Load()
+	}
+	return false
+}
+
+func newEUICCCardChannel(ctx context.Context, card Card, onChannelCloseFail func()) *euiccCardChannel {
+	guard := channelGuardFromContext(ctx)
+	if guard == nil {
+		guard = &euiccChannelGuard{onFail: onChannelCloseFail}
+	} else if onChannelCloseFail != nil {
+		prev := guard
+		guard = &euiccChannelGuard{
+			onFail: func() {
+				onChannelCloseFail()
+				prev.trigger()
+			},
+		}
+	}
+	return &euiccCardChannel{
+		ctx:   ctx,
+		card:  card,
+		guard: guard,
+	}
+}
+
 // euiccCardChannel adapts the current session's Card to euicc-go without
 // opening a second PC/SC connection or taking ownership of the physical card.
 type euiccCardChannel struct {
 	ctx     context.Context
 	card    Card
 	channel byte
+	guard   *euiccChannelGuard
+}
+
+func (channel *euiccCardChannel) isPoisoned() bool {
+	return channel.guard != nil && channel.guard.poisoned.Load()
+}
+
+func (channel *euiccCardChannel) triggerChannelCloseFail() {
+	if channel.guard != nil {
+		channel.guard.trigger()
+	}
 }
 
 func (channel *euiccCardChannel) Connect() error {
@@ -628,6 +903,7 @@ func (channel *euiccCardChannel) OpenLogicalChannel(aid []byte) (byte, error) {
 		return 0, fmt.Errorf("open eUICC logical channel: %X", response)
 	}
 	logical := response[0]
+	channel.channel = logical
 	cla := logical
 	if logical >= 4 {
 		cla = 0x40 | logical - 4
@@ -635,20 +911,41 @@ func (channel *euiccCardChannel) OpenLogicalChannel(aid []byte) (byte, error) {
 	command := append([]byte{cla, 0xA4, 0x04, 0x00, byte(len(aid))}, aid...)
 	selected, err := channel.Transmit(command)
 	if err != nil {
+		if channel.ctx.Err() != nil {
+			if closeErr := channel.closeLogicalChannel(logical); closeErr != nil {
+				channel.triggerChannelCloseFail()
+				channel.channel = 0
+				return 0, errors.Join(errEUICCChannelPoisoned, err, closeErr)
+			}
+		} else {
+			// Native SELECT transport failure after MANAGE CHANNEL OPEN:
+			// skip redundant synchronous CLOSE APDU and synchronously invalidate + unpower.
+			channel.triggerChannelCloseFail()
+			channel.channel = 0
+			return 0, errors.Join(errEUICCChannelPoisoned, err)
+		}
+		channel.channel = 0
 		return 0, err
 	}
 	if !statusOKOrMore(selected) {
-		_ = channel.closeLogicalChannel(logical)
+		if closeErr := channel.closeLogicalChannel(logical); closeErr != nil {
+			channel.triggerChannelCloseFail()
+			channel.channel = 0
+			return 0, errors.Join(errEUICCChannelPoisoned, closeErr)
+		}
+		channel.channel = 0
 		if statusWord(selected, 0x6A, 0x82) {
 			return 0, errEUICCApplicationNotFound
 		}
 		return 0, fmt.Errorf("select eUICC application: %X", selected)
 	}
-	channel.channel = logical
 	return logical, nil
 }
 
 func (channel *euiccCardChannel) Transmit(command []byte) ([]byte, error) {
+	if channel.isPoisoned() {
+		return nil, errEUICCChannelPoisoned
+	}
 	if err := channel.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -662,12 +959,19 @@ func (channel *euiccCardChannel) CloseLogicalChannel(logical byte) error {
 	err := channel.closeLogicalChannel(logical)
 	if err == nil {
 		channel.channel = 0
+	} else {
+		channel.triggerChannelCloseFail()
+		return errors.Join(errEUICCChannelPoisoned, err)
 	}
 	return err
 }
 
 func (channel *euiccCardChannel) closeLogicalChannel(logical byte) error {
-	response, err := channel.Transmit([]byte{0x00, 0x70, 0x80, logical, 0x00})
+	// Run MANAGE CHANNEL (CLOSE) directly against card.Transmit without
+	// failing on an already-canceled request ctx so cancellations release the
+	// card's logical channel table cleanly; if close itself fails, trigger
+	// synchronous session invalidation + unpower via onChannelCloseFail.
+	response, err := channel.card.Transmit([]byte{0x00, 0x70, 0x80, logical, 0x00})
 	if err != nil {
 		return err
 	}

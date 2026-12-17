@@ -128,7 +128,7 @@ func TestGUIOverviewSeparatesRuntimeConnectionAndDevices(t *testing.T) {
 	}
 	expectedTabs := 3
 	if runtime.GOOS == "windows" {
-		expectedTabs = 4
+		expectedTabs = 5
 	}
 	if tabs == nil || len(tabs.Items) != expectedTabs {
 		t.Fatalf("navigation tabs = %v, want %d", tabs, expectedTabs)

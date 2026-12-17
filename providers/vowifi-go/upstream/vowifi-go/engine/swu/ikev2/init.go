@@ -243,21 +243,21 @@ func RunIKE_SA_INIT(ctx context.Context, cfg InitConfig) (InitResult, error) {
 		}
 	}
 	return InitResult{
-		RequestBytes:    append([]byte(nil), reqBytes...),
-		ResponseBytes:   append([]byte(nil), respBytes...),
-		Request:         req,
-		Response:        resp,
-		SelectedSA:      parsed.sa,
-		InitiatorSPI:    spiI,
-		ResponderSPI:    resp.Header.ResponderSPI,
-		NonceI:          nonceI,
-		NonceR:          parsed.nonceR,
-		PublicKeyI:      append([]byte(nil), dh.public...),
-		PublicKeyR:      parsed.keyExchange.KeyData,
-		SharedSecret:    shared,
-		PRF:             prfHash,
-		SKEYSEED:        skeyseed,
-		KeyMaterial:     keyMaterial,
+		RequestBytes:           append([]byte(nil), reqBytes...),
+		ResponseBytes:          append([]byte(nil), respBytes...),
+		Request:                req,
+		Response:               resp,
+		SelectedSA:             parsed.sa,
+		InitiatorSPI:           spiI,
+		ResponderSPI:           resp.Header.ResponderSPI,
+		NonceI:                 nonceI,
+		NonceR:                 parsed.nonceR,
+		PublicKeyI:             append([]byte(nil), dh.public...),
+		PublicKeyR:             parsed.keyExchange.KeyData,
+		SharedSecret:           shared,
+		PRF:                    prfHash,
+		SKEYSEED:               skeyseed,
+		KeyMaterial:            keyMaterial,
 		Keys:                   keys,
 		MOBIKESupported:        parsed.mobikeSupported,
 		FragmentationSupported: parsed.fragmentationSupported,
@@ -343,9 +343,9 @@ func initResponseCookie(resp Message, spiI uint64) ([]byte, bool, error) {
 }
 
 type parsedInitResponse struct {
-	sa              SecurityAssociation
-	keyExchange     KeyExchange
-	nonceR          []byte
+	sa                     SecurityAssociation
+	keyExchange            KeyExchange
+	nonceR                 []byte
 	notifies               []Notify
 	mobikeSupported        bool
 	fragmentationSupported bool

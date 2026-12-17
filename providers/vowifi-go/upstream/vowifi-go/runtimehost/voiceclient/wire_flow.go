@@ -58,25 +58,27 @@ type WireSIPFlow struct {
 	SecurityInstaller     SecurityPlanRequestInstaller
 	IncomingHandler       SIPIncomingRequestHandler
 
-	mu                 sync.Mutex
-	writeMu            sync.Mutex
-	conn               net.Conn
-	connContext        context.Context
-	connCancel         context.CancelFunc
-	reader             *bufio.Reader
-	network              string
-	lastAttemptedNetwork string
-	fallbackNetwork      string
-	target             string
-	targets            []string
-	targetIndex        int
-	security           *wireSIPSecurityBase
-	closed             bool
-	incomingListener   net.Listener
-	incomingUDP        net.PacketConn
-	incomingConns      map[net.Conn]struct{}
-	incomingAddress    string
-	incomingRemotePort string
+	mu                      sync.Mutex
+	writeMu                 sync.Mutex
+	conn                    net.Conn
+	connContext             context.Context
+	connCancel              context.CancelFunc
+	reader                  *bufio.Reader
+	network                 string
+	lastAttemptedNetwork    string
+	fallbackNetwork         string
+	target                  string
+	targets                 []string
+	targetIndex             int
+	security                *wireSIPSecurityBase
+	closed                  bool
+	incomingListener        net.Listener
+	incomingUDP             net.PacketConn
+	incomingConns           map[net.Conn]struct{}
+	incomingAddress         string
+	incomingRemotePort      string
+	lastSentInvite          SIPRequestMessage
+	inviteConnPendingCancel bool
 }
 
 type wireSIPSecurityBase struct {
@@ -90,6 +92,7 @@ type wireSIPSecurityBase struct {
 var _ SIPRegisterTransport = (*WireSIPFlow)(nil)
 var _ SIPRequestTransport = (*WireSIPFlow)(nil)
 var _ SIPInviteTransport = (*WireSIPFlow)(nil)
+var _ SIPCancelInviteTransport = (*WireSIPFlow)(nil)
 var _ SecurityAssociationTransport = (*WireSIPFlow)(nil)
 var _ SecurityAssociationOwner = (*WireSIPFlow)(nil)
 var _ SecurityContactPreparer = (*WireSIPFlow)(nil)
@@ -210,8 +213,17 @@ func (f *WireSIPFlow) WriteRequest(ctx context.Context, msg SIPRequestMessage) e
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.inviteConnPendingCancel {
+		f.inviteConnPendingCancel = false
+		_ = f.closeConnLocked()
+	}
 	attempts := 0
+	isInvite := strings.EqualFold(strings.TrimSpace(msg.Method), "INVITE")
+	inviteDispatched := false
 	shouldRetry := func(err error) bool {
+		if isInvite && inviteDispatched {
+			return false
+		}
 		if ctx.Err() != nil || errors.Is(err, ErrSIPFinalResponseTimeout) || errors.Is(err, ErrSIPReliableProvisionalFailed) || !isSIPRetryableTransportError(err) {
 			return false
 		}
@@ -245,9 +257,15 @@ func (f *WireSIPFlow) WriteRequest(ctx context.Context, msg SIPRequestMessage) e
 		}
 		attempt := cloneSIPRequestMessage(msg)
 		ensureSIPRequestVia(&attempt, transportName(network), conn.LocalAddr())
+		if strings.EqualFold(strings.TrimSpace(attempt.Method), "INVITE") {
+			f.lastSentInvite = cloneSIPRequestMessage(attempt)
+		}
 		wire, err := buildSIPRequestWire(attempt, transportName(network), conn.LocalAddr())
 		if err != nil {
 			return err
+		}
+		if isInvite {
+			inviteDispatched = true
 		}
 		if err := f.writeConn(conn, timeout, wire); err != nil {
 			f.closeConnLocked()
@@ -272,6 +290,7 @@ func (f *WireSIPFlow) SendCRLFKeepalive(ctx context.Context) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inviteConnPendingCancel = false
 	if f.closed {
 		return ErrSIPFlowClosed
 	}
@@ -321,6 +340,7 @@ func (f *WireSIPFlow) Reset() error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inviteConnPendingCancel = false
 	if f.closed {
 		return ErrSIPFlowClosed
 	}
@@ -337,6 +357,7 @@ func (f *WireSIPFlow) ResetToNextTarget() (bool, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inviteConnPendingCancel = false
 	if f.closed {
 		return false, ErrSIPFlowClosed
 	}
@@ -364,6 +385,7 @@ func (f *WireSIPFlow) UseSecurityAssociation(ctx context.Context, req IMSSecurit
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inviteConnPendingCancel = false
 	if f.closed {
 		return ErrSIPFlowClosed
 	}
@@ -472,9 +494,18 @@ func (f *WireSIPFlow) roundTrip(ctx context.Context, msg SIPRequestMessage, onPr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.inviteConnPendingCancel {
+		f.inviteConnPendingCancel = false
+		_ = f.closeConnLocked()
+	}
 	attempts := 0
 	redirects := 0
+	noPostWriteRetry := strings.EqualFold(strings.TrimSpace(msg.Method), "INVITE") || noPostWriteFailover(ctx)
+	writeDispatched := false
 	shouldRetry := func(err error) bool {
+		if noPostWriteRetry && writeDispatched {
+			return false
+		}
 		if ctx.Err() != nil || errors.Is(err, ErrSIPFinalResponseTimeout) || errors.Is(err, ErrSIPReliableProvisionalFailed) || !isSIPRetryableTransportError(err) {
 			return false
 		}
@@ -489,6 +520,9 @@ func (f *WireSIPFlow) roundTrip(ctx context.Context, msg SIPRequestMessage, onPr
 		return false
 	}
 	shouldRetryResponse := func(resp SIPResponse) bool {
+		if noPostWriteRetry && writeDispatched {
+			return false
+		}
 		if ctx.Err() != nil || retryStatus == nil || !retryStatus(resp.StatusCode) {
 			return false
 		}
@@ -515,33 +549,39 @@ func (f *WireSIPFlow) roundTrip(ctx context.Context, msg SIPRequestMessage, onPr
 		conn, network, timeout, err := f.ensureConnLocked(ctx, msg)
 		if err != nil {
 			if ctx.Err() != nil {
-				return SIPResponse{}, ctx.Err()
+				return SIPResponse{}, WrapSIPConfirmedNotDispatched(ctx.Err())
 			}
 			if !shouldRetry(err) {
-				return SIPResponse{}, err
+				return SIPResponse{}, WrapSIPConfirmedNotDispatched(err)
 			}
 			continue
 		}
 		if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 			f.closeConnLocked()
 			if !shouldRetry(err) {
-				return SIPResponse{}, err
+				return SIPResponse{}, WrapSIPConfirmedNotDispatched(err)
 			}
 			continue
 		}
 		attempt := cloneSIPRequestMessage(msg)
 		ensureSIPRequestVia(&attempt, transportName(network), conn.LocalAddr())
+		if strings.EqualFold(strings.TrimSpace(attempt.Method), "INVITE") {
+			f.lastSentInvite = cloneSIPRequestMessage(attempt)
+		}
 		wire, err := buildSIPRequestWire(attempt, transportName(network), conn.LocalAddr())
 		if err != nil {
-			return SIPResponse{}, err
+			return SIPResponse{}, WrapSIPConfirmedNotDispatched(err)
+		}
+		if noPostWriteRetry {
+			writeDispatched = true
 		}
 		if err := f.writeConn(conn, timeout, wire); err != nil {
 			f.closeConnLocked()
 			if ctx.Err() != nil {
-				return SIPResponse{}, ctx.Err()
+				return SIPResponse{}, WrapSIPPossiblyDispatched(ctx.Err())
 			}
 			if !shouldRetry(err) {
-				return SIPResponse{}, err
+				return SIPResponse{}, WrapSIPPossiblyDispatched(err)
 			}
 			continue
 		}
@@ -556,15 +596,22 @@ func (f *WireSIPFlow) roundTrip(ctx context.Context, msg SIPRequestMessage, onPr
 			}
 		}
 		if isSIPStreamNetwork(network) {
-			resp, err := f.readFinalSIPFlowResponseLocked(ctx, conn, f.reader, timeout, attempt, onProvisional, onProvisionalRequest)
+			resp, partial, err := f.readFinalSIPFlowResponseLocked(ctx, conn, f.reader, timeout, attempt, onProvisional, onProvisionalRequest)
 			stopAndJoinReadInterrupt()
 			if err != nil {
-				f.closeConnLocked()
+				keepForCancel := strings.EqualFold(strings.TrimSpace(msg.Method), "INVITE") &&
+					!partial && (ctx.Err() != nil || errors.Is(err, ErrSIPFinalResponseTimeout))
+				if keepForCancel {
+					_ = conn.SetDeadline(time.Time{})
+					f.inviteConnPendingCancel = true
+				} else {
+					f.closeConnLocked()
+				}
 				if ctx.Err() != nil {
-					return SIPResponse{}, ctx.Err()
+					return SIPResponse{}, WrapSIPPossiblyDispatched(ctx.Err())
 				}
 				if !shouldRetry(err) {
-					return SIPResponse{}, err
+					return SIPResponse{}, WrapSIPPossiblyDispatched(err)
 				}
 				continue
 			}
@@ -579,12 +626,19 @@ func (f *WireSIPFlow) roundTrip(ctx context.Context, msg SIPRequestMessage, onPr
 		resp, err := f.readUDPResponseLocked(ctx, conn, timeout, wire, attempt, onProvisional, onProvisionalRequest)
 		stopAndJoinReadInterrupt()
 		if err != nil {
-			f.closeConnLocked()
+			keepForCancel := strings.EqualFold(strings.TrimSpace(msg.Method), "INVITE") &&
+				(ctx.Err() != nil || errors.Is(err, ErrSIPFinalResponseTimeout))
+			if keepForCancel {
+				_ = conn.SetDeadline(time.Time{})
+				f.inviteConnPendingCancel = true
+			} else {
+				f.closeConnLocked()
+			}
 			if ctx.Err() != nil {
-				return SIPResponse{}, ctx.Err()
+				return SIPResponse{}, WrapSIPPossiblyDispatched(ctx.Err())
 			}
 			if !shouldRetry(err) {
-				return SIPResponse{}, err
+				return SIPResponse{}, WrapSIPPossiblyDispatched(err)
 			}
 			continue
 		}
@@ -697,54 +751,245 @@ func (f *WireSIPFlow) readUDPResponseLocked(ctx context.Context, conn net.Conn, 
 	}
 }
 
-func (f *WireSIPFlow) readFinalSIPFlowResponseLocked(ctx context.Context, conn net.Conn, reader *bufio.Reader, timeout time.Duration, msg SIPRequestMessage, onProvisional ProvisionalResponseHandler, onProvisionalRequest ProvisionalRequestHandler) (SIPResponse, error) {
+func (f *WireSIPFlow) readFinalSIPFlowResponseLocked(ctx context.Context, conn net.Conn, reader *bufio.Reader, timeout time.Duration, msg SIPRequestMessage, onProvisional ProvisionalResponseHandler, onProvisionalRequest ProvisionalRequestHandler) (SIPResponse, bool, error) {
 	gotResponse := false
 	for {
-		raw, err := readSIPStreamMessage(reader)
+		raw, partial, err := readSIPStreamMessageBoundary(reader)
 		if err != nil {
 			if gotResponse && isSIPTimeout(err) {
-				return SIPResponse{}, sipFinalResponseTimeoutError{Method: msg.Method, Err: err}
+				return SIPResponse{}, partial, sipFinalResponseTimeoutError{Method: msg.Method, Err: err}
 			}
-			return SIPResponse{}, err
+			return SIPResponse{}, partial, err
 		}
 		if !isSIPResponseWire(raw) {
 			if _, err := f.handleIncomingWireLocked(ctx, conn, raw); err != nil {
-				return SIPResponse{}, err
+				return SIPResponse{}, true, err
 			}
 			continue
 		}
 		resp, err := ParseSIPResponse(raw)
 		if err != nil {
-			return SIPResponse{}, err
+			return SIPResponse{}, true, err
 		}
 		if !sipResponseMatchesRequest(resp, msg) {
 			continue
 		}
 		if !isSIPProvisionalResponse(resp.StatusCode) {
-			return resp, nil
+			return resp, false, nil
 		}
 		if onProvisional != nil && shouldReportSIPProvisionalResponse(msg.Method) {
 			if err := onProvisional(ctx, msg, resp); err != nil {
-				return SIPResponse{}, err
+				return SIPResponse{}, false, err
 			}
 		}
 		if onProvisionalRequest != nil && shouldReportSIPProvisionalResponse(msg.Method) {
 			related, ok, err := onProvisionalRequest(ctx, msg, resp)
 			if err != nil {
-				return SIPResponse{}, err
+				return SIPResponse{}, false, err
 			}
 			if ok {
 				final, found, err := f.roundTripRelatedStreamRequestLocked(ctx, conn, reader, timeout, msg, related)
 				if err != nil {
-					return SIPResponse{}, err
+					return SIPResponse{}, true, err
 				}
 				if found {
-					return final, nil
+					return final, false, nil
 				}
 			}
 		}
 		gotResponse = true
 	}
+}
+
+// CancelInvite transmits CANCEL on the signaling flow using the exact Via
+// header of the original INVITE and awaits both the CANCEL final response and
+// the original INVITE transaction's final response (such as 487 Request
+// Terminated or a racing 200 OK) until ctx expires.
+func (f *WireSIPFlow) CancelInvite(ctx context.Context, invite, cancelMsg SIPRequestMessage) (SIPResponse, SIPResponse, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if f == nil {
+		return SIPResponse{}, SIPResponse{}, false, errors.New("nil SIP flow")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inviteConnPendingCancel = false
+	if f.closed {
+		return SIPResponse{}, SIPResponse{}, false, ErrSIPFlowClosed
+	}
+
+	inviteRef := cloneSIPRequestMessage(invite)
+	if strings.TrimSpace(inviteRef.Headers["Via"]) == "" &&
+		strings.EqualFold(strings.TrimSpace(f.lastSentInvite.Method), "INVITE") &&
+		strings.TrimSpace(f.lastSentInvite.Headers["Call-ID"]) == strings.TrimSpace(inviteRef.Headers["Call-ID"]) &&
+		strings.TrimSpace(f.lastSentInvite.Headers["CSeq"]) == strings.TrimSpace(inviteRef.Headers["CSeq"]) {
+		inviteRef = cloneSIPRequestMessage(f.lastSentInvite)
+	}
+
+	conn, network, timeout, err := f.ensureConnLocked(ctx, cancelMsg)
+	if err != nil {
+		return SIPResponse{}, SIPResponse{}, false, err
+	}
+	cancelAttempt := cloneSIPRequestMessage(cancelMsg)
+	if via := strings.TrimSpace(inviteRef.Headers["Via"]); via != "" {
+		if cancelAttempt.Headers == nil {
+			cancelAttempt.Headers = make(map[string]string)
+		}
+		cancelAttempt.Headers["Via"] = via
+	}
+	ensureSIPRequestVia(&cancelAttempt, transportName(network), conn.LocalAddr())
+	if strings.TrimSpace(inviteRef.Headers["Via"]) == "" {
+		if inviteRef.Headers == nil {
+			inviteRef.Headers = make(map[string]string)
+		}
+		inviteRef.Headers["Via"] = cancelAttempt.Headers["Via"]
+	}
+
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		f.closeConnLocked()
+		return SIPResponse{}, SIPResponse{}, false, err
+	}
+	wire, err := buildSIPRequestWire(cancelAttempt, transportName(network), conn.LocalAddr())
+	if err != nil {
+		return SIPResponse{}, SIPResponse{}, false, err
+	}
+	if err := f.writeConn(conn, time.Until(deadline), wire); err != nil {
+		f.closeConnLocked()
+		return SIPResponse{}, SIPResponse{}, false, err
+	}
+
+	readInterruptDone := make(chan struct{})
+	stopReadInterrupt := context.AfterFunc(ctx, func() {
+		defer close(readInterruptDone)
+		_ = conn.SetReadDeadline(time.Now())
+	})
+	defer func() {
+		if !stopReadInterrupt() {
+			<-readInterruptDone
+		}
+		_ = conn.SetDeadline(time.Time{})
+	}()
+
+	var cancelResp, inviteFinal SIPResponse
+	var hasCancelResp, hasInviteFinal bool
+
+	if isSIPStreamNetwork(network) {
+		for !(hasCancelResp && hasInviteFinal) {
+			if !time.Now().Before(deadline) {
+				if hasInviteFinal {
+					return cancelResp, inviteFinal, true, nil
+				}
+				return cancelResp, SIPResponse{}, false, context.DeadlineExceeded
+			}
+			_ = conn.SetReadDeadline(deadline)
+			raw, partial, readErr := readSIPStreamMessageBoundary(f.reader)
+			if readErr != nil {
+				if partial || (!isSIPTimeout(readErr) && ctx.Err() == nil) {
+					f.closeConnLocked()
+				}
+				if hasInviteFinal {
+					return cancelResp, inviteFinal, true, nil
+				}
+				if ctx.Err() != nil {
+					return cancelResp, SIPResponse{}, false, ctx.Err()
+				}
+				return cancelResp, SIPResponse{}, false, readErr
+			}
+			if !isSIPResponseWire(raw) {
+				if _, handleErr := f.handleIncomingWireLocked(ctx, conn, raw); handleErr != nil {
+					f.closeConnLocked()
+					return cancelResp, inviteFinal, hasInviteFinal, handleErr
+				}
+				continue
+			}
+			resp, parseErr := ParseSIPResponse(raw)
+			if parseErr != nil {
+				f.closeConnLocked()
+				return cancelResp, inviteFinal, hasInviteFinal, parseErr
+			}
+			if sipResponseMatchesRequest(resp, cancelAttempt) && !isSIPProvisionalResponse(resp.StatusCode) {
+				cancelResp = resp
+				hasCancelResp = true
+				continue
+			}
+			if sipResponseMatchesRequest(resp, inviteRef) && !isSIPProvisionalResponse(resp.StatusCode) {
+				inviteFinal = resp
+				hasInviteFinal = true
+				continue
+			}
+		}
+		return cancelResp, inviteFinal, hasInviteFinal, nil
+	}
+
+	buf := make([]byte, 65535)
+	interval := sipRetransmitInterval(cancelAttempt.Method, timeout, f.RetransmitInterval)
+	maxInterval := sipMaxRetransmitInterval(cancelAttempt.Method, timeout, f.MaxRetransmitInterval)
+	retransmits := 0
+	for !(hasCancelResp && hasInviteFinal) {
+		if !time.Now().Before(deadline) {
+			if hasInviteFinal {
+				return cancelResp, inviteFinal, true, nil
+			}
+			return cancelResp, SIPResponse{}, false, context.DeadlineExceeded
+		}
+		readInterval := time.Until(deadline)
+		if !hasCancelResp && shouldSIPRetransmit(retransmits, f.MaxRetransmits) && interval < readInterval {
+			readInterval = interval
+		}
+		if err := conn.SetReadDeadline(nextSIPReadDeadline(deadline, readInterval)); err != nil {
+			f.closeConnLocked()
+			return cancelResp, inviteFinal, hasInviteFinal, err
+		}
+		n, readErr := conn.Read(buf)
+		if readErr != nil {
+			if hasInviteFinal {
+				return cancelResp, inviteFinal, true, nil
+			}
+			if ctx.Err() != nil {
+				return cancelResp, SIPResponse{}, false, ctx.Err()
+			}
+			if isSIPTimeout(readErr) && time.Now().Before(deadline) {
+				if !hasCancelResp && shouldSIPRetransmit(retransmits, f.MaxRetransmits) {
+					if writeErr := f.writeConn(conn, time.Until(deadline), wire); writeErr != nil {
+						f.closeConnLocked()
+						return cancelResp, SIPResponse{}, false, writeErr
+					}
+					retransmits++
+					interval = nextSIPRetransmitInterval(interval, maxInterval)
+				}
+				continue
+			}
+			f.closeConnLocked()
+			return cancelResp, SIPResponse{}, false, readErr
+		}
+		raw := buf[:n]
+		if !isSIPResponseWire(raw) {
+			if _, handleErr := f.handleIncomingWireLocked(ctx, conn, raw); handleErr != nil {
+				return cancelResp, inviteFinal, hasInviteFinal, handleErr
+			}
+			continue
+		}
+		resp, parseErr := ParseSIPResponse(raw)
+		if parseErr != nil {
+			return cancelResp, inviteFinal, hasInviteFinal, parseErr
+		}
+		if sipResponseMatchesRequest(resp, cancelAttempt) && !isSIPProvisionalResponse(resp.StatusCode) {
+			cancelResp = resp
+			hasCancelResp = true
+			continue
+		}
+		if sipResponseMatchesRequest(resp, inviteRef) && !isSIPProvisionalResponse(resp.StatusCode) {
+			inviteFinal = resp
+			hasInviteFinal = true
+			continue
+		}
+	}
+	return cancelResp, inviteFinal, hasInviteFinal, nil
 }
 
 func (f *WireSIPFlow) roundTripRelatedStreamRequestLocked(ctx context.Context, conn net.Conn, reader *bufio.Reader, timeout time.Duration, parent, related SIPRequestMessage) (SIPResponse, bool, error) {

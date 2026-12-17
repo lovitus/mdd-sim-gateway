@@ -263,6 +263,19 @@ func (c failingManagementClient) request(context.Context, *localManagementEdit) 
 	return localManagementState{}, c.err
 }
 
+type hardwareControlBootstrapClient struct {
+	reqErr error
+	boot   localBootstrapResponse
+}
+
+func (c *hardwareControlBootstrapClient) request(context.Context, *localManagementEdit) (localManagementState, error) {
+	return localManagementState{}, c.reqErr
+}
+
+func (c *hardwareControlBootstrapClient) bootstrap(context.Context) (localBootstrapResponse, error) {
+	return c.boot, nil
+}
+
 func TestInstalledServiceGUIElevatedAdminFallbackAndBoundary(t *testing.T) {
 	installedPath := filepath.Join(t.TempDir(), "config.json")
 	installedImage := filepath.Join(filepath.Dir(installedPath), "mdd-agent.exe")
@@ -303,17 +316,13 @@ func TestInstalledServiceGUIElevatedAdminFallbackAndBoundary(t *testing.T) {
 		t.Fatalf("timed out waiting for window text %q; got:\n%s", substr, snapshot.String())
 	}
 
-	t.Run("elevated-exact-service-fallback", func(t *testing.T) {
+	t.Run("hardware-control-bootstrap-opens-workspace-without-config-load", func(t *testing.T) {
 		application := test.NewApp()
 		defer application.Quit()
-		window := application.NewWindow("Elevated Fallback")
+		window := application.NewWindow("HardwareControl Bootstrap")
 		defer window.Close()
 
-		expectedCfg := testConfig(t)
-		expectedCfg.Agent.ID = "win-agent-elevated-fallback"
-		expectedCfg.configPath = installedPath
-
-		var targetChecked, configLoaded atomic.Int32
+		var configLoaded atomic.Int32
 		type startCall struct {
 			cfg    config
 			path   string
@@ -321,23 +330,24 @@ func TestInstalledServiceGUIElevatedAdminFallbackAndBoundary(t *testing.T) {
 		}
 		started := make(chan startCall, 1)
 
+		bootClient := &hardwareControlBootstrapClient{
+			reqErr: pipeErr,
+			boot: localBootstrapResponse{
+				Version:          localManagementVersion,
+				Session:          "sess-hc-1",
+				AgentID:          "win-agent-hc",
+				PipeCapabilities: localPipeCapabilities{HardwareControl: true},
+			},
+		}
+
 		hooks := installedServiceGUIHooks{
 			installedService: func() (managementInstallation, error) { return installed, nil },
-			newClient:        func(managementInstallation) guiServiceClient { return failingManagementClient{err: pipeErr} },
-			isElevatedAdmin:  func() bool { return true },
-			checkTarget: func(path string, installing bool) error {
-				targetChecked.Add(1)
-				if installing || !sameWindowsPath(path, installedPath) {
-					return errors.New("unexpected target check")
-				}
-				return nil
-			},
-			loadConfig: func(path string) (config, error) {
+			newClient:        func(managementInstallation) guiServiceClient { return bootClient },
+			isElevatedAdmin:  func() bool { return false },
+			checkTarget:      func(string, bool) error { return errors.New("unexpected target check") },
+			loadConfig: func(string) (config, error) {
 				configLoaded.Add(1)
-				if !sameWindowsPath(path, installedPath) {
-					return config{}, errors.New("unexpected config path")
-				}
-				return expectedCfg, nil
+				return config{}, errors.New("unexpected config.json load")
 			},
 			relaunchElevated: func() error { return errors.New("unexpected relaunch") },
 		}
@@ -356,18 +366,62 @@ func TestInstalledServiceGUIElevatedAdminFallbackAndBoundary(t *testing.T) {
 
 		select {
 		case got := <-started:
-			if got.client != nil {
-				t.Fatal("elevated fallback must attach with nil serviceClient (loopback standaloneLocalOpsClient)")
+			if got.client == nil {
+				t.Fatal("HardwareControl bootstrap must stay bound to the Named Pipe client")
 			}
-			if !sameWindowsPath(got.path, installedPath) || got.cfg.Agent.ID != expectedCfg.Agent.ID {
-				t.Fatalf("unexpected fallback start payload: path=%q agent=%q", got.path, got.cfg.Agent.ID)
+			if !sameWindowsPath(got.path, installedPath) || got.cfg.Agent.ID != "win-agent-hc" || got.cfg.Agent.ServerURL != "" {
+				t.Fatalf("unexpected HardwareControl bootstrap start payload: path=%q agent=%q server=%q", got.path, got.cfg.Agent.ID, got.cfg.Agent.ServerURL)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("ELEVATED_FALLBACK: elevated administrator launching exact service GUI stayed blocked instead of opening workspace")
+			t.Fatal("HARDWARE_CONTROL_BOOTSTRAP: delegated HardwareControl client stayed blocked instead of opening workspace via /v1/local/bootstrap")
 		}
-		if targetChecked.Load() != 1 || configLoaded.Load() != 1 {
-			t.Fatalf("expected 1 target check and 1 config load, got target=%d load=%d", targetChecked.Load(), configLoaded.Load())
+		if configLoaded.Load() != 0 {
+			t.Fatalf("HardwareControl bootstrap must never read config.json directly, got load=%d", configLoaded.Load())
 		}
+	})
+
+	t.Run("elevated-pipe-failure-never-falls-back-to-loopback-config", func(t *testing.T) {
+		application := test.NewApp()
+		defer application.Quit()
+		window := application.NewWindow("Elevated Pipe Failure")
+		defer window.Close()
+
+		var configLoaded, startCalled atomic.Int32
+		hooks := installedServiceGUIHooks{
+			installedService: func() (managementInstallation, error) { return installed, nil },
+			newClient:        func(managementInstallation) guiServiceClient { return failingManagementClient{err: pipeErr} },
+			isElevatedAdmin:  func() bool { return true },
+			checkTarget:      func(string, bool) error { return nil },
+			loadConfig: func(string) (config, error) {
+				configLoaded.Add(1)
+				return config{}, nil
+			},
+			relaunchElevated: func() error { return errors.New("unexpected relaunch") },
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var handled bool
+		doFyneUIAndWait(func() {
+			handled = showInstalledServiceGUIWithHooks(ctx, window, "", func(config, string, guiServiceClient) {
+				startCalled.Add(1)
+			}, hooks)
+		})
+		if !handled {
+			t.Fatal("installed service unexpectedly fell through to setup")
+		}
+
+		waitForWindowText(t, window, "原服务正在运行；本机管理连接未成功。")
+		if configLoaded.Load() != 0 || startCalled.Load() != 0 {
+			t.Fatalf("elevated pipe failure must fail closed without reading config.json or loopback bypass: load=%d start=%d", configLoaded.Load(), startCalled.Load())
+		}
+		doFyneUIAndWait(func() {
+			for _, obj := range test.LaidOutObjects(window.Content()) {
+				if btn, ok := obj.(*widget.Button); ok && btn.Text == "以管理员身份打开" && !btn.Hidden {
+					t.Fatal("already-elevated process must not show UAC relaunch button")
+				}
+			}
+		})
 	})
 
 	t.Run("elevated-mismatched-binary-refused", func(t *testing.T) {

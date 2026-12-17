@@ -12,7 +12,7 @@ $serviceName = "MddAgent"
 $candidate = [IO.Path]::GetFullPath($CandidateDirectory)
 $installRoot = [IO.Path]::GetFullPath($InstallRoot)
 $configPath = [IO.Path]::GetFullPath($ConfigPath)
-$required = @("mdd-agent.exe", "MDD Agent.exe", "mdd-call-audio-helper.exe", "BUILD.txt", "README.txt", "SHA256SUMS")
+$required = @("mdd-agent.exe", "MDD Agent.exe", "mdd-call-audio-helper.exe", "mdd-local-vowifi-helper.exe", "mdd-local-vowifi-source.tar.gz", "BUILD.txt", "README.txt", "SHA256SUMS")
 
 function Hash([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
 function Wait-State([string]$State, [int]$Seconds = 45) {
@@ -75,11 +75,135 @@ function Assert-Candidate {
     }
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "Agent config is missing" }
     $manifest = Get-Content -Raw -LiteralPath (Join-Path $candidate "SHA256SUMS")
+    $listed = @{}
     foreach ($line in ($manifest -split "`r?`n" | Where-Object { $_.Trim() })) {
         $parts = $line -split "\s+", 2
         if ($parts.Count -ne 2) { throw "invalid SHA256SUMS entry" }
-        $path = Join-Path $candidate $parts[1].TrimStart("*")
+        $rel = $parts[1].TrimStart("*") -replace '^\./', '' -replace '/', '\'
+        $listed[$rel.ToLowerInvariant()] = $true
+        $path = Join-Path $candidate $rel
         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Hash $path) -ne $parts[0].ToLowerInvariant()) { throw "candidate hash mismatch: $($parts[1])" }
+    }
+    foreach ($exe in Get-ChildItem -LiteralPath $candidate -Recurse -File -Filter "*.exe") {
+        $rel = $exe.FullName.Substring($candidate.Length).TrimStart("\").ToLowerInvariant()
+        if (-not $listed.ContainsKey($rel)) { throw "candidate executable is missing from SHA256SUMS: $rel" }
+    }
+}
+function Assert-RollbackSafe([string]$TargetImagePath, [string]$StateDir, [string]$InspectExe = "", [switch]$PreStop) {
+    if ($TargetImagePath -match '^\s*"([^"]+)"') { $targetExe = $Matches[1] }
+    elseif ($TargetImagePath -match '^\s*(\S+)') { $targetExe = $Matches[1] }
+    else { throw "rollback target executable could not be parsed from ImagePath" }
+
+    $reasons = @()
+    $inspectedByBinary = $false
+    if ($InspectExe -and (Test-Path -LiteralPath $InspectExe -PathType Leaf)) {
+        $savedLastExit = $global:LASTEXITCODE
+        $hadNativePref = Test-Path Variable:\PSNativeCommandUseErrorActionPreference
+        $savedNativePref = if ($hadNativePref) { $PSNativeCommandUseErrorActionPreference } else { $false }
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $inspectArgs = @("state-has-unresolved-local", "-state-dir", $StateDir)
+            if ($PreStop) { $inspectArgs += "-allow-locked-euicc-db" }
+            $inspectOut = & $InspectExe @inspectArgs 2>$null
+            $inspectExit = $LASTEXITCODE
+            if ($inspectExit -eq 0 -and $inspectOut) {
+                $inspectDoc = ($inspectOut -join "`n") | ConvertFrom-Json -ErrorAction Stop
+                $inspectedByBinary = $true
+                if ($inspectDoc -and $inspectDoc.unresolved -eq $true) {
+                    if ($inspectDoc.reasons) {
+                        foreach ($r in @($inspectDoc.reasons)) { $reasons += [string]$r }
+                    } else {
+                        $reasons += "durable local/eUICC state has unresolved items"
+                    }
+                }
+            }
+        } catch {
+            $inspectedByBinary = $false
+        } finally {
+            if ($hadNativePref) { $PSNativeCommandUseErrorActionPreference = $savedNativePref }
+            $global:LASTEXITCODE = $savedLastExit
+        }
+    }
+
+    if (-not $inspectedByBinary) {
+        $modesFile = Join-Path $StateDir "reader-modes.json"
+        if (Test-Path -LiteralPath $modesFile -PathType Leaf) {
+            try {
+                $modesDoc = Get-Content -Raw -LiteralPath $modesFile | ConvertFrom-Json -ErrorAction Stop
+                if ($modesDoc -and $modesDoc.readers) {
+                    foreach ($prop in $modesDoc.readers.PSObject.Properties) {
+                        $mode = [string]$prop.Value.mode
+                        if ($mode -and $mode -ne "shared") {
+                            $reasons += "reader '$($prop.Name)' is in mode '$mode'"
+                        }
+                    }
+                }
+            } catch {
+                $reasons += "reader-modes.json is unreadable"
+            }
+        }
+        $leasesFile = Join-Path $StateDir "local-call-leases.json"
+        if (Test-Path -LiteralPath $leasesFile -PathType Leaf) {
+            try {
+                $leasesDoc = Get-Content -Raw -LiteralPath $leasesFile | ConvertFrom-Json -ErrorAction Stop
+                if ($leasesDoc -and $leasesDoc.leases) {
+                    foreach ($prop in $leasesDoc.leases.PSObject.Properties) {
+                        $leaseState = [string]$prop.Value.state
+                        if ($leaseState -in @("active", "uncertain")) {
+                            $reasons += "local call lease '$($prop.Name)' is '$leaseState'"
+                        }
+                    }
+                }
+            } catch {
+                $reasons += "local-call-leases.json is unreadable"
+            }
+        }
+        $deletionsFile = Join-Path $StateDir "local-esim-deletions.json"
+        if (Test-Path -LiteralPath $deletionsFile -PathType Leaf) {
+            try {
+                $delsDoc = Get-Content -Raw -LiteralPath $deletionsFile | ConvertFrom-Json -ErrorAction Stop
+                if ($delsDoc -and $delsDoc.deletions) {
+                    foreach ($prop in $delsDoc.deletions.PSObject.Properties) {
+                        $delState = [string]$prop.Value.state
+                        $notifs = @($prop.Value.notifications)
+                        if ($delState -in @("pending", "unknown") -or $notifs.Count -eq 0) {
+                            $reasons += "local eSIM deletion '$($prop.Name)' is unresolved ('$delState')"
+                        }
+                    }
+                }
+            } catch {
+                $reasons += "local-esim-deletions.json is unreadable"
+            }
+        }
+        $downloadsFile = Join-Path $StateDir "euicc-downloads.db"
+        if (Test-Path -LiteralPath $downloadsFile -PathType Leaf) {
+            $reasons += "euicc-downloads.db present and unresolved eUICC download state could not be verified"
+        }
+    }
+    if ($reasons.Count -eq 0) { return }
+
+    $supported = $false
+    if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
+        $savedLastExit = $global:LASTEXITCODE
+        $hadNativePref = Test-Path Variable:\PSNativeCommandUseErrorActionPreference
+        $savedNativePref = if ($hadNativePref) { $PSNativeCommandUseErrorActionPreference } else { $false }
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $capOutput = & $targetExe capabilities 2>$null
+            $capExit = $LASTEXITCODE
+            if ($capExit -eq 0 -and $capOutput) {
+                $caps = ($capOutput -join "`n") | ConvertFrom-Json -ErrorAction Stop
+                if ($caps -and $caps.reader_modes -eq $true -and $caps.euicc_downloads -eq $true) { $supported = $true }
+            }
+        } catch {
+            $supported = $false
+        } finally {
+            if ($hadNativePref) { $PSNativeCommandUseErrorActionPreference = $savedNativePref }
+            $global:LASTEXITCODE = $savedLastExit
+        }
+    }
+    if (-not $supported) {
+        throw "rollback refused: target binary lacks local reader-mode/eUICC-download support while durable local state exists ($($reasons -join '; ')); resolve local eSIM/reader state first"
     }
 }
 function Assert-ReleaseMatchesCandidate([string]$ReleaseDirectory) {
@@ -114,7 +238,23 @@ if ($Action -eq "Rollback") {
     if (-not (Test-Path -LiteralPath $previousImagePathFile -PathType Leaf)) { throw "rollback ImagePath receipt is missing" }
     $previousImagePath = (Get-Content -Raw -LiteralPath $previousImagePathFile).Trim()
     if (-not $previousImagePath) { throw "rollback ImagePath receipt is empty" }
+    $stateDir = Join-Path (Split-Path -Parent $configPath) "state"
+    $inspectExe = Join-Path $candidate "mdd-agent.exe"
+    Assert-RollbackSafe $previousImagePath $stateDir $inspectExe -PreStop
     Stop-ExactAgent
+    # Re-run full durability preflight AFTER stopping the active candidate and BEFORE mutating ImagePath.
+    try {
+        Assert-RollbackSafe $previousImagePath $stateDir $inspectExe
+    } catch {
+        $preflightFailure = $_.Exception.Message
+        try {
+            Start-Service -Name $serviceName
+            Wait-State "Running"
+        } catch {
+            throw "rollback refused after stop and failed to restore running service ($($_.Exception.Message)): $preflightFailure"
+        }
+        throw $preflightFailure
+    }
     Set-ServiceImagePath $previousImagePath
     Start-Service -Name $serviceName
     Wait-State "Running"
@@ -150,8 +290,11 @@ try {
     Assert-RunningAgent (Join-Path $release "mdd-agent.exe")
 } catch {
     $deploymentFailure = $_.Exception.Message
-    # Never replace ImagePath / restart while candidate ownership is uncertain.
+    # Never replace ImagePath / restart while candidate ownership is uncertain
+    # or if candidate created durable local/eUICC state incompatible with $current.
     try { Stop-ExactAgent } catch { throw "rollback blocked because candidate stop is unconfirmed: $($_.Exception.Message); deployment failure: $deploymentFailure" }
+    $stateDir = Join-Path (Split-Path -Parent $configPath) "state"
+    try { Assert-RollbackSafe $current $stateDir (Join-Path $release "mdd-agent.exe") } catch { throw "rollback blocked after candidate stop because durable state is incompatible with previous binary: $($_.Exception.Message); deployment failure: $deploymentFailure" }
     Set-ServiceImagePath $current
     Start-Service -Name $serviceName
     Wait-State "Running"

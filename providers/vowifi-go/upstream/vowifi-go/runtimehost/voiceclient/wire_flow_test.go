@@ -2056,12 +2056,16 @@ func TestWireSIPFlowMixedTransportPortUSAndEphemeralPortC(t *testing.T) {
 	portUS := reserveTestUDPPort(t)
 	received := make(chan string, 4)
 	flow := &WireSIPFlow{
-		Network:             "tcp4",
-		ServerAddr:          tcpListener.Addr().String(),
-		LocalAddr:           "127.0.0.1:0",
-		Timeout:             time.Second,
-		ListenContext:       func(ctx context.Context, network, addr string) (net.Listener, error) { return (&net.ListenConfig{}).Listen(ctx, network, addr) },
-		ListenPacketContext: func(ctx context.Context, network, addr string) (net.PacketConn, error) { return (&net.ListenConfig{}).ListenPacket(ctx, network, addr) },
+		Network:    "tcp4",
+		ServerAddr: tcpListener.Addr().String(),
+		LocalAddr:  "127.0.0.1:0",
+		Timeout:    time.Second,
+		ListenContext: func(ctx context.Context, network, addr string) (net.Listener, error) {
+			return (&net.ListenConfig{}).Listen(ctx, network, addr)
+		},
+		ListenPacketContext: func(ctx context.Context, network, addr string) (net.PacketConn, error) {
+			return (&net.ListenConfig{}).ListenPacket(ctx, network, addr)
+		},
 		IncomingHandler: SIPIncomingRequestHandlerFunc(func(_ context.Context, req SIPIncomingRequest) []SIPIncomingResponse {
 			callID := ""
 			if vals := req.Headers["Call-ID"]; len(vals) > 0 {

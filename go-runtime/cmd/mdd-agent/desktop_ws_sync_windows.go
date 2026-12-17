@@ -164,6 +164,10 @@ func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
 	var newSMS []providermessages.Record
 	var newIncoming []incomingCallItem
 
+	var onNewSMS func(coreNotifyScope, providermessages.Record)
+	var onIncoming func(coreNotifyScope, []incomingCallItem)
+	var allIncoming []incomingCallItem
+	var scope coreNotifyScope
 	e.mu.Lock()
 	e.lastSnapshotAt = snap.At
 	if e.lastSnapshotAt.IsZero() {
@@ -185,14 +189,24 @@ func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
 	if snap.Messages != nil {
 		newSMS = e.mergeMessagesLocked(snap.Messages)
 	}
+	allIncoming = e.collectIncomingCallsLocked()
 	newIncoming = e.detectIncomingCallsLocked()
+	onNewSMS = e.onCoreNewSMS
+	onIncoming = e.onCoreIncoming
+	scope = e.coreScopeLocked()
 	e.mu.Unlock()
 
 	for _, msg := range newSMS {
 		e.notifyIncomingSMS(msg)
+		if onNewSMS != nil {
+			onNewSMS(scope, msg)
+		}
 	}
 	for _, call := range newIncoming {
 		e.notifyIncomingCall(call)
+	}
+	if onIncoming != nil {
+		onIncoming(scope, allIncoming)
 	}
 	e.emitChange()
 }
@@ -306,6 +320,7 @@ func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
 			key := "vowifi:" + lp.LineID + ":" + lp.Incoming.CallID
 			seenVoWiFi[key] = struct{}{}
 			out = append(out, incomingCallItem{
+				Source:         "core",
 				EventKey:       key,
 				Mode:           "vowifi",
 				LineID:         lp.LineID,
@@ -325,6 +340,7 @@ func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
 			}
 			line := lineByID[lineID]
 			out = append(out, incomingCallItem{
+				Source:         "core",
 				EventKey:       key,
 				Mode:           "vowifi",
 				LineID:         lineID,
@@ -342,6 +358,7 @@ func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
 		}
 		line := lineByID[cc.LineID]
 		out = append(out, incomingCallItem{
+			Source:               "core",
 			EventKey:             "cellular:" + cc.IncomingEventID,
 			Mode:                 "cellular",
 			LineID:               cc.LineID,

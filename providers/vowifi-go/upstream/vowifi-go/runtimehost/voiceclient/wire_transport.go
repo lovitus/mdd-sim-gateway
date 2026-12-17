@@ -1316,11 +1316,17 @@ func parseSIPHeaders(lines []string) (map[string][]string, error) {
 }
 
 func readSIPStreamMessage(r *bufio.Reader) ([]byte, error) {
+	raw, _, err := readSIPStreamMessageBoundary(r)
+	return raw, err
+}
+
+func readSIPStreamMessageBoundary(r *bufio.Reader) ([]byte, bool, error) {
 	var raw []byte
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
-			return nil, err
+			partial := len(raw) > 0 || len(line) > 0
+			return nil, partial, err
 		}
 		if len(raw) == 0 && isSIPBlankLine(line) {
 			continue
@@ -1332,24 +1338,24 @@ func readSIPStreamMessage(r *bufio.Reader) ([]byte, error) {
 	}
 	headers, _, err := splitSIPMessage(raw)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	parsed, err := parseSIPHeaders(splitHeaderLines(headers)[1:])
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	n, ok, err := strictContentLength(parsed)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	if ok && n > 0 {
 		body := make([]byte, n)
 		if _, err := io.ReadFull(r, body); err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		raw = append(raw, body...)
 	}
-	return raw, nil
+	return raw, false, nil
 }
 
 func isSIPBlankLine(line []byte) bool {

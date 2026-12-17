@@ -56,20 +56,20 @@ func selfSignedCertForTest(t *testing.T, dnsNames ...string) tls.Certificate {
 }
 
 type fakeSMTPServer struct {
-	ln           net.Listener
-	cert         tls.Certificate
-	implicitTLS  bool
+	ln            net.Listener
+	cert          tls.Certificate
+	implicitTLS   bool
 	allowSTARTTLS bool
-	authMode     string // "PLAIN" | "LOGIN"
-	wantUser     string
-	wantPass     string
+	authMode      string // "PLAIN" | "LOGIN"
+	wantUser      string
+	wantPass      string
 
-	mu            sync.Mutex
-	sawAuth       bool
+	mu             sync.Mutex
+	sawAuth        bool
 	sawCredentials bool
-	mailFrom      string
-	rcptTo        []string
-	rawData       string
+	mailFrom       string
+	rcptTo         []string
+	rawData        string
 }
 
 func startFakeSMTP(t *testing.T, implicitTLS, allowSTARTTLS bool, authMode, user, pass string) *fakeSMTPServer {

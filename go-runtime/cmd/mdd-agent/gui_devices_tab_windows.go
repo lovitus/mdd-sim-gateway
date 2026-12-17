@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -89,15 +90,17 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 		devDigests = append(devDigests, item)
 	}
 	sigBytes, _ := json.Marshal(struct {
-		Authenticated bool                   `json:"authenticated"`
-		LocalStatus   *localStatusResponse   `json:"local_status,omitempty"`
-		LocalErr      string                 `json:"local_err,omitempty"`
-		Devices       []renderedDeviceDigest `json:"devices,omitempty"`
+		Authenticated bool                      `json:"authenticated"`
+		LocalStatus   *localStatusResponse      `json:"local_status,omitempty"`
+		LocalErr      string                    `json:"local_err,omitempty"`
+		Devices       []renderedDeviceDigest    `json:"devices,omitempty"`
+		LocalVoWiFi   []localVoWiFiSessionState `json:"local_vowifi,omitempty"`
 	}{
 		Authenticated: st.Authenticated,
 		LocalStatus:   ls,
 		LocalErr:      lsErr,
 		Devices:       devDigests,
+		LocalVoWiFi:   ws.localVoWiFiStates(),
 	})
 	sig := string(sigBytes)
 	ws.mu.Lock()
@@ -110,28 +113,133 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 		return
 	}
 
-	// 1. Local Readers + Core Reader/SIM PIN controls.
+	// 1. Local Readers + Per-Reader Mode Switcher + Local VoWiFi + SIM PIN controls.
+	localVoWiFiByReader := make(map[string]localVoWiFiSessionState)
+	for _, lv := range ws.localVoWiFiStates() {
+		localVoWiFiByReader[lv.ReaderName] = lv
+	}
+	hwControlAllowed := ls != nil && ls.PipeCapabilities.HardwareControl
 	readerObjs := []fyne.CanvasObject{}
 	if ls != nil {
 		if len(ls.Readers) == 0 {
 			readerObjs = append(readerObjs, guiLabel("本机 PC/SC 暂未检测到读卡器", false))
 		}
 		for _, r := range ls.Readers {
-			cardSummary := "未插卡"
-			if r.CardPresent {
-				cardSummary = fmt.Sprintf("已插卡 · ICCID: %s · 状态: %s", guiPresent(r.CardID), r.SharingState)
+			reader := r
+			modeText := "共享给 Core (Shared)"
+			if reader.SharingMode == readerModeLocal {
+				modeText = "本机独占 (Local)"
+			} else if reader.SharingMode == "quarantined" {
+				modeText = "模式文件损坏已隔离 (Quarantined)"
+			}
+			cardSummary := fmt.Sprintf("模式: %s · 未插卡", modeText)
+			if reader.CardPresent {
+				cardSummary = fmt.Sprintf("模式: %s · 已插卡 · ICCID: %s · 状态: %s",
+					modeText, middleRedactedICCID(guiPresent(reader.CardID)), reader.SharingState)
 			}
 			row := container.NewVBox(
-				guiLabel(r.ReaderName, true),
+				guiLabel(reader.ReaderName, true),
 				guiLabel(cardSummary, false),
 			)
-			if r.CardPresent && r.CardID != "" && st.Authenticated {
-				readerName := r.ReaderName
-				cardID := r.CardID
-				pinBtn := widget.NewButton("SIM PIN 解锁", func() {
+			actions := []fyne.CanvasObject{}
+			if hwControlAllowed && reader.SharingMode != "quarantined" {
+				if reader.SharingMode == readerModeLocal {
+					if ls.AgentState != "standalone_local" {
+						toSharedBtn := widget.NewButton("切回共享给 Core", func() {
+							ws.requestSwitchReaderMode(reader, readerModeShared)
+						})
+						actions = append(actions, toSharedBtn)
+					}
+					lv, running := localVoWiFiByReader[reader.ReaderName]
+					if running && lv.State != "stopped" {
+						lvSummary := fmt.Sprintf("本机 VoWiFi: %s (%s) · 出口: %s · IMEI: %s",
+							lv.State, firstNonEmpty(lv.Detail, lv.Code), guiPresent(lv.ProxyLabel), guiPresent(lv.IMEI))
+						imp := widget.MediumImportance
+						if lv.State == "registered" {
+							imp = widget.SuccessImportance
+						} else if lv.State == "permanent_failed" || lv.State == "pin_required" {
+							imp = widget.DangerImportance
+						} else {
+							imp = widget.WarningImportance
+						}
+						row.Add(guiStatus(lvSummary, imp))
+						if lv.State == "pin_required" {
+							localPINBtn := widget.NewButton("本机 SIM PIN 解锁", func() {
+								ws.showLocalSIMPINModal(reader)
+							})
+							localPINBtn.Importance = widget.WarningImportance
+							actions = append(actions, localPINBtn)
+						}
+						reconnBtn := widget.NewButton("重连本机 VoWiFi", func() {
+							ws.startLocalVoWiFiForReader(reader)
+						})
+						stopBtn := widget.NewButton("停止本机 VoWiFi", func() {
+							ws.stopLocalVoWiFiForReader(reader.ReaderName)
+						})
+						actions = append(actions, reconnBtn, stopBtn)
+					} else if reader.CardPresent {
+						startLVBtn := widget.NewButtonWithIcon("启动本机 VoWiFi", theme.MediaPlayIcon(), func() {
+							ws.startLocalVoWiFiForReader(reader)
+						})
+						startLVBtn.Importance = widget.HighImportance
+						actions = append(actions, startLVBtn)
+					}
+					esimJumpBtn := widget.NewButton("管理本机 eSIM", func() {
+						ws.openESIMTabForReader(reader.ReaderName)
+					})
+					actions = append(actions, esimJumpBtn)
+					// H2/M2: Retain visible retryable terminal lease confirmation whenever
+					// a call ended locally but service confirm_ended failed transiently.
+					if running && lv.PendingLeaseConfirmCallID != "" && lv.PendingLeaseConfirmInstID != 0 {
+						expectInst := lv.PendingLeaseConfirmInstID
+						expectCall := lv.PendingLeaseConfirmCallID
+						row.Add(guiStatus(fmt.Sprintf("通话已结束但核销本机通话锁待重试 (%s): %s",
+							expectCall, guiPresent(lv.PendingLeaseConfirmErr)), widget.DangerImportance))
+						retryConfirmBtn := widget.NewButton("重试确认释放通话锁", func() {
+							rName := reader.ReaderName
+							ws.launchBG(func(baseCtx context.Context) {
+								ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+								defer cancel()
+								if err := ws.localVoWiFi.RetryConfirmCallLease(ctx, rName, expectInst, expectCall); err != nil {
+									ws.setCallStatus("重试核销本机通话锁失败：" + err.Error())
+								} else {
+									ws.setCallStatus("已确认释放本机通话锁")
+								}
+								ws.refreshLocalStatusNow(ctx)
+								ws.scheduleRender()
+							})
+						})
+						retryConfirmBtn.Importance = widget.WarningImportance
+						actions = append(actions, retryConfirmBtn)
+					}
+					// H2: Explicit post-restart reconciliation button when a durable
+					// uncertain call lease exists and no live call is attached.
+					if reader.CallLeaseState == "uncertain" && (!running || lv.ActiveCall == nil) {
+						row.Add(guiStatus(fmt.Sprintf("存在未确认通话锁 (%s) — 需核对通话已结束后手动核销", guiPresent(reader.CallLeaseOperationID)), widget.DangerImportance))
+						reconcileBtn := widget.NewButton("清除未确认通话锁", func() {
+							ws.showReconcileUncertainLeaseModal(reader)
+						})
+						reconcileBtn.Importance = widget.DangerImportance
+						actions = append(actions, reconcileBtn)
+					}
+				} else {
+					toLocalBtn := widget.NewButtonWithIcon("切换为本机独占 (Local)", theme.ComputerIcon(), func() {
+						ws.requestSwitchReaderMode(reader, readerModeLocal)
+					})
+					toLocalBtn.Importance = widget.HighImportance
+					actions = append(actions, toLocalBtn)
+				}
+			}
+			if reader.CardPresent && reader.CardID != "" && st.Authenticated && reader.SharingMode != readerModeLocal {
+				readerName := reader.ReaderName
+				cardID := reader.CardID
+				pinBtn := widget.NewButton("Core SIM PIN 解锁", func() {
 					ws.showSIMPINModal(cardID, readerName, "")
 				})
-				row.Add(container.NewHBox(pinBtn))
+				actions = append(actions, pinBtn)
+			}
+			if len(actions) > 0 {
+				row.Add(container.NewHBox(actions...))
 			}
 			row.Add(widget.NewSeparator())
 			readerObjs = append(readerObjs, row)
@@ -252,7 +360,6 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 
 	// 3. USB/IP Raw Mode card.
 	usbipObjs := []fyne.CanvasObject{}
-	hwControlAllowed := ls != nil && ls.PipeCapabilities.HardwareControl
 	if ls != nil {
 		for _, m := range ls.Modems {
 			if m.Mode != "raw" && !m.RawSourceActive {
@@ -538,4 +645,132 @@ func (ws *windowsDesktopWorkspace) runDeviceAction(op func(context.Context) erro
 			ws.renderNow()
 		})
 	})
+}
+
+func (ws *windowsDesktopWorkspace) requestSwitchReaderMode(reader localReaderStatus, targetMode string) {
+	if targetMode == readerModeShared && ws.localVoWiFi != nil && ws.localVoWiFi.HasActiveOrUncertainCall(reader.ReaderName) {
+		ws.deviceStatusLbl.SetText("当前读卡器存在本机活跃或未确认挂断的通话，请先挂断后再切回共享模式")
+		return
+	}
+	msg := fmt.Sprintf("正在将 %s 切换为 %s 模式…", reader.ReaderName, targetMode)
+	ws.runDeviceAction(func(ctx context.Context) error {
+		ops := ws.getLocalOps()
+		if ops == nil {
+			return errors.New("本机管理通道不可用")
+		}
+		if targetMode == readerModeShared && ws.localVoWiFi != nil {
+			if stopErr := ws.localVoWiFi.StopReaderChecked(reader.ReaderName); stopErr != nil {
+				return stopErr
+			}
+		}
+		req := readerModeSwitchRequest{
+			ReaderName: reader.ReaderName,
+			Mode:       targetMode,
+		}
+		// Shared -> Local detachment is strictly authorized server-side by Core
+		// via the negotiated reader-detach-v1 transaction initiated by mdd-agent.
+		if _, err := ops.SetReaderMode(ctx, req); err != nil {
+			return err
+		}
+		if targetMode == readerModeLocal {
+			ws.mu.Lock()
+			ws.selectedESIMReader = reader.ReaderName
+			ws.mu.Unlock()
+			ws.refreshESIMInventoryAsync(reader.ReaderName, false)
+		}
+		return nil
+	}, msg)
+}
+
+func (ws *windowsDesktopWorkspace) startLocalVoWiFiForReader(reader localReaderStatus) {
+	if ws.localVoWiFi == nil {
+		return
+	}
+	ws.localVoWiFi.StartReader(reader)
+}
+
+func (ws *windowsDesktopWorkspace) stopLocalVoWiFiForReader(readerName string) {
+	if ws.localVoWiFi == nil {
+		return
+	}
+	ws.launchBG(func(context.Context) {
+		ws.localVoWiFi.StopReader(readerName)
+	})
+}
+
+func (ws *windowsDesktopWorkspace) openESIMTabForReader(readerName string) {
+	ws.mu.Lock()
+	ws.selectedESIMReader = readerName
+	ws.mu.Unlock()
+	if ws.tabsRef != nil && ws.esimTab != nil {
+		ws.tabsRef.Select(ws.esimTab)
+	}
+	ws.refreshESIMInventoryAsync(readerName, false)
+}
+
+func (ws *windowsDesktopWorkspace) showReconcileUncertainLeaseModal(reader localReaderStatus) {
+	if ws.ctrl == nil || ws.ctrl.window == nil {
+		return
+	}
+	msg := fmt.Sprintf("读卡器 %s 存在状态为 uncertain 的本机通话锁（操作 ID：%s）。\n\n仅在您已确认该通话在运营商侧已挂断结束时，才可清除该锁。确认清除吗？",
+		reader.ReaderName, guiPresent(reader.CallLeaseOperationID))
+	dialog.ShowConfirm("清除未确认通话锁", msg, func(confirmed bool) {
+		if !confirmed {
+			return
+		}
+		ws.runDeviceAction(func(ctx context.Context) error {
+			ops := ws.getLocalOps()
+			if ops == nil {
+				return errors.New("本机硬件通道不可用")
+			}
+			_, _, err := ops.UpdateCallLease(ctx, localCallLeaseRequest{
+				Action:      "reconcile_clear",
+				ReaderName:  reader.ReaderName,
+				OperationID: reader.CallLeaseOperationID,
+			})
+			return err
+		}, "正在清除未确认通话锁…")
+	}, ws.ctrl.window)
+}
+
+func (ws *windowsDesktopWorkspace) showLocalSIMPINModal(reader localReaderStatus) {
+	if ws.ctrl == nil || ws.ctrl.window == nil {
+		return
+	}
+	pinEntry := widget.NewPasswordEntry()
+	pinEntry.SetPlaceHolder("输入 4-8 位 SIM PIN（绝不持久化，不自动执行 PUK）")
+	dialog.ShowForm("本机 SIM PIN 解锁", "验证 PIN", "取消", []*widget.FormItem{
+		widget.NewFormItem("读卡器", guiLabel(reader.ReaderName, false)),
+		widget.NewFormItem("SIM PIN", pinEntry),
+	}, func(confirmed bool) {
+		if !confirmed {
+			pinEntry.SetText("")
+			return
+		}
+		pin := strings.TrimSpace(pinEntry.Text)
+		pinEntry.SetText("")
+		ws.runDeviceAction(func(ctx context.Context) error {
+			return ws.submitLocalSIMPINVerify(ctx, reader, pin)
+		}, "正在验证本机 SIM PIN…")
+	}, ws.ctrl.window)
+}
+
+func (ws *windowsDesktopWorkspace) submitLocalSIMPINVerify(ctx context.Context, reader localReaderStatus, pin string) error {
+	ops := ws.getLocalOps()
+	if ops == nil {
+		return errors.New("本机硬件通道不可用")
+	}
+	_, err := ops.VerifySIMPIN(ctx, localSIMPINVerifyRequest{
+		OperationID:         newDesktopOpID("local-pin-verify"),
+		ReaderName:          reader.ReaderName,
+		SessionGeneration:   reader.SessionGeneration,
+		OwnershipGeneration: reader.OwnershipGeneration,
+		CardID:              reader.CardID,
+		Action:              "verify",
+		PIN:                 pin,
+	})
+	if err == nil {
+		ws.startLocalVoWiFiForReader(reader)
+	}
+	return err
 }

@@ -17,6 +17,7 @@ var (
 	downloadRecordsBucket  = []byte("downloads")
 	downloadSchemaKey      = []byte("schema_version")
 	ErrDownloadConflict    = errors.New("eUICC download operation identity conflict")
+	ErrDownloadUnresolved  = errors.New("eUICC download already active or uncertain for EID")
 )
 
 type DownloadRecord struct {
@@ -29,18 +30,32 @@ type DownloadRecord struct {
 type DownloadStore struct{ db *bolt.DB }
 
 func OpenDownloadStore(path string, timeout time.Duration) (*DownloadStore, error) {
-	db, err := boltstore.Open(path, timeout, boltstore.Spec{
+	db, err := boltstore.Open(path, timeout, downloadStoreSpec())
+	if err != nil {
+		return nil, err
+	}
+	return &DownloadStore{db: db}, nil
+}
+
+// OpenDownloadStoreReadOnly opens an existing eUICC download database strictly
+// read-only with existing-schema validation and zero filesystem mutation.
+func OpenDownloadStoreReadOnly(path string, timeout time.Duration) (*DownloadStore, error) {
+	db, err := boltstore.OpenReadOnly(path, timeout, downloadStoreSpec())
+	if err != nil {
+		return nil, err
+	}
+	return &DownloadStore{db: db}, nil
+}
+
+func downloadStoreSpec() boltstore.Spec {
+	return boltstore.Spec{
 		Name:          "eUICC download",
 		SchemaVersion: downloadStoreSchema,
 		MetaBucket:    downloadMetadataBucket,
 		SchemaKey:     downloadSchemaKey,
 		Buckets:       [][]byte{downloadRecordsBucket},
 		RequireAbs:    true,
-	})
-	if err != nil {
-		return nil, err
 	}
-	return &DownloadStore{db: db}, nil
 }
 
 func (store *DownloadStore) Begin(record DownloadRecord) (DownloadRecord, bool, error) {
@@ -61,6 +76,18 @@ func (store *DownloadStore) Begin(record DownloadRecord) (DownloadRecord, bool, 
 				return ErrDownloadConflict
 			}
 			return nil
+		}
+		if err := bucket.ForEach(func(_, wire []byte) error {
+			var existing DownloadRecord
+			if json.Unmarshal(wire, &existing) != nil || validateDownloadRecord(existing) != nil {
+				return errors.New("invalid persisted eUICC download")
+			}
+			if existing.EID == record.EID && downloadUnresolved(existing.Job.State) {
+				return ErrDownloadUnresolved
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		wire, err := json.Marshal(record)
 		if err != nil {
@@ -140,6 +167,39 @@ func (store *DownloadStore) RecoverInterrupted(now time.Time) error {
 }
 
 func (store *DownloadStore) Close() error { return store.db.Close() }
+
+// HasUnresolved reports whether the durable download store contains any
+// non-terminal (queued, running, cancelling, or uncertain) download record.
+// When eid is non-empty, only records for that exact EID are matched.
+func (store *DownloadStore) HasUnresolved(eid string) (bool, error) {
+	if store == nil || store.db == nil {
+		return false, nil
+	}
+	unresolved := false
+	err := store.db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(downloadRecordsBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(_, wire []byte) error {
+			var record DownloadRecord
+			if json.Unmarshal(wire, &record) != nil || validateDownloadRecord(record) != nil {
+				return errors.New("invalid persisted eUICC download")
+			}
+			if eid != "" && record.EID != eid {
+				return nil
+			}
+			switch record.Job.State {
+			case agentlink.EUICCDownloadCompleted, agentlink.EUICCDownloadFailed, agentlink.EUICCDownloadCanceled:
+				return nil
+			default:
+				unresolved = true
+				return nil
+			}
+		})
+	})
+	return unresolved, err
+}
 
 func validateDownloadRecord(record DownloadRecord) error {
 	status := agentlink.EUICCDownloadCommand{

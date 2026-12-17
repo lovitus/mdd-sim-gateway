@@ -64,10 +64,20 @@ func (handler *Handler) Maintenance(parent context.Context, input DrainRequest, 
 		result.Code = "invalid_request"
 		return result, errors.New("invalid drain request")
 	}
+	// Rejections below happen before any provider is contacted: report every
+	// requested line as drain_not_dispatched so callers can prove no lease was
+	// acquired (a validated, complete result instead of an empty one).
+	notDispatched := func(code string, cause error) (DrainResult, error) {
+		result.Code = code
+		result.Lines = make([]DrainLineResult, 0, len(input.LineIDs))
+		for _, lineID := range input.LineIDs {
+			result.Lines = append(result.Lines, DrainLineResult{LineID: lineID, Code: "drain_not_dispatched"})
+		}
+		return result, cause
+	}
 	catalog, err := handler.catalog.Snapshot()
 	if err != nil || catalog.Revision != input.CatalogRevision {
-		result.Code = "catalog_revision_changed"
-		return result, errors.New("catalog revision changed")
+		return notDispatched("catalog_revision_changed", errors.New("catalog revision changed"))
 	}
 	known := make(map[string]struct{}, len(catalog.Lines))
 	for _, line := range catalog.Lines {
@@ -81,15 +91,14 @@ func (handler *Handler) Maintenance(parent context.Context, input DrainRequest, 
 			return result, errors.New("invalid drain line")
 		}
 		if _, found := known[lineID]; !found || (index > 0 && lineIDs[index-1] == lineID) {
-			result.Code = "unknown_or_duplicate_line"
-			return result, errors.New("unknown or duplicate drain line")
+			return notDispatched("unknown_or_duplicate_line", errors.New("unknown or duplicate drain line"))
 		}
 		if input.ExpectedGenerations != nil && input.ExpectedGenerations[lineID] == "" {
-			return result, errors.New("missing maintenance generation")
+			return notDispatched("invalid_generation_set", errors.New("missing maintenance generation"))
 		}
 	}
 	if input.ExpectedGenerations != nil && len(input.ExpectedGenerations) != len(lineIDs) {
-		return result, errors.New("invalid maintenance generation set")
+		return notDispatched("invalid_generation_set", errors.New("invalid maintenance generation set"))
 	}
 	ctx, cancel := context.WithTimeout(parent, 7*time.Second)
 	defer cancel()

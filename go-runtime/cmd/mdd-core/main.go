@@ -471,6 +471,10 @@ func run(ctx context.Context, settings config) error {
 		return fmt.Errorf("open line catalog: %w", err)
 	}
 	defer catalog.Close()
+	readerDetachJournal, err := core.OpenReaderDetachJournal(filepath.Join(filepath.Dir(settings.CatalogPath), "reader-detach-journal.json"))
+	if err != nil {
+		return fmt.Errorf("open reader detach journal: %w", err)
+	}
 	statusSampler, err := systemstatus.New(systemstatus.Config{
 		Context: ctx, DataPath: filepath.Dir(settings.CatalogPath),
 	})
@@ -1038,6 +1042,7 @@ func run(ctx context.Context, settings config) error {
 		core.WithAllowance(allowanceAPI),
 		core.WithEUICCProfiles(euiccProfiles),
 		core.WithLineCatalog(catalog, catalogAPI),
+		core.WithReaderDetachJournal(readerDetachJournal),
 		core.WithLineDiagnostics(store),
 		core.WithLineDeletion(lineDeletionAPI),
 		core.WithExitRecovery(runtimeReconciler.RecoveryHandler()),

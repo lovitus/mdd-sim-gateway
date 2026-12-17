@@ -45,6 +45,7 @@ func (e *desktopCommsEngine) StartCall(ctx context.Context, lineID, mode, rawCal
 	callID := newDesktopOpID("desktop-call")
 	startOpID := newDesktopOpID("desktop-call-start")
 	session := &activeCallSession{
+		Source:         "core",
 		Mode:           mode,
 		LineID:         line.ID,
 		ExpectedCardID: line.CardID,
@@ -76,7 +77,9 @@ func (e *desktopCommsEngine) AnswerIncoming(ctx context.Context, incoming incomi
 		return errors.New("已有通话在进行中")
 	}
 	playbackID, captureID := e.selectedPlayback, e.selectedCapture
+	e.markCallHandledLocked(incoming.CallID, incoming.EventKey)
 	session := &activeCallSession{
+		Source:         "core",
 		Mode:           incoming.Mode,
 		LineID:         incoming.LineID,
 		ExpectedCardID: incoming.ExpectedCardID,
@@ -340,6 +343,7 @@ func (e *desktopCommsEngine) reconcileAmbiguousCall(ctx context.Context, session
 }
 
 func (e *desktopCommsEngine) RejectIncoming(ctx context.Context, incoming incomingCallItem) error {
+	e.MarkCallHandled(incoming.CallID, incoming.EventKey)
 	e.mu.Lock()
 	auth := e.authenticated
 	e.mu.Unlock()
@@ -376,15 +380,25 @@ func (e *desktopCommsEngine) RejectIncoming(ctx context.Context, incoming incomi
 }
 
 func (e *desktopCommsEngine) SendDTMF(ctx context.Context, signal string) error {
+	return e.SendCallDTMF(ctx, "", "", signal)
+}
+
+func (e *desktopCommsEngine) SendCallDTMF(ctx context.Context, expectedLineID, expectedCallID, signal string) error {
 	signal = strings.ToUpper(strings.TrimSpace(signal))
 	if signal == "" {
 		return nil
 	}
+	expectedLineID = strings.TrimSpace(expectedLineID)
+	expectedCallID = strings.TrimSpace(expectedCallID)
 	e.mu.Lock()
 	session := e.activeCall
 	e.mu.Unlock()
 	if session == nil || session.Phase != "active" {
 		return errors.New("当前无进行中通话")
+	}
+	if (expectedLineID != "" && session.LineID != expectedLineID) ||
+		(expectedCallID != "" && session.CallID != expectedCallID) {
+		return errors.New("Core 通话标识不匹配，拒绝发送 DTMF")
 	}
 	var path string
 	var body any
@@ -408,23 +422,46 @@ func (e *desktopCommsEngine) SendDTMF(ctx context.Context, signal string) error 
 }
 
 func (e *desktopCommsEngine) setMutedSilent(muted bool) {
+	_ = e.SetCallMuted("", "", muted)
+}
+
+func (e *desktopCommsEngine) SetCallMuted(expectedLineID, expectedCallID string, muted bool) error {
+	expectedLineID = strings.TrimSpace(expectedLineID)
+	expectedCallID = strings.TrimSpace(expectedCallID)
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	session := e.activeCall
-	if session != nil {
-		session.Muted = muted
-		if session.Media != nil {
-			session.Media.SetMuted(muted)
-		}
+	if session == nil {
+		return errors.New("当前无进行中的 Core 通话")
 	}
-	e.mu.Unlock()
+	if (expectedLineID != "" && session.LineID != expectedLineID) ||
+		(expectedCallID != "" && session.CallID != expectedCallID) {
+		return errors.New("Core 通话标识不匹配，无法切换静音")
+	}
+	session.Muted = muted
+	if session.Media != nil {
+		session.Media.SetMuted(muted)
+	}
+	return nil
 }
 
 func (e *desktopCommsEngine) Hangup(ctx context.Context) error {
+	return e.HangupCall(ctx, "", "")
+}
+
+func (e *desktopCommsEngine) HangupCall(ctx context.Context, expectedLineID, expectedCallID string) error {
+	expectedLineID = strings.TrimSpace(expectedLineID)
+	expectedCallID = strings.TrimSpace(expectedCallID)
 	e.mu.Lock()
 	session := e.activeCall
 	if session == nil {
 		e.mu.Unlock()
 		return nil
+	}
+	if (expectedLineID != "" && session.LineID != expectedLineID) ||
+		(expectedCallID != "" && session.CallID != expectedCallID) {
+		e.mu.Unlock()
+		return errors.New("Core 通话标识不匹配，拒绝挂断")
 	}
 	if session.EndOpID == "" {
 		session.EndOpID = newDesktopOpID("desktop-call-end")

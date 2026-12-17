@@ -20,6 +20,12 @@ var operationBucket = []byte("operations-v1")
 var messageOutboxBucket = []byte("message-outbox-v1")
 var maintenanceBucket = []byte("maintenance-v1")
 var drainLeaseKey = []byte("apply-drain-lease")
+var cancelledLeaseBucket = []byte("maintenance-cancelled-v1")
+
+// errMaintenanceLeaseCancelled reports a BeginMaintenance for a lease that was
+// already terminally cancelled: that acquisition can never succeed.
+var errMaintenanceLeaseCancelled = errors.New("maintenance lease was cancelled")
+var errMaintenanceLeaseMismatch = errors.New("maintenance lease does not match")
 var paidMessageBucket = []byte("paid-message-operations-v1")
 
 type OperationRecord struct {
@@ -44,6 +50,10 @@ type OperationStore interface {
 	MaintenanceLease() (string, error)
 	BeginMaintenance(string) error
 	EndMaintenance(string) error
+	// CancelMaintenance atomically records leaseID as terminally cancelled and
+	// releases it if it is the active lease; a later BeginMaintenance for the
+	// same lease is refused. A different active lease is left untouched.
+	CancelMaintenance(string) error
 	LookupMessage(string) (MessageOperationRecord, bool, error)
 	ReserveMessage(string, MessageOperationRecord) error
 	CompleteMessage(string, vowifiipc.OperationResult, *vowifiipc.OperationError) error
@@ -61,6 +71,7 @@ type MemoryOperationStore struct {
 	records    map[string]OperationRecord
 	messages   map[string]providermessages.Event
 	drainLease string
+	cancelled  map[string]bool
 	paid       map[string]MessageOperationRecord
 }
 
@@ -141,6 +152,9 @@ func (store *MemoryOperationStore) MaintenanceLease() (string, error) {
 func (store *MemoryOperationStore) BeginMaintenance(leaseID string) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	if store.cancelled[leaseID] {
+		return errMaintenanceLeaseCancelled
+	}
 	if store.drainLease != "" && store.drainLease != leaseID {
 		return errors.New("another maintenance lease is active")
 	}
@@ -152,8 +166,22 @@ func (store *MemoryOperationStore) EndMaintenance(leaseID string) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if store.drainLease != leaseID {
-		return errors.New("maintenance lease does not match")
+		return errMaintenanceLeaseMismatch
 	}
+	store.drainLease = ""
+	return nil
+}
+
+func (store *MemoryOperationStore) CancelMaintenance(leaseID string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.drainLease != "" && store.drainLease != leaseID {
+		return errMaintenanceLeaseMismatch
+	}
+	if store.cancelled == nil {
+		store.cancelled = make(map[string]bool)
+	}
+	store.cancelled[leaseID] = true
 	store.drainLease = ""
 	return nil
 }
@@ -240,6 +268,9 @@ func OpenBoltOperationStore(path string) (*BoltOperationStore, error) {
 			return err
 		}
 		if _, err := tx.CreateBucketIfNotExists(maintenanceBucket); err != nil {
+			return err
+		}
+		if _, err := tx.CreateBucketIfNotExists(cancelledLeaseBucket); err != nil {
 			return err
 		}
 		paid, err := tx.CreateBucketIfNotExists(paidMessageBucket)
@@ -409,6 +440,9 @@ func (store *BoltOperationStore) MaintenanceLease() (string, error) {
 
 func (store *BoltOperationStore) BeginMaintenance(leaseID string) error {
 	return store.db.Update(func(tx *bolt.Tx) error {
+		if tx.Bucket(cancelledLeaseBucket).Get([]byte(leaseID)) != nil {
+			return errMaintenanceLeaseCancelled
+		}
 		bucket := tx.Bucket(maintenanceBucket)
 		current := string(bucket.Get(drainLeaseKey))
 		if current != "" && current != leaseID {
@@ -422,9 +456,26 @@ func (store *BoltOperationStore) EndMaintenance(leaseID string) error {
 	return store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(maintenanceBucket)
 		if string(bucket.Get(drainLeaseKey)) != leaseID {
-			return errors.New("maintenance lease does not match")
+			return errMaintenanceLeaseMismatch
 		}
 		return bucket.Delete(drainLeaseKey)
+	})
+}
+
+func (store *BoltOperationStore) CancelMaintenance(leaseID string) error {
+	return store.db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(maintenanceBucket)
+		current := string(bucket.Get(drainLeaseKey))
+		if current != "" && current != leaseID {
+			return errMaintenanceLeaseMismatch
+		}
+		if err := tx.Bucket(cancelledLeaseBucket).Put([]byte(leaseID), []byte{1}); err != nil {
+			return err
+		}
+		if current == leaseID {
+			return bucket.Delete(drainLeaseKey)
+		}
+		return nil
 	})
 }
 

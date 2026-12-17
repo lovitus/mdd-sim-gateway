@@ -21,9 +21,23 @@ type Backend interface {
 	VerifyAdapted(context.Context, Pair) error
 }
 
+type ParentGuard interface {
+	ReserveRaw(equipmentID, physicalOrAttachmentID string) error
+	ReleaseRaw(equipmentID string)
+}
+
+type pendingRawParentGuard interface {
+	CommitRaw(equipmentID string)
+}
+
+type unarmedRawParentGuard interface {
+	ReleaseUnarmedRaw(equipmentID string)
+}
+
 type Config struct {
 	Store        *Store
 	Backend      Backend
+	ParentGuard  ParentGuard
 	Interval     time.Duration
 	Now          func() time.Time
 	Capture      func(context.Context, string) (agentrawusb.Exporter, error)
@@ -36,6 +50,7 @@ type Config struct {
 type Controller struct {
 	store        *Store
 	backend      Backend
+	parentGuard  ParentGuard
 	interval     time.Duration
 	now          func() time.Time
 	capture      func(context.Context, string) (agentrawusb.Exporter, error)
@@ -45,7 +60,9 @@ type Controller struct {
 	logf         func(string, ...any)
 
 	mu        sync.Mutex
+	intentMu  sync.Mutex
 	exporters map[string]*heldCapture
+	inFlight  map[string]int
 	retries   map[string]retryState
 	wake      chan struct{}
 }
@@ -97,12 +114,32 @@ func New(config Config) (*Controller, error) {
 	if config.Logf == nil {
 		config.Logf = log.Printf
 	}
-	return &Controller{
-		store: config.Store, backend: config.Backend, interval: config.Interval, now: config.Now,
+	ctrl := &Controller{
+		store: config.Store, backend: config.Backend, parentGuard: config.ParentGuard,
+		interval: config.Interval, now: config.Now,
 		capture: config.Capture, adoptPending: config.AdoptPending, adopt: config.Adopt,
 		release: config.Release, logf: config.Logf,
-		exporters: map[string]*heldCapture{}, retries: map[string]retryState{}, wake: make(chan struct{}, 1),
-	}, nil
+		exporters: map[string]*heldCapture{}, inFlight: map[string]int{}, retries: map[string]retryState{}, wake: make(chan struct{}, 1),
+	}
+	if ctrl.parentGuard != nil {
+		snap, err := ctrl.store.Snapshot()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range snap.Captures {
+			hint := rec.PhysicalID
+			if hint == "" {
+				hint = rec.AttachmentID
+			}
+			if err := ctrl.parentGuard.ReserveRaw(rec.Pair.EquipmentID, hint); err != nil {
+				return nil, err
+			}
+			if pg, ok := ctrl.parentGuard.(pendingRawParentGuard); ok {
+				pg.CommitRaw(rec.Pair.EquipmentID)
+			}
+		}
+	}
+	return ctrl, nil
 }
 
 // Run is local level-triggered capture ownership. Core connectivity is not a
@@ -124,7 +161,10 @@ func (controller *Controller) Run(ctx context.Context) error {
 }
 
 func (controller *Controller) SetRaw(pair Pair) error {
-	if err := controller.store.SetRaw(pair); err != nil {
+	controller.intentMu.Lock()
+	err := controller.store.SetRaw(pair)
+	controller.intentMu.Unlock()
+	if err != nil {
 		return err
 	}
 	controller.signal()
@@ -132,11 +172,68 @@ func (controller *Controller) SetRaw(pair Pair) error {
 }
 
 func (controller *Controller) SetAdapted(pair Pair) error {
-	if err := controller.store.SetAdapted(pair, controller.now().UTC()); err != nil {
+	controller.intentMu.Lock()
+	err := controller.store.SetAdapted(pair, controller.now().UTC())
+	if err == nil {
+		controller.releaseUnarmedIfAdaptedLocked(pair.EquipmentID)
+	}
+	controller.intentMu.Unlock()
+	if err != nil {
 		return err
 	}
 	controller.signal()
 	return nil
+}
+
+// ReconcileOnce runs a single reconciliation pass (used by callers and tests).
+func (controller *Controller) ReconcileOnce(ctx context.Context) error {
+	return controller.reconcile(ctx)
+}
+
+func (controller *Controller) releaseUnarmedIfAdapted(equipmentID string) {
+	if controller == nil || controller.parentGuard == nil || equipmentID == "" {
+		return
+	}
+	controller.intentMu.Lock()
+	defer controller.intentMu.Unlock()
+	controller.releaseUnarmedIfAdaptedLocked(equipmentID)
+}
+
+func (controller *Controller) releaseUnarmedIfAdaptedLocked(equipmentID string) {
+	if controller == nil || controller.parentGuard == nil || equipmentID == "" {
+		return
+	}
+	controller.mu.Lock()
+	if controller.inFlight[equipmentID] > 0 || controller.exporters[equipmentID] != nil {
+		controller.mu.Unlock()
+		return
+	}
+	controller.mu.Unlock()
+
+	snap, err := controller.store.Snapshot()
+	if err != nil {
+		return
+	}
+	for _, d := range snap.Desired {
+		if d.EquipmentID == equipmentID {
+			return
+		}
+	}
+	for _, c := range snap.Captures {
+		if c.Pair.EquipmentID == equipmentID {
+			return
+		}
+	}
+	controller.mu.Lock()
+	stillClear := controller.inFlight[equipmentID] == 0 && controller.exporters[equipmentID] == nil
+	controller.mu.Unlock()
+	if stillClear {
+		if ug, ok := controller.parentGuard.(unarmedRawParentGuard); ok {
+			ug.ReleaseUnarmedRaw(equipmentID)
+		} else {
+			controller.parentGuard.ReleaseRaw(equipmentID)
+		}
+	}
 }
 
 func (controller *Controller) Snapshot() (Snapshot, error) { return controller.store.Snapshot() }
@@ -229,10 +326,26 @@ func (controller *Controller) captureOne(ctx context.Context, pair Pair, existin
 		controller.mu.Unlock()
 		return nil
 	}
+	controller.inFlight[pair.EquipmentID]++
 	controller.mu.Unlock()
+	defer func() {
+		controller.mu.Lock()
+		if controller.inFlight[pair.EquipmentID] <= 1 {
+			delete(controller.inFlight, pair.EquipmentID)
+		} else {
+			controller.inFlight[pair.EquipmentID]--
+		}
+		controller.mu.Unlock()
+		controller.releaseUnarmedIfAdapted(pair.EquipmentID)
+	}()
 	record := existing
 	physicalID := existing.PhysicalID
 	if record.Stage == StageCapturePending && physicalID != "" {
+		if controller.parentGuard != nil {
+			if err := controller.parentGuard.ReserveRaw(pair.EquipmentID, physicalID); err != nil {
+				return err
+			}
+		}
 		exporter, adoptErr := controller.adoptPending(context.Background(), physicalID)
 		if adoptErr == nil {
 			device := exporter.Device()
@@ -253,6 +366,15 @@ func (controller *Controller) captureOne(ctx context.Context, pair Pair, existin
 	if err != nil {
 		return err
 	}
+	if controller.parentGuard != nil {
+		hint := proof.PhysicalID
+		if hint == "" {
+			hint = proof.AttachmentID
+		}
+		if err := controller.parentGuard.ReserveRaw(pair.EquipmentID, hint); err != nil {
+			return err
+		}
+	}
 	generation := existing.CaptureGeneration
 	if generation == "" {
 		generation, err = newGeneration()
@@ -265,7 +387,13 @@ func (controller *Controller) captureOne(ctx context.Context, pair Pair, existin
 	}
 	record, err = controller.store.ArmCapture(proof, generation, controller.now())
 	if err != nil {
+		if controller.parentGuard != nil && existing.CaptureGeneration == "" {
+			controller.parentGuard.ReleaseRaw(pair.EquipmentID)
+		}
 		return err
+	}
+	if pg, ok := controller.parentGuard.(pendingRawParentGuard); ok {
+		pg.CommitRaw(pair.EquipmentID)
 	}
 	physicalID, err = controller.backend.ReleaseATForRawCapture(ctx, proof)
 	if err != nil {
@@ -299,7 +427,30 @@ func (controller *Controller) adoptOne(ctx context.Context, record Record) error
 		controller.mu.Unlock()
 		return nil
 	}
+	controller.inFlight[record.Pair.EquipmentID]++
 	controller.mu.Unlock()
+	defer func() {
+		controller.mu.Lock()
+		if controller.inFlight[record.Pair.EquipmentID] <= 1 {
+			delete(controller.inFlight, record.Pair.EquipmentID)
+		} else {
+			controller.inFlight[record.Pair.EquipmentID]--
+		}
+		controller.mu.Unlock()
+		controller.releaseUnarmedIfAdapted(record.Pair.EquipmentID)
+	}()
+	if controller.parentGuard != nil {
+		hint := record.PhysicalID
+		if hint == "" {
+			hint = record.AttachmentID
+		}
+		if err := controller.parentGuard.ReserveRaw(record.Pair.EquipmentID, hint); err != nil {
+			return err
+		}
+		if pg, ok := controller.parentGuard.(pendingRawParentGuard); ok {
+			pg.CommitRaw(record.Pair.EquipmentID)
+		}
+	}
 	exporter, err := controller.adopt(context.Background(), record.Device)
 	if err != nil {
 		// A reboot or physical replug can legitimately remove the old kernel
@@ -364,7 +515,13 @@ func (controller *Controller) releaseOne(ctx context.Context, record Record) err
 	if err := controller.backend.VerifyAdapted(ctx, record.Pair); err != nil {
 		return errors.Join(releaseErr, err)
 	}
-	return controller.store.ClearReleased(record.Pair, record.CaptureGeneration)
+	if err := controller.store.ClearReleased(record.Pair, record.CaptureGeneration); err != nil {
+		return err
+	}
+	if controller.parentGuard != nil {
+		controller.parentGuard.ReleaseRaw(record.Pair.EquipmentID)
+	}
+	return nil
 }
 
 func (controller *Controller) hold(pair Pair, generation string, device rawusb.Device, exporter agentrawusb.Exporter) {

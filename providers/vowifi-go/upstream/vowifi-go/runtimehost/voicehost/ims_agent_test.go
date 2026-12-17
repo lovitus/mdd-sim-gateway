@@ -3430,8 +3430,33 @@ type fakeIMSVoiceTransport struct {
 type cancelOnContextIMSVoiceTransport struct {
 	mu            sync.Mutex
 	requests      []voiceclient.SIPRequestMessage
+	writes        []voiceclient.SIPRequestMessage
 	inviteStarted chan struct{}
 	inviteErr     error
+	// RFC 3261 section 9.1: confirmed cancellation requires observing the
+	// original INVITE's final response (e.g. 487 Request Terminated). When
+	// omitInviteFinal is true, CANCEL returns 200 OK with no INVITE final
+	// response so tests can verify unconfirmed-cancellation behavior.
+	omitInviteFinal bool
+	inviteFinal     *voiceclient.SIPResponse
+	byeResponse     *voiceclient.SIPResponse
+	byeErr          error
+}
+
+func (t *cancelOnContextIMSVoiceTransport) CancelInvite(_ context.Context, _ voiceclient.SIPRequestMessage, cancelMsg voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, voiceclient.SIPResponse, bool, error) {
+	t.mu.Lock()
+	t.requests = append(t.requests, cancelMsg)
+	omit := t.omitInviteFinal
+	final := t.inviteFinal
+	t.mu.Unlock()
+	cancelResp := voiceclient.SIPResponse{StatusCode: 200, Reason: "OK"}
+	if omit {
+		return cancelResp, voiceclient.SIPResponse{}, false, context.DeadlineExceeded
+	}
+	if final != nil {
+		return cancelResp, *final, true, nil
+	}
+	return cancelResp, voiceclient.SIPResponse{StatusCode: 487, Reason: "Request Terminated"}, true, nil
 }
 
 func (t *cancelOnContextIMSVoiceTransport) RoundTripInvite(ctx context.Context, msg voiceclient.SIPRequestMessage, _ voiceclient.ProvisionalResponseHandler) (voiceclient.SIPResponse, error) {
@@ -3452,11 +3477,24 @@ func (t *cancelOnContextIMSVoiceTransport) RoundTripInvite(ctx context.Context, 
 func (t *cancelOnContextIMSVoiceTransport) RoundTripRequest(_ context.Context, msg voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, error) {
 	t.mu.Lock()
 	t.requests = append(t.requests, msg)
+	byeResp := t.byeResponse
+	byeErr := t.byeErr
 	t.mu.Unlock()
+	if msg.Method == "BYE" {
+		if byeErr != nil {
+			return voiceclient.SIPResponse{}, byeErr
+		}
+		if byeResp != nil {
+			return *byeResp, nil
+		}
+	}
 	return voiceclient.SIPResponse{StatusCode: 200, Reason: "OK"}, nil
 }
 
-func (*cancelOnContextIMSVoiceTransport) WriteRequest(context.Context, voiceclient.SIPRequestMessage) error {
+func (t *cancelOnContextIMSVoiceTransport) WriteRequest(_ context.Context, msg voiceclient.SIPRequestMessage) error {
+	t.mu.Lock()
+	t.writes = append(t.writes, msg)
+	t.mu.Unlock()
 	return nil
 }
 

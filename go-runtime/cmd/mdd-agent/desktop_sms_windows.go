@@ -32,6 +32,8 @@ type smsJournalEntry struct {
 
 type smsConversation struct {
 	Key       string
+	Source    string
+	CardID    string
 	LineID    string
 	Transport string
 	Peer      string
@@ -39,6 +41,23 @@ type smsConversation struct {
 	Preview   string
 	Unread    int
 	Messages  []providermessages.Record
+}
+
+func conversationThreadKey(source, lineID, cardID, transport, peer string) string {
+	src := strings.TrimSpace(source)
+	if src == "" {
+		if isLocalVoWiFiLineID(lineID) {
+			src = "local"
+		} else {
+			src = "core"
+		}
+	}
+	cid := strings.TrimSpace(cardID)
+	if src == "core" && cid == "" {
+		// Keep legacy Core thread key shape when CardID is absent.
+		return lineID + "|" + transport + "|" + peer
+	}
+	return src + "|" + lineID + "|" + cid + "|" + transport + "|" + peer
 }
 
 // --- Idempotent SMS Send Journal & Conversations ---
@@ -277,11 +296,21 @@ func buildConversations(messages []providermessages.Record) []smsConversation {
 			peer = m.Recipient
 		}
 		peer = firstNonEmpty(peer, "unknown")
-		key := m.LineID + "|" + m.Transport + "|" + peer
+		src := strings.TrimSpace(m.Source)
+		if src == "" {
+			if isLocalVoWiFiLineID(m.LineID) {
+				src = "local"
+			} else {
+				src = "core"
+			}
+		}
+		key := conversationThreadKey(src, m.LineID, m.CardID, m.Transport, peer)
 		conv := grouped[key]
 		if conv == nil {
 			conv = &smsConversation{
 				Key:       key,
+				Source:    src,
+				CardID:    strings.TrimSpace(m.CardID),
 				LineID:    m.LineID,
 				Transport: m.Transport,
 				Peer:      peer,

@@ -61,26 +61,30 @@ type disconnectObservation struct {
 }
 
 type Server struct {
-	maintenance          map[string]string
-	updateMaintenance    string
-	deviceDefaultsSource func() (*DeviceDefaults, error)
-	tokens               TokenResolver
-	mu                   sync.RWMutex
-	agents               map[string]*serverConnection
-	admitting            map[string]int
-	enrolling            map[string]bool
-	credentialEpoch      uint64
-	disconnectHistory    []disconnectObservation
-	lastBurstAt          time.Time
-	agentDisconnects     uint64
-	agentBurstDrops      uint64
-	modemFlaps           atomic.Uint64
-	modemAdmission       ModemRouteAdmission
-	events               ModemEventSink
-	nextID               atomic.Uint64
-	pingEvery            time.Duration
-	pingWait             time.Duration
-	onChange             atomic.Pointer[func()]
+	maintenance            map[string]string
+	updateMaintenance      string
+	deviceDefaultsSource   func() (*DeviceDefaults, error)
+	readerDetachAuthorizer ReaderDetachAuthorizer
+	tokens                 TokenResolver
+	mu                     sync.RWMutex
+	agents                 map[string]*serverConnection
+	admitting              map[string]int
+	enrolling              map[string]bool
+	credentialEpoch        uint64
+	disconnectHistory      []disconnectObservation
+	lastBurstAt            time.Time
+	agentDisconnects       uint64
+	agentBurstDrops        uint64
+	modemFlaps             atomic.Uint64
+	modemAdmission         ModemRouteAdmission
+	events                 ModemEventSink
+	nextID                 atomic.Uint64
+	pingEvery              time.Duration
+	pingWait               time.Duration
+	onChange               atomic.Pointer[func()]
+	detachMu               sync.Mutex
+	detachRecords          map[string]*pendingDetachRecord
+	detachInFlight         map[string]chan struct{}
 }
 
 func (server *Server) SetOnChange(fn func()) {
@@ -104,25 +108,26 @@ func (server *Server) notifyChanged() {
 }
 
 type serverConnection struct {
-	defaultsSent bool
-	revoked      bool
-	modemFlaps   *atomic.Uint64
-	lastDefaults *DeviceDefaults
-	hello        Hello
-	socket       *websocket.Conn
-	closed       chan struct{}
-	mu           sync.Mutex
-	writeMu      sync.Mutex
-	pending      map[string]chan envelope
-	connectedAt  time.Time
-	lastSeen     atomic.Int64
-	healthMu     sync.RWMutex
-	healthSeq    uint64
-	capabilities []string
-	lastReport   time.Time
-	wireTopoRev  string
-	topologyRev  string
-	topology     *TopologySnapshot
+	defaultsSent     bool
+	revoked          bool
+	modemFlaps       *atomic.Uint64
+	lastDefaults     *DeviceDefaults
+	hello            Hello
+	socket           *websocket.Conn
+	closed           chan struct{}
+	mu               sync.Mutex
+	writeMu          sync.Mutex
+	pending          map[string]chan envelope
+	connectedAt      time.Time
+	lastSeen         atomic.Int64
+	healthMu         sync.RWMutex
+	healthSeq        uint64
+	capabilities     []string
+	lastReport       time.Time
+	wireTopoRev      string
+	topologyRev      string
+	topology         *TopologySnapshot
+	detachedSessions map[string]bool
 }
 
 type ConnectionStatus struct {
@@ -310,9 +315,13 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	features := []string{}
 	server.mu.RLock()
 	defaultsAvailable := server.deviceDefaultsSource != nil
+	detachAvailable := server.readerDetachAuthorizer != nil
 	server.mu.RUnlock()
 	if defaultsAvailable && featureEnabled(request.Header.Get(agentCapabilitiesHeader), deviceDefaultsFeature) {
 		features = append(features, deviceDefaultsFeature)
+	}
+	if detachAvailable && featureEnabled(request.Header.Get(agentCapabilitiesHeader), ReaderDetachFeature) {
+		features = append(features, ReaderDetachFeature)
 	}
 	if server.events != nil && modemEventsCapable {
 		features = append(features, modemEventsFeature)
@@ -381,6 +390,10 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	}
 	connection.capabilities = append([]string(nil), features...)
 	connection.lastSeen.Store(connection.connectedAt.UnixNano())
+	// H12: Read-only restore of Core-scoped detached session fences for the same
+	// (AgentID, ProcessGeneration) before admission; NEVER mutate or retire
+	// prior-generation detach records until server.add confirms admission!
+	server.restoreDetachedSessionsForConnection(connection)
 	// Publish and acknowledge under the connection lock. AuthenticateAKA must
 	// acquire this lock before it can enqueue/write a request, so hello_ack is
 	// always the first server frame observed by the Agent.
@@ -400,6 +413,10 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	if err != nil {
 		return
 	}
+	// H12: Only AFTER connection admission succeeds, attempt retryable cleanup of
+	// any prior-generation detach records (keeping records on failure until
+	// provider release confirms success).
+	go server.reconcilePriorProcessDetachRecords(context.Background(), connection.hello.AgentID, connection.hello.ProcessGeneration)
 	server.notifyChanged()
 	connectionContext, stopConnection := context.WithCancel(request.Context())
 	pingDone := make(chan struct{})
@@ -469,6 +486,9 @@ func (server *Server) AuthenticateAKA(ctx context.Context, agentID, processGener
 	if connection.hello.ProcessGeneration != processGeneration {
 		return AKAResponse{}, ErrGenerationMismatch
 	}
+	if (request.DeviceKind == "" || request.DeviceKind == AKADeviceReader) && connection.isSessionDetached(request.SessionGeneration) {
+		return AKAResponse{}, ErrCardOffline
+	}
 	message, err := server.roundTrip(ctx, connection, envelope{Kind: kindAKARequest, AKARequest: &request})
 	if err != nil {
 		return AKAResponse{}, err
@@ -498,6 +518,9 @@ func (server *Server) ExecuteEUICCProfile(ctx context.Context, agentID, processG
 	}
 	if connection.hello.ProcessGeneration != processGeneration {
 		return EUICCProfileResponse{}, ErrGenerationMismatch
+	}
+	if connection.isSessionDetached(request.SessionGeneration) {
+		return EUICCProfileResponse{}, ErrCardOffline
 	}
 	message, err := server.roundTrip(ctx, connection, envelope{Kind: kindEUICCRequest, EUICCRequest: &request})
 	if err != nil {
@@ -587,6 +610,9 @@ func (server *Server) ExecuteEUICCDownload(ctx context.Context, agentID, process
 	if connection.hello.ProcessGeneration != processGeneration {
 		return EUICCDownloadResponse{}, ErrGenerationMismatch
 	}
+	if connection.isSessionDetached(request.SessionGeneration) {
+		return EUICCDownloadResponse{}, ErrCardOffline
+	}
 	message, err := server.roundTrip(ctx, connection, envelope{Kind: kindDownloadRequest, DownloadRequest: &request})
 	if err != nil {
 		return EUICCDownloadResponse{}, err
@@ -664,6 +690,9 @@ func (server *Server) ExecuteEUICCDiscovery(ctx context.Context, agentID, proces
 	if connection.hello.ProcessGeneration != processGeneration {
 		return EUICCDiscoveryResponse{}, ErrGenerationMismatch
 	}
+	if connection.isSessionDetached(request.SessionGeneration) {
+		return EUICCDiscoveryResponse{}, ErrCardOffline
+	}
 	message, err := server.roundTrip(ctx, connection, envelope{Kind: kindDiscoveryRequest, DiscoveryRequest: &request})
 	if err != nil {
 		return EUICCDiscoveryResponse{}, err
@@ -738,6 +767,9 @@ func (server *Server) ExecuteEUICCNotification(ctx context.Context, agentID, pro
 	}
 	if connection.hello.ProcessGeneration != processGeneration {
 		return EUICCNotificationResponse{}, ErrGenerationMismatch
+	}
+	if connection.isSessionDetached(request.SessionGeneration) {
+		return EUICCNotificationResponse{}, ErrCardOffline
 	}
 	message, err := server.roundTrip(ctx, connection, envelope{Kind: kindNotificationRequest, NotificationRequest: &request})
 	if err != nil {
@@ -904,6 +936,9 @@ func (server *Server) ReadReader(ctx context.Context, agentID, processGeneration
 	if connection.hello.ProcessGeneration != processGeneration {
 		return ReaderReadbackResponse{}, ErrGenerationMismatch
 	}
+	if connection.isSessionDetached(request.SIMSessionGeneration) {
+		return ReaderReadbackResponse{}, ErrCardOffline
+	}
 	if request.Scope == ReaderReadbackSIMIdentity && !featureEnabled(strings.Join(connection.capabilities, ","), readerSIMIdentityFeature) {
 		return ReaderReadbackResponse{}, ErrReaderSIMIdentityUnsupported
 	}
@@ -941,6 +976,9 @@ func (server *Server) ExecuteSIMPIN(ctx context.Context, agentID, processGenerat
 	}
 	if connection.hello.ProcessGeneration != processGeneration {
 		return SIMPINResponse{}, ErrGenerationMismatch
+	}
+	if strings.TrimSpace(request.ReaderName) != "" && connection.isSessionDetached(request.SIMSessionGeneration) {
+		return SIMPINResponse{}, ErrCardOffline
 	}
 	if (request.Action == SIMPINVerifyAndSave || request.Action == SIMPINRemoveSaved) &&
 		!featureEnabled(strings.Join(connection.capabilities, ","), simPINConfigFeature) {
@@ -1779,6 +1817,13 @@ func (server *Server) readLoop(ctx context.Context, connection *serverConnection
 			}
 			continue
 		}
+		if message.Kind == kindReaderDetachRequest {
+			req := *message.ReaderDetachRequest
+			reqID := message.RequestID
+			connection.lastSeen.Store(time.Now().UnixNano())
+			go server.handleReaderDetachRequest(ctx, connection, reqID, req)
+			continue
+		}
 		if message.Kind == kindModemEvent {
 			if server.events == nil || !featureEnabled(strings.Join(connection.capabilities, ","), modemEventsFeature) {
 				_ = connection.socket.Close(websocket.StatusPolicyViolation, "modem events unavailable")
@@ -1865,13 +1910,15 @@ func (connection *serverConnection) applyHealthWithChange(report HealthReport) (
 				}
 			}
 		}
-		canonicalRevision, err := report.Topology.Revision()
+		incoming := cloneTopology(report.Topology)
+		connection.filterDetachedTopologyLocked(incoming)
+		canonicalRevision, err := incoming.Revision()
 		if err != nil {
 			return false, err
 		}
 		if connection.modemFlaps != nil && connection.healthSeq > 0 && connection.topology != nil && len(connection.topology.Modems) > 0 {
-			nextByEquip := make(map[string]string, len(report.Topology.Modems))
-			for _, modem := range report.Topology.Modems {
+			nextByEquip := make(map[string]string, len(incoming.Modems))
+			for _, modem := range incoming.Modems {
 				if modem.EquipmentID != "" {
 					nextByEquip[modem.EquipmentID] = modem.AttachmentID
 				}
@@ -1886,7 +1933,7 @@ func (connection *serverConnection) applyHealthWithChange(report HealthReport) (
 			}
 		}
 		changed = connection.topologyRev != canonicalRevision || connection.topology == nil
-		connection.topology = cloneTopology(report.Topology)
+		connection.topology = incoming
 		// The authenticated Agent's wire revision is valid only for deciding
 		// whether its later lightweight heartbeat refers to the same payload.
 		// Core publishes its own canonical revision so additive struct fields do

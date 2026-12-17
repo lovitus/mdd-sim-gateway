@@ -471,7 +471,7 @@ func TestConfigEnrollStdinAndDoctorSummary(t *testing.T) {
 	// Wrong TLS pin must fail closed without writing config.json.
 	badPkgMap := map[string]any{
 		"kind": "mdd-agent-connection", "version": 1, "agent_id": "edge-linux-01",
-		"server_url": strings.Replace(server.URL, "https://", "wss://", 1) + "/v1/agent/ws",
+		"server_url":   strings.Replace(server.URL, "https://", "wss://", 1) + "/v1/agent/ws",
 		"server_token": issuedToken, "tls_mode": "pin", "tls_sha256": strings.Repeat("0", 64),
 	}
 	badBytes, _ := json.Marshal(badPkgMap)
