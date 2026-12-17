@@ -52,11 +52,12 @@ type SendOptions struct {
 }
 
 type SendOutcome struct {
-	MessageID     string `json:"message_id,omitempty"`
-	Parts         int    `json:"parts,omitempty"`
-	PartsTotal    int    `json:"parts_total,omitempty"`
-	State         string `json:"state,omitempty"`
-	DeliveryState string `json:"delivery_state,omitempty"`
+	MessageID          string `json:"message_id,omitempty"`
+	Parts              int    `json:"parts,omitempty"`
+	PartsTotal         int    `json:"parts_total,omitempty"`
+	State              string `json:"state,omitempty"`
+	DeliveryState      string `json:"delivery_state,omitempty"`
+	PossiblyDispatched bool   `json:"possibly_dispatched,omitempty"`
 }
 
 type USSDResult struct {
@@ -148,6 +149,7 @@ type SMSSendResult struct {
 	ErrorText                  string
 	RegistrationRecoveryNeeded bool
 	RetryAfter                 time.Duration
+	PossiblyDispatched         bool
 }
 
 type SMSTransport interface {
@@ -498,6 +500,7 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		_ = s.store.CreateSMSDelivery(id, s.imsi, s.deviceID, to, text, len(parts), now)
 	}
 	acks := 0
+	possiblyDispatched := false
 	state := "sent"
 	deliveryState := "sent"
 	lastErr := ""
@@ -522,6 +525,9 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		if res.State == "" {
 			res.State = "sent"
 		}
+		if res.PossiblyDispatched {
+			possiblyDispatched = true
+		}
 		if sendErr != nil {
 			res.State = "failed"
 			if res.ErrorText == "" {
@@ -533,6 +539,7 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		}
 		if res.State == "sent" || res.State == "delivered" || res.State == "accepted" {
 			acks++
+			possiblyDispatched = true
 		}
 		if sendErr != nil {
 			state = "failed"
@@ -553,7 +560,14 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 	if s != nil && s.dispatch != nil {
 		s.dispatch.Dispatch(ctx, eventhost.SMSSent{DevID: s.deviceID, TargetURI: to, Content: text, Time: now, TotalParts: len(parts)})
 	}
-	out := SendOutcome{MessageID: id, Parts: acks, PartsTotal: len(parts), State: state, DeliveryState: deliveryState}
+	out := SendOutcome{
+		MessageID:          id,
+		Parts:              acks,
+		PartsTotal:         len(parts),
+		State:              state,
+		DeliveryState:      deliveryState,
+		PossiblyDispatched: possiblyDispatched,
+	}
 	if state == "failed" {
 		return out, errors.New(firstNonEmpty(lastErr, "sms send failed"))
 	}

@@ -217,7 +217,7 @@ func runServiceAccess(args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("service-access", flag.ContinueOnError)
 	operator := flags.String("operator-sid", "", "explicit ordinary-user SID")
 	confirm := flags.Bool("confirm-connection-authority", false, "authorize this account to choose the Core and replace its connection credential")
-	confirmHardware := flags.Bool("confirm-hardware-control", false, "authorize this account to release local USB/IP raw-mode hardware via the management pipe")
+	confirmHardware := flags.Bool("confirm-hardware-control", false, "authorize this account to release local USB/IP raw-mode hardware, switch local PC/SC reader shared/local modes, and execute local SIM AKA and local eSIM profile operations via the management pipe")
 	revoke := flags.Bool("revoke", false, "revoke local management without stopping the service")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -373,8 +373,11 @@ func grantManagementProcessAccess(operatorSID string) (func(), error) {
 
 func startLocalManagement(ctx context.Context, settings config) (io.Closer, error) {
 	grant, err := readManagementGrant()
+	hasDelegatedGrant := true
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-		return nil, nil
+		hasDelegatedGrant = false
+		grant = managementGrant{}
+		err = nil
 	}
 	if err != nil {
 		return nil, err
@@ -384,50 +387,86 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 		return nil, err
 	}
 	image, err := os.Executable()
-	if err != nil || !sameWindowsPath(image, installed.image) || !sameWindowsPath(settings.configPath, installed.path) ||
-		!sameWindowsPath(grant.ConfigPath, installed.path) {
+	if err != nil || !sameWindowsPath(image, installed.image) || !sameWindowsPath(settings.configPath, installed.path) {
+		return nil, errors.New("local management service identity mismatch")
+	}
+	if hasDelegatedGrant && !sameWindowsPath(grant.ConfigPath, installed.path) {
 		return nil, errors.New("local management service identity mismatch")
 	}
 	var restoreProcess func()
-	authorize := func() error {
-		current, err := readManagementGrant()
-		if err != nil || current != grant {
-			if restoreProcess != nil {
-				restoreProcess()
-			}
-			return errors.New("local management authorization changed")
-		}
+	authorizePaths := func() error {
 		if err := managementPathProtected(installed.image, false); err != nil {
 			return err
 		}
 		return managementPathProtected(installed.path, true)
 	}
-	if err := authorize(); err != nil {
+	authorizeCaller := func(caller localManagementCaller, hasCaller bool) error {
+		if err := authorizePaths(); err != nil {
+			return err
+		}
+		if hasDelegatedGrant {
+			// When the listener started under a delegated grant, revocation or
+			// grant modification must invalidate all callers on this listener
+			// (including already-open connections and elevated callers) and
+			// restore the service process DACL immediately.
+			current, readErr := readManagementGrant()
+			if readErr != nil || current != grant {
+				if restoreProcess != nil {
+					restoreProcess()
+				}
+				return errors.New("local management authorization changed")
+			}
+			return nil
+		}
+		// Admin-only pipe started with no delegated grant: reject if a grant
+		// was added after startup without restarting the service, and only
+		// allow elevated administrators.
+		if _, readErr := readManagementGrant(); !errors.Is(readErr, windows.ERROR_FILE_NOT_FOUND) {
+			return errors.New("local management authorization changed")
+		}
+		if hasCaller && caller.IsElevatedAdmin {
+			return nil
+		}
+		return errors.New("local management authorization changed")
+	}
+	if err := authorizePaths(); err != nil {
 		return nil, err
 	}
-	restoreProcess, err = grantManagementProcessAccess(grant.OperatorSID)
-	if err != nil {
-		return nil, err
+	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+	if hasDelegatedGrant {
+		if current, readErr := readManagementGrant(); readErr != nil || current != grant {
+			return nil, errors.New("local management authorization changed")
+		}
+		restoreProcess, err = grantManagementProcessAccess(grant.OperatorSID)
+		if err != nil {
+			return nil, err
+		}
+		sddl = fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x%x;;;%s)", managementPipeAccess, grant.OperatorSID)
 	}
 	listener, err := winio.ListenPipe(managementPipe, &winio.PipeConfig{
-		SecurityDescriptor: fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x%x;;;%s)", managementPipeAccess, grant.OperatorSID),
+		SecurityDescriptor: sddl,
 		InputBufferSize:    8192, OutputBufferSize: 8192,
 	})
 	if err != nil {
-		restoreProcess()
+		if restoreProcess != nil {
+			restoreProcess()
+		}
 		return nil, err
 	}
 	nonce, err := randomHex(16)
 	if err != nil {
 		listener.Close()
-		restoreProcess()
+		if restoreProcess != nil {
+			restoreProcess()
+		}
 		return nil, err
 	}
 	handler := &localManagementHandler{
-		settings:  settings,
-		session:   nonce,
-		authorize: authorize,
-		slots:     make(chan struct{}, 4),
+		settings:      settings,
+		session:       nonce,
+		authorize:     authorizePaths,
+		authorizeWith: authorizeCaller,
+		slots:         make(chan struct{}, 4),
 		ops: localManagementOps{
 			resolveLUID: func(attachmentID string) string {
 				luid, luidErr := windowsdataguard.AttachmentLUID(attachmentID)
@@ -436,6 +475,7 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 				}
 				return luid
 			},
+			coordinator: lookupLocalReaderCoordinator(settings.configPath),
 		},
 	}
 	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -447,6 +487,7 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 				managementError(w, http.StatusForbidden, "management_authorization_changed")
 				return
 			}
+			caller.ServiceSession = nonce
 			r = r.WithContext(withLocalManagementCaller(r.Context(), caller))
 		}
 		handler.ServeHTTP(w, r)
@@ -572,6 +613,7 @@ func inspectNamedPipeCaller(conn net.Conn, grant managementGrant) (localManageme
 	if isElevatedAdmin {
 		return localManagementCaller{
 			UserSID:             sidStr,
+			GrantRevision:       "elevated-admin",
 			IsElevatedAdmin:     true,
 			ConnectionAuthority: true,
 			HardwareControl:     true,
@@ -580,6 +622,7 @@ func inspectNamedPipeCaller(conn net.Conn, grant managementGrant) (localManageme
 	if strings.EqualFold(sidStr, grant.OperatorSID) {
 		return localManagementCaller{
 			UserSID:             sidStr,
+			GrantRevision:       grant.Revision,
 			IsElevatedAdmin:     false,
 			ConnectionAuthority: grant.allowsConnectionAuthority(),
 			HardwareControl:     grant.allowsHardwareControl(),

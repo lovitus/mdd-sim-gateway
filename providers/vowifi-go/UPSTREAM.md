@@ -1,5 +1,25 @@
 # Upstream source and MDD patch
 
+## RFC 3261 early-INVITE CANCEL race confirmation
+
+Per RFC 3261 sections 9.1 and 15, a `200 OK` to `CANCEL` confirms only that the
+proxy or UAS received the `CANCEL` request and does not confirm that the
+original `INVITE` transaction terminated (a `200 OK` to `INVITE` may have raced
+on the wire). `voiceclient` now exposes `SIPCancelInviteTransport` implemented
+by `*WireSIPFlow`, preserving clean stream boundaries on early `INVITE` cancel
+so `CANCEL` is transmitted with the original `INVITE` `Via` and both the
+`CANCEL` final response and the original `INVITE` final response are awaited.
+`IMSOutboundAgent.cancelPendingInvite` returns `ErrIMSVoiceCancellationConfirmed`
+only after observing a final non-2xx `INVITE` response (e.g. `487`) or after
+acknowledging a racing `2xx` with `ACK` and a confirmed `BYE` (`2xx` or `481`);
+if `BYE` fails or no `INVITE` final response arrives, it returns
+`ErrIMSVoiceCancellationUnconfirmed` (and retains the established dialog with
+`DialogEstablished: true` when a racing `2xx` occurred so callers can retry
+termination). Existing unit test doubles in `ims_agent_test.go` and
+`mobilevowifi_test.go` were updated to implement `SIPCancelInviteTransport`
+returning `487` for confirmed-cancel fixtures, alongside new regression tests
+covering missing `487` and racing `200 OK` scenarios.
+
 ## EAP Failure classification
 
 The existing full IKE AUTH parser now preserves both ErrInvalidAuthResponse and

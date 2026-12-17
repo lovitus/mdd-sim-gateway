@@ -28,7 +28,7 @@ used here as proof of license compliance.
 | Tailwind CSS | Web interface styling | MIT | https://github.com/tailwindlabs/tailwindcss |
 | Twemoji Mozilla | Bundled color Emoji font used for country flags in proxy node names | Apache-2.0 (font tooling/code); Twemoji artwork CC-BY-4.0 | https://github.com/mozilla/twemoji-colr |
 | gen2brain/malgo / miniaudio | Native capture/playback backend for the Agent call-audio helper and Windows desktop GUI audio (`//go:build gui && windows` in `go-runtime/go.mod`, excluded from `CGO_ENABLED=0` CLI/service builds) | Unlicense / public-domain-compatible | https://github.com/gen2brain/malgo |
-| opencore-amr | cgo AMR-NB media codec used by the Provider | Apache-2.0 | https://sourceforge.net/projects/opencore-amr/ |
+| opencore-amr (`0.1.6`) / vo-amrwbenc (`0.1.3`) | cgo AMR-NB and AMR-WB media codecs statically linked into Linux `mdd-vowifi` and Windows `mdd-local-vowifi-helper.exe` | Apache-2.0 | https://sourceforge.net/projects/opencore-amr/ |
 | mobile-broadband-provider-info | Embedded APN advisory data; dedication retained in XML | Public domain | https://gitlab.gnome.org/GNOME/mobile-broadband-provider-info |
 
 The table is a summary. Exact Go versions are in go.mod/go.sum; npm versions in webui/package-lock.json;
@@ -90,9 +90,10 @@ SOFTWARE.
 
 `providers/vowifi-go/**` remains `AGPL-3.0-only`; `go-runtime/third_party/euicc-go/**` retains `MIT` terms;
 font, data and native/driver components retain their original notices (including `Apache-2.0`
-`libopencore-amrnb-dev`, `libopencore-amrwb-dev`, and `libvo-amrwbenc-dev` statically linked into Linux
-`mdd-vowifi` binaries). Provider releases must continue to include
-the exact corresponding-source archive and `providers/vowifi-go/LICENSE-NOTICE.md` and support applicable network
+`opencore-amr` 0.1.6 and `vo-amrwbenc` 0.1.3 statically linked into Linux `mdd-vowifi` and Windows
+`mdd-local-vowifi-helper.exe` binaries). Provider and Windows Desktop releases must continue to include
+the exact corresponding-source archive (`mdd-vowifi-source.tar.gz` / `mdd-local-vowifi-source.tar.gz`)
+and `providers/vowifi-go/LICENSE-NOTICE.md` and support applicable network
 source-offer obligations. Nothing in this cleanup changes those duties.
 
 ### Android native core (`libmddmobile.so` in `android-agent`)

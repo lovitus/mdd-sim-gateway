@@ -55,51 +55,51 @@ type ESPTransportConfig struct {
 }
 
 type IKEPacketTunnelManagerConfig struct {
-	Transport                ikev2.InitTransport
-	ESPTransport             ESPPacketTransport
-	SIM                      sim.AKAProvider
-	Random                   io.Reader
-	Timeout                  time.Duration
-	LocalIP                  net.IP
-	RemoteIP                 net.IP
-	LocalPort                uint16
-	RemotePort               uint16
-	UseNonESPMarker          bool
-	EAPIdentity              string
-	Reauthentication         EAPReauthenticationState
-	OnReauthenticationState  func(EAPReauthenticationState)
-	ReauthenticationLifetime time.Duration
-	InitiatorID              ikev2.Identity
-	ResponderID              ikev2.Identity
+	Transport                  ikev2.InitTransport
+	ESPTransport               ESPPacketTransport
+	SIM                        sim.AKAProvider
+	Random                     io.Reader
+	Timeout                    time.Duration
+	LocalIP                    net.IP
+	RemoteIP                   net.IP
+	LocalPort                  uint16
+	RemotePort                 uint16
+	UseNonESPMarker            bool
+	EAPIdentity                string
+	Reauthentication           EAPReauthenticationState
+	OnReauthenticationState    func(EAPReauthenticationState)
+	ReauthenticationLifetime   time.Duration
+	InitiatorID                ikev2.Identity
+	ResponderID                ikev2.Identity
 	InitialContact             bool
 	EAPOnlyAuth                bool
 	ForceUDPEncapsulation      bool
 	DisableFragmentation       bool
 	AllowDeferredResponderAUTH bool
 	DeviceIdentity             string
-	IKETransportFactory      IKETransportFactory
-	ESPTransportFactory      IKEESPTransportFactory
-	InitRunner               IKEInitRunner
-	AuthRunner               IKEAuthRunner
-	PacketSessionFactory     IKEPacketSessionFactory
-	KernelXFRMManager        KernelXFRMManager
-	KernelXFRMConfig         KernelXFRMConfig
-	SA                       ikev2.SecurityAssociation
-	ChildSA                  ikev2.SecurityAssociation
-	ChildSPI                 []byte
-	TSi                      ikev2.TrafficSelectors
-	TSr                      ikev2.TrafficSelectors
-	Configuration            ikev2.Configuration
-	AdditionalAddresses      []net.IP
-	NoAdditionalAddresses    bool
-	Liveness                 IKELivenessConfig
-	ChildSARekey             ChildSARekeyPolicy
-	TransactionalChildRekey  bool
-	IKERekeyLifetime         time.Duration
-	IKESAInstalled           func(ikev2.InitResult, ikev2.InitResult) error
-	IKESARetired             func(ikev2.InitResult)
-	ChildSARekeyDHGroup      uint16
-	DisableControlPlaneHooks bool
+	IKETransportFactory        IKETransportFactory
+	ESPTransportFactory        IKEESPTransportFactory
+	InitRunner                 IKEInitRunner
+	AuthRunner                 IKEAuthRunner
+	PacketSessionFactory       IKEPacketSessionFactory
+	KernelXFRMManager          KernelXFRMManager
+	KernelXFRMConfig           KernelXFRMConfig
+	SA                         ikev2.SecurityAssociation
+	ChildSA                    ikev2.SecurityAssociation
+	ChildSPI                   []byte
+	TSi                        ikev2.TrafficSelectors
+	TSr                        ikev2.TrafficSelectors
+	Configuration              ikev2.Configuration
+	AdditionalAddresses        []net.IP
+	NoAdditionalAddresses      bool
+	Liveness                   IKELivenessConfig
+	ChildSARekey               ChildSARekeyPolicy
+	TransactionalChildRekey    bool
+	IKERekeyLifetime           time.Duration
+	IKESAInstalled             func(ikev2.InitResult, ikev2.InitResult) error
+	IKESARetired               func(ikev2.InitResult)
+	ChildSARekeyDHGroup        uint16
+	DisableControlPlaneHooks   bool
 }
 
 type IKEPacketTunnelManager struct {

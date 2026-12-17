@@ -185,6 +185,23 @@ func StartCallWithRecovery[T any](
 	return call, result, err
 }
 
+// SingleAttemptDial executes at most one outbound INVITE attempt using the
+// current IMS registration snapshot and NEVER performs automatic redials.
+// Paid call attempts whose outcome is uncertain remain uncertain rather than
+// triggering a hidden duplicate carrier INVITE.
+func SingleAttemptDial[T any](
+	core *Core,
+	ctx context.Context,
+	attempt func(runtimehost.IMSRegistrationResult) (T, bool, voicehost.OutboundCallResult, error),
+) (T, voicehost.OutboundCallResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	registration, _ := core.RegistrationSnapshot()
+	call, _, result, err := attempt(registration)
+	return call, result, err
+}
+
 func (c *Core) SetFault(err error) {
 	if c == nil {
 		return
@@ -217,7 +234,7 @@ func (c *Core) ObserveStack(stack *usernet.Stack, onFault func(error)) {
 
 // TryLockRecoveryForTest exposes recovery mutex contention testing within internal packages.
 func (c *Core) TryLockRecoveryForTest() bool { return c.recoveryMu.TryLock() }
-func (c *Core) UnlockRecoveryForTest()     { c.recoveryMu.Unlock() }
+func (c *Core) UnlockRecoveryForTest()       { c.recoveryMu.Unlock() }
 
 func ObservedTime(at time.Time) *time.Time {
 	if at.IsZero() {

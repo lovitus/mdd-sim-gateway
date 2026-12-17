@@ -97,9 +97,10 @@ type browserSnapshot struct {
 const coreHTTPFallbackTimeout = 45 * time.Second
 
 type coreAPIError struct {
-	Status int
-	Code   string
-	Detail string
+	Status              int
+	Code                string
+	Detail              string
+	PreDispatchRejected bool
 }
 
 func (e *coreAPIError) Error() string {
@@ -288,6 +289,7 @@ func (e *desktopCommsEngine) activateSession(username, sessionToken, csrfToken s
 	e.sessionToken = sessionToken
 	e.csrfToken = csrfToken
 	e.authenticated = true
+	e.authSessionGen++
 	e.sessionExpired = false
 	e.statusBanner = ""
 	e.wsState = "connecting"
@@ -302,8 +304,13 @@ func (e *desktopCommsEngine) activateSession(username, sessionToken, csrfToken s
 	wsDone := make(chan struct{})
 	e.wsCancel = wsCancel
 	e.wsDone = wsDone
+	scope := e.coreScopeLocked()
+	onAuth := e.onCoreAuthChange
 	e.mu.Unlock()
 
+	if onAuth != nil {
+		onAuth(scope)
+	}
 	e.emitChange()
 	go e.runBrowserWSLoop(wsCtx, wsDone)
 }
@@ -367,9 +374,13 @@ func (e *desktopCommsEngine) clearAuthState(expired bool, banner string) {
 		dpapi.Clear()
 	}
 	e.mu.Lock()
-	call := e.activeCall
-	e.activeCall = nil
+	var call *activeCallSession
+	if e.activeCall != nil && e.activeCall.Source != "local" {
+		call = e.activeCall
+		e.activeCall = nil
+	}
 	e.authenticated = false
+	e.authSessionGen++
 	e.sessionToken = ""
 	e.csrfToken = ""
 	e.username = ""
@@ -381,10 +392,14 @@ func (e *desktopCommsEngine) clearAuthState(expired bool, banner string) {
 		e.wsState = "disconnected"
 	}
 	e.linesClearLocked()
+	onAuth := e.onCoreAuthChange
 	e.mu.Unlock()
 
 	if call != nil && call.Media != nil {
 		_ = call.Media.Close()
+	}
+	if onAuth != nil {
+		onAuth(coreNotifyScope{})
 	}
 	e.emitChange()
 }

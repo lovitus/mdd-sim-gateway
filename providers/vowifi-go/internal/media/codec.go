@@ -49,6 +49,38 @@ func CodecSupported(codec Codec) bool {
 	}
 }
 
+// SelfTestCodec verifies that codec is compiled and can initialize, encode a
+// non-zero 20 ms 8 kHz S16LE PCM frame into an RTP payload, decode it back to
+// 320 bytes of PCM, and close cleanly.
+func SelfTestCodec(codec Codec) error {
+	if !CodecSupported(codec) {
+		return fmt.Errorf("%w: codec %s is not compiled on this platform", ErrInvalidConfig, codec)
+	}
+	fc, err := openFrameCodec(codec, AMRNBConfig{}, AMRWBConfig{})
+	if err != nil {
+		return fmt.Errorf("open %s codec: %w", codec, err)
+	}
+	defer fc.Close()
+	pcm := make([]byte, PCMFrameBytes)
+	for i := 0; i < FrameSamples; i++ {
+		sample := int16(4000)
+		if (i/4)%2 == 1 {
+			sample = -4000
+		}
+		pcm[i*2] = byte(sample)
+		pcm[i*2+1] = byte(uint16(sample) >> 8)
+	}
+	encoded, err := fc.EncodePCM(pcm)
+	if err != nil || len(encoded) == 0 {
+		return fmt.Errorf("encode %s frame: len=%d err=%v", codec, len(encoded), err)
+	}
+	decoded, err := fc.DecodeRTP(encoded)
+	if err != nil || len(decoded) != PCMFrameBytes {
+		return fmt.Errorf("decode %s frame: len=%d err=%v", codec, len(decoded), err)
+	}
+	return nil
+}
+
 type g711FrameCodec struct {
 	codec Codec
 }

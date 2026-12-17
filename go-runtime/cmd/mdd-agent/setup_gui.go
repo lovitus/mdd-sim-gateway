@@ -334,6 +334,10 @@ func showGUISetup(ctx context.Context, window fyne.Window, requested string, rea
 		submit.SetText("进入 Agent")
 	}
 	title := guiLabel("MDD Agent", true)
+	footer := fyne.CanvasObject(submit)
+	if localOnlyBtn := buildLocalOnlySetupAction(ctx, window, ready); localOnlyBtn != nil {
+		footer = container.NewVBox(submit, localOnlyBtn)
+	}
 	window.SetContent(container.NewPadded(container.NewBorder(container.NewVBox(title, message, widget.NewSeparator()),
-		container.NewPadded(submit), nil, nil, container.NewVScroll(container.NewVBox(form, location)))))
+		container.NewPadded(footer), nil, nil, container.NewVScroll(container.NewVBox(form, location)))))
 }

@@ -15,38 +15,38 @@ const (
 )
 
 const (
-	NotifyUnsupportedCriticalPayload uint16 = 1
-	NotifyInvalidIKESPI              uint16 = 4
-	NotifyInvalidMajorVersion        uint16 = 5
-	NotifyInvalidSyntax              uint16 = 7
-	NotifyInvalidMessageID           uint16 = 9
-	NotifyInvalidSPI                 uint16 = 11
-	NotifyNoProposalChosen           uint16 = 14
-	NotifyInvalidKEPayload           uint16 = 17
-	NotifyAuthenticationFailed       uint16 = 24
-	NotifySinglePairRequired         uint16 = 34
-	NotifyNoAdditionalSAs            uint16 = 35
-	NotifyInternalAddressFailure     uint16 = 36
-	NotifyFailedCPRequired           uint16 = 37
-	NotifyTSUnacceptable             uint16 = 38
-	NotifyInvalidSelectors           uint16 = 39
-	NotifyUnacceptableAddresses      uint16 = 40
-	NotifyUnexpectedNATDetected      uint16 = 41
-	NotifyInitialContact             uint16 = 16384
-	NotifyNATDetectionSourceIP       uint16 = 16388
-	NotifyNATDetectionDestinationIP  uint16 = 16389
-	NotifyCookie                     uint16 = 16390
-	NotifyRekeySA                    uint16 = 16393
-	NotifyMOBIKESupported            uint16 = 16396
-	NotifyAdditionalIPv4Address      uint16 = 16397
-	NotifyAdditionalIPv6Address      uint16 = 16398
-	NotifyNoAdditionalAddresses      uint16 = 16399
-	NotifyUpdateSAAddresses          uint16 = 16400
-	NotifyCookie2                    uint16 = 16401
-	NotifyNoNATsAllowed              uint16 = 16402
-	NotifyEAPOnlyAuthentication      uint16 = 16417
+	NotifyUnsupportedCriticalPayload  uint16 = 1
+	NotifyInvalidIKESPI               uint16 = 4
+	NotifyInvalidMajorVersion         uint16 = 5
+	NotifyInvalidSyntax               uint16 = 7
+	NotifyInvalidMessageID            uint16 = 9
+	NotifyInvalidSPI                  uint16 = 11
+	NotifyNoProposalChosen            uint16 = 14
+	NotifyInvalidKEPayload            uint16 = 17
+	NotifyAuthenticationFailed        uint16 = 24
+	NotifySinglePairRequired          uint16 = 34
+	NotifyNoAdditionalSAs             uint16 = 35
+	NotifyInternalAddressFailure      uint16 = 36
+	NotifyFailedCPRequired            uint16 = 37
+	NotifyTSUnacceptable              uint16 = 38
+	NotifyInvalidSelectors            uint16 = 39
+	NotifyUnacceptableAddresses       uint16 = 40
+	NotifyUnexpectedNATDetected       uint16 = 41
+	NotifyInitialContact              uint16 = 16384
+	NotifyNATDetectionSourceIP        uint16 = 16388
+	NotifyNATDetectionDestinationIP   uint16 = 16389
+	NotifyCookie                      uint16 = 16390
+	NotifyRekeySA                     uint16 = 16393
+	NotifyMOBIKESupported             uint16 = 16396
+	NotifyAdditionalIPv4Address       uint16 = 16397
+	NotifyAdditionalIPv6Address       uint16 = 16398
+	NotifyNoAdditionalAddresses       uint16 = 16399
+	NotifyUpdateSAAddresses           uint16 = 16400
+	NotifyCookie2                     uint16 = 16401
+	NotifyNoNATsAllowed               uint16 = 16402
+	NotifyEAPOnlyAuthentication       uint16 = 16417
 	NotifyIKEv2FragmentationSupported uint16 = 16430
-	NotifyDeviceIdentity             uint16 = 41101
+	NotifyDeviceIdentity              uint16 = 41101
 )
 
 const (

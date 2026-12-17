@@ -41,6 +41,7 @@ func (manager *Manager) ExecuteEUICCDiscovery(ctx context.Context,
 	}
 	release := func() bool {
 		if err := current.card.EndTransaction(); err != nil {
+			current.invalidateLocked(true)
 			result.Failure = failure("transport", "pcsc_transaction_release_failed", true)
 			return false
 		}
@@ -54,7 +55,8 @@ func (manager *Manager) ExecuteEUICCDiscovery(ctx context.Context,
 		result.Failure = failure("conflict", "euicc_identity_mismatch", false)
 		return result
 	}
-	live, inspectErr := inspectEUICCWithAID(ctx, current.card, target.aid)
+	opCtx := withChannelCloseFail(ctx, func() { current.invalidateLocked(true) })
+	live, inspectErr := inspectEUICCWithAID(opCtx, current.card, target.aid)
 	if inspectErr != nil || live == nil || live.EID != request.EID || !live.ProfileDiscovery {
 		if !release() {
 			return result
@@ -66,7 +68,7 @@ func (manager *Manager) ExecuteEUICCDiscovery(ctx context.Context,
 		}
 		return result
 	}
-	effective, entries, discoverErr := manager.discoverProfiles(ctx, current.card, request, target.aid)
+	effective, entries, discoverErr := manager.discoverProfiles(opCtx, current.card, request, target.aid)
 	released := release()
 	if !released {
 		return result

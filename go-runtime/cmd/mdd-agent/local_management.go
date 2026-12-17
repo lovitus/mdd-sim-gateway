@@ -93,6 +93,8 @@ type localPipeCapabilities struct {
 
 type localManagementCaller struct {
 	UserSID             string
+	GrantRevision       string
+	ServiceSession      string
 	IsElevatedAdmin     bool
 	ConnectionAuthority bool
 	HardwareControl     bool
@@ -118,11 +120,18 @@ type localDataGuardStatus struct {
 }
 
 type localReaderStatus struct {
-	ReaderName   string `json:"reader_name"`
-	ATRPresent   bool   `json:"atr_present"`
-	CardPresent  bool   `json:"card_present"`
-	CardID       string `json:"card_id,omitempty"`
-	SharingState string `json:"sharing_state"`
+	ReaderName           string `json:"reader_name"`
+	ATRPresent           bool   `json:"atr_present"`
+	CardPresent          bool   `json:"card_present"`
+	CardID               string `json:"card_id,omitempty"`
+	EID                  string `json:"eid,omitempty"`
+	SharingState         string `json:"sharing_state"`
+	SharingMode          string `json:"sharing_mode,omitempty"`
+	OwnershipGeneration  uint64 `json:"ownership_generation,omitempty"`
+	SessionGeneration    string `json:"session_generation,omitempty"`
+	RemoteOwnershipState string `json:"remote_ownership_state,omitempty"`
+	CallLeaseState       string `json:"call_lease_state,omitempty"`
+	CallLeaseOperationID string `json:"call_lease_operation_id,omitempty"`
 }
 
 type localModemStatus struct {
@@ -161,15 +170,34 @@ type localManagementOps struct {
 	dataGuardStatus func(context.Context) (localDataGuardStatus, error)
 	reconcileGuard  func(context.Context) (localDataGuardStatus, error)
 	resolveLUID     func(string) string
+	coordinator     *localReaderCoordinator
 }
 
 type localManagementHandler struct {
 	settings       config
 	session        string
 	authorize      func() error
+	authorizeWith  func(localManagementCaller, bool) error
 	slots          chan struct{}
 	ops            localManagementOps
 	enableLocalOps bool
+}
+
+func (handler *localManagementHandler) authorizeCaller(caller localManagementCaller, hasCaller bool) error {
+	if handler.authorizeWith != nil {
+		return handler.authorizeWith(caller, hasCaller)
+	}
+	if handler.authorize != nil {
+		return handler.authorize()
+	}
+	return nil
+}
+
+func (handler *localManagementHandler) enrichReaders(readers []localReaderStatus) []localReaderStatus {
+	if coord := handler.getCoordinator(); coord != nil {
+		return coord.EnrichLocalReaders(readers)
+	}
+	return readers
 }
 
 func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +207,9 @@ func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.
 	case handler.slots <- struct{}{}:
 		defer func() { <-handler.slots }()
 	default:
-		managementError(w, http.StatusTooManyRequests, "management_busy")
+		// Rejected before routing: no endpoint (and no hardware or network
+		// action) ran, so callers must never record an unknown outcome (H9).
+		managementPreDispatchError(w, http.StatusTooManyRequests, "management_busy")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
@@ -200,11 +230,12 @@ func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.
 		managementError(w, http.StatusNotFound, "management_operation_unsupported")
 		return
 	}
-	if caller, ok := localManagementCallerFromContext(r.Context()); ok && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
+	caller, hasCaller := localManagementCallerFromContext(r.Context())
+	if hasCaller && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
 		managementError(w, http.StatusForbidden, "management_authorization_changed")
 		return
 	}
-	if handler.authorize() != nil {
+	if handler.authorizeCaller(caller, hasCaller) != nil {
 		managementError(w, http.StatusForbidden, "management_authorization_changed")
 		return
 	}
@@ -224,7 +255,7 @@ func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.
 		}
 		credentialRejected := false
 		err = edit.saveGuarded(ctx, request.Change, func(next config) error {
-			if err := handler.authorize(); err != nil {
+			if err := handler.authorizeCaller(caller, hasCaller); err != nil {
 				return &connectionEditFailure{"management_authorization_changed", err}
 			}
 			if err := checkRetainedConnectionCredential(edit.settings, next, request.Change.Token); err != nil {
@@ -296,7 +327,7 @@ func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.
 		}
 	}
 	state.RawModesUnavailable = state.RawModes == nil
-	if handler.authorize() != nil {
+	if handler.authorizeCaller(caller, hasCaller) != nil {
 		managementError(w, http.StatusForbidden, "management_authorization_changed")
 		return
 	}
@@ -304,14 +335,17 @@ func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.
 }
 
 func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w http.ResponseWriter, r *http.Request) {
-	if handler.authorize() != nil {
-		managementError(w, http.StatusForbidden, "management_authorization_changed")
+	caller, hasCaller := localManagementCallerFromContext(r.Context())
+	if handler.authorizeCaller(caller, hasCaller) != nil {
+		managementPreDispatchError(w, http.StatusForbidden, "management_authorization_changed")
 		return
 	}
-	caller, hasCaller := localManagementCallerFromContext(r.Context())
+	if handler.serveExtendedLocalEndpoint(ctx, w, r, caller, hasCaller) {
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/local/status":
-		if hasCaller && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
+		if hasCaller && !caller.ConnectionAuthority && !caller.HardwareControl && !caller.IsElevatedAdmin {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
@@ -323,7 +357,10 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 			}
 		}
 		status := handler.buildLocalStatus(ctx, caps)
-		if handler.authorize() != nil {
+		if !caps.ConnectionAuthority {
+			status.ConnectionState = ""
+		}
+		if handler.authorizeCaller(caller, hasCaller) != nil {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
@@ -334,18 +371,18 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 			return
 		}
 		diag := handler.buildLocalDiagnostics()
-		if handler.authorize() != nil {
+		if handler.authorizeCaller(caller, hasCaller) != nil {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(diag)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/local/data-guard/reconcile":
-		if hasCaller && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
+		if hasCaller && !caller.ConnectionAuthority && !caller.HardwareControl && !caller.IsElevatedAdmin {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
 		guard, err := handler.callReconcileGuard(ctx)
-		if handler.authorize() != nil {
+		if handler.authorizeCaller(caller, hasCaller) != nil {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
@@ -358,7 +395,7 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 		}
 		_ = json.NewEncoder(w).Encode(guard)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/local/readers/rescan":
-		if hasCaller && !caller.ConnectionAuthority && !caller.IsElevatedAdmin {
+		if hasCaller && !caller.ConnectionAuthority && !caller.HardwareControl && !caller.IsElevatedAdmin {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
@@ -374,9 +411,9 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 		}
 		readers := []localReaderStatus{}
 		if topology, err := handler.callTopology(ctx); err == nil && topology.Validate() == nil {
-			readers = buildLocalReaders(topology)
+			readers = handler.enrichReaders(buildLocalReaders(topology))
 		}
-		if handler.authorize() != nil {
+		if handler.authorizeCaller(caller, hasCaller) != nil {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
@@ -433,7 +470,7 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 			managementError(w, http.StatusConflict, "raw_mode_conflict")
 			return
 		}
-		if handler.authorize() != nil {
+		if handler.authorizeCaller(caller, hasCaller) != nil {
 			managementError(w, http.StatusForbidden, "management_authorization_changed")
 			return
 		}
@@ -519,7 +556,7 @@ func (handler *localManagementHandler) buildLocalStatus(ctx context.Context, cap
 
 	topology, topoErr := handler.callTopology(ctx)
 	if topoErr == nil && topology.Validate() == nil {
-		resp.Readers = buildLocalReaders(topology)
+		resp.Readers = handler.enrichReaders(buildLocalReaders(topology))
 	}
 	modes, modesErr := handler.callRawModes(ctx)
 	rawActiveByEq := map[string]bool{}
@@ -785,6 +822,14 @@ func callLoopbackControl(ctx context.Context, settings config, method, path stri
 func managementError(w http.ResponseWriter, status int, code string) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"code": code})
+}
+
+func managementPreDispatchError(w http.ResponseWriter, status int, code string) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"code":                  code,
+		"pre_dispatch_rejected": true,
+	})
 }
 
 func managementMessage(code string) error {

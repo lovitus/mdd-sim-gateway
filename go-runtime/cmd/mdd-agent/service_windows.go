@@ -36,12 +36,37 @@ const (
 	windowsServiceName       = "MDDAgent"
 	windowsRawDriverService  = "VBoxUSBMon"
 	windowsRecoveryResetSecs = 24 * 60 * 60
+	machineWideSimOwnerMutex = `Global\MDDAgentLocalSimOwner`
 )
 
+// acquireMachineWideSimOwnerMutex acquires the machine-wide kernel mutex that
+// enforces single-owner PC/SC SIM ownership across Windows sessions and between
+// the MDDAgent Windows Service and Local-Only standalone GUI mode (H13).
+// It never falls back to a session-local Local\ mutex and fails closed on
+// ERROR_ALREADY_EXISTS or ERROR_ACCESS_DENIED.
+func acquireMachineWideSimOwnerMutex() (windows.Handle, error) {
+	ptr, err := windows.UTF16PtrFromString(machineWideSimOwnerMutex)
+	if err != nil {
+		return 0, fmt.Errorf("encode machine-wide SIM owner mutex name: %w", err)
+	}
+	h, err := windows.CreateMutex(nil, false, ptr)
+	if err != nil {
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return 0, errors.New("另一个 MDD Agent 服务或独立本机模式实例正在占用本机读卡器")
+		}
+		return 0, fmt.Errorf("无法获取全局本机读卡器互斥锁 (%s)：%w", machineWideSimOwnerMutex, err)
+	}
+	return h, nil
+}
+
 type windowsServiceProgram struct {
-	settings   config
-	host       *managedHost
-	management io.Closer
+	settings      config
+	host          *managedHost
+	management    io.Closer
+	simOwnerMutex windows.Handle
 }
 
 func (program *windowsServiceProgram) Start(current service.Service) error {
@@ -50,8 +75,20 @@ func (program *windowsServiceProgram) Start(current service.Service) error {
 			return err
 		}
 	}
+	simMutex, err := acquireMachineWideSimOwnerMutex()
+	if err != nil {
+		return fmt.Errorf("acquire machine-wide SIM owner lock: %w", err)
+	}
+	program.simOwnerMutex = simMutex
+	releaseMutex := func() {
+		if program.simOwnerMutex != 0 {
+			_ = windows.CloseHandle(program.simOwnerMutex)
+			program.simOwnerMutex = 0
+		}
+	}
 	worker, err := buildWorker(program.settings, "service")
 	if err != nil {
+		releaseMutex()
 		return err
 	}
 	logger, loggerErr := current.Logger(nil)
@@ -76,14 +113,18 @@ func (program *windowsServiceProgram) Start(current service.Service) error {
 		handleWindowsServiceUnexpectedExit(runErr, logger, os.Exit)
 	})
 	if err != nil {
+		releaseMutex()
 		return err
 	}
 	program.host = host
 	if err := program.host.start(); err != nil {
+		releaseMutex()
 		return err
 	}
 	if err := program.host.waitReady(ready, 5*time.Second); err != nil {
-		return errors.Join(err, program.host.stop(serviceStopTimeout(program.settings)))
+		stopErr := program.host.stop(serviceStopTimeout(program.settings))
+		releaseMutex()
+		return errors.Join(err, stopErr)
 	}
 	program.management, err = startLocalManagement(context.Background(), program.settings)
 	if err != nil {
@@ -120,10 +161,15 @@ func (program *windowsServiceProgram) Stop(service.Service) error {
 	if program.management != nil {
 		_ = program.management.Close()
 	}
-	if program.host == nil {
-		return nil
+	var stopErr error
+	if program.host != nil {
+		stopErr = program.host.stop(serviceStopTimeout(program.settings))
 	}
-	return program.host.stop(serviceStopTimeout(program.settings))
+	if program.simOwnerMutex != 0 {
+		_ = windows.CloseHandle(program.simOwnerMutex)
+		program.simOwnerMutex = 0
+	}
+	return stopErr
 }
 
 type windowsServiceSnapshot struct {

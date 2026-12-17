@@ -73,11 +73,21 @@ func (t IMSSMSTransport) SendSMSPart(ctx context.Context, req SMSSendRequest) (S
 		if err != nil {
 			return SMSSendResult{State: "failed", ErrorText: err.Error()}, err
 		}
-		resp, err = voiceclient.RoundTripRequestWithDigestAuth(ctx, t.Transport, msg)
+		resp, err = voiceclient.RoundTripRequestWithDigestAuth(voiceclient.WithNoPostWriteFailover(ctx), t.Transport, msg)
 		if err != nil {
 			handling := imsMessagingResponseHandlingFor(resp)
 			result := SMSSendResult{CallID: callID, RPMR: cseq, SIPCode: resp.StatusCode, RetryAfter: handling.RetryAfter}
-			result.State = "failed"
+			// B3: Preserve explicit possibly-dispatched ambiguity whenever the
+			// carrier write may have occurred before a read/EOF/auth-info error.
+			possiblyDispatched := voiceclient.IsSIPPossiblyDispatched(err) ||
+				(resp.StatusCode >= 200 && resp.StatusCode < 300) ||
+				(resp.StatusCode == 0 && !errors.Is(err, voiceclient.ErrSIPTransportUnavailable) && !voiceclient.IsSIPConfirmedNotDispatched(err))
+			result.PossiblyDispatched = possiblyDispatched
+			if possiblyDispatched {
+				result.State = "uncertain"
+			} else {
+				result.State = "failed"
+			}
 			result.ErrorText = err.Error()
 			result.RegistrationRecoveryNeeded = true
 			return result, err
