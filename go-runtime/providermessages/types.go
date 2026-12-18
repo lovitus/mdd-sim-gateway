@@ -69,8 +69,11 @@ type Event struct {
 
 type Record struct {
 	Event
-	Transport  string    `json:"transport"`
-	ReceivedAt time.Time `json:"received_at"`
+	Transport         string    `json:"transport"`
+	ReceivedAt        time.Time `json:"received_at"`
+	Source            string    `json:"source,omitempty"`
+	CardID            string    `json:"card_id,omitempty"`
+	SessionGeneration string    `json:"session_generation,omitempty"`
 }
 
 type NotificationSource struct {

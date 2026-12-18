@@ -37,30 +37,30 @@ type SIMIdentity struct {
 // CarrierProfile contains carrier interoperability defaults resolved from
 // embedded carrier-bundle rules and 3GPP country rules.
 type CarrierProfile struct {
-	ID                        string
-	Score                     int
-	MatchSource               string
-	RouteMCC                  string
-	RouteMNC                  string
-	EPDGHostname              string
-	IKEProposal               string
-	AdvertiseEAPOnly          bool
-	IMSTransport              string
-	IMSAPN                    string
-	PDNFamily                 string
-	SIPNetwork                string
-	IMSIPSecEncryption        string
-	AccessNetworkInfo         string
-	AccessType                string
-	PANIEnabled               *bool
-	PANICountry               string
-	UserAgent                 string
-	DialURIScheme             string
-	UserEqualsPhone           bool
-	VoiceCodecs               []string
-	ContactFormat             string
-	ContactExtraTags          []string
-	VisitedNetworkID          string
+	ID                         string
+	Score                      int
+	MatchSource                string
+	RouteMCC                   string
+	RouteMNC                   string
+	EPDGHostname               string
+	IKEProposal                string
+	AdvertiseEAPOnly           bool
+	IMSTransport               string
+	IMSAPN                     string
+	PDNFamily                  string
+	SIPNetwork                 string
+	IMSIPSecEncryption         string
+	AccessNetworkInfo          string
+	AccessType                 string
+	PANIEnabled                *bool
+	PANICountry                string
+	UserAgent                  string
+	DialURIScheme              string
+	UserEqualsPhone            bool
+	VoiceCodecs                []string
+	ContactFormat              string
+	ContactExtraTags           []string
+	VisitedNetworkID           string
 	AllowDeferredResponderAuth bool
 }
 
@@ -106,18 +106,18 @@ type profileIKE struct {
 }
 
 type profileIMS struct {
-	Transport          string                 `json:"transport,omitempty"`
-	IPSecEncryption    string                 `json:"ipsec_encryption,omitempty"`
-	IMSAPN             string                 `json:"ims_apn,omitempty"`
-	PDNFamily          string                 `json:"pdn_family,omitempty"`
-	SIPNetwork         string                 `json:"sip_network,omitempty"`
-	PANIEnabled        *bool                  `json:"pani_enabled,omitempty"`
-	PANICountry        string                 `json:"pani_country,omitempty"`
-	UserAgent          string                 `json:"user_agent,omitempty"`
-	DialURIScheme      string                 `json:"dial_uri_scheme,omitempty"`
-	UserEqPhone        *bool                  `json:"user_eq_phone,omitempty"`
-	VoiceCodecs        []string               `json:"voice_codecs,omitempty"`
-	RegisterOptions    profileRegisterOptions `json:"register_options"`
+	Transport       string                 `json:"transport,omitempty"`
+	IPSecEncryption string                 `json:"ipsec_encryption,omitempty"`
+	IMSAPN          string                 `json:"ims_apn,omitempty"`
+	PDNFamily       string                 `json:"pdn_family,omitempty"`
+	SIPNetwork      string                 `json:"sip_network,omitempty"`
+	PANIEnabled     *bool                  `json:"pani_enabled,omitempty"`
+	PANICountry     string                 `json:"pani_country,omitempty"`
+	UserAgent       string                 `json:"user_agent,omitempty"`
+	DialURIScheme   string                 `json:"dial_uri_scheme,omitempty"`
+	UserEqPhone     *bool                  `json:"user_eq_phone,omitempty"`
+	VoiceCodecs     []string               `json:"voice_codecs,omitempty"`
+	RegisterOptions profileRegisterOptions `json:"register_options"`
 }
 
 type profileRegisterOptions struct {

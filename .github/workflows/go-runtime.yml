@@ -561,6 +561,27 @@ jobs:
           if ($exit -ne 0 -or $passed.Count -ne 1 -or $bad.Count -ne 0) { $output | Write-Output; throw 'Windows service journey failed or incomplete' }
           Write-Output 'Windows service journey: passed=1, failed=0, skipped=0'
 
+      - name: Test Windows desktop parity behavioral journey (service + GUI + helper IPC + ESIM_FINAL)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:CGO_ENABLED = '1'
+          $required = @(
+            'TestWindowsParityServiceModeHandoffTupleAuthzAndESIMFinal',
+            'TestWindowsParityHelperHandshakeNonBlockingIPCAndCallUncertainty',
+            'TestWindowsParityAttentionErrorsProxyFailClosedAuthScopeAndDualCalls',
+            'TestWindowsParityRound2ProductionBoundaries'
+          )
+          $output = & go -C go-runtime test -tags gui -count=1 -timeout 6m -json ./cmd/mdd-agent -run '^TestWindowsParity' 2>&1
+          $exit = $LASTEXITCODE
+          $events = @($output | ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} })
+          $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -in $required })
+          $missing = @($required | Where-Object { $name = $_; -not ($passed | Where-Object { $_.Test -eq $name }) })
+          $bad = @($events | Where-Object { $_.Action -in @('fail', 'skip') })
+          if ($exit -ne 0 -or $missing.Count -ne 0 -or $bad.Count -ne 0) { $output | Write-Output; throw "Windows parity behavioral journey failed or incomplete (passed=$($passed.Count)/$($required.Count), missing=$($missing -join ','), bad=$($bad.Count))" }
+          Write-Output "Windows parity behavioral journey: passed=$($passed.Count)/$($required.Count), failed=0, skipped=0"
+
   validate-provider:
     name: Validate VoWiFi Provider
     runs-on: ubuntu-latest
@@ -1767,8 +1788,9 @@ jobs:
     needs:
       - validate-core
       - validate-windows-agent
+      - validate-provider
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
@@ -1778,11 +1800,11 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go-runtime/go.mod
+          go-version-file: providers/vowifi-go/go.mod
           cache-dependency-path: |
             agent/call-audio-helper/go.sum
             go-runtime/go.sum
-
+            providers/vowifi-go/go.sum
       - name: Install Windows cross compiler
         run: |
           set -euo pipefail
@@ -1822,9 +1844,9 @@ jobs:
             fi
           }
           run_apt_stage update 180s --error-on=any update
-          run_apt_stage install 600s install -y --no-install-recommends gcc-mingw-w64-x86-64
+          run_apt_stage install 600s install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 make file
           dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\n' \
-            'gcc-mingw-w64*' 'mingw-w64*' 'binutils-mingw-w64*'
+            'gcc-mingw-w64*' 'g++-mingw-w64*' 'mingw-w64*' 'binutils-mingw-w64*'
 
       - name: Build service, CLI and tray GUI package
         env:
@@ -1847,17 +1869,71 @@ jobs:
             --version "$(cat VERSION)" \
             --build "$BUILD_NUMBER" \
             --arch amd64 \
-            --cc x86_64-w64-mingw32-gcc
+            --cc x86_64-w64-mingw32-gcc \
+            --cxx x86_64-w64-mingw32-g++
+          # Inspect and validate module identities, build settings, and AGPL process boundaries
+          # across ALL FOUR packaged Windows executables.
           go version -m "$output/mdd-agent.exe" > "$RUNNER_TEMP/mdd-agent.modules.txt"
+          grep -Fq 'path	github.com/lovitus/mdd-sim-gateway/go-runtime/cmd/mdd-agent' "$RUNNER_TEMP/mdd-agent.modules.txt"
+          grep -Fq 'build	CGO_ENABLED=0' "$RUNNER_TEMP/mdd-agent.modules.txt"
           grep -Fq 'github.com/sagernet/sing-usbip' "$RUNNER_TEMP/mdd-agent.modules.txt"
           grep -Fq 'github.com/lovitus/sing-usbip' "$RUNNER_TEMP/mdd-agent.modules.txt"
           grep -Fq 'v0.0.0-20260831204559-463a80475917' "$RUNNER_TEMP/mdd-agent.modules.txt"
           grep -Fq 'github.com/sagernet/sing-mux' "$RUNNER_TEMP/mdd-agent.modules.txt"
+          if grep -Eq 'fyne\.io/fyne/v2|github\.com/gen2brain/malgo|github\.com/lovitus/mdd-sim-gateway/providers/vowifi-go|github\.com/boa-z/vowifi-go' "$RUNNER_TEMP/mdd-agent.modules.txt"; then
+            echo "mdd-agent.exe unexpectedly contains GUI, malgo, or vowifi-go modules" >&2
+            exit 1
+          fi
+
+          go version -m "$output/MDD Agent.exe" > "$RUNNER_TEMP/mdd-agent-gui.modules.txt"
+          grep -Fq 'path	github.com/lovitus/mdd-sim-gateway/go-runtime/cmd/mdd-agent' "$RUNNER_TEMP/mdd-agent-gui.modules.txt"
+          grep -Fq 'build	CGO_ENABLED=1' "$RUNNER_TEMP/mdd-agent-gui.modules.txt"
+          grep -Fq 'fyne.io/fyne/v2' "$RUNNER_TEMP/mdd-agent-gui.modules.txt"
+          grep -Fq 'github.com/gen2brain/malgo' "$RUNNER_TEMP/mdd-agent-gui.modules.txt"
+          if grep -Eq 'github\.com/lovitus/mdd-sim-gateway/providers/vowifi-go|github\.com/boa-z/vowifi-go' "$RUNNER_TEMP/mdd-agent-gui.modules.txt"; then
+            echo "MDD Agent.exe unexpectedly crosses AGPL vowifi-go process boundary" >&2
+            exit 1
+          fi
+
+          go version -m "$output/mdd-call-audio-helper.exe" > "$RUNNER_TEMP/mdd-call-audio-helper.modules.txt"
+          grep -Fq 'path	mdd-call-audio-helper' "$RUNNER_TEMP/mdd-call-audio-helper.modules.txt"
+          grep -Fq 'build	CGO_ENABLED=1' "$RUNNER_TEMP/mdd-call-audio-helper.modules.txt"
+          grep -Fq 'github.com/gen2brain/malgo' "$RUNNER_TEMP/mdd-call-audio-helper.modules.txt"
+          if grep -Eq 'fyne\.io/fyne/v2|github\.com/lovitus/mdd-sim-gateway/providers/vowifi-go|github\.com/boa-z/vowifi-go' "$RUNNER_TEMP/mdd-call-audio-helper.modules.txt"; then
+            echo "mdd-call-audio-helper.exe unexpectedly contains Fyne or vowifi-go modules" >&2
+            exit 1
+          fi
+
+          go version -m "$output/mdd-local-vowifi-helper.exe" > "$RUNNER_TEMP/mdd-local-vowifi-helper.modules.txt"
+          grep -Fq 'path	github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/cmd/mdd-local-vowifi-helper' "$RUNNER_TEMP/mdd-local-vowifi-helper.modules.txt"
+          grep -Fq 'build	CGO_ENABLED=1' "$RUNNER_TEMP/mdd-local-vowifi-helper.modules.txt"
+          grep -Fq 'github.com/boa-z/vowifi-go' "$RUNNER_TEMP/mdd-local-vowifi-helper.modules.txt"
+          grep -Fq 'github.com/lovitus/mdd-sim-gateway/go-runtime' "$RUNNER_TEMP/mdd-local-vowifi-helper.modules.txt"
+          if grep -Eq 'fyne\.io/fyne/v2|github\.com/gen2brain/malgo' "$RUNNER_TEMP/mdd-local-vowifi-helper.modules.txt"; then
+            echo "mdd-local-vowifi-helper.exe unexpectedly contains Fyne or malgo modules" >&2
+            exit 1
+          fi
+
+          test -s "$output/mdd-local-vowifi-helper.exe"
+          test -s "$output/mdd-local-vowifi-source.tar.gz"
           printf '%s  %s\n' \
             1c984914aec944de19b64eff232421439629699f8138e3ddc29301175bc6d938 \
             "$output/usbipd-win_5.3.0_x64.msi" | sha256sum -c -
           test -s "$output/THIRD-PARTY-LICENSES/usbipd-win-GPL-3.0-only.txt"
           test -s "$output/THIRD-PARTY-LICENSES/USBIPD-WIN-SOURCE.txt"
+          test -s "$output/THIRD-PARTY-LICENSES/vowifi-helper-LICENSE-NOTICE.md"
+          test -s "$output/THIRD-PARTY-LICENSES/vowifi-helper-AGPL-3.0-only.txt"
+          test -s "$output/THIRD-PARTY-LICENSES/opencore-amr-Apache-2.0.txt"
+          test -s "$output/THIRD-PARTY-LICENSES/vo-amrwbenc-Apache-2.0.txt"
+          cmp -s "$output/THIRD-PARTY-LICENSES/opencore-amr-Apache-2.0.txt" providers/vowifi-go/licenses/opencore-amr-LICENSE
+          cmp -s "$output/THIRD-PARTY-LICENSES/vo-amrwbenc-Apache-2.0.txt" providers/vowifi-go/licenses/vo-amrwbenc-LICENSE
+          if cmp -s "$output/THIRD-PARTY-LICENSES/opencore-amr-Apache-2.0.txt" "$output/THIRD-PARTY-LICENSES/vo-amrwbenc-Apache-2.0.txt"; then
+            echo "vo-amrwbenc notice incorrectly duplicates opencore-amr license" >&2
+            exit 1
+          fi
+          grep -Fq 'VisualOn' "$output/THIRD-PARTY-LICENSES/vo-amrwbenc-Apache-2.0.txt"
+          grep -Fq 'The Android Open Source Project' "$output/THIRD-PARTY-LICENSES/vo-amrwbenc-Apache-2.0.txt"
+          test -s "$output/THIRD-PARTY-LICENSES/txthinking-socks5-MIT.txt"
           test -s "$output/LICENSE"
           test -s "$output/NOTICE"
           test -s "$output/THIRD_PARTY_LICENSES.md"
@@ -1865,9 +1941,20 @@ jobs:
             "$output/THIRD-PARTY-LICENSES/go-cli" \
             "$output/THIRD-PARTY-LICENSES/go-gui" \
             "$output/THIRD-PARTY-LICENSES/go-audio-helper" \
+            "$output/THIRD-PARTY-LICENSES/go-local-vowifi-helper" \
             "$output/THIRD-PARTY-LICENSES/sing-usbip-windows-drivers"; do
             find "$directory" -type f -size +0c -print -quit | grep -q .
           done
+          # Verify AGPL corresponding-source archive builds cleanly completely out-of-tree.
+          out_of_tree="$RUNNER_TEMP/vowifi-source-rebuild"
+          rm -rf "$out_of_tree"
+          mkdir -p "$out_of_tree"
+          tar -xzf "$output/mdd-local-vowifi-source.tar.gz" -C "$out_of_tree"
+          sh "$out_of_tree/mdd-local-vowifi-source/BUILD-SOURCE.sh" "$out_of_tree/rebuilt-helper.exe"
+          test -s "$out_of_tree/rebuilt-helper.exe"
+          bad_rebuilt_dlls=$(x86_64-w64-mingw32-objdump -p "$out_of_tree/rebuilt-helper.exe" | awk '/DLL Name:/ {print tolower($3)}' | sort -u | grep -Ev '^(kernel32|msvcrt|ucrtbase|ws2_32|advapi32|user32|ntdll|iphlpapi|crypt32|secur32|winmm|ole32|shell32|rpcrt4|dnsapi|bcrypt|ncrypt|netapi32|winscard|cfgmgr32|setupapi|powrprof|shlwapi|psapi|api-ms-win-.*)\.dll$' || true)
+          test -z "$bad_rebuilt_dlls"
+          rm -rf "$out_of_tree"
           for license in \
             "$output/THIRD-PARTY-LICENSES/sagernet-fswatch-GPL-3.0-or-later.txt" \
             "$output/THIRD-PARTY-LICENSES/sagernet-sing-GPL-3.0-or-later.txt" \
@@ -1896,6 +1983,132 @@ jobs:
           path: ${{ runner.temp }}/MDD-Agent-Windows-amd64.tar.gz
           if-no-files-found: error
           retention-days: 1
+
+  verify-windows-artifact:
+    name: Verify Windows amd64 artifact codecs and IPC
+    needs:
+      - release-windows-amd64
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download Windows Agent package
+        uses: actions/download-artifact@v8
+        with:
+          name: mdd-agent-windows-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/win-artifact
+
+      - name: Verify SHA256SUMS, capabilities, static codecs, and framed stdio IPC on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'win-artifact-unpacked'
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          tar -xzf (Join-Path $env:RUNNER_TEMP 'win-artifact\MDD-Agent-Windows-amd64.tar.gz') -C $extractDir
+          $pkg = Join-Path $extractDir 'MDD-Agent-Windows-amd64'
+          foreach ($req in @('mdd-agent.exe', 'MDD Agent.exe', 'mdd-call-audio-helper.exe', 'mdd-local-vowifi-helper.exe', 'mdd-local-vowifi-source.tar.gz', 'SHA256SUMS')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $pkg $req) -PathType Leaf)) { throw "missing artifact file: $req" }
+          }
+          $listed = @{}
+          foreach ($line in (Get-Content -LiteralPath (Join-Path $pkg 'SHA256SUMS') | Where-Object { $_.Trim() })) {
+            $parts = $line -split '\s+', 2
+            $rel = $parts[1].TrimStart('*') -replace '^\./', '' -replace '/', '\'
+            $listed[$rel.ToLowerInvariant()] = $true
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $pkg $rel)).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0].ToLowerInvariant()) { throw "SHA256 mismatch for $rel" }
+          }
+          foreach ($exe in Get-ChildItem -LiteralPath $pkg -Recurse -File -Filter '*.exe') {
+            $rel = $exe.FullName.Substring($pkg.Length).TrimStart('\').ToLowerInvariant()
+            if (-not $listed.ContainsKey($rel)) { throw "executable missing from SHA256SUMS: $rel" }
+          }
+
+          $capsRaw = & (Join-Path $pkg 'mdd-agent.exe') capabilities
+          if ($LASTEXITCODE -ne 0) { throw 'mdd-agent.exe capabilities failed' }
+          $caps = ($capsRaw -join "`n") | ConvertFrom-Json
+          if (-not ($caps.reader_modes -and $caps.local_esim -and $caps.local_vowifi -and $caps.euicc_downloads -and $caps.state_preflight)) {
+            throw "unexpected capabilities output: $($capsRaw -join ' ')"
+          }
+          $emptyStateDir = Join-Path $env:RUNNER_TEMP 'win-artifact-empty-state'
+          New-Item -ItemType Directory -Force -Path $emptyStateDir | Out-Null
+          $stateRaw = & (Join-Path $pkg 'mdd-agent.exe') state-has-unresolved-local -state-dir $emptyStateDir
+          if ($LASTEXITCODE -ne 0) { throw 'state-has-unresolved-local failed on empty dir' }
+          $stateObj = ($stateRaw -join "`n") | ConvertFrom-Json
+          if ($stateObj.unresolved -ne $false) { throw "unexpected unresolved state on empty dir: $stateRaw" }
+
+          $selftestRaw = & (Join-Path $pkg 'mdd-local-vowifi-helper.exe') -selftest-codecs
+          if ($LASTEXITCODE -ne 0) { throw "mdd-local-vowifi-helper.exe -selftest-codecs exited $LASTEXITCODE" }
+          Write-Output "Codec selftest: $selftestRaw"
+          $selftest = ($selftestRaw -join "`n") | ConvertFrom-Json
+          if (-not $selftest.ok) { throw "codec selftest returned ok=false: $selftestRaw" }
+          $codecs = @($selftest.codecs)
+          foreach ($codec in @('AMR-WB', 'AMR', 'PCMA', 'PCMU')) {
+            if ($codecs -notcontains $codec) { throw "codec $codec missing from selftest: $selftestRaw" }
+          }
+
+          # Verify framed -stdio-ipc status RPC and graceful shutdown.
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = Join-Path $pkg 'mdd-local-vowifi-helper.exe'
+          $psi.Arguments = '-stdio-ipc'
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            function Write-Frame([System.IO.Stream]$s, [byte]$ftype, [byte[]]$payload) {
+              $hdr = [byte[]]::new(5)
+              $len = [uint32]$payload.Length
+              $hdr[0] = [byte](($len -shr 24) -band 0xFF)
+              $hdr[1] = [byte](($len -shr 16) -band 0xFF)
+              $hdr[2] = [byte](($len -shr 8) -band 0xFF)
+              $hdr[3] = [byte]($len -band 0xFF)
+              $hdr[4] = $ftype
+              $s.Write($hdr, 0, 5)
+              $s.Write($payload, 0, $payload.Length)
+              $s.Flush()
+            }
+            function Read-Frame([System.IO.Stream]$s) {
+              $hdr = [byte[]]::new(5)
+              $off = 0
+              while ($off -lt 5) {
+                $n = $s.Read($hdr, $off, 5 - $off)
+                if ($n -le 0) { throw 'unexpected EOF reading frame header' }
+                $off += $n
+              }
+              $len = ([uint32]$hdr[0] -shl 24) -bor ([uint32]$hdr[1] -shl 16) -bor ([uint32]$hdr[2] -shl 8) -bor [uint32]$hdr[3]
+              $ftype = $hdr[4]
+              $buf = [byte[]]::new($len)
+              $off = 0
+              while ($off -lt $len) {
+                $n = $s.Read($buf, $off, [int]$len - $off)
+                if ($n -le 0) { throw 'unexpected EOF reading frame body' }
+                $off += $n
+              }
+              return [pscustomobject]@{ Type = $ftype; Text = [System.Text.Encoding]::UTF8.GetString($buf) }
+            }
+            Write-Frame $proc.StandardInput.BaseStream 1 ([System.Text.Encoding]::UTF8.GetBytes('{"type":"rpc","id":"0","method":"hello"}'))
+            $respHello = Read-Frame $proc.StandardOutput.BaseStream
+            $jsonHello = $respHello.Text | ConvertFrom-Json
+            if ($respHello.Type -ne 1 -or $jsonHello.type -ne 'rpc_result' -or -not $jsonHello.ok -or $jsonHello.id -ne '0') { throw "unexpected hello response: $($respHello.Text)" }
+            if ($jsonHello.result.protocol_version -ne 1 -or [string]::IsNullOrWhiteSpace([string]$jsonHello.result.build_version)) { throw "invalid hello payload: $($respHello.Text)" }
+            $helloCodecs = @($jsonHello.result.supported_codecs)
+            foreach ($codec in @('AMR-WB', 'AMR', 'PCMA', 'PCMU')) {
+              if ($helloCodecs -notcontains $codec) { throw "codec $codec missing from hello response: $($respHello.Text)" }
+            }
+            Write-Frame $proc.StandardInput.BaseStream 1 ([System.Text.Encoding]::UTF8.GetBytes('{"type":"rpc","id":"1","method":"status"}'))
+            $resp = Read-Frame $proc.StandardOutput.BaseStream
+            $json = $resp.Text | ConvertFrom-Json
+            if ($resp.Type -ne 1 -or $json.type -ne 'rpc_result' -or -not $json.ok -or $json.id -ne '1') { throw "unexpected status response: $($resp.Text)" }
+            Write-Frame $proc.StandardInput.BaseStream 1 ([System.Text.Encoding]::UTF8.GetBytes('{"type":"rpc","id":"2","method":"shutdown"}'))
+            $resp2 = Read-Frame $proc.StandardOutput.BaseStream
+            $json2 = $resp2.Text | ConvertFrom-Json
+            if ($resp2.Type -ne 1 -or $json2.type -ne 'shutdown_ack' -or -not $json2.ok -or $json2.id -ne '2') { throw "unexpected shutdown response: $($resp2.Text)" }
+            if (-not $proc.WaitForExit(10000)) { $proc.Kill(); throw 'helper did not exit after shutdown' }
+            if ($proc.ExitCode -ne 0) { throw "helper exited with $($proc.ExitCode)" }
+            Write-Output 'Windows artifact selftest-codecs + framed stdio-ipc passed'
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+            $proc.Dispose()
+          }
 
   release-macos-arm64:
     name: Build macOS arm64 and Universal Agents
@@ -2143,6 +2356,7 @@ jobs:
       - validate-fresh-linux-artifact
       - validate-system-update
       - release-windows-amd64
+      - verify-windows-artifact
       - release-macos-arm64
       - release-linux-arm64-agent
     runs-on: ubuntu-latest
@@ -2157,7 +2371,6 @@ jobs:
       - name: Checkout the exact tagged commit
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@v7

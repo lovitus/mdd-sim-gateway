@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -30,7 +31,9 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/coder/websocket"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientnotify"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
@@ -123,11 +126,18 @@ func (f *testHeadlessAudioFactory) OpenDuplex(_, _ string) (desktopmedia.AudioDe
 }
 
 type testLocalPipeStub struct {
-	mu             sync.Mutex
-	status         localStatusResponse
-	rescanCount    atomic.Int32
-	reconcileCount atomic.Int32
-	releaseCalls   []string
+	mu               sync.Mutex
+	status           localStatusResponse
+	rescanCount      atomic.Int32
+	reconcileCount   atomic.Int32
+	releaseCalls     []string
+	modeSwitches     []readerModeSwitchRequest
+	esimProfiles     []agentlink.EUICCProfileFact
+	esimNotifs       []agentlink.EUICCNotificationEntry
+	esimArchiveCalls int
+	esimRemoveCalls  int
+	esimDeleteCalls  int
+	callLeases       map[string]localCallLease
 }
 
 func (p *testLocalPipeStub) LocalStatus(context.Context) (localStatusResponse, error) {
@@ -181,6 +191,219 @@ func (p *testLocalPipeStub) ReleaseRawMode(_ context.Context, equipmentID, _ str
 	return nil
 }
 
+func (p *testLocalPipeStub) SetReaderMode(_ context.Context, req readerModeSwitchRequest) (readerModeSwitchResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.modeSwitches = append(p.modeSwitches, req)
+	for i := range p.status.Readers {
+		if p.status.Readers[i].ReaderName == req.ReaderName {
+			p.status.Readers[i].SharingMode = req.Mode
+			p.status.Readers[i].OwnershipGeneration++
+			if req.Mode == readerModeLocal {
+				p.status.Readers[i].SharingState = "local_owned"
+			} else {
+				p.status.Readers[i].SharingState = "identified"
+			}
+			return readerModeSwitchResponse{
+				OK:                  true,
+				ReaderName:          req.ReaderName,
+				SharingMode:         req.Mode,
+				OwnershipGeneration: p.status.Readers[i].OwnershipGeneration,
+				SessionGeneration:   p.status.Readers[i].SessionGeneration,
+				Readers:             append([]localReaderStatus(nil), p.status.Readers...),
+			}, nil
+		}
+	}
+	return readerModeSwitchResponse{OK: true, ReaderName: req.ReaderName, SharingMode: req.Mode, OwnershipGeneration: 2}, nil
+}
+
+func (p *testLocalPipeStub) ReadSIMIdentity(_ context.Context, req localSIMIdentityRequest) (agentsim.LocalSIMIdentity, error) {
+	return agentsim.LocalSIMIdentity{
+		ReaderName:        req.ReaderName,
+		SessionGeneration: req.SessionGeneration,
+		ICCID:             "8944100000000000001",
+		IMSI:              "234300000000001",
+		MCC:               "234",
+		MNC:               "30",
+	}, nil
+}
+
+func (p *testLocalPipeStub) RunSIMAKA(_ context.Context, _ localSIMAKARequest) (localSIMAKAResponse, error) {
+	return localSIMAKAResponse{OK: true, SW1: 0x90, SW2: 0x00}, nil
+}
+
+func (p *testLocalPipeStub) VerifySIMPIN(_ context.Context, req localSIMPINVerifyRequest) (agentlink.SIMPINResponse, error) {
+	return agentlink.SIMPINResponse{
+		OperationID:          req.OperationID,
+		ReaderName:           req.ReaderName,
+		CardID:               req.CardID,
+		SIMSessionGeneration: req.SessionGeneration,
+		State:                "ready",
+	}, nil
+}
+
+func (p *testLocalPipeStub) UpdateCallLease(_ context.Context, req localCallLeaseRequest) (localCallLease, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.callLeases == nil {
+		p.callLeases = make(map[string]localCallLease)
+	}
+	switch req.Action {
+	case "acquire":
+		if existing, ok := p.callLeases[req.ReaderName]; ok && (existing.State == "active" || existing.State == "uncertain") {
+			return existing, false, errLocalCallLeaseConflict
+		}
+		l := localCallLease{ReaderName: req.ReaderName, ICCID: req.ICCID, OperationID: req.OperationID, State: "active"}
+		p.callLeases[req.ReaderName] = l
+		return l, true, nil
+	case "mark_uncertain":
+		l, ok := p.callLeases[req.ReaderName]
+		if !ok {
+			return localCallLease{}, false, errLocalCallLeaseNotFound
+		}
+		l.State = "uncertain"
+		p.callLeases[req.ReaderName] = l
+		return l, true, nil
+	case "confirm_ended":
+		l, ok := p.callLeases[req.ReaderName]
+		if !ok {
+			return localCallLease{}, false, nil
+		}
+		if strings.TrimSpace(req.OperationID) == "" || l.OperationID != strings.TrimSpace(req.OperationID) {
+			return localCallLease{}, false, errLocalCallLeaseConflict
+		}
+		delete(p.callLeases, req.ReaderName)
+		return localCallLease{}, false, nil
+	case "release":
+		l, ok := p.callLeases[req.ReaderName]
+		if !ok {
+			return localCallLease{}, false, nil
+		}
+		if l.State == "uncertain" {
+			return localCallLease{}, false, errLocalCallLeaseConflict
+		}
+		delete(p.callLeases, req.ReaderName)
+		return localCallLease{}, false, nil
+	case "reconcile_clear":
+		delete(p.callLeases, req.ReaderName)
+		return localCallLease{}, false, nil
+	default:
+		l, ok := p.callLeases[req.ReaderName]
+		return l, ok, nil
+	}
+}
+
+func (p *testLocalPipeStub) ESIMInventory(_ context.Context, req localESIMInventoryRequest) (localESIMInventoryResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return localESIMInventoryResponse{
+		OK:                  true,
+		ReaderName:          req.ReaderName,
+		SessionGeneration:   firstNonEmpty(req.SessionGeneration, "gen-1-o2"),
+		OwnershipGeneration: req.OwnershipGeneration,
+		EUICC: &agentlink.EUICCFact{
+			EID:      firstNonEmpty(req.EID, "89049032005008882600000000000001"),
+			Profiles: append([]agentlink.EUICCProfileFact(nil), p.esimProfiles...),
+		},
+	}, nil
+}
+
+func (p *testLocalPipeStub) ESIMProfileMutate(_ context.Context, req localESIMProfileMutateRequest) (agentlink.EUICCProfileResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if req.Action == agentlink.EUICCProfileDelete {
+		return agentlink.EUICCProfileResponse{}, &coreAPIError{Status: 400, Code: "profile_delete_requires_retention_workflow"}
+	}
+	return agentlink.EUICCProfileResponse{
+		OperationID: req.OperationID,
+		EID:         req.EID,
+		ICCID:       req.ICCID,
+		Action:      req.Action,
+		Outcome:     agentlink.EUICCProfileRefreshPending,
+		Changed:     true,
+		Inventory: &agentlink.EUICCFact{
+			EID:      req.EID,
+			Profiles: append([]agentlink.EUICCProfileFact(nil), p.esimProfiles...),
+		},
+	}, nil
+}
+
+func (p *testLocalPipeStub) DeleteESIMProfile(_ context.Context, req localESIMDeleteRequest) (localESIMDeleteResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.esimDeleteCalls++
+	p.esimArchiveCalls++
+	var kept []agentlink.EUICCProfileFact
+	for _, prof := range p.esimProfiles {
+		if prof.ICCID != req.ICCID {
+			kept = append(kept, prof)
+		}
+	}
+	p.esimProfiles = kept
+	entry := agentlink.EUICCNotificationEntry{
+		SequenceNumber: 42,
+		Event:          "delete",
+		Address:        "smdp.example.invalid",
+		ICCID:          req.ICCID,
+	}
+	p.esimNotifs = append(p.esimNotifs, entry)
+	payload := []byte("signed-delete-notification-42")
+	sum := sha256.Sum256(payload)
+	arch := localESIMNotificationArchive{
+		EID:               req.EID,
+		Entry:             entry,
+		PayloadB64:        base64.StdEncoding.EncodeToString(payload),
+		SHA256:            hex.EncodeToString(sum[:]),
+		RetainPermanently: true,
+		RetainedOnCard:    true,
+		CreatedAt:         time.Now().UTC(),
+	}
+	return localESIMDeleteResponse{
+		OK: true,
+		Operation: localESIMDeletionRecord{
+			OperationID:   req.OperationID,
+			ReaderName:    req.ReaderName,
+			EID:           req.EID,
+			ICCID:         req.ICCID,
+			State:         "deleted",
+			Code:          "card_delete_and_archived",
+			Notifications: []int64{42},
+		},
+		Archives: []localESIMNotificationArchive{arch},
+	}, nil
+}
+
+func (p *testLocalPipeStub) ListESIMDeletions(_ context.Context) (localESIMDeletionsResponse, error) {
+	return localESIMDeletionsResponse{OK: true}, nil
+}
+
+func (p *testLocalPipeStub) ESIMNotifications(_ context.Context, req localESIMNotificationRequest) (agentlink.EUICCNotificationResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch req.Action {
+	case agentlink.EUICCNotificationArchive:
+		p.esimArchiveCalls++
+	case agentlink.EUICCNotificationRemove:
+		p.esimRemoveCalls++
+	}
+	return agentlink.EUICCNotificationResponse{
+		OperationID:  req.OperationID,
+		EID:          req.EID,
+		Acknowledged: req.Action == agentlink.EUICCNotificationReplay,
+		Payload:      []byte("signed-delete-notification-42"),
+		Entries:      append([]agentlink.EUICCNotificationEntry(nil), p.esimNotifs...),
+	}, nil
+}
+
+func (p *testLocalPipeStub) ESIMDownload(_ context.Context, req localESIMDownloadRequest) (agentlink.EUICCDownloadResponse, error) {
+	return agentlink.EUICCDownloadResponse{
+		OperationID: req.OperationID,
+		EID:         req.EID,
+		Action:      req.Action,
+		Job:         &agentlink.EUICCDownloadJob{State: agentlink.EUICCDownloadCompleted},
+	}, nil
+}
+
 func serverCertPin(srv *httptest.Server) string {
 	sum := sha256.Sum256(srv.Certificate().Raw)
 	return hex.EncodeToString(sum[:])
@@ -196,6 +419,8 @@ func doFyneUIAndWait(fn func()) {
 
 func newTestWindowsWorkspace(t *testing.T, srv *httptest.Server, audio AudioDeviceFactory, pipe localOpsPipeClient) (*guiController, *windowsDesktopWorkspace, fyne.Window, func()) {
 	t.Helper()
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 	application := test.NewApp()
 	window := application.NewWindow("MDD Agent")
 
@@ -244,6 +469,33 @@ func newTestWindowsWorkspace(t *testing.T, srv *httptest.Server, audio AudioDevi
 		protectUserDPAPI,
 		unprotectUserDPAPI,
 	))
+	ws.mu.Lock()
+	ws.esimStore = newDPAPIESIMStore(
+		filepath.Join(t.TempDir(), "local-esim-store.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+	ws.localJournals = newDPAPILocalJournalsStore(
+		filepath.Join(t.TempDir(), "local-comms-journal.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+	ws.attentionStore = newDPAPIAttentionStore(
+		filepath.Join(t.TempDir(), "unread-attention.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+	ws.notifyEngine = newDesktopNotifyEngine(
+		filepath.Join(t.TempDir(), "local-notify.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+		func(_ context.Context, req clientnotify.DeliverRequest, _ clientnotify.DeliverOptions) clientnotify.DeliverResult {
+			return clientnotify.DeliverResult{OK: true, Channel: req.Channel, Code: "ok"}
+		},
+		nil,
+	)
+	ws.mu.Unlock()
+	doFyneUIAndWait(ws.renderNow)
 
 	cleanup := func() {
 		ws.onClosed()
@@ -344,7 +596,7 @@ func TestGuiWindowsCommsLayoutIncomingSMSDPAPIAnd4401(t *testing.T) {
 	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
 	defer cleanup()
 
-	// Verify exact 4-tab Windows layout.
+	// Verify exact 5-tab Windows layout (including 本机 eSIM).
 	var tabs *container.AppTabs
 	doFyneUIAndWait(func() {
 		for _, obj := range test.LaidOutObjects(window.Content()) {
@@ -354,11 +606,11 @@ func TestGuiWindowsCommsLayoutIncomingSMSDPAPIAnd4401(t *testing.T) {
 			}
 		}
 	})
-	if tabs == nil || len(tabs.Items) != 4 {
-		t.Fatalf("Windows tab count = %v, want 4", tabs)
+	if tabs == nil || len(tabs.Items) != 5 {
+		t.Fatalf("Windows tab count = %v, want 5", tabs)
 	}
-	gotTitles := []string{tabs.Items[0].Text, tabs.Items[1].Text, tabs.Items[2].Text, tabs.Items[3].Text}
-	wantTitles := []string{"通信", "设备与4G", "连接与服务", "诊断"}
+	gotTitles := []string{tabs.Items[0].Text, tabs.Items[1].Text, tabs.Items[2].Text, tabs.Items[3].Text, tabs.Items[4].Text}
+	wantTitles := []string{"通信", "本机 eSIM", "设备与4G", "连接与服务", "诊断"}
 	if !slices.Equal(gotTitles, wantTitles) {
 		t.Fatalf("Windows tabs = %v, want %v", gotTitles, wantTitles)
 	}
@@ -2720,5 +2972,274 @@ func TestGuiWindowsCommsLayoutNoOverlapLiveDiagnosticsAndReadyLineSelection(t *t
 	}
 	if savedInfoH < 40 {
 		t.Errorf("NESTED_VSCROLL: ctrl.savedInfo collapsed to height %.1f", savedInfoH)
+	}
+}
+
+func TestGuiWindowsCommsLocalVoWiFiOfflineAndExplicitReselection(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	// Populate two offline local VoWiFi sessions without any Core login.
+	ws.localVoWiFi.mu.Lock()
+	ws.localVoWiFi.sessions["Reader A"] = &localVoWiFiRuntime{
+		readerName: "Reader A",
+		lineID:     localVoWiFiLineID("Reader A"),
+		done:       make(chan struct{}),
+		state: localVoWiFiSessionState{
+			LineID:     localVoWiFiLineID("Reader A"),
+			ReaderName: "Reader A",
+			ICCID:      "8944300000000000001",
+			MSISDN:     "+447700900001",
+			State:      "registered",
+		},
+	}
+	ws.localVoWiFi.sessions["Reader B"] = &localVoWiFiRuntime{
+		readerName: "Reader B",
+		lineID:     localVoWiFiLineID("Reader B"),
+		done:       make(chan struct{}),
+		state: localVoWiFiSessionState{
+			LineID:     localVoWiFiLineID("Reader B"),
+			ReaderName: "Reader B",
+			ICCID:      "8944300000000000002",
+			MSISDN:     "+447700900002",
+			State:      "registered",
+		},
+	}
+	ws.localVoWiFi.mu.Unlock()
+
+	ws.mu.Lock()
+	ws.selectedLineID = localVoWiFiLineID("Reader A")
+	ws.selectedLineSource = "local"
+	ws.userSelectedLine = true
+	ws.mu.Unlock()
+
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+		_ = test.LaidOutObjects(window.Content())
+	})
+	if ws.callBtn.Disabled() {
+		t.Fatal("offline local VoWiFi registered line must enable dial button without Core login")
+	}
+	if !strings.Contains(ws.lineSelect.Selected, "[本机 VoWiFi]") {
+		t.Fatalf("selected local line label %q missing [本机 VoWiFi] badge", ws.lineSelect.Selected)
+	}
+
+	// Remove Reader A -> H12 must require explicit reselection and NEVER silently switch to Reader B.
+	ws.localVoWiFi.mu.Lock()
+	delete(ws.localVoWiFi.sessions, "Reader A")
+	ws.localVoWiFi.mu.Unlock()
+
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+	})
+	ws.mu.Lock()
+	missing := ws.selectedLineMissing
+	stillID := ws.selectedLineID
+	ws.mu.Unlock()
+	if !missing || stillID != localVoWiFiLineID("Reader A") {
+		t.Fatalf("H12 violated: disappearing selected line must stay flagged missing instead of silently switching (missing=%t selected=%q)", missing, stillID)
+	}
+	if !ws.callBtn.Disabled() || !ws.smsSendBtn.Disabled() {
+		t.Fatal("H12 violated: call and SMS buttons must remain disabled while selected line is missing")
+	}
+}
+
+func TestGuiWindowsCommsAttentionBadgesMissedCallAndOTPButton(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	attn := ws.getAttentionStore()
+	// Seed baseline: historical message must NOT increment unread counts.
+	if err := attn.SeedSourceSMS("local", []string{"sms-old"}); err != nil {
+		t.Fatalf("SeedSourceSMS: %v", err)
+	}
+	if smsCount, missedCount, _ := attn.Counts(); smsCount != 0 || missedCount != 0 {
+		t.Fatalf("baseline seed produced phantom unread counts: sms=%d missed=%d", smsCount, missedCount)
+	}
+
+	// Record new incoming OTP SMS in local journal + attention store.
+	rec := providermessages.Record{
+		Event: providermessages.Event{
+			SchemaVersion: 1,
+			EventID:       "sms-otp-1",
+			LineID:        localVoWiFiLineID("Reader A"),
+			Kind:          providermessages.KindReceived,
+			Sender:        "+447700900777",
+			Body:          "Your verification code is 482910. Valid for 5 minutes.",
+			ObservedAt:    time.Now().UTC(),
+		},
+		Transport:  "vowifi",
+		ReceivedAt: time.Now().UTC(),
+	}
+	if err := ws.getLocalJournalsStore().UpsertMessage(rec); err != nil {
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+	threadKey := conversationThreadKey("local", localVoWiFiLineID("Reader A"), "", "vowifi", "+447700900777")
+	if added, err := attn.RecordIncomingSMS("local", rec.Event.EventID, threadKey); err != nil || !added {
+		t.Fatalf("RecordIncomingSMS: added=%t err=%v", added, err)
+	}
+
+	// Simulate ringing -> missed transition.
+	ringItem := incomingCallItem{
+		EventKey: "local:Reader A|call-ring-1",
+		Source:   "local",
+		LineID:   localVoWiFiLineID("Reader A"),
+		CallID:   "call-ring-1",
+		Caller:   "+447700900888",
+	}
+	if _, err := attn.TrackRingingAndDetectMissed("local", []incomingCallItem{ringItem}, nil); err != nil {
+		t.Fatalf("TrackRingingAndDetectMissed(ring): %v", err)
+	}
+	missed, err := attn.TrackRingingAndDetectMissed("local", nil, nil)
+	if err != nil || len(missed) != 1 {
+		t.Fatalf("expected 1 missed call transition, got %d (err=%v)", len(missed), err)
+	}
+
+	ws.mu.Lock()
+	ws.selectedConvoKey = threadKey
+	ws.mu.Unlock()
+
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+		_ = test.LaidOutObjects(window.Content())
+	})
+	if !strings.Contains(ws.commsTab.Text, "(2)") {
+		t.Fatalf("dynamic commsTab badge = %q, want (2)", ws.commsTab.Text)
+	}
+	if ws.unreadSMSBtn.Text != "未读短信: 1" || ws.missedCallsBtn.Text != "未接来电: 1" {
+		t.Fatalf("header attention buttons = (%q, %q), want (未读短信: 1, 未接来电: 1)", ws.unreadSMSBtn.Text, ws.missedCallsBtn.Text)
+	}
+
+	// Verify 1-click OTP copy button rendered in threadBox.
+	foundOTPBtn := false
+	doFyneUIAndWait(func() {
+		for _, obj := range test.LaidOutObjects(ws.threadBox) {
+			if btn, ok := obj.(*widget.Button); ok && strings.Contains(btn.Text, "复制验证码: 482910") {
+				foundOTPBtn = true
+			}
+		}
+	})
+	if !foundOTPBtn {
+		t.Fatal("expected [复制验证码: 482910] button in SMS thread view")
+	}
+
+	// Per-thread SMS clear must drop unread SMS count to 0 while keeping missed call at 1.
+	if cleared, err := attn.ClearThreadSMS(threadKey); err != nil || !cleared {
+		t.Fatalf("ClearThreadSMS: cleared=%t err=%v", cleared, err)
+	}
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+	})
+	if !strings.Contains(ws.commsTab.Text, "(1)") || ws.unreadSMSBtn.Text != "未读短信: 0" || ws.missedCallsBtn.Text != "未接来电: 1" {
+		t.Fatalf("after per-thread clear: tab=%q sms=%q missed=%q", ws.commsTab.Text, ws.unreadSMSBtn.Text, ws.missedCallsBtn.Text)
+	}
+}
+
+func TestGuiWindowsCommsNotifyDedupCooldownAndSessionRemoteOptIn(t *testing.T) {
+	var deliveries []clientnotify.DeliverRequest
+	var mu sync.Mutex
+	path := filepath.Join(t.TempDir(), "local-notify.dpapi")
+	deliverFn := func(_ context.Context, req clientnotify.DeliverRequest, _ clientnotify.DeliverOptions) clientnotify.DeliverResult {
+		mu.Lock()
+		deliveries = append(deliveries, req)
+		mu.Unlock()
+		return clientnotify.DeliverResult{OK: true, Channel: req.Channel, Code: "ok", HTTPStatus: 200}
+	}
+
+	eng := newDesktopNotifyEngine(path, protectUserDPAPI, unprotectUserDPAPI, deliverFn, nil)
+	cfg := defaultDesktopNotifyConfig()
+	cfg.Enabled = true
+	cfg.TelegramEnabled = true
+	cfg.Telegram = clientnotify.TelegramConfig{BotToken: "123456:SECRET_TOKEN", ChatID: "99999"}
+	cfg.EmailEnabled = true
+	cfg.Email = clientnotify.EmailConfig{Host: "smtp.example.invalid", Port: 587, From: "a@example.invalid", To: "b@example.invalid"}
+	if err := eng.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// Local SMS fans out to both Telegram and Email once; duplicate event key is deduplicated before fan-out.
+	ev := desktopNotifyEvent{DedupKey: "sms:1", Source: "local", Kind: "incoming_sms", Title: "SMS", Body: "code 123456"}
+	if res := eng.Dispatch(t.Context(), ev); len(res) != 2 {
+		t.Fatalf("first dispatch delivered %d channels, want 2", len(res))
+	}
+	if res := eng.Dispatch(t.Context(), ev); len(res) != 0 {
+		t.Fatalf("duplicate event delivered %d channels, want 0", len(res))
+	}
+
+	// Core remote event blocked by default (session-only opt-in scoped to auth session).
+	scopeA := coreNotifyScope{BaseURL: "https://core.invalid:8443", Operator: "alice", AuthSessionGen: 1}
+	eng.SyncCoreScope(scopeA)
+	coreEv := desktopNotifyEvent{DedupKey: "core:sms:1", Source: "core", CoreScope: scopeA, Kind: "incoming_sms", Title: "Core SMS", Body: "hi"}
+	if res := eng.Dispatch(t.Context(), coreEv); len(res) != 0 {
+		t.Fatalf("core event forwarded while forwardRemoteEvents=false: got %d", len(res))
+	}
+	eng.SetForwardRemoteEvents(scopeA, true)
+	if res := eng.Dispatch(t.Context(), coreEv); len(res) != 2 {
+		t.Fatalf("core event after session opt-in delivered %d, want 2", len(res))
+	}
+	// Reloading engine must reset forwardRemoteEvents to false (never persisted).
+	reloaded := newDesktopNotifyEngine(path, protectUserDPAPI, unprotectUserDPAPI, deliverFn, nil)
+	if reloaded.ForwardRemoteEnabledFor(scopeA) {
+		t.Fatal("forwardRemoteEvents must remain session-scoped and default to false after restart")
+	}
+
+	// Fault alert cooldown (60s) suppresses immediate repeat.
+	fault := desktopNotifyEvent{DedupKey: "fault:reader0", Source: "local", Kind: "fault_alert", Title: "Fault", Body: "dropped"}
+	if res := eng.Dispatch(t.Context(), fault); len(res) != 2 {
+		t.Fatalf("initial fault alert delivered %d, want 2", len(res))
+	}
+	if res := eng.Dispatch(t.Context(), fault); len(res) != 0 {
+		t.Fatalf("immediate repeat fault alert ignored cooldown: delivered %d", len(res))
+	}
+
+	// Verify receipts never leak BotToken or raw SMS body.
+	rawReceipts, _ := json.Marshal(eng.Receipts())
+	if strings.Contains(string(rawReceipts), "SECRET_TOKEN") || strings.Contains(string(rawReceipts), "code 123456") {
+		t.Fatalf("allowlisted delivery receipts leaked secret or SMS body: %s", string(rawReceipts))
+	}
+}
+
+func TestGuiWindowsCommsESIMDeleteRetainsNotificationArchive(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	pipe := &testLocalPipeStub{
+		esimProfiles: []agentlink.EUICCProfileFact{
+			{ICCID: "8944300000000000099", Nickname: "Disposable Test", ServiceProviderName: "TestTel", State: agentlink.EUICCProfileDisabled},
+		},
+	}
+	_, ws, _, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, pipe)
+	defer cleanup()
+
+	st := localESIMState{
+		ReaderName:          "Alcorlink USB Smart Card Reader 0",
+		SessionGeneration:   "gen-1-o2",
+		OwnershipGeneration: 2,
+		EID:                 "89049032005008882600000000000001",
+	}
+	if _, err := ws.deleteLocalESIMProfile(t.Context(), st, pipe.esimProfiles[0], "0099"); err != nil {
+		t.Fatalf("deleteLocalESIMProfile: %v", err)
+	}
+	if pipe.esimDeleteCalls != 1 {
+		t.Fatalf("expected 1 physical ES10c delete call, got %d", pipe.esimDeleteCalls)
+	}
+	if pipe.esimRemoveCalls != 0 {
+		t.Fatalf("ESIM_FINAL violated: delete flow called EUICCNotificationRemove %d times", pipe.esimRemoveCalls)
+	}
+	if pipe.esimArchiveCalls < 1 {
+		t.Fatalf("expected post-delete EUICCNotificationArchive call, got %d", pipe.esimArchiveCalls)
+	}
+	archived, err := ws.getESIMStore().ListByEID(st.EID)
+	if err != nil || len(archived) != 1 {
+		t.Fatalf("archived delete notifications = %+v (err=%v), want 1", archived, err)
+	}
+	if !archived[0].RetainPermanently || !archived[0].RetainedOnCard || archived[0].Operation != "delete" || archived[0].PayloadSHA256 == "" || archived[0].PayloadB64 == "" {
+		t.Fatalf("archived delete notification missing ESIM_FINAL retention or payload/hash: %+v", archived[0])
 	}
 }

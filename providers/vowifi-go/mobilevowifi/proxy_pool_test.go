@@ -339,13 +339,13 @@ func (p *pmtuCeilingEndpoint) Close(context.Context) error {
 }
 
 // TestDefaultTunnelMTUPreventsProxiedIPv6TCPBlackholeAndEmitsFaultState reproduces:
-// 1. Real-device "initial IMS REGISTER: EOF" where default 1400-byte inner IPv6 TCP
-//    SIP REGISTER segments were blackholed over IPsec ESP + Shadowsocks + WireGuard
-//    (<=1280 inner PMTU ceiling).
-// 2. Tunnel fault propagation in observeStack emitting EventRegistrationState("failed")
-//    so mobile supervisors transition out of REGISTERED and schedule backoff reconnect.
-// 3. Retry state carryover rotating PDN family and GeoDNS ePDG candidate offset across
-//    consecutive retry clients, plus table-driven Status.RequiresRecovery classification.
+//  1. Real-device "initial IMS REGISTER: EOF" where default 1400-byte inner IPv6 TCP
+//     SIP REGISTER segments were blackholed over IPsec ESP + Shadowsocks + WireGuard
+//     (<=1280 inner PMTU ceiling).
+//  2. Tunnel fault propagation in observeStack emitting EventRegistrationState("failed")
+//     so mobile supervisors transition out of REGISTERED and schedule backoff reconnect.
+//  3. Retry state carryover rotating PDN family and GeoDNS ePDG candidate offset across
+//     consecutive retry clients, plus table-driven Status.RequiresRecovery classification.
 func TestDefaultTunnelMTUPreventsProxiedIPv6TCPBlackholeAndEmitsFaultState(t *testing.T) {
 	var evMu sync.Mutex
 	var events []Event

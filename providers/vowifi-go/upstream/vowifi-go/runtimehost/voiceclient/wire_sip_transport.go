@@ -4,11 +4,73 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
 )
+
+type sipConfirmedNotDispatchedError struct{ err error }
+
+func (e sipConfirmedNotDispatchedError) Error() string { return e.err.Error() }
+func (e sipConfirmedNotDispatchedError) Unwrap() error { return e.err }
+
+// WrapSIPConfirmedNotDispatched marks an error that definitely occurred before
+// any SIP request bytes were written to the carrier transport.
+func WrapSIPConfirmedNotDispatched(err error) error {
+	if err == nil || IsSIPConfirmedNotDispatched(err) || IsSIPPossiblyDispatched(err) {
+		return err
+	}
+	return sipConfirmedNotDispatchedError{err: err}
+}
+
+// IsSIPConfirmedNotDispatched reports whether err is known to have failed prior
+// to attempting any SIP wire write.
+func IsSIPConfirmedNotDispatched(err error) bool {
+	var target sipConfirmedNotDispatchedError
+	return errors.As(err, &target)
+}
+
+type sipPossiblyDispatchedError struct{ err error }
+
+func (e sipPossiblyDispatchedError) Error() string { return e.err.Error() }
+func (e sipPossiblyDispatchedError) Unwrap() error { return e.err }
+
+// WrapSIPPossiblyDispatched marks a transport/read error that occurred at or
+// after attempting to write SIP request bytes to the carrier transport (B3).
+func WrapSIPPossiblyDispatched(err error) error {
+	if err == nil || IsSIPPossiblyDispatched(err) {
+		return err
+	}
+	return sipPossiblyDispatchedError{err: err}
+}
+
+// IsSIPPossiblyDispatched reports whether SIP request bytes may already have
+// been transmitted to the carrier before err occurred.
+func IsSIPPossiblyDispatched(err error) bool {
+	var target sipPossiblyDispatchedError
+	return errors.As(err, &target)
+}
+
+type noPostWriteFailoverKey struct{}
+
+// WithNoPostWriteFailover prevents cross-target or transport failover retries
+// once request bytes have been written to the wire (used by paid SMS MESSAGE).
+func WithNoPostWriteFailover(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, noPostWriteFailoverKey{}, true)
+}
+
+func noPostWriteFailover(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(noPostWriteFailoverKey{}).(bool)
+	return v
+}
 
 type SIPResponse = RegisterResponse
 
@@ -31,6 +93,14 @@ type SIPInviteTransport interface {
 
 type SIPProvisionalRequestInviteTransport interface {
 	RoundTripInviteWithProvisionalRequest(context.Context, SIPRequestMessage, ProvisionalRequestHandler) (SIPResponse, error)
+}
+
+// SIPCancelInviteTransport sends CANCEL for an in-flight INVITE on the same
+// signaling flow and awaits both the CANCEL final response and the original
+// INVITE transaction's final response (e.g. 487 Request Terminated or a racing
+// 200 OK) per RFC 3261 section 9.1 / 15.
+type SIPCancelInviteTransport interface {
+	CancelInvite(ctx context.Context, invite, cancel SIPRequestMessage) (cancelResp SIPResponse, inviteFinal SIPResponse, hasInviteFinal bool, err error)
 }
 
 type WireSIPTransport struct {
@@ -62,7 +132,7 @@ func (t WireSIPTransport) roundTripRequest(ctx context.Context, msg SIPRequestMe
 	network := sipNetworkForRequest(t.Network, msg.URI)
 	targets, err := sipTargetsForRequest(ctx, t.Resolver, network, t.ServerAddr, msg.URI)
 	if err != nil {
-		return SIPResponse{}, err
+		return SIPResponse{}, WrapSIPConfirmedNotDispatched(err)
 	}
 	timeout := t.Timeout
 	if timeout <= 0 {
@@ -70,11 +140,13 @@ func (t WireSIPTransport) roundTripRequest(ctx context.Context, msg SIPRequestMe
 	}
 	var lastErr error
 	redirects := 0
+	isInvite := strings.EqualFold(strings.TrimSpace(msg.Method), "INVITE")
+	noPostWriteRetry := isInvite || noPostWriteFailover(ctx)
 	for idx := 0; idx < len(targets); idx++ {
 		target := targets[idx]
-		resp, err := t.roundTripTarget(ctx, network, target, timeout, msg, onProvisional)
+		resp, dispatched, err := t.roundTripTarget(ctx, network, target, timeout, msg, onProvisional)
 		if err == nil {
-			if !strings.EqualFold(strings.TrimSpace(msg.Method), "INVITE") &&
+			if !isInvite &&
 				redirects < maxSIPRedirectTargets && sipRedirectStatus(resp.StatusCode) {
 				if nextTargets, nextIndex, ok := sipTargetsWithRedirects(targets, idx, sipRedirectTargets(resp)); ok {
 					targets = nextTargets
@@ -83,46 +155,55 @@ func (t WireSIPTransport) roundTripRequest(ctx context.Context, msg SIPRequestMe
 					continue
 				}
 			}
-			if sipDialogTargetFailoverStatus(resp.StatusCode) && idx+1 < len(targets) && ctx.Err() == nil {
+			if !(noPostWriteRetry && dispatched) && sipDialogTargetFailoverStatus(resp.StatusCode) && idx+1 < len(targets) && ctx.Err() == nil {
 				continue
 			}
 			return resp, nil
 		}
+		if dispatched {
+			err = WrapSIPPossiblyDispatched(err)
+		} else {
+			err = WrapSIPConfirmedNotDispatched(err)
+		}
 		if ctx.Err() != nil {
-			return SIPResponse{}, ctx.Err()
+			if dispatched {
+				return SIPResponse{}, WrapSIPPossiblyDispatched(ctx.Err())
+			}
+			return SIPResponse{}, WrapSIPConfirmedNotDispatched(ctx.Err())
 		}
 		lastErr = err
-		if !isSIPRetryableTransportError(err) {
+		if (noPostWriteRetry && dispatched) || !isSIPRetryableTransportError(err) {
 			break
 		}
 	}
 	if lastErr != nil {
 		return SIPResponse{}, lastErr
 	}
-	return SIPResponse{}, errSIPDNSResolverEmpty()
+	return SIPResponse{}, WrapSIPConfirmedNotDispatched(errSIPDNSResolverEmpty())
 }
 
-func (t WireSIPTransport) roundTripTarget(ctx context.Context, network, target string, timeout time.Duration, msg SIPRequestMessage, onProvisional ProvisionalResponseHandler) (SIPResponse, error) {
+func (t WireSIPTransport) roundTripTarget(ctx context.Context, network, target string, timeout time.Duration, msg SIPRequestMessage, onProvisional ProvisionalResponseHandler) (SIPResponse, bool, error) {
 	conn, err := t.dialTarget(ctx, network, target, timeout, msg.URI)
 	if err != nil {
-		return SIPResponse{}, err
+		return SIPResponse{}, false, err
 	}
 	defer conn.Close()
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return SIPResponse{}, err
+		return SIPResponse{}, false, err
 	}
 	attempt := msg
 	ensureSIPRequestVia(&attempt, transportName(network), conn.LocalAddr())
 	wire, err := buildSIPRequestWire(attempt, transportName(network), conn.LocalAddr())
 	if err != nil {
-		return SIPResponse{}, err
+		return SIPResponse{}, false, err
 	}
 	if _, err := conn.Write(wire); err != nil {
-		return SIPResponse{}, err
+		return SIPResponse{}, true, err
 	}
 	if isSIPStreamNetwork(network) {
 		reader := bufio.NewReader(conn)
-		return readFinalSIPResponse(ctx, reader, attempt, onProvisional)
+		resp, err := readFinalSIPResponse(ctx, reader, attempt, onProvisional)
+		return resp, true, err
 	}
 	buf := make([]byte, 65535)
 	interval := sipRetransmitInterval(attempt.Method, timeout, t.RetransmitInterval)
@@ -137,19 +218,19 @@ func (t WireSIPTransport) roundTripTarget(ctx context.Context, network, target s
 			readInterval = time.Until(deadline)
 		}
 		if err := conn.SetReadDeadline(nextSIPReadDeadline(deadline, readInterval)); err != nil {
-			return SIPResponse{}, err
+			return SIPResponse{}, true, err
 		}
 		n, err := conn.Read(buf)
 		if err != nil {
 			if ctx.Err() != nil {
-				return SIPResponse{}, ctx.Err()
+				return SIPResponse{}, true, ctx.Err()
 			}
 			if !isSIPTimeout(err) || !time.Now().Before(deadline) {
-				return SIPResponse{}, err
+				return SIPResponse{}, true, err
 			}
 			if !gotResponse && !retransmitExhausted && shouldSIPRetransmit(retransmits, t.MaxRetransmits) {
 				if _, writeErr := conn.Write(wire); writeErr != nil {
-					return SIPResponse{}, writeErr
+					return SIPResponse{}, true, writeErr
 				}
 				retransmits++
 				interval = nextSIPRetransmitInterval(interval, maxInterval)
@@ -159,25 +240,25 @@ func (t WireSIPTransport) roundTripTarget(ctx context.Context, network, target s
 				retransmitExhausted = true
 				continue
 			}
-			return SIPResponse{}, err
+			return SIPResponse{}, true, err
 		}
 		if !isSIPResponseWire(buf[:n]) {
 			continue
 		}
 		resp, err := ParseSIPResponse(buf[:n])
 		if err != nil {
-			return SIPResponse{}, err
+			return SIPResponse{}, true, err
 		}
 		if !sipResponseMatchesRequest(resp, attempt) {
 			continue
 		}
 		if !isSIPProvisionalResponse(resp.StatusCode) {
 			drainSIPUDPFinalResponses(ctx, conn, attempt, sipFinalResponseDrainDuration(attempt.Method, t.FinalResponseDrain))
-			return resp, nil
+			return resp, true, nil
 		}
 		if onProvisional != nil && shouldReportSIPProvisionalResponse(attempt.Method) {
 			if err := onProvisional(ctx, attempt, resp); err != nil {
-				return SIPResponse{}, err
+				return SIPResponse{}, true, err
 			}
 		}
 		gotResponse = true

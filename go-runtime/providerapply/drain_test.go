@@ -3,6 +3,7 @@ package providerapply
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -150,6 +151,46 @@ func TestMaintenanceDrainsAndResumesCurrentGeneration(t *testing.T) {
 	resumed, err := RequestMaintenance(context.Background(), coreServer.URL, preflightToken, request, false, nil)
 	if err != nil || !resumed.Ready || resumed.Lines[0].Code != "resumed" {
 		t.Fatalf("resumed=%+v err=%v", resumed, err)
+	}
+}
+
+func TestMaintenancePreDispatchRejectionReportsEveryLineNotDispatched(t *testing.T) {
+	catalog, _ := linecatalog.Open(filepath.Join(t.TempDir(), "catalog.db"), time.Second)
+	defer catalog.Close()
+	_, _ = catalog.Put(testLine("line-1", "8944100000000000001"))
+	_, _ = catalog.Put(testLine("line-undeployed", "8944100000000000009"))
+	directory := mediaauth.NewProviderDirectory()
+	provider := &maintenanceProvider{lineID: "line-1", generation: "generation-1"}
+	server := httptest.NewServer(provider)
+	defer server.Close()
+	if err := directory.Replace(mediaauth.Provider{
+		LineID: "line-1", ProviderID: "native", Generation: "generation-1",
+		BaseURL: "ws" + strings.TrimPrefix(server.URL, "http"), Token: providerToken,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler, _ := NewHandler(catalog, directory, preflightToken, nil)
+	coreServer := httptest.NewServer(handler)
+	defer coreServer.Close()
+	// The catalog advanced after the caller took its snapshot: the handler
+	// must reject before contacting any provider, with a complete result the
+	// production client accepts, so the caller can prove nothing was drained.
+	request := DrainRequest{SchemaVersion: 1, CatalogRevision: 1, LeaseID: "reader-detach-v2-stale",
+		LineIDs: []string{"line-1", "line-undeployed"}}
+	result, err := RequestMaintenance(context.Background(), coreServer.URL, preflightToken, request, true, nil)
+	if !errors.Is(err, ErrMaintenanceBlocked) || result.Ready || result.Code != "catalog_revision_changed" || len(result.Lines) != 2 {
+		t.Fatalf("stale revision result=%+v err=%v, want blocked catalog_revision_changed with 2 lines", result, err)
+	}
+	for _, line := range result.Lines {
+		if line.Code != "drain_not_dispatched" {
+			t.Fatalf("line %s code=%q, want drain_not_dispatched", line.LineID, line.Code)
+		}
+	}
+	provider.mu.Lock()
+	lease := provider.lease
+	provider.mu.Unlock()
+	if lease != "" {
+		t.Fatalf("provider was contacted despite pre-dispatch rejection (lease=%q)", lease)
 	}
 }
 

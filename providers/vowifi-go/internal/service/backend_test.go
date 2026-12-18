@@ -74,6 +74,12 @@ func TestBackendDurableDrainBlocksNewPaidOperationsUntilExactResume(t *testing.T
 	if err != nil || resumed.Draining || resumed.Status.Maintenance.Draining {
 		t.Fatalf("resumed=%+v err=%v", resumed, err)
 	}
+	// A retried EndDrain after a lost successful reply must report the true
+	// resumed state instead of a permanent lease mismatch.
+	again, err := backend.EndDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: "apply-lease-1"})
+	if err != nil || again.Draining || again.Status.Maintenance.Draining {
+		t.Fatalf("idempotent resume=%+v err=%v", again, err)
+	}
 }
 
 func TestBackendStatusReportsEffectiveNetworkSelection(t *testing.T) {
@@ -1328,5 +1334,62 @@ func TestStatusHeartbeatAdvancesSequence(t *testing.T) {
 	}
 	if second.Sequence != first.Sequence+1 || second.ObservedAt.Before(first.ObservedAt) {
 		t.Fatalf("first=%+v second=%+v", first, second)
+	}
+}
+
+func TestBackendReaderDetachLeaseCancellationIsTerminalAcrossRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "operations.db")
+	open := func(generation string) (*Backend, func()) {
+		t.Helper()
+		store, err := OpenBoltOperationStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend, err := NewBackendWithStore("line-1", "native", generation, &fakeFactory{run: &fakeRuntime{}}, store)
+		if err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+		return backend, func() { _ = store.Close() }
+	}
+	const l1, l2 = ReaderDetachLeasePrefix + "attempt-1", ReaderDetachLeasePrefix + "attempt-2"
+	backend, closeStore := open("process-1")
+	// 1-2. EndDrain(L1) is delivered BEFORE the delayed BeginDrain(L1).
+	ended, err := backend.EndDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l1})
+	if err != nil || ended.Draining || ended.Status.Maintenance.Draining {
+		t.Fatalf("early EndDrain(L1) = %+v err=%v, want idle success", ended, err)
+	}
+	closeStore()
+	// 3-4. Restart, then the delayed BeginDrain(L1) arrives: permanently refused.
+	backend, closeStore = open("process-2")
+	defer func() { closeStore() }()
+	if _, err := backend.BeginDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l1}); operationCode(err) != "maintenance_lease_cancelled" {
+		t.Fatalf("delayed BeginDrain(L1) after cancellation err=%v, want maintenance_lease_cancelled", err)
+	}
+	if status, err := backend.Status(t.Context()); err != nil || status.Maintenance.Draining {
+		t.Fatalf("provider must stay idle after refused stale Begin: %+v err=%v", status, err)
+	}
+	// 5. A fresh attempt L2 for the same logical operation acquires normally.
+	if drained, err := backend.BeginDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l2}); err != nil || !drained.Draining {
+		t.Fatalf("BeginDrain(L2) = %+v err=%v", drained, err)
+	}
+	// 6. Stale Begin and End for L1 never affect the active L2.
+	if _, err := backend.BeginDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l1}); err == nil {
+		t.Fatal("stale BeginDrain(L1) succeeded while L2 is active")
+	}
+	if _, err := backend.EndDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l1}); operationCode(err) != "maintenance_lease_mismatch" {
+		t.Fatalf("stale EndDrain(L1) err=%v, want maintenance_lease_mismatch", err)
+	}
+	if status, err := backend.Status(t.Context()); err != nil || !status.Maintenance.Draining || status.Maintenance.LeaseID != l2 {
+		t.Fatalf("L2 must remain active after stale L1 requests: %+v err=%v", status.Maintenance, err)
+	}
+	// 7. Release L2; repeated release succeeds and L2 can never be re-acquired.
+	for i := 0; i < 2; i++ {
+		if resumed, err := backend.EndDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l2}); err != nil || resumed.Draining {
+			t.Fatalf("EndDrain(L2) #%d = %+v err=%v", i+1, resumed, err)
+		}
+	}
+	if _, err := backend.BeginDrain(t.Context(), vowifiipc.MaintenanceRequest{LeaseID: l2}); operationCode(err) != "maintenance_lease_cancelled" {
+		t.Fatalf("BeginDrain(L2) after release err=%v, want maintenance_lease_cancelled", err)
 	}
 }

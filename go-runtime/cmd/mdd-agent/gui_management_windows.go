@@ -4,10 +4,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -16,6 +18,30 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
+
+type guiBootstrapClient interface {
+	bootstrap(context.Context) (localBootstrapResponse, error)
+}
+
+func (client *windowsManagementClient) bootstrap(ctx context.Context) (localBootstrapResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	statusCode, rawResp, err := doWindowsManagementPipeHTTP(ctx, client.installation, "GET", "/v1/local/bootstrap", nil, 1<<18)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return localBootstrapResponse{}, errors.New("本账户没有本机管理访问权限")
+		}
+		return localBootstrapResponse{}, err
+	}
+	if statusCode != 200 {
+		return localBootstrapResponse{}, fmt.Errorf("local bootstrap failed (HTTP %d)", statusCode)
+	}
+	var out localBootstrapResponse
+	if err := json.Unmarshal(rawResp, &out); err != nil {
+		return localBootstrapResponse{}, err
+	}
+	return out, nil
+}
 
 type installedServiceGUIHooks struct {
 	installedService func() (managementInstallation, error)
@@ -166,24 +192,24 @@ func showInstalledServiceGUIWithHooks(ctx context.Context, window fyne.Window, r
 			})
 			return
 		}
-		// Elevated administrators launching the exact packaged GUI next to the
-		// running service may attach directly via the service's authenticated
-		// loopback control API when ordinary-user pipe delegation is not enabled.
-		// Ordinary (non-elevated) users never fall back to reading config.json.
-		elevated := hooks.isElevatedAdmin()
-		if elevated && hooks.checkTarget(installed.path, false) == nil {
-			ready, loadErr := hooks.loadConfig(installed.path)
-			if loadErr == nil {
+		// H2: HardwareControl-only delegated operators (or Administrators connecting
+		// when /v1/connection is not granted) bootstrap via /v1/local/bootstrap over
+		// the Named Pipe without ever reading config.json or bypassing the pipe.
+		if bc, ok := client.(guiBootstrapClient); ok && bc != nil {
+			if boot, bootErr := bc.bootstrap(ctx); bootErr == nil && boot.PipeCapabilities.HardwareControl {
+				var bootCfg config
+				bootCfg.Agent.ID = boot.AgentID
+				bootCfg.OperationTimeoutSeconds = 45
 				doFyneUI(func() {
 					if ctx.Err() != nil {
 						return
 					}
-					start(ready, installed.path, nil)
+					start(bootCfg, installed.path, client)
 				})
 				return
 			}
-			reqErr = fmt.Errorf("%w\n管理员直接读取服务配置失败：%v", reqErr, loadErr)
 		}
+		elevated := hooks.isElevatedAdmin()
 		doFyneUI(func() {
 			if ctx.Err() != nil {
 				return

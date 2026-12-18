@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//go:build cgo && linux && !android
+//go:build cgo && (linux || windows) && !android
 
 package media
 
 /*
 #cgo linux pkg-config: opencore-amrwb vo-amrwbenc
 #cgo linux LDFLAGS: -lopencore-amrwb -lvo-amrwbenc -lstdc++ -lm
+#cgo windows LDFLAGS: -lopencore-amrwb -lvo-amrwbenc -lstdc++ -lm
 #include <opencore-amrwb/dec_if.h>
 #include <vo-amrwbenc/enc_if.h>
 

@@ -15,19 +15,31 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/rawcapture"
 	"golang.org/x/sys/windows"
 )
 
 // localOpsPipeClient abstracts Plane A local operations over the Windows Named
-// Pipe (\\.\pipe\MDD.Agent.Management.v1) or standalone loopback control API.
+// Pipe (\\.\pipe\MDD.Agent.Management.v1) or genuine standalone in-process owner.
 type localOpsPipeClient interface {
 	LocalStatus(ctx context.Context) (localStatusResponse, error)
 	Diagnostics(ctx context.Context) (localDiagnosticsResponse, error)
 	RescanReaders(ctx context.Context) ([]localReaderStatus, error)
 	ReconcileDataGuard(ctx context.Context) (localDataGuardStatus, error)
 	ReleaseRawMode(ctx context.Context, equipmentID, iccid string) error
+	SetReaderMode(ctx context.Context, req readerModeSwitchRequest) (readerModeSwitchResponse, error)
+	ReadSIMIdentity(ctx context.Context, req localSIMIdentityRequest) (agentsim.LocalSIMIdentity, error)
+	RunSIMAKA(ctx context.Context, req localSIMAKARequest) (localSIMAKAResponse, error)
+	VerifySIMPIN(ctx context.Context, req localSIMPINVerifyRequest) (agentlink.SIMPINResponse, error)
+	UpdateCallLease(ctx context.Context, req localCallLeaseRequest) (localCallLease, bool, error)
+	ESIMInventory(ctx context.Context, req localESIMInventoryRequest) (localESIMInventoryResponse, error)
+	ESIMProfileMutate(ctx context.Context, req localESIMProfileMutateRequest) (agentlink.EUICCProfileResponse, error)
+	DeleteESIMProfile(ctx context.Context, req localESIMDeleteRequest) (localESIMDeleteResponse, error)
+	ListESIMDeletions(ctx context.Context) (localESIMDeletionsResponse, error)
+	ESIMNotifications(ctx context.Context, req localESIMNotificationRequest) (agentlink.EUICCNotificationResponse, error)
+	ESIMDownload(ctx context.Context, req localESIMDownloadRequest) (agentlink.EUICCDownloadResponse, error)
 }
 
 type windowsLocalOpsPipeClient struct {
@@ -40,21 +52,39 @@ func (c *windowsLocalOpsPipeClient) doPipeRequest(ctx context.Context, method, p
 	statusCode, rawResp, err := doWindowsManagementPipeHTTP(ctx, c.installation, method, path, reqBody, 1<<20)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return errors.New("本账户没有本机管理访问权限")
+			return &coreAPIError{
+				Status:              http.StatusForbidden,
+				Code:                "local_pipe_access_denied",
+				Detail:              "本账户没有本机管理访问权限",
+				PreDispatchRejected: true,
+			}
 		}
 		return err
 	}
 	if statusCode != http.StatusOK {
+		if out != nil && len(bytes.TrimSpace(rawResp)) > 0 {
+			_ = json.Unmarshal(rawResp, out)
+		}
 		var failure struct {
-			Code      string                `json:"code"`
-			DataGuard *localDataGuardStatus `json:"data_guard"`
+			Code                string                `json:"code"`
+			PreDispatchRejected bool                  `json:"pre_dispatch_rejected"`
+			DataGuard           *localDataGuardStatus `json:"data_guard"`
 		}
 		_ = json.Unmarshal(rawResp, &failure)
 		if failure.Code == "hardware_control_forbidden" {
-			return errors.New("本地释放被拒绝（需要管理员权限或 -confirm-hardware-control 授权）")
+			return &coreAPIError{
+				Status:              statusCode,
+				Code:                failure.Code,
+				Detail:              "本地释放被拒绝（需要管理员权限或 -confirm-hardware-control 授权）",
+				PreDispatchRejected: true,
+			}
 		}
 		if failure.Code != "" {
-			return &coreAPIError{Status: statusCode, Code: failure.Code}
+			return &coreAPIError{
+				Status:              statusCode,
+				Code:                failure.Code,
+				PreDispatchRejected: failure.PreDispatchRejected,
+			}
 		}
 		return fmt.Errorf("local management error HTTP %d", statusCode)
 	}
@@ -98,6 +128,98 @@ func (c *windowsLocalOpsPipeClient) ReleaseRawMode(ctx context.Context, equipmen
 		body = map[string]string{"iccid": strings.TrimSpace(iccid)}
 	}
 	return c.doPipeRequest(ctx, http.MethodPost, path, body, nil)
+}
+
+func (c *windowsLocalOpsPipeClient) SetReaderMode(ctx context.Context, req readerModeSwitchRequest) (readerModeSwitchResponse, error) {
+	var out readerModeSwitchResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/readers/mode", req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) ReadSIMIdentity(ctx context.Context, req localSIMIdentityRequest) (agentsim.LocalSIMIdentity, error) {
+	var out agentsim.LocalSIMIdentity
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/sim/identity", req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) RunSIMAKA(ctx context.Context, req localSIMAKARequest) (localSIMAKAResponse, error) {
+	var out localSIMAKAResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/sim/aka", req, &out)
+	if err == nil && !out.OK {
+		return out, &coreAPIError{Status: http.StatusConflict, Code: firstNonEmpty(out.Code, "sim_aka_failed")}
+	}
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) VerifySIMPIN(ctx context.Context, req localSIMPINVerifyRequest) (agentlink.SIMPINResponse, error) {
+	var out agentlink.SIMPINResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/sim/pin", req, &out)
+	if err == nil && out.Failure != nil {
+		return out, &coreAPIError{Status: http.StatusConflict, Code: firstNonEmpty(out.Failure.Code, "sim_pin_failed")}
+	}
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) UpdateCallLease(ctx context.Context, req localCallLeaseRequest) (localCallLease, bool, error) {
+	var out struct {
+		OK     bool           `json:"ok"`
+		Exists bool           `json:"exists"`
+		Active bool           `json:"active"`
+		Lease  localCallLease `json:"lease"`
+	}
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/call-leases", req, &out)
+	if err != nil {
+		return out.Lease, false, err
+	}
+	return out.Lease, out.Exists || out.Active || out.Lease.OperationID != "", nil
+}
+
+func (c *windowsLocalOpsPipeClient) ESIMInventory(ctx context.Context, req localESIMInventoryRequest) (localESIMInventoryResponse, error) {
+	var out localESIMInventoryResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/esim/inventory", req, &out)
+	if err == nil && !out.OK {
+		return out, &coreAPIError{Status: http.StatusConflict, Code: firstNonEmpty(out.Code, "esim_inventory_failed")}
+	}
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) ESIMProfileMutate(ctx context.Context, req localESIMProfileMutateRequest) (agentlink.EUICCProfileResponse, error) {
+	var out agentlink.EUICCProfileResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/esim/profile", req, &out)
+	if err == nil && out.Failure != nil {
+		return out, &coreAPIError{Status: http.StatusConflict, Code: firstNonEmpty(out.Failure.Code, "esim_profile_mutate_failed")}
+	}
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) DeleteESIMProfile(ctx context.Context, req localESIMDeleteRequest) (localESIMDeleteResponse, error) {
+	var out localESIMDeleteResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/esim/delete", req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) ListESIMDeletions(ctx context.Context) (localESIMDeletionsResponse, error) {
+	var out localESIMDeletionsResponse
+	err := c.doPipeRequest(ctx, http.MethodGet, "/v1/local/esim/deletions", nil, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) ESIMNotifications(ctx context.Context, req localESIMNotificationRequest) (agentlink.EUICCNotificationResponse, error) {
+	var out agentlink.EUICCNotificationResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/esim/notifications", req, &out)
+	if err == nil && out.Failure != nil {
+		return out, &coreAPIError{Status: http.StatusConflict, Code: firstNonEmpty(out.Failure.Code, "esim_notification_failed")}
+	}
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) ESIMDownload(ctx context.Context, req localESIMDownloadRequest) (agentlink.EUICCDownloadResponse, error) {
+	var out agentlink.EUICCDownloadResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, "/v1/local/esim/download", req, &out)
+	if err == nil && out.Failure != nil {
+		return out, &coreAPIError{Status: http.StatusConflict, Code: firstNonEmpty(out.Failure.Code, "esim_download_failed")}
+	}
+	return out, err
 }
 
 type standaloneLocalOpsClient struct {
@@ -146,6 +268,42 @@ func (c *standaloneLocalOpsClient) ReleaseRawMode(ctx context.Context, equipment
 	payload, _ := json.Marshal(map[string]string{"iccid": strings.TrimSpace(iccid), "mode": "adapted"})
 	var snap rawcapture.Snapshot
 	return callLoopbackControl(ctx, c.settings, http.MethodPut, "/v1/raw-modes/"+url.PathEscape(strings.TrimSpace(equipmentID)), payload, &snap, false)
+}
+
+var errNamedPipeRequiredForLocalSIM = errors.New("本机 SIM/eSIM 硬件控制必须通过 Windows 服务 Named Pipe 或独立本机模式执行")
+
+func (c *standaloneLocalOpsClient) SetReaderMode(context.Context, readerModeSwitchRequest) (readerModeSwitchResponse, error) {
+	return readerModeSwitchResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) ReadSIMIdentity(context.Context, localSIMIdentityRequest) (agentsim.LocalSIMIdentity, error) {
+	return agentsim.LocalSIMIdentity{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) RunSIMAKA(context.Context, localSIMAKARequest) (localSIMAKAResponse, error) {
+	return localSIMAKAResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) VerifySIMPIN(context.Context, localSIMPINVerifyRequest) (agentlink.SIMPINResponse, error) {
+	return agentlink.SIMPINResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) UpdateCallLease(context.Context, localCallLeaseRequest) (localCallLease, bool, error) {
+	return localCallLease{}, false, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) ESIMInventory(context.Context, localESIMInventoryRequest) (localESIMInventoryResponse, error) {
+	return localESIMInventoryResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) ESIMProfileMutate(context.Context, localESIMProfileMutateRequest) (agentlink.EUICCProfileResponse, error) {
+	return agentlink.EUICCProfileResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) DeleteESIMProfile(context.Context, localESIMDeleteRequest) (localESIMDeleteResponse, error) {
+	return localESIMDeleteResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) ListESIMDeletions(context.Context) (localESIMDeletionsResponse, error) {
+	return localESIMDeletionsResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) ESIMNotifications(context.Context, localESIMNotificationRequest) (agentlink.EUICCNotificationResponse, error) {
+	return agentlink.EUICCNotificationResponse{}, errNamedPipeRequiredForLocalSIM
+}
+func (c *standaloneLocalOpsClient) ESIMDownload(context.Context, localESIMDownloadRequest) (agentlink.EUICCDownloadResponse, error) {
+	return agentlink.EUICCDownloadResponse{}, errNamedPipeRequiredForLocalSIM
 }
 
 // --- Plane B Core Device Policy, Profiles, SIM PIN & Raw-Modem Controls ---

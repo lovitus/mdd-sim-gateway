@@ -141,12 +141,12 @@ type udpReplyConn struct {
 	raddr net.Addr
 }
 
-func (c udpReplyConn) Read([]byte) (int, error)       { return 0, errors.New("udpReplyConn is write-only") }
-func (c udpReplyConn) Write(p []byte) (int, error)    { return c.pc.WriteTo(p, c.raddr) }
-func (c udpReplyConn) Close() error                   { return nil }
-func (c udpReplyConn) LocalAddr() net.Addr            { return c.local }
-func (c udpReplyConn) RemoteAddr() net.Addr           { return c.raddr }
-func (c udpReplyConn) SetDeadline(t time.Time) error  { return c.pc.SetWriteDeadline(t) }
+func (c udpReplyConn) Read([]byte) (int, error)        { return 0, errors.New("udpReplyConn is write-only") }
+func (c udpReplyConn) Write(p []byte) (int, error)     { return c.pc.WriteTo(p, c.raddr) }
+func (c udpReplyConn) Close() error                    { return nil }
+func (c udpReplyConn) LocalAddr() net.Addr             { return c.local }
+func (c udpReplyConn) RemoteAddr() net.Addr            { return c.raddr }
+func (c udpReplyConn) SetDeadline(t time.Time) error   { return c.pc.SetWriteDeadline(t) }
 func (c udpReplyConn) SetReadDeadline(time.Time) error { return nil }
 func (c udpReplyConn) SetWriteDeadline(t time.Time) error {
 	return c.pc.SetWriteDeadline(t)

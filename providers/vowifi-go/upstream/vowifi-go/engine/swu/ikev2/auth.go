@@ -109,26 +109,26 @@ type AKAChallengeResult struct {
 }
 
 type FullAuthConfig struct {
-	Transport          InitTransport
-	Init               InitResult
-	Keys               IKEKeys
-	SIM                sim.AKAProvider
-	EAPKeys            eapaka.Keys
-	InitiatorID        Identity
-	ResponderID        Identity
-	InitialContact     bool
-	EAPOnlyAuth        bool
-	EAPIdentity        string
-	EAPPseudonym       string
-	EAPReauthIdentity  string
-	EAPReauthCounter   uint16
-	EAPReauthCounterOK bool
-	ChildSA            SecurityAssociation
-	ChildSPI           []byte
-	TSi                TrafficSelectors
-	TSr                TrafficSelectors
-	Configuration      Configuration
-	Random             io.Reader
+	Transport                  InitTransport
+	Init                       InitResult
+	Keys                       IKEKeys
+	SIM                        sim.AKAProvider
+	EAPKeys                    eapaka.Keys
+	InitiatorID                Identity
+	ResponderID                Identity
+	InitialContact             bool
+	EAPOnlyAuth                bool
+	EAPIdentity                string
+	EAPPseudonym               string
+	EAPReauthIdentity          string
+	EAPReauthCounter           uint16
+	EAPReauthCounterOK         bool
+	ChildSA                    SecurityAssociation
+	ChildSPI                   []byte
+	TSi                        TrafficSelectors
+	TSr                        TrafficSelectors
+	Configuration              Configuration
+	Random                     io.Reader
 	InitialIV                  []byte
 	EAPIdentityIV              []byte
 	EAPReauthIV                []byte

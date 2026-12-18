@@ -3,7 +3,9 @@ package messaging
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -456,4 +458,75 @@ func hexString(b []byte) string {
 		out[i*2+1] = digits[v&0x0f]
 	}
 	return string(out)
+}
+
+func TestIMSSMSFirstSegmentEOFPreservesPossiblyDispatchedAndBlocksTargetFailover(t *testing.T) {
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln1.Close()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+
+	var target1Read atomic.Bool
+	var target2Dialed atomic.Int32
+	go func() {
+		conn, acceptErr := ln1.Accept()
+		if acceptErr != nil {
+			return
+		}
+		buf := make([]byte, 4096)
+		if n, _ := conn.Read(buf); n > 0 {
+			target1Read.Store(true)
+		}
+		// Carrier received SIP MESSAGE then dropped connection without replying (EOF).
+		_ = conn.Close()
+	}()
+	go func() {
+		for {
+			conn, acceptErr := ln2.Accept()
+			if acceptErr != nil {
+				return
+			}
+			target2Dialed.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	transport := voiceclient.WireSIPTransport{
+		Network: "tcp",
+		Timeout: 2 * time.Second,
+		Resolver: voiceclient.SIPServerCandidateResolverFunc(func(context.Context, string, string) ([]string, error) {
+			return []string{ln1.Addr().String(), ln2.Addr().String()}, nil
+		}),
+	}
+	sms := IMSSMSTransport{
+		Transport: transport,
+		Profile:   voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example", UserAgent: "VoHive"},
+		Registration: voiceclient.RegistrationBinding{
+			ContactURI:     "sip:user@192.0.2.10:5060",
+			PublicIdentity: "sip:user@ims.example",
+		},
+		SMSC: "+447700900000",
+	}
+
+	svc := NewService("dev-b3", "234300000000001", nil, nil)
+	svc.SetSMSTransport(sms)
+	out, sendErr := svc.SendSMSWithOptions(context.Background(), "+447700900123", "Paid SMS segment 1", SendOptions{MessageID: "sms-b3-eof-1"})
+	if sendErr == nil {
+		t.Fatal("expected EOF send error")
+	}
+	if !target1Read.Load() {
+		t.Fatal("target 1 did not receive the SIP MESSAGE bytes")
+	}
+	if got := target2Dialed.Load(); got != 0 {
+		t.Fatalf("B3 regression: paid MESSAGE failed over to target 2 (%d times) after wire write!", got)
+	}
+	if out.Parts != 0 || !out.PossiblyDispatched {
+		t.Fatalf("B3 regression: first-segment EOF outcome = %+v, want Parts=0 PossiblyDispatched=true", out)
+	}
 }

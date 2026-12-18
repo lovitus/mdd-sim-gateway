@@ -657,11 +657,10 @@ func TestClientDialUsesSharedRecoveryAndSurfacesHealthAndFaults(t *testing.T) {
 		t.Fatalf("expected EventError for inbound fault, got %+v", events)
 	}
 
-	// Verify Bug 3: Dial when VoiceTransport is missing hits Recover via StartCallWithRecovery?
-	// Note: ims.NewOutboundAgent fails before StartMediaCall when VoiceTransport==nil (RegistrationRecoveryNeeded=false),
-	// so test with a failing VoiceTransport that returns RegistrationRecoveryNeeded or direct StartCallWithRecovery test;
-	// here let's provide a transport returning 503 + Retry-After? Actually RoundTripInvite error triggers RegistrationRecoveryNeeded
-	// when Recover!=nil; let's test with a failing SIP transport on Dial().
+	// Paid-call single-attempt safety: an outbound INVITE transport error after
+	// dispatch must NOT automatically trigger registration recovery + hidden
+	// redial. It must surface an uncertain call outcome and hold ownership until
+	// explicitly resolved.
 	rt.core.SetRegistration(runtimehost.IMSRegistrationResult{
 		Registered:     true,
 		Profile:        voiceclient.IMSProfile{IMPU: "sip:user@ims.example", Domain: "ims.example"},
@@ -672,10 +671,14 @@ func TestClientDialUsesSharedRecoveryAndSurfacesHealthAndFaults(t *testing.T) {
 			return runtimehost.IMSRegistrationResult{}, recoveryErr
 		},
 	})
-	_, dialErr := client.Dial(context.Background(), "c-rec", "+447700900123")
-	if !errors.Is(dialErr, recoveryErr) || recoverCalled != 1 {
-		t.Fatalf("Bug 3 failed: expected Dial() to invoke registration recovery once, got err=%v recoverCalled=%d", dialErr, recoverCalled)
+	dialRes, dialErr := client.DialWithOutcome(context.Background(), "c-rec", "+447700900123")
+	if dialErr == nil || recoverCalled != 0 || dialRes.Outcome != DialOutcomeDispatchedUncertain || !dialRes.EndingUnknown {
+		t.Fatalf("expected single-attempt dispatched_uncertain with zero hidden retries, got res=%+v err=%v recoverCalled=%d", dialRes, dialErr, recoverCalled)
 	}
+	if st := client.Status(); !st.EndingUnknown || st.UncertainCallID != "c-rec" {
+		t.Fatalf("expected uncertain call lock retained on Status, got %+v", st)
+	}
+	client.ClearUncertainCall("c-rec")
 }
 
 type failingDialTransport struct{}
@@ -958,6 +961,25 @@ func (tr *outboundLifecycleSIPTransport) RoundTripRequest(_ context.Context, msg
 		}
 	}
 	return voiceclient.SIPResponse{StatusCode: 200, Reason: "OK"}, nil
+}
+
+func (tr *outboundLifecycleSIPTransport) CancelInvite(_ context.Context, _ voiceclient.SIPRequestMessage, cancelMsg voiceclient.SIPRequestMessage) (voiceclient.SIPResponse, voiceclient.SIPResponse, bool, error) {
+	tr.mu.Lock()
+	tr.requestMethods = append(tr.requestMethods, cancelMsg.Method)
+	tr.mu.Unlock()
+	if tr.cancelCh != nil {
+		select {
+		case <-tr.cancelCh:
+		default:
+			close(tr.cancelCh)
+		}
+	}
+	return voiceclient.SIPResponse{StatusCode: 200, Reason: "OK"},
+		voiceclient.SIPResponse{
+			StatusCode: 487,
+			Reason:     "Request Terminated",
+			Headers:    map[string][]string{"To": {cancelMsg.Headers["To"] + ";tag=carrier-tag"}},
+		}, true, nil
 }
 
 func (tr *outboundLifecycleSIPTransport) WriteRequest(_ context.Context, msg voiceclient.SIPRequestMessage) error {

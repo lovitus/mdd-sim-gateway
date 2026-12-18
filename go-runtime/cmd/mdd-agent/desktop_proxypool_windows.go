@@ -39,7 +39,11 @@ type dpapiProxyPoolStore struct {
 func defaultDPAPIProxyPoolStore() *dpapiProxyPoolStore {
 	baseDir, err := os.UserConfigDir()
 	if err != nil || strings.TrimSpace(baseDir) == "" {
-		return newInMemoryProxyPoolStore()
+		return &dpapiProxyPoolStore{
+			loaded:        true,
+			unreadableErr: fmt.Errorf("local proxy pool config directory unavailable: %v", err),
+			cached:        clientproxy.DefaultPoolConfig(),
+		}
 	}
 	return newDPAPIProxyPoolStore(
 		filepath.Join(baseDir, "MDD", "local-proxy-pool.dpapi"),
@@ -57,7 +61,7 @@ func newDPAPIProxyPoolStore(path string, protect, unprotect func([]byte) ([]byte
 	}
 }
 
-func newInMemoryProxyPoolStore() *dpapiProxyPoolStore {
+func newInMemoryProxyPoolStoreForTest() *dpapiProxyPoolStore {
 	cfg := clientproxy.DefaultPoolConfig()
 	raw, _ := json.Marshal(cfg)
 	return &dpapiProxyPoolStore{

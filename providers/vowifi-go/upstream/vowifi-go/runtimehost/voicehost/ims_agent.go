@@ -209,16 +209,9 @@ func (a *IMSOutboundAgent) StartOutboundCall(ctx context.Context, req OutboundCa
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, voiceclient.ErrSIPFinalResponseTimeout) || errors.Is(err, voiceclient.ErrSIPReliableProvisionalFailed) {
 				cancelCtx, cancel := context.WithTimeout(context.Background(), imsVoiceCancelTimeout)
-				cancelResult, cancelErr := a.CancelVoiceCallWithResult(cancelCtx, DialogInfo{DeviceID: req.DeviceID, CallID: req.CallID})
+				cancelOut, cancelErr := a.cancelPendingInvite(cancelCtx, req, cfg, invite, nextCSeq, relay, localSDPBody, err)
 				cancel()
-				if cancelErr != nil || !cancelResult.Accepted {
-					a.deleteDialog(strings.TrimSpace(req.CallID))
-					return OutboundCallResult{Accepted: false, Reason: "IMS INVITE cancellation unconfirmed"},
-						errors.Join(err, ErrIMSVoiceCancellationUnconfirmed, cancelErr)
-				}
-				a.deleteDialog(strings.TrimSpace(req.CallID))
-				return OutboundCallResult{Accepted: false, Reason: "IMS INVITE canceled"},
-					errors.Join(err, ErrIMSVoiceCancellationConfirmed)
+				return cancelOut, cancelErr
 			}
 			a.deleteDialog(strings.TrimSpace(req.CallID))
 			return OutboundCallResult{Accepted: false, Reason: "IMS INVITE failed", RegistrationRecoveryNeeded: true}, err
@@ -1763,6 +1756,100 @@ func (a *IMSOutboundAgent) CancelVoiceCallWithResult(ctx context.Context, info D
 	}
 	a.deleteDialog(callID)
 	return result, nil
+}
+
+// cancelPendingInvite enforces RFC 3261 section 9.1 / 15: a 200 OK to CANCEL
+// alone never confirms INVITE termination because a 200 OK to the INVITE may
+// have raced on the wire. Cancellation is confirmed only when the original
+// INVITE yields a final non-2xx response (e.g. 487 Request Terminated), or when
+// a racing 2xx is acknowledged and terminated by a confirmed BYE (2xx or 481).
+func (a *IMSOutboundAgent) cancelPendingInvite(
+	ctx context.Context,
+	req OutboundCallRequest,
+	cfg voiceclient.DialogRequestConfig,
+	invite voiceclient.SIPRequestMessage,
+	nextCSeq int,
+	relay *RTPRelaySession,
+	localSDPBody []byte,
+	origErr error,
+) (OutboundCallResult, error) {
+	callID := strings.TrimSpace(req.CallID)
+	cancelTransport, ok := a.Transport.(voiceclient.SIPCancelInviteTransport)
+	if !ok {
+		_, cancelErr := a.CancelVoiceCallWithResult(ctx, DialogInfo{DeviceID: req.DeviceID, CallID: callID})
+		a.deleteDialog(callID)
+		return OutboundCallResult{Accepted: false, Reason: "IMS INVITE cancellation unconfirmed (transport cannot observe INVITE final response)"},
+			errors.Join(origErr, ErrIMSVoiceCancellationUnconfirmed, cancelErr)
+	}
+
+	cancelReq, buildErr := voiceclient.BuildCancelRequestWithBody(cfg, "", nil)
+	if buildErr != nil {
+		a.deleteDialog(callID)
+		return OutboundCallResult{Accepted: false, Reason: "build IMS CANCEL failed"},
+			errors.Join(origErr, ErrIMSVoiceCancellationUnconfirmed, buildErr)
+	}
+	copyDialogHeader(cancelReq.Headers, invite.Headers, "Via")
+
+	_, inviteFinal, hasInviteFinal, cancelErr := cancelTransport.CancelInvite(ctx, invite, cancelReq)
+	if !hasInviteFinal {
+		a.deleteDialog(callID)
+		return OutboundCallResult{Accepted: false, Reason: "IMS INVITE cancellation unconfirmed (no INVITE final response)"},
+			errors.Join(origErr, ErrIMSVoiceCancellationUnconfirmed, cancelErr)
+	}
+
+	if inviteFinal.StatusCode >= 300 {
+		_ = a.ackRejectedInvite(ctx, cfg, invite, inviteFinal)
+		a.deleteDialog(callID)
+		return OutboundCallResult{
+			Accepted:   false,
+			StatusCode: outboundStatusCode(inviteFinal.StatusCode, 487),
+			Reason:     firstVoiceNonEmpty(inviteFinal.Reason, "IMS INVITE canceled"),
+		}, errors.Join(origErr, ErrIMSVoiceCancellationConfirmed)
+	}
+
+	if inviteFinal.StatusCode >= 200 && inviteFinal.StatusCode < 300 {
+		// Racing 2xx to INVITE: establish dialog state, send ACK, then immediately send BYE.
+		if routeSet := recordRouteSet(inviteFinal.Headers); len(routeSet) > 0 {
+			cfg.RouteSet = routeSet
+		}
+		cfg.RemoteTag = sipHeaderTag(firstVoiceHeader(inviteFinal.Headers, "To"))
+		if contact := sipHeaderURI(firstVoiceHeader(inviteFinal.Headers, "Contact")); contact != "" {
+			cfg.RemoteTargetURI = contact
+		}
+		cfg.InviteHeaders = nil
+		cfg.InitialInvite = false
+		byeCfg := cfg
+		byeCfg.CSeq = nextCSeq
+		a.storeDialog(callID, imsDialogState{cfg: byeCfg, relay: relay, localSDPBody: localSDPBody})
+
+		var ackErr error
+		ack, buildAckErr := voiceclient.BuildAckRequest(cfg)
+		if buildAckErr != nil {
+			ackErr = buildAckErr
+		} else {
+			ackErr = a.Transport.WriteRequest(ctx, ack)
+		}
+		byeRes, byeErr := a.EndVoiceCallWithResult(ctx, DialogInfo{DeviceID: req.DeviceID, CallID: callID})
+		if ackErr == nil && byeErr == nil && byeRes.Accepted {
+			a.deleteDialog(callID)
+			return OutboundCallResult{
+				Accepted:   false,
+				StatusCode: outboundStatusCode(inviteFinal.StatusCode, 200),
+				Reason:     "IMS INVITE answered during cancel; BYE confirmed",
+			}, errors.Join(origErr, ErrIMSVoiceCancellationConfirmed)
+		}
+		// Keep the established dialog stored so caller can retry EndVoiceCallWithResult via MediaCall.End.
+		return OutboundCallResult{
+			Accepted:          false,
+			DialogEstablished: true,
+			StatusCode:        outboundStatusCode(inviteFinal.StatusCode, 200),
+			Reason:            "IMS INVITE answered during cancel; BYE unconfirmed",
+		}, errors.Join(origErr, ErrIMSVoiceCancellationUnconfirmed, ackErr, byeErr)
+	}
+
+	a.deleteDialog(callID)
+	return OutboundCallResult{Accepted: false, Reason: "IMS INVITE cancellation unconfirmed"},
+		errors.Join(origErr, ErrIMSVoiceCancellationUnconfirmed, cancelErr)
 }
 
 func (a *IMSOutboundAgent) provisionalAnswer(resp voiceclient.SIPResponse, relay *RTPRelaySession, srtpNegotiation *outboundSDESRelayNegotiation) ([]byte, SDPInfo, bool, error) {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,13 @@ type Connector interface {
 	Connect(readerName string) (Card, error)
 }
 
+// ExclusiveConnector is implemented by connectors that can enforce exclusive
+// WinSCard/PC/SC ownership without falling back to ShareShared.
+type ExclusiveConnector interface {
+	Connector
+	ConnectExclusive(readerName string) (Card, error)
+}
+
 type PINResolver interface {
 	PINForCard(context.Context, string) (string, error)
 }
@@ -42,6 +50,7 @@ type SessionView struct {
 	ReaderName        string
 	SessionGeneration string
 	CardID            string
+	Exclusive         bool
 	SIM               *agentlink.ReaderSIMFact
 	EUICC             *agentlink.EUICCFact
 	SecureElements    []agentlink.EUICCSlotFact
@@ -89,20 +98,26 @@ type Manager struct {
 	mutateProfile   func(context.Context, Card, []byte, string, agentlink.EUICCProfileAction, string) error
 	downloadProfile func(context.Context, Card, agentlink.EUICCDownloadRequest, []byte,
 		func(agentlink.EUICCDownloadStage), func(*agentlink.EUICCDownloadMetadata)) error
-	discoverProfiles    func(context.Context, Card, agentlink.EUICCDiscoveryRequest, []byte) (string, []agentlink.EUICCDiscoveryEntry, error)
-	listNotifications   func(context.Context, Card, []byte) ([]agentlink.EUICCNotificationEntry, error)
-	deliverNotification func(context.Context, Card, []byte, agentlink.EUICCNotificationEntry) (bool, bool, error)
-	removeNotification  func(context.Context, Card, []byte, agentlink.EUICCNotificationEntry) (bool, error)
-	downloadStore       *DownloadStore
-	downloadTimeout     time.Duration
-	downloadMu          sync.Mutex
-	downloads           map[string]*downloadJob
-	latestDownloads     map[string]agentlink.EUICCDownloadFact
-	mu                  sync.RWMutex
-	sessions            map[string]*session
-	refreshExpected     map[string]string
-	pinMu               sync.Mutex
-	pinFailed           map[string][sha256.Size]byte
+	discoverProfiles      func(context.Context, Card, agentlink.EUICCDiscoveryRequest, []byte) (string, []agentlink.EUICCDiscoveryEntry, error)
+	listNotifications     func(context.Context, Card, []byte) ([]agentlink.EUICCNotificationEntry, error)
+	deliverNotification   func(context.Context, Card, []byte, agentlink.EUICCNotificationEntry) (bool, bool, error)
+	removeNotification    func(context.Context, Card, []byte, agentlink.EUICCNotificationEntry) (bool, error)
+	downloadStore         *DownloadStore
+	downloadTimeout       time.Duration
+	downloadMu            sync.Mutex
+	downloads             map[string]*downloadJob
+	latestDownloads       map[string]agentlink.EUICCDownloadFact
+	activeDownloadOps     map[string]int
+	activeDownloadWorkers atomic.Int32
+	downloadExecHook      func(context.Context, Card, agentlink.EUICCDownloadRequest, []byte, *ProxySOCKS5, func(agentlink.EUICCDownloadStage), func(*agentlink.EUICCDownloadMetadata)) error
+	beforeMarkHook        func(string, agentlink.EUICCDownloadJob)
+	mu                    sync.RWMutex
+	requireExclusive      func(string) bool
+	sessions              map[string]*session
+	closing               map[*session]struct{}
+	refreshExpected       map[string]string
+	pinMu                 sync.Mutex
+	pinFailed             map[string][sha256.Size]byte
 }
 
 type session struct {
@@ -111,6 +126,7 @@ type session struct {
 	readerName               string
 	generation               string
 	cardID                   string
+	exclusive                bool
 	simIdentity              *agentlink.ReaderSIMFact
 	secureElements           []secureElement
 	atr                      []byte
@@ -120,6 +136,10 @@ type session struct {
 	operation                sync.Mutex
 	refresh                  chan struct{}
 	refreshOnce              sync.Once
+	closed                   chan struct{}
+	closedOnce               sync.Once
+	closeMu                  sync.Mutex
+	closeErr                 error
 	ctx                      context.Context
 }
 
@@ -167,6 +187,17 @@ func (manager *Manager) ClearPINFailure(cardID string) {
 	delete(manager.pinFailed, cardID)
 }
 
+// SetExclusiveReaderPolicy configures a predicate indicating which readers
+// MUST acquire an exclusive PC/SC handle with zero ShareShared fallback.
+func (manager *Manager) SetExclusiveReaderPolicy(fn func(readerName string) bool) {
+	if manager == nil {
+		return
+	}
+	manager.mu.Lock()
+	manager.requireExclusive = fn
+	manager.mu.Unlock()
+}
+
 // Run implements agentreader.SessionRunner. A reader name is used only to
 // connect the current attachment; routing subsequently requires both the
 // monitor generation and the discovered ICCID.
@@ -174,14 +205,46 @@ func (manager *Manager) Run(ctx context.Context, reader agentreader.Reader) erro
 	if !reader.CardPresent || reader.Name == "" || reader.SessionGeneration == "" {
 		return errors.New("invalid present-card session")
 	}
-	card, err := manager.connector.Connect(reader.Name)
-	if err != nil {
-		return fmt.Errorf("connect PC/SC card: %w", err)
+	manager.mu.RLock()
+	needExclusive := manager.requireExclusive != nil && manager.requireExclusive(reader.Name)
+	manager.mu.RUnlock()
+
+	var card Card
+	var err error
+	acquiredExclusive := false
+	if needExclusive {
+		ec, ok := manager.connector.(ExclusiveConnector)
+		if !ok {
+			return errors.New("connect PC/SC card exclusively: exclusive connector unavailable")
+		}
+		card, err = ec.ConnectExclusive(reader.Name)
+		if err != nil {
+			return fmt.Errorf("connect PC/SC card exclusively: %w", err)
+		}
+		if probe, ok := card.(interface{ IsExclusive() bool }); ok {
+			if !probe.IsExclusive() {
+				_ = card.Close()
+				return errors.New("connect PC/SC card exclusively: card handle is not exclusive")
+			}
+			acquiredExclusive = true
+		} else {
+			acquiredExclusive = true
+		}
+	} else {
+		card, err = manager.connector.Connect(reader.Name)
+		if err != nil {
+			return fmt.Errorf("connect PC/SC card: %w", err)
+		}
+		if probe, ok := card.(interface{ IsExclusive() bool }); ok {
+			acquiredExclusive = probe.IsExclusive()
+		}
 	}
 	current := &session{
-		readerName: reader.Name, generation: reader.SessionGeneration, card: card, refresh: make(chan struct{}), ctx: ctx,
+		readerName: reader.Name, generation: reader.SessionGeneration, card: card, exclusive: acquiredExclusive,
+		refresh: make(chan struct{}), closed: make(chan struct{}), ctx: ctx,
 		atr: append([]byte(nil), reader.ATR...),
 	}
+	defer current.markClosed()
 	current.active.Store(true)
 	// Identity discovery is best effort: an empty eUICC legitimately has no
 	// active profile ICCID, but must remain visible as a live attachment.
@@ -200,7 +263,8 @@ func (manager *Manager) Run(ctx context.Context, reader agentreader.Reader) erro
 		identity := readReaderSIMIdentity(ctx, card)
 		simIdentity = &identity
 	}
-	secureElements, inspectErr := inspectSecureElements(ctx, card)
+	initCtx := withChannelCloseFail(ctx, func() { current.invalidateLocked(true) })
+	secureElements, inspectErr := inspectSecureElements(initCtx, card)
 	endErr := card.EndTransaction()
 	manager.mu.Lock()
 	expected := manager.refreshExpected[reader.Name] == reader.SessionGeneration
@@ -210,6 +274,9 @@ func (manager *Manager) Run(ctx context.Context, reader agentreader.Reader) erro
 	manager.mu.Unlock()
 	if expected && (inspectErr != nil || len(secureElements) == 0) {
 		return errors.Join(errEUICCProfileChanged, inspectErr, endErr, card.Close())
+	}
+	if errors.Is(inspectErr, errEUICCChannelPoisoned) || !current.active.Load() {
+		return errors.Join(inspectErr, endErr, card.Close())
 	}
 	if identityErr == nil {
 		current.cardID = cardID
@@ -250,21 +317,93 @@ func (manager *Manager) Run(ctx context.Context, reader agentreader.Reader) erro
 	if manager.sessions[current.generation] == current {
 		delete(manager.sessions, current.generation)
 	}
+	if manager.closing == nil {
+		manager.closing = make(map[*session]struct{})
+	}
+	manager.closing[current] = struct{}{}
 	current.active.Store(false)
 	manager.mu.Unlock()
 	current.operation.Lock()
 	current.dirCache.invalidate()
-	defer current.operation.Unlock()
-	return errors.Join(runErr, card.Close())
+	closeErr := card.Close()
+	current.setCloseErr(closeErr)
+	current.operation.Unlock()
+	manager.mu.Lock()
+	delete(manager.closing, current)
+	manager.mu.Unlock()
+	return errors.Join(runErr, closeErr)
+}
+
+func (current *session) setCloseErr(err error) {
+	if current == nil {
+		return
+	}
+	current.closeMu.Lock()
+	current.closeErr = err
+	current.closeMu.Unlock()
+}
+
+func (current *session) getCloseErr() error {
+	if current == nil {
+		return nil
+	}
+	current.closeMu.Lock()
+	defer current.closeMu.Unlock()
+	return current.closeErr
+}
+
+func (current *session) markClosed() {
+	if current == nil || current.closed == nil {
+		return
+	}
+	current.closedOnce.Do(func() {
+		close(current.closed)
+	})
+}
+
+// invalidateLocked synchronously disables further APDU/ES10 admission while the
+// caller still holds current.operation, then signals physical session teardown
+// (with optional card unpower) so no queued operation can execute before close.
+func (current *session) invalidateLocked(unpower bool) {
+	if current == nil {
+		return
+	}
+	current.active.Store(false)
+	current.dirCache.invalidate()
+	if unpower {
+		if power, ok := current.card.(interface{ UnpowerOnClose() }); ok {
+			power.UnpowerOnClose()
+		}
+	}
+	current.requestRefresh()
 }
 
 func (current *session) requestRefresh() {
 	current.refreshOnce.Do(func() {
 		current.dirCache.invalidate()
-		close(current.refresh)
+		if current.refresh != nil {
+			close(current.refresh)
+		}
 	})
 }
 
+// IsRefreshPending reports whether readerName has an expected post-mutation
+// card session replacement pending readback (B5).
+func (manager *Manager) IsRefreshPending(readerName string) bool {
+	if manager == nil {
+		return false
+	}
+	name := strings.TrimSpace(readerName)
+	if name == "" {
+		return false
+	}
+	manager.mu.RLock()
+	_, pending := manager.refreshExpected[name]
+	manager.mu.RUnlock()
+	return pending
+}
+
+// Sessions implements agentreader.SessionSnapshotProvider.
 func (manager *Manager) Sessions() []SessionView {
 	latestByEID := manager.snapshotLatestDownloadsByEID()
 	manager.mu.RLock()
@@ -279,7 +418,7 @@ func (manager *Manager) Sessions() []SessionView {
 			}
 		}
 		view := SessionView{
-			ReaderName: current.readerName, SessionGeneration: current.generation, CardID: current.cardID,
+			ReaderName: current.readerName, SessionGeneration: current.generation, CardID: current.cardID, Exclusive: current.exclusive,
 		}
 		if current.simIdentity != nil {
 			sim := *current.simIdentity
@@ -346,7 +485,8 @@ func (manager *Manager) readCardScopedLocked(ctx context.Context, current *sessi
 	var secureElements []secureElement
 	var secureErr error
 	if scope != agentlink.ReaderReadbackSIMIdentity {
-		secureElements, secureErr = inspectSecureElements(ctx, current.card)
+		opCtx := withChannelCloseFail(ctx, func() { current.invalidateLocked(true) })
+		secureElements, secureErr = inspectSecureElements(opCtx, current.card)
 	}
 	endErr := current.card.EndTransaction()
 	if endErr != nil {
@@ -679,7 +819,8 @@ func (manager *Manager) ExecuteEUICCProfile(ctx context.Context,
 		result.Failure = failure("conflict", "euicc_identity_mismatch", false)
 		return result
 	}
-	live, inspectErr := inspectEUICCDetails(ctx, current.card, target.aid, request.Action == agentlink.EUICCProfileRefresh)
+	opCtx := withChannelCloseFail(ctx, func() { current.invalidateLocked(true) })
+	live, inspectErr := inspectEUICCDetails(opCtx, current.card, target.aid, request.Action == agentlink.EUICCProfileRefresh)
 	if inspectErr != nil || live == nil || !live.ProfilesAvailable || (!live.ProfileManagement && request.Action != agentlink.EUICCProfileRefresh) {
 		if !releaseEUICCTransaction(current, &result) {
 			return result
@@ -776,15 +917,11 @@ func (manager *Manager) ExecuteEUICCProfile(ctx context.Context,
 			return result
 		}
 	}
-	mutationErr := manager.mutateProfile(ctx, current.card, target.aid, request.ICCID, request.Action, request.Nickname)
+	mutationErr := manager.mutateProfile(opCtx, current.card, target.aid, request.ICCID, request.Action, request.Nickname)
 	endErr := current.card.EndTransaction()
 	if mutationErr == nil {
-		if request.Action == agentlink.EUICCProfileEnable || request.Action == agentlink.EUICCProfileDisable {
-			if power, ok := current.card.(interface{ UnpowerOnClose() }); ok {
-				power.UnpowerOnClose()
-			}
-		}
-		current.requestRefresh()
+		unpower := request.Action == agentlink.EUICCProfileEnable || request.Action == agentlink.EUICCProfileDisable
+		current.invalidateLocked(unpower)
 		result.Outcome, result.Changed = agentlink.EUICCProfileRefreshPending, true
 		return result
 	}
@@ -794,7 +931,7 @@ func (manager *Manager) ExecuteEUICCProfile(ctx context.Context,
 			return result
 		}
 	}
-	current.requestRefresh()
+	current.invalidateLocked(true)
 	result.Outcome = agentlink.EUICCProfileUncertain
 	result.Code = uncertainProfileCode(errors.Join(mutationErr, endErr))
 	return result
@@ -802,7 +939,7 @@ func (manager *Manager) ExecuteEUICCProfile(ctx context.Context,
 
 func releaseEUICCTransaction(current *session, result *agentlink.EUICCProfileResponse) bool {
 	if err := current.card.EndTransaction(); err != nil {
-		current.requestRefresh()
+		current.invalidateLocked(true)
 		result.Failure = failure("transport", "pcsc_transaction_release_failed", true)
 		return false
 	}

@@ -76,10 +76,21 @@ type SessionResult struct {
 type SessionError struct {
 	Layer      string
 	Code       string
+	StatusCode int
+	Permanent  bool
 	Err        error
 	RetryAfter time.Duration
 	Outer      *outerudp.Transport
 	IsOpenErr  bool
+}
+
+func isPermanentSIPRegisterStatus(code int) bool {
+	switch code {
+	case 403, 404, 405, 410, 420:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *SessionError) Error() string { return e.Err.Error() }
@@ -119,15 +130,15 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 				peer.RetireIKE(old)
 			}
 		},
-		ChildSARekeyDHGroup:   ikev2.DHGroup2048BitMODP,
-		ResponderID:           ikev2.Identity{Type: ikev2.IDFQDN, Data: []byte(responderID)},
-		InitialContact:        true,
+		ChildSARekeyDHGroup:        ikev2.DHGroup2048BitMODP,
+		ResponderID:                ikev2.Identity{Type: ikev2.IDFQDN, Data: []byte(responderID)},
+		InitialContact:             true,
 		EAPOnlyAuth:                true,
 		ForceUDPEncapsulation:      cfg.ProxyURL != "",
 		AllowDeferredResponderAUTH: true,
 		DeviceIdentity:             FirstNonEmpty(cfg.Profile.IMEISV, cfg.Profile.IMEI),
 		SA:                         SWUIKEProposalForDH(ikev2.DHGroup2048BitMODP),
-		InitRunner:            RunSWUIKEInit,
+		InitRunner:                 RunSWUIKEInit,
 		AuthRunner: func(authCtx context.Context, authCfg ikev2.FullAuthConfig) (ikev2.FullAuthResult, error) {
 			// Retransmit an already encrypted request, never redo its SIM AKA work.
 			authCfg.Transport = ikev2.RetransmitTransport{Transport: authCfg.Transport}
@@ -185,7 +196,13 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 	})
 	if err != nil {
 		_ = CloseBounded(cfg.CloseTimeout, outer.Close)
-		return nil, &SessionError{Layer: "tunnel", Code: "swu_open_failed", Err: err, Outer: outer, IsOpenErr: true}
+		code := "swu_open_failed"
+		permanent := false
+		if errors.Is(err, ikev2.ErrEAPFailure) {
+			code = "swu_authentication_failed"
+			permanent = true
+		}
+		return nil, &SessionError{Layer: "tunnel", Code: code, Permanent: permanent, Err: err, Outer: outer, IsOpenErr: true}
 	}
 	info := packetSession.Info()
 	if !cfg.HasExplicitPCSCF && len(info.PCSCFServers) > 0 {
@@ -256,7 +273,10 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 			err = cfg.EnrichRegisterError(err, info.PCSCFServers, stats)
 		}
 		return nil, &SessionError{
-			Layer: "ims", Code: "ims_register_failed",
+			Layer:      "ims",
+			Code:       "ims_register_failed",
+			StatusCode: registration.StatusCode,
+			Permanent:  isPermanentSIPRegisterStatus(registration.StatusCode),
 			Err:        errors.Join(err, closeErr),
 			RetryAfter: max(time.Duration(0), time.Until(registration.RecoveryState.RetryAfterUntil)),
 			Outer:      outer,
