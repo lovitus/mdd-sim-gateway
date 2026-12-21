@@ -198,7 +198,17 @@ server {
 
 ## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 定向升级回执）
 
-- **Windows 桌面端 Android 能力对齐定向升级与只读核验回执（2026-12-21）**：
+- **Windows 桌面端 Android 全能力对齐与 Core 登录重构定向升级回执（2026-12-21，客户端增量批次）**：
+  - 源码：`694c2e38de107789b65c7489ae9643e968196dec`（tree `63d5a36d68de1a349a53615f799a6437ff8e5f1d`，构建于 `3d4dd86f404cf4c1755eae7a5a8d025d631799ad` 之上；Hosted CI `go-runtime.yml` 运行 `50786023710` 与 `50806741184` 均 12/12 全绿、固定独立评审会话最终返回 `APPROVE`）。本批仅升级 Windows AMD64 桌面端与本机 VoWiFi helper，Linux amd64 网关服务端保持 `1bc137130351` 零改动零重启，公开 `Latest` 发布基线仍为 `v2.3.0`。
+  - 定向部署校验产物 SHA-256（工作流 `50806741184`，`version=2.3.0` / `build=777` / `source_tree=clean`）：
+    - `MDD-Agent-Windows-amd64.tar.gz`：`e2cc020132b05bff9dd83fb64f6a809dc7050214434bcc109df02e9a8904b087`
+    - `mdd-agent.exe`：`e7cc2e4400884ce40b610d946d5d4dafe88e2b9348f5598d7c51685a2c219b62`
+    - `MDD Agent.exe`：`c48aed8912ec4f279bba6f1965b1861387ab670045b34599c55308d353a0f46c`
+    - `mdd-local-vowifi-helper.exe`：`73c9af6658101d5014b9ff1a0b28291aaa64f69afec90664d27a06a8fe943a83`
+  - **Windows AMD64 主机升级与交互桌面 6 标签页只读核验**：通过 `install-windows-agent.ps1` 预检并升级至 `694c2e38de107789b65c7489ae9643e968196dec`（保留回滚指针指向 `1bc137130351a2b5431834d120046767ee2b0b5e`，既有 `config.json` SHA-256 保持不变），`MddAgent` 服务正常运行并重连至 Core，在位读卡器保持 `identified` 且对应英国 VoWiFi 线路恢复 `ims=ready`。在交互桌面会话实测验证：① 非提权普通令牌启动按 fail-closed 展示受限提示与提权引导；② 管理员交互会话下逐页截屏视觉核验未登录 `概览`、改造后的 `登录远程 Core 网关` 弹窗（预填 Core 地址/证书模式/固定指纹、完整操作栏与 DPAPI 勾选框）以及只读登录后的全部 6 个标签页（`概览`、`通信`、`eSIM`［同时核验「远程 Core 托管 eSIM」实机读回已启用 Profile 与卡内通知、以及「本机独占 eSIM」单主保护与离线归档区］、`设备与4G`［实机渲染含 `Topology.Host == nil` 在内的在线远端 Agent 矩阵、本地代理池与 4G WFP 隔离］、`连接与服务`［操作员会话暂停/切换、普通桌面账户免提权 Named Pipe 授权入口、本机 Telegram/SMTP 转发］、`诊断`［`build_version` 与在运服务一致且无版本偏差警告、`unread_sms_count=0`］）；窄屏下窗口宽度稳定收敛在视口内无横向撑破、首次历史短信回填不产生虚假未读角标、零 panic；核验结束后已关闭临时 GUI 进程并彻底清理测试暂存目录。
+  - **边界声明**：本增量核验全程 `0` 通付费通话、`0` 条付费短信、`0` 次 eSIM profile 写操作、未保存测试操作员登录会话至磁盘，未改动或重启 Linux Core 网关；Windows 独立本机 VoWiFi 实网运营商 IMS 注册与非 Windows 远端 Agent 升级仍维持既有边界声明。
+
+- **Windows 桌面端 Android 能力对齐首次定向升级与只读核验回执（2026-12-21）**：
   - 源码：`1bc137130351a2b5431834d120046767ee2b0b5e`（tree `bbf7f65c0dadf62e97c48a76b3bc5f5e3c805e2c`，PR #72 `298177f6` Hosted CI `50721286679` 12/12 全绿、`main` Hosted CI `50724507491` 全绿、独立评审 `APPROVE`）。本批尚未新打正式发布 tag，公开 `Latest` 发布基线仍为 `v2.3.0`。
   - 定向部署校验产物 SHA-256：
     - `mdd-1bc137130351-linux-amd64.tar`：`9aabda3615e11c37a2a75cf81b46857fee479d21197c55e3add421747fd0ee61`
