@@ -4,7 +4,7 @@
   "baselineTree": "f0f6b038519bdce6520ea805c4c77c5aecd0535a",
   "reviewDate": "2026-09-20",
   "issue": "https://github.com/lovitus/mdd-sim-gateway/issues/3",
-  "scope": "Published and production-deployed v2.3.0 (57c0265a806b117ed1a8b559a2996768022e6a07, tree 6f5a0983f6d5b32f3d9ad79e0430a832bbe8f720; main Go run 46903108045, Android preview tag run 46906719875 v259, Go Latest release tag run 46909318834), building on v2.2.0 (c805d1164f64e78bcd979f98f6b334f195e4be3d) and integrating PR59 UK/FR VoWiFi carrier SIP defaults and inbound SMS/INVITE wire handling (97ff5bf), notification outbox poison-pill and duplicate VoWiFi re-enqueue protection, gateway host network/link-flap anomaly detection with host_alert notifications, releaseinstall caller-umask and systemd>=240 preflight hardening, non-interactive mdd-agent stdin enrollment plus mdd-agent doctor and Core Agent metadata, WebUI two-line RichSelect and Fleet Agent Console, Android preview Material 3 UX overhaul, hosted CI APT/trigger hardening, and post-v2.3.0 Agent bbolt steady-state write-avoidance across agentpolicy, agentevents, and agentpin. Controlled fleet rollout upgraded the Linux amd64 gateway, all four remote Agents (Linux ARM64, Windows AMD64, macOS ARM64 CLI, and macOS ARM64 GUI reader host aligned on December 7 with modem_enabled=false and 0.0 B/s idle writes), and the isolated Android 15 test handset (v259); deferred physical hardware/endurance validations and owner-skipped phone reader checks remain explicitly recorded.",
+  "scope": "Published v2.3.0 baseline (57c0265a806b117ed1a8b559a2996768022e6a07, tree 6f5a0983f6d5b32f3d9ad79e0430a832bbe8f720; main Go run 46903108045, Android preview tag run 46906719875 v259, Go Latest release tag run 46909318834) plus post-v2.3.0 PR72 Windows desktop Android-parity integration on main (1bc137130351a2b5431834d120046767ee2b0b5e, tree bbf7f65c0dadf62e97c48a76b3bc5f5e3c805e2c; PR run 50721286679 12/12 green, main run 50724507491 green, independent review APPROVE). Building on v2.2.0 and v2.3.0 fleet alignment, 1bc13713 adds Windows desktop standalone local VoWiFi engine with static AMR-WB/AMR-NB/G.711 codecs, offline eSIM LPAd management enforcing ESIM_FINAL, per-reader Shared<->Local handoff with exclusive WinSCard and Core reader-detach-v1, DPAPI-protected local Telegram/SMTP notifications with fail-closed proxy bindings, and unread missed-call/SMS badges with pure-Go RE2 OTP extraction. Owner-authorized December 21 targeted rollout upgraded the Linux amd64 gateway (restarting all 12 VoWiFi providers) and the Windows AMD64 host with strictly read-only hardware handoff and 5-tab GUI visual verification (zero paid calls/SMS, zero eSIM mutations); two Round-11 rolling-update availability edge cases are explicitly deferred under owner decision WINDOWS_DESKTOP_PARITY_ROLLOUT.",
   "archives": [
     {
       "original": "TODO.md",
@@ -2589,9 +2589,74 @@
           "android-agent/app/src/androidTest/java/com/lovitus/mddagent/TabBadgeAndPermissionTest.java"
         ]
       }
+    },
+    {
+      "id": "WINDOWS_DESKTOP_ANDROID_PARITY",
+      "state": "completed",
+      "releaseRelevance": "current",
+      "summary": "Windows desktop MDD Agent.exe full Android-client feature parity (PR72, merged to main as 1bc137130351a2b5431834d120046767ee2b0b5e): standalone local VoWiFi helper (mdd-local-vowifi-helper.exe) with statically linked AMR-WB/AMR-NB/G.711 codecs and framed stdio IPC, offline eSIM LPAd tab enforcing ESIM_FINAL (physical deletion + retained deletion notifications + multiply-confirmed manual replay), per-reader Shared<->Local handoff with exclusive WinSCard and Core reader-detach-v1, DPAPI-encrypted local Telegram/SMTP notifications with ICCID/proxy-pool fail-closed egress and session-scoped remote-event opt-in, and header missed-call/unread-SMS badges with pure-Go RE2 OTP extraction.",
+      "acceptance": "PR72 final Hosted CI run 50721286679 passed 12/12 jobs (including real Windows SCM service, parity behavioral journey, out-of-tree BUILD-SOURCE.sh rebuild, and Windows artifact codec/stdio-IPC verification); independent reviewer returned APPROVE; merged main commit 1bc137130351a2b5431834d120046767ee2b0b5e passed Hosted CI run 50724507491. Owner-authorized December 21 targeted rollout upgraded the Linux amd64 gateway (restarting all 12 VoWiFi providers) and Windows AMD64 host, confirming helper codec self-test (AMR-WB/AMR/PCMA/PCMU), capabilities 6/6, live read-only Shared->Local->SIM/eSIM inventory/notifications->Shared handoff with Core IMS 200 OK restoration, and Session-1 5-tab GUI visual inspection (DEPLOYMENT.md). Paid calls/SMS, mutating eSIM operations, live Windows standalone Local VoWiFi carrier IMS registration (no local UK proxy on test host), and non-Windows remote Agent upgrades remain explicitly unverified.",
+      "evidence": [
+        "go-runtime/cmd/mdd-agent/gui_comms_tab_windows.go",
+        "go-runtime/cmd/mdd-agent/local_management_windows.go",
+        "go-runtime/release/build-windows-agent.sh",
+        "DEPLOYMENT.md"
+      ],
+      "decisionRefs": [
+        "COMPLETION_AND_AGENT_UX",
+        "ESIM_FINAL",
+        "WINDOWS_DESKTOP_PARITY_ROLLOUT"
+      ],
+      "resolution": {
+        "basis": "implementation_evidence",
+        "reason": "Full Windows desktop Android-parity implementation passed 12/12 GitHub Hosted CI, independent cross-model review approval, main CI qualification, and owner-authorized targeted Linux gateway + Windows AMD64 read-only hardware/UI verification; paid carrier operations, eSIM mutations, and live local-mode carrier IMS registration remain separately bounded.",
+        "decisionRefs": [
+          "COMPLETION_AND_AGENT_UX",
+          "ESIM_FINAL",
+          "WINDOWS_DESKTOP_PARITY_ROLLOUT"
+        ],
+        "evidence": [
+          "go-runtime/cmd/mdd-agent/gui_windows_parity_journey_test.go",
+          "go-runtime/cmd/mdd-agent/gui_windows_comms_test.go",
+          "go-runtime/providerapply/drain_test.go",
+          "DEPLOYMENT.md"
+        ]
+      }
+    },
+    {
+      "id": "READER_DETACH_ROLLING_AVAILABILITY",
+      "state": "deferred",
+      "releaseRelevance": "deferred",
+      "summary": "Two low-probability rolling-upgrade availability residuals from PR72 Round-11 review of reader-detach/provider-drain coordination: (1) a mixed-version Core/Provider window where a newer Core emits reader-detach-v2- prefixes while an older running mdd-vowifi@ process only recognizes reader-detach-, and (2) a lost BeginDrain HTTP response for an undeployed candidate leaving conservative pending drain state without a follow-up reconciliation probe.",
+      "acceptance": "Operationally mitigated during the December 21 rollout by restarting all 12 running VoWiFi provider instances together with Core (DEPLOYMENT.md). Future zero-downtime mixed-version reader-detach compatibility and lost-BeginDrain candidate reconciliation remain deferred by owner Option 1 decision until a subsequent rolling-upgrade hardening batch.",
+      "evidence": [
+        "go-runtime/providerapply/drain_test.go",
+        "DEPLOYMENT.md"
+      ],
+      "decisionRefs": [
+        "WINDOWS_DESKTOP_PARITY_ROLLOUT"
+      ],
+      "resolution": {
+        "basis": "user_decision",
+        "reason": "Owner explicitly selected Option 1 on 2026-12-21: merge PR72, eliminate the mixed-version window operationally by restarting all VoWiFi providers during the Linux gateway upgrade, and defer both Round-11 availability edge cases in the postponed ledger.",
+        "decisionRefs": [
+          "WINDOWS_DESKTOP_PARITY_ROLLOUT"
+        ],
+        "evidence": [
+          "DEPLOYMENT.md",
+          "go-runtime/providerapply/drain_test.go"
+        ]
+      }
     }
   ],
   "decisions": [
+    {
+      "id": "WINDOWS_DESKTOP_PARITY_ROLLOUT",
+      "date": "2026-12-21",
+      "authority": "project_owner",
+      "summary": "Owner approved Option 1 for PR72 (Windows desktop Android parity): merge to main, upgrade the Linux amd64 gateway while restarting all running VoWiFi provider instances to avoid any mixed-version reader-detach window, record the two Round-11 availability residuals (mixed-version reader-detach-v2- provider update window and lost BeginDrain reply on undeployed candidates) as deferred items in the postponed ledger, and run strictly read-only hardware/UI verification on the Windows AMD64 host (including owner-authorized cleanup of the host's non-standard C:\\ProgramData Everyone ACE to restore standard Windows default ACLs for the local management pipe). Zero paid calls/SMS and zero eSIM profile mutations.",
+      "sourcePath": "DEPLOYMENT.md"
+    },
     {
       "id": "COMPLETION_AND_AGENT_UX",
       "date": "2026-10-22",
@@ -2753,6 +2818,12 @@
       "disposition": "required",
       "decision": "COMPLETION_AND_AGENT_UX",
       "summary": "PR50 closes Universal implementation and signed hosted-artifact qualification, and Developer ID-signed Universal archives are published in v2.1.0/v2.2.0/v2.3.0; Universal fleet installation and Intel physical hardware remain separate, notarization excluded. Existing arm64 delivery is preserved."
+    },
+    {
+      "id": "READER_DETACH_ROLLING_AVAILABILITY",
+      "disposition": "deferred",
+      "decision": "WINDOWS_DESKTOP_PARITY_ROLLOUT",
+      "summary": "Two Round-11 rolling-upgrade availability edge cases (mixed-version Core/provider reader-detach-v2- window and lost BeginDrain reply on undeployed candidates) are deferred by owner Option 1 decision; operationally mitigated in the December 21 rollout by restarting all 12 VoWiFi providers alongside Core."
     }
   ],
   "evidenceRecords": [

@@ -196,9 +196,18 @@ server {
 
 ---
 
-## 七、当前已发布版本与生产部署回执（v2.3.0 在运）
+## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 定向升级回执）
 
-- **同源发布摘要（2026-12-02）**：源码 `57c0265a806b117ed1a8b559a2996768022e6a07`，tree `6f5a0983f6d5b32f3d9ad79e0430a832bbe8f720`（主干预检 Go 工作流 `46903108045`，同 Android 子树工作流 `46894956009`）。
+- **Windows 桌面端 Android 能力对齐定向升级与只读核验回执（2026-12-21）**：
+  - 源码：`1bc137130351a2b5431834d120046767ee2b0b5e`（tree `bbf7f65c0dadf62e97c48a76b3bc5f5e3c805e2c`，PR #72 `298177f6` Hosted CI `50721286679` 12/12 全绿、`main` Hosted CI `50724507491` 全绿、独立评审 `APPROVE`）。本批尚未新打正式发布 tag，公开 `Latest` 发布基线仍为 `v2.3.0`。
+  - 定向部署校验产物 SHA-256：
+    - `mdd-1bc137130351-linux-amd64.tar`：`9aabda3615e11c37a2a75cf81b46857fee479d21197c55e3add421747fd0ee61`
+    - `MDD-Agent-Windows-amd64.tar.gz`：`42f1b5b7ce534a1fa6b338a6dc53bbcbb870a4719d85a7c3fb0c8038922ef2dd`（`mdd-agent.exe`：`cee31a4faa754dff17fbb627cc20f3192a963110d471371966ac3e5cabfd81f0`）
+  - **Linux amd64 网关定向升级**：按 owner 授权在维护排空保护下切换至 `/usr/lib/mdd/releases/mdd-1bc137130351` 并同步重启全部 12 个运行中 `mdd-vowifi@` 实例以消除混版窗口（保留紧邻上一版本 `mdd-57c0265a806b`，清理临时解包文件）；Core、Egress、Provider-Apply、Agent 及全部 12 个运行中 Provider 进程映像哈希与 `manifest.json` 零失配，5 份受保护配置与证书指纹不变（`/v1/notifications/config` 仅增量扩展字段），`mdd-cellular-guard.service` 与 `mdd-updater.path` 保持 `active`，`fr`/`gb`/`hk` 三个国家出口均为 `ready=true`，3 条在线英国 VoWiFi 线路恢复并保持 `ims=ready`（`200 OK`）、`0` 活跃通话。
+  - **Windows AMD64 主机定向升级与只读核验**：通过 `install-windows-agent.ps1` 预检并升级至 `1bc137130351`，既有 `config.json` SHA-256 保持不变；实机核验 `mdd-local-vowifi-helper.exe -selftest-codecs` 返回 `{"codecs":["AMR-WB","AMR","PCMA","PCMU"],"ok":true}`、`mdd-agent.exe capabilities` 全部 6 项为 `true`；经 owner 显式授权清理该主机 `C:\ProgramData` 非标准 `Everyone` ACE 并恢复默认受保护继承后，`\\.\pipe\MDD.Agent.Management.v1` 正常就绪。通过本地管理管道完成单读卡器只读交接闭环：`Shared -> Local`（真实 Core `reader-detach-v1` + Provider 排空 `released_confirmed` + 独占 WinSCard）→ 只读 `sim/identity`、`esim/inventory` 与 `esim/notifications` 列表核验 → `Local -> Shared` 归还，Core 侧对应英国 VoWiFi 线路自动恢复 `ims=ready`（`200 OK`）。在交互桌面会话启动 `MDD Agent.exe` 并逐页视觉核验全部 5 个标签页（`通信`、`本机 eSIM`、`设备与4G`、`连接与服务`、`诊断`），确认渲染无重叠截断、共享模式单主保护提示、ICCID 绑定出口/IMEI 配置、`WFP 隔离已强制生效 (Fail-Closed)` 及脱敏诊断版本均与在运服务一致；全部临时暂存目录已清理且无残留 GUI/helper 进程。
+  - **边界声明与延期项**：全程 `0` 通付费通话、`0` 条付费短信、`0` 次 eSIM profile 写操作；该 Windows 主机未配置本地英国代理，Windows 独立本机 VoWiFi 实网运营商 IMS 注册未宣称实机验收；其余远端 Agent（Linux ARM64、macOS ARM64）本轮未升级。owner 批准将两项低概率滚动升级可用性残余（混版 Core/Provider `reader-detach-v2-` 前缀窗口与未部署候选 `BeginDrain` 丢包保守 pending 状态）记入 `docs/status/acceptance.json` 与 `postponed-tasks.md` 延期跟踪。
+
+- **同源发布摘要（v2.3.0，2026-12-02）**：源码 `57c0265a806b117ed1a8b559a2996768022e6a07`，tree `6f5a0983f6d5b32f3d9ad79e0430a832bbe8f720`（主干预检 Go 工作流 `46903108045`，同 Android 子树工作流 `46894956009`）。
   - `android-preview-v2.3.0`（工作流 `46906719875`，`versionCode=259`，7 项资产全部通过 `SHA256SUMS` 校验）：`mdd-agent-preview.apk` SHA-256 `c24e0fa67140c382f42b34d05a62cfd70f53c7192fefd3b88c0f64d86e609fe1`，保留稳定预览签名（证书 SHA-256 `8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2`）与 `com.lovitus.mddagent.preview` 包名。
   - `v2.3.0` `Latest`（工作流 `46909318834`，8 项资产全部通过 `SHA256SUMS` 校验，Linux 版本归档与 revision 归档字节级一致）：
     - `mdd-2.3.0-linux-amd64.tar` / `mdd-57c0265a806b-linux-amd64.tar`：`09578ccaa138ad1ca2a6b287baced74111696c5fa068ee31f801219d9f672ead`
