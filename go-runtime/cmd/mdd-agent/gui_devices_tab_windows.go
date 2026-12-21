@@ -36,7 +36,7 @@ func (ws *windowsDesktopWorkspace) buildDevicesTab() fyne.CanvasObject {
 	verifyGuardBtn := widget.NewButtonWithIcon("核验 4G WFP 隔离", theme.ConfirmIcon(), ws.reconcileDataGuard)
 	verifyGuardBtn.Importance = widget.HighImportance
 
-	return container.NewVScroll(container.NewVBox(
+	return container.NewScroll(container.NewVBox(
 		guiLabel("本机读卡器与 SIM PIN", true),
 		container.NewHBox(rescanBtn, overridesBtn),
 		ws.localReadersBox,
@@ -84,6 +84,8 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 		Platform          string
 		Architecture      string
 		BuildVersion      string
+		ReaderCount       int
+		ModemCount        int
 	}
 	agentDigests := make([]renderedAgentDigest, 0, len(st.Agents))
 	for _, ag := range st.Agents {
@@ -93,10 +95,14 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 			Online:            ag.ProcessGeneration != "" && !ag.LastSeen.IsZero(),
 		}
 		if ag.Topology != nil {
-			item.Hostname = ag.Topology.Host.Hostname
-			item.Platform = ag.Topology.Host.Platform
-			item.Architecture = ag.Topology.Host.Architecture
-			item.BuildVersion = ag.Topology.Host.BuildVersion
+			item.ReaderCount = len(ag.Topology.Readers)
+			item.ModemCount = len(ag.Topology.Modems)
+			if ag.Topology.Host != nil {
+				item.Hostname = ag.Topology.Host.Hostname
+				item.Platform = ag.Topology.Host.Platform
+				item.Architecture = ag.Topology.Host.Architecture
+				item.BuildVersion = ag.Topology.Host.BuildVersion
+			}
 		}
 		agentDigests = append(agentDigests, item)
 	}
@@ -332,6 +338,9 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 							}
 							plat = strings.Trim(ag.Topology.Host.Platform+"/"+ag.Topology.Host.Architecture, "/")
 							ver = ag.Topology.Host.BuildVersion
+							if len(ver) == 40 && isHexString(ver) {
+								ver = ver[:12]
+							}
 						}
 						readerCnt = len(ag.Topology.Readers)
 						modemCnt = len(ag.Topology.Modems)
@@ -905,6 +914,19 @@ func (ws *windowsDesktopWorkspace) showLocalSIMPINModal(reader localReaderStatus
 			return ws.submitLocalSIMPINVerify(ctx, reader, pin)
 		}, "正在验证本机 SIM PIN…")
 	}, ws.ctrl.window)
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ws *windowsDesktopWorkspace) submitLocalSIMPINVerify(ctx context.Context, reader localReaderStatus, pin string) error {

@@ -843,6 +843,8 @@ func (e *desktopCommsEngine) activateSessionWithPauseGuarded(username, sessionTo
 		e.wsState = "connecting"
 	}
 	e.seededMessages = false
+	e.seededDeltaMessages = false
+	e.messageBaselineAt = time.Time{}
 	e.seenMessageIDs = make(map[string]struct{})
 	e.seenMessageOrder = nil
 	e.seenIncomingCalls = make(map[string]struct{})
@@ -1220,6 +1222,8 @@ func (e *desktopCommsEngine) linesClearLocked() {
 	e.convoNextBefore = make(map[string]string)
 	e.calls = nil
 	e.seededMessages = false
+	e.seededDeltaMessages = false
+	e.messageBaselineAt = time.Time{}
 	e.seenMessageIDs = make(map[string]struct{})
 	e.seenMessageOrder = nil
 	e.seenIncomingCalls = make(map[string]struct{})

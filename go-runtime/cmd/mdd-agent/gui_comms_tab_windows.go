@@ -179,7 +179,7 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 	dialPlusBtn := widget.NewButton("+", func() {
 		ws.dialEntry.SetText(ws.dialEntry.Text + "+")
 	})
-	dialBackBtn := widget.NewButton("⌫ 退格", func() {
+	dialBackBtn := widget.NewButtonWithIcon("退格", theme.NavigateBackIcon(), func() {
 		r := []rune(ws.dialEntry.Text)
 		if len(r) > 0 {
 			ws.dialEntry.SetText(string(r[:len(r)-1]))
@@ -251,7 +251,7 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 		ws.smsStatusLabel,
 	)
 
-	split := container.NewHSplit(container.NewVScroll(dialerCard), container.NewVScroll(smsCard))
+	split := container.NewHSplit(container.NewScroll(dialerCard), container.NewScroll(smsCard))
 	split.Offset = 0.42
 	return split
 }
@@ -710,7 +710,7 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 		if isMissed {
 			dir = "未接"
 		}
-		peer := firstNonEmpty(rec.Peer, "未知号码")
+		peer := firstNonEmpty(compactPeerForDisplay(rec.Peer), "未知号码")
 		ts := rec.StartedAt
 		if ts.IsZero() && rec.EndedAt != nil {
 			ts = *rec.EndedAt
@@ -720,8 +720,8 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 			tsText = ts.Local().Format("01-02 15:04")
 		}
 		durText := formatCallDuration(rec)
-		lineName := firstNonEmpty(lineNameByID[rec.LineID], rec.LineID)
-		label := fmt.Sprintf("[%s %s] %s · %s · %s (%s)", dir, tsText, peer, lineName, firstNonEmpty(rec.Status, "unknown"), durText)
+		lineName := truncateRunes(firstNonEmpty(lineNameByID[rec.LineID], rec.LineID), 16)
+		label := truncateRunes(fmt.Sprintf("[%s %s] %s · %s · %s (%s)", dir, tsText, peer, lineName, firstNonEmpty(rec.Status, "unknown"), durText), 46)
 		targetPeer := strings.TrimSpace(rec.Peer)
 		btn := widget.NewButton(label, func() {
 			if targetPeer == "" {
@@ -730,6 +730,7 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 			ws.dialEntry.SetText(targetPeer)
 			ws.callStatusLabel.SetText("已回填号码：" + targetPeer + "（请点击拨号确认）")
 		})
+		btn.Alignment = widget.ButtonAlignLeading
 		if isMissed {
 			btn.Importance = widget.DangerImportance
 		}
@@ -740,6 +741,29 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 	}
 	ws.recentCallsBox.Objects = objs
 	ws.recentCallsBox.Refresh()
+}
+
+func compactPeerForDisplay(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 4 && strings.EqualFold(s[:4], "sip:") {
+		s = s[4:]
+		if idx := strings.IndexAny(s, "@;"); idx > 0 {
+			s = s[:idx]
+		}
+	}
+	return truncateRunes(strings.TrimSpace(s), 20)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s))
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
 }
 
 func formatCallDuration(rec callhistory.Record) string {
@@ -1094,18 +1118,18 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 			cp := c
 			activeConvo = &cp
 		}
-		preview := c.Preview
-		if len([]rune(preview)) > 40 {
-			preview = string([]rune(preview)[:40]) + "…"
-		}
+		preview := truncateRunes(c.Preview, 20)
 		unreadTag := ""
 		if c.Unread > 0 {
 			unreadTag = fmt.Sprintf(" [未读 %d]", c.Unread)
 		}
 		convoCopy := c
-		btn := widget.NewButton(fmt.Sprintf("%s (%s · %s)%s — %s", c.Peer, lineName, c.Transport, unreadTag, preview), func() {
+		peerDisplay := truncateRunes(compactPeerForDisplay(c.Peer), 20)
+		lineDisplay := truncateRunes(lineName, 14)
+		btn := widget.NewButton(fmt.Sprintf("%s (%s · %s)%s — %s", peerDisplay, lineDisplay, c.Transport, unreadTag, preview), func() {
 			ws.selectSMSConversation(convoCopy)
 		})
+		btn.Alignment = widget.ButtonAlignLeading
 		if c.Key == selectedKey {
 			btn.Importance = widget.HighImportance
 		}

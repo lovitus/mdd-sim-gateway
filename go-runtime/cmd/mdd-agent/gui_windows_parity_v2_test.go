@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 	"github.com/coder/websocket"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
@@ -1640,5 +1641,460 @@ func TestGuiWindowsParityV2DPAPIDeletionFailureRevocationAndFailClosed(t *testin
 			t.Fatalf("RestoreSavedSession() authenticated despite marker stat error %v", injectedErr)
 		}
 		engStat.Close()
+	}
+}
+
+func TestGuiWindowsParityV2RenderDevicesViewsNilTopologyHostAndFleetCountDigest(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "authenticated": true, "token": "tok-fleet", "csrf": "csrf-fleet"})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			<-r.Context().Done()
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	_, ws, _, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	var collectLabels func(objs []fyne.CanvasObject) []string
+	collectLabels = func(objs []fyne.CanvasObject) []string {
+		var out []string
+		for _, obj := range objs {
+			switch v := obj.(type) {
+			case *widget.Label:
+				out = append(out, v.Text)
+			case *fyne.Container:
+				out = append(out, collectLabels(v.Objects)...)
+			}
+		}
+		return out
+	}
+
+	now := time.Now().UTC()
+	st := desktopCommsState{
+		Authenticated: true,
+		Agents: []agentlink.ConnectionStatus{
+			{
+				AgentID:           "agent-nil-host",
+				ProcessGeneration: "gen-nil-1",
+				LastSeen:          now,
+				Topology: &agentlink.TopologySnapshot{
+					Host:    nil,
+					Readers: []agentlink.ReaderFact{{ReaderName: "Reader 0"}},
+				},
+			},
+			{
+				AgentID:           "agent-with-host",
+				ProcessGeneration: "gen-host-1",
+				LastSeen:          now,
+				Topology: &agentlink.TopologySnapshot{
+					Host: &agentlink.AgentHostFact{
+						Hostname:     "host-b",
+						Platform:     "linux",
+						Architecture: "arm64",
+						BuildVersion: "2.3.0",
+					},
+					Readers: []agentlink.ReaderFact{{ReaderName: "Reader B"}},
+					Modems:  []agentlink.ModemFact{{EquipmentID: "modem-b"}},
+				},
+			},
+			{
+				AgentID:  "agent-offline-nil-topo",
+				Topology: nil,
+			},
+		},
+	}
+
+	var labels1 []string
+	doFyneUIAndWait(func() {
+		ws.renderDevicesViews(st, nil, "")
+		labels1 = collectLabels(ws.remoteFleetBox.Objects)
+	})
+	joined1 := strings.Join(labels1, "\n")
+	if !strings.Contains(joined1, "agent-nil-host") || !strings.Contains(joined1, "读卡器:1") {
+		t.Fatalf("expected nil-Host agent with 1 reader to render without panic, got:\n%s", joined1)
+	}
+	if !strings.Contains(joined1, "agent-with-host (host-b)") || !strings.Contains(joined1, "linux/arm64") {
+		t.Fatalf("expected full-Host agent to render cleanly, got:\n%s", joined1)
+	}
+	if !strings.Contains(joined1, "agent-offline-nil-topo") {
+		t.Fatalf("expected nil-Topology offline agent to render cleanly, got:\n%s", joined1)
+	}
+
+	// Mutating only Topology.Readers count on the nil-Host agent MUST invalidate the digest and re-render.
+	st2 := st
+	st2.Agents = append([]agentlink.ConnectionStatus(nil), st.Agents...)
+	st2.Agents[0].Topology = &agentlink.TopologySnapshot{
+		Host: nil,
+		Readers: []agentlink.ReaderFact{
+			{ReaderName: "Reader 0"},
+			{ReaderName: "Reader 1"},
+		},
+		Modems: []agentlink.ModemFact{{EquipmentID: "modem-nil-1"}},
+	}
+
+	var labels2 []string
+	doFyneUIAndWait(func() {
+		ws.renderDevicesViews(st2, nil, "")
+		labels2 = collectLabels(ws.remoteFleetBox.Objects)
+	})
+	joined2 := strings.Join(labels2, "\n")
+	if !strings.Contains(joined2, "读卡器:2 · Modem:1") {
+		t.Fatalf("expected digest invalidation when Topology reader/modem counts change on nil-Host agent, got:\n%s", joined2)
+	}
+}
+
+func TestGuiWindowsParityV2InitialDeltaBackfillDoesNotInflateUnreadSMSAndWindowMinWidthBounded(t *testing.T) {
+	baseAt := time.Now().UTC().Truncate(time.Second)
+
+	var mu sync.Mutex
+	msgCalls := 0
+	failFirstDelta := true
+	includeOutageLiveMsg := false
+	includePostSeedLiveMsg := false
+	firstDeltaFailedCh := make(chan struct{})
+	var firstDeltaFailOnce sync.Once
+
+	histMsgs := []providermessages.Record{
+		{
+			Event: providermessages.Event{
+				EventID:    "msg-ws-1",
+				LineID:     "line-1",
+				Kind:       providermessages.KindReceived,
+				Sender:     "+447700900101",
+				Body:       "Recent WS message in initial snapshot",
+				ObservedAt: baseAt.Add(-2 * time.Minute),
+			},
+			Transport:  "vowifi",
+			ReceivedAt: baseAt.Add(-2 * time.Minute),
+		},
+		{
+			Event: providermessages.Event{
+				EventID:    "msg-hist-2",
+				LineID:     "line-1",
+				Kind:       providermessages.KindReceived,
+				Sender:     "#HSBCsecureVerificationSenderLongName",
+				Body:       "Your very long historical verification message body that should never force window min width past 768px in Fyne desktop layout 123456",
+				ObservedAt: baseAt.Add(-10 * time.Minute),
+			},
+			Transport:  "vowifi",
+			ReceivedAt: baseAt.Add(-10 * time.Minute),
+		},
+		{
+			Event: providermessages.Event{
+				EventID:    "msg-hist-3",
+				LineID:     "line-1",
+				Kind:       providermessages.KindReceived,
+				Sender:     "+8613800138000",
+				Body:       "Second historical message returned only by /v1/messages?limit=100",
+				ObservedAt: baseAt.Add(-20 * time.Minute),
+			},
+			Transport:  "vowifi",
+			ReceivedAt: baseAt.Add(-20 * time.Minute),
+		},
+	}
+	longCallEnd := baseAt.Add(-5 * time.Minute)
+	longCalls := []callhistory.Record{
+		{
+			ID:        "call-hist-1",
+			CallID:    "sip-call-1",
+			LineID:    "line-1",
+			Direction: "in",
+			Peer:      "sip:07578849127@uk.pri.o2.com;user=phone",
+			Status:    "missed",
+			StartedAt: longCallEnd.Add(-17 * time.Second),
+			EndedAt:   &longCallEnd,
+		},
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "authenticated": true, "token": "tok-seed", "csrf": "csrf-seed"})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			// Initial WS snapshot embeds only the 1 newest message (matching production Core).
+			snap := browserSnapshot{
+				Type:          "browser.snapshot",
+				SchemaVersion: 1,
+				Sequence:      1,
+				At:            baseAt,
+				Catalog: linecatalog.Snapshot{
+					Lines: []linecatalog.Line{{ID: "line-1", Name: "Gg8154", CardID: "8944110000000008908", Enabled: true}},
+				},
+				Messages: []providermessages.Record{histMsgs[0]},
+			}
+			raw, _ := json.Marshal(snap)
+			_ = sock.Write(r.Context(), websocket.MessageText, raw)
+			<-r.Context().Done()
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/messages":
+			mu.Lock()
+			msgCalls++
+			shouldFail := failFirstDelta && msgCalls == 1
+			addOutage := includeOutageLiveMsg
+			addPost := includePostSeedLiveMsg
+			mu.Unlock()
+			if shouldFail {
+				firstDeltaFailOnce.Do(func() { close(firstDeltaFailedCh) })
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "transient outage"})
+				return
+			}
+			msgs := append([]providermessages.Record(nil), histMsgs...)
+			if addOutage {
+				msgs = append([]providermessages.Record{{
+					Event: providermessages.Event{
+						EventID:    "msg-live-during-outage",
+						LineID:     "line-1",
+						Kind:       providermessages.KindReceived,
+						Sender:     "+447700900888",
+						Body:       "New SMS arrived while first HTTP delta failed",
+						ObservedAt: baseAt.Add(2 * time.Second),
+					},
+					Transport:  "vowifi",
+					ReceivedAt: baseAt.Add(2 * time.Second),
+				}}, msgs...)
+			}
+			if addPost {
+				msgs = append([]providermessages.Record{{
+					Event: providermessages.Event{
+						EventID:    "msg-live-after-seed",
+						LineID:     "line-1",
+						Kind:       providermessages.KindReceived,
+						Sender:     "+447700900999",
+						Body:       "Genuinely new SMS after baseline backfill",
+						ObservedAt: baseAt.Add(5 * time.Second),
+					},
+					Transport:  "vowifi",
+					ReceivedAt: baseAt.Add(5 * time.Second),
+				}}, msgs...)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"messages": msgs})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/calls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"calls": longCalls})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	if err := ws.comms.Login(t.Context(), "fanli", "secret", false); err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+	// Wait for WS snapshot to seed baseline AND for the initial background delta GET /v1/messages to fail with 503.
+	select {
+	case <-firstDeltaFailedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial delta GET /v1/messages did not run")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := ws.comms.Snapshot(); st.WSState == "connected" && st.LastRefreshErr != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Now a genuinely new SMS arrives AFTER baseAt while the initial delta still hasn't succeeded.
+	// The next successful GET /v1/messages returns BOTH historical records (<= baseAt) AND the live record (> baseAt).
+	mu.Lock()
+	includeOutageLiveMsg = true
+	mu.Unlock()
+	if err := ws.comms.RefreshNow(t.Context()); err != nil {
+		t.Fatalf("second RefreshNow failed: %v", err)
+	}
+
+	// Historical messages (msg-hist-2, msg-hist-3) MUST NOT inflate unread counts,
+	// while msg-live-during-outage (> baseAt) MUST still increment UnreadSMSCount to 1 and record in attentionStore!
+	st1 := ws.comms.Snapshot()
+	if len(st1.Messages) != 4 {
+		t.Fatalf("expected 4 messages after recovery delta backfill, got %d", len(st1.Messages))
+	}
+	if st1.UnreadSMSCount != 1 {
+		t.Fatalf("expected UnreadSMSCount=1 (only post-baseline live SMS, zero historical inflation), got %d", st1.UnreadSMSCount)
+	}
+	attSMS, _, _ := ws.getAttentionStore().Counts()
+	if attSMS != 1 {
+		t.Fatalf("expected attentionStore unread SMS=1 (only post-baseline live SMS), got %d", attSMS)
+	}
+
+	// A subsequent live incoming SMS after seededDeltaMessages=true MUST increment UnreadSMSCount to 2.
+	mu.Lock()
+	includePostSeedLiveMsg = true
+	mu.Unlock()
+	if err := ws.comms.RefreshNow(t.Context()); err != nil {
+		t.Fatalf("post-seed RefreshNow failed: %v", err)
+	}
+	if got := ws.comms.Snapshot().UnreadSMSCount; got != 2 {
+		t.Fatalf("new incoming SMS after baseline backfill: UnreadSMSCount = %d, want 2", got)
+	}
+
+	// Render full workspace with long SIP URIs & long SMS previews and verify window MinSize.Width stays <= 768px and backspace glyph is fixed.
+	var minW float32
+	var foundBackspace, foundBrokenGlyph bool
+	var walkBtns func(obj fyne.CanvasObject)
+	walkBtns = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		switch v := obj.(type) {
+		case *widget.Button:
+			if v.Text == "退格" {
+				foundBackspace = true
+			}
+			if strings.Contains(v.Text, "⌫") {
+				foundBrokenGlyph = true
+			}
+		case *fyne.Container:
+			for _, child := range v.Objects {
+				walkBtns(child)
+			}
+		}
+	}
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+		minW = window.Content().MinSize().Width
+		walkBtns(ws.commsTab.Content)
+		if split, ok := ws.commsTab.Content.(*container.Split); ok {
+			if sc, ok := split.Leading.(*container.Scroll); ok {
+				walkBtns(sc.Content)
+			}
+			if sc, ok := split.Trailing.(*container.Scroll); ok {
+				walkBtns(sc.Content)
+			}
+		}
+	})
+	if minW > 768 {
+		t.Fatalf("workspace MinSize().Width = %.1f > 768px (would explode window width after login)", minW)
+	}
+	if !foundBackspace || foundBrokenGlyph {
+		t.Fatalf("dialpad backspace check failed: foundBackspace=%t foundBrokenGlyph=%t", foundBackspace, foundBrokenGlyph)
+	}
+	if got := compactPeerForDisplay("sip:07578849127@uk.pri.o2.com;user=phone"); got != "07578849127" {
+		t.Fatalf("compactPeerForDisplay(sip) = %q, want 07578849127", got)
+	}
+
+	// Verify M1: initial WS snapshot omitting `messages` (omitempty empty inbox) still establishes
+	// messageBaselineAt from snap.At so an initial 503 followed by recovery delta classifies
+	// historical records (<= baseAt) as backfill and post-snapshot live records (> baseAt) as unread.
+	var omitMu sync.Mutex
+	omitMsgCalls := 0
+	omitFirstFailed := make(chan struct{})
+	var omitFailOnce sync.Once
+	omitSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "authenticated": true, "token": "tok-omit", "csrf": "csrf-omit"})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			// Explicitly omit Messages (`Messages: nil` -> omitted in JSON due to omitempty).
+			snap := browserSnapshot{
+				Type:          "browser.snapshot",
+				SchemaVersion: 1,
+				Sequence:      1,
+				At:            baseAt,
+			}
+			raw, _ := json.Marshal(snap)
+			_ = sock.Write(r.Context(), websocket.MessageText, raw)
+			<-r.Context().Done()
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/messages":
+			omitMu.Lock()
+			omitMsgCalls++
+			callNum := omitMsgCalls
+			omitMu.Unlock()
+			if callNum == 1 {
+				omitFailOnce.Do(func() { close(omitFirstFailed) })
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "transient outage"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []providermessages.Record{
+					{
+						Event: providermessages.Event{
+							EventID:    "omit-live-1",
+							LineID:     "line-1",
+							Kind:       providermessages.KindReceived,
+							Sender:     "+447700900777",
+							Body:       "Arrived after empty-snapshot baseline",
+							ObservedAt: baseAt.Add(3 * time.Second),
+						},
+						Transport:  "vowifi",
+						ReceivedAt: baseAt.Add(3 * time.Second),
+					},
+					{
+						Event: providermessages.Event{
+							EventID:    "omit-hist-1",
+							LineID:     "line-1",
+							Kind:       providermessages.KindReceived,
+							Sender:     "+447700900666",
+							Body:       "Older historical SMS before snapshot",
+							ObservedAt: baseAt.Add(-3 * time.Minute),
+						},
+						Transport:  "vowifi",
+						ReceivedAt: baseAt.Add(-3 * time.Minute),
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer omitSrv.Close()
+
+	omitDPAPI := &dpapiSessionStore{
+		path:      filepath.Join(t.TempDir(), "omit-session.dpapi"),
+		protect:   protectUserDPAPI,
+		unprotect: unprotectUserDPAPI,
+	}
+	omitEng := newDesktopCommsEngine(t.Context(), config{}, nil, &testHeadlessAudioFactory{}, omitDPAPI, nil)
+	defer omitEng.Close()
+	if err := omitEng.ConfigureOperatorEndpoint(omitSrv.URL, "pin", serverCertPin(omitSrv), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := omitEng.Login(t.Context(), "fanli", "secret", false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-omitFirstFailed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("omit-messages initial delta GET /v1/messages did not run")
+	}
+	waitUntil := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntil) {
+		if st := omitEng.Snapshot(); st.WSState == "connected" && st.LastRefreshErr != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := omitEng.RefreshNow(t.Context()); err != nil {
+		t.Fatalf("omit-messages recovery RefreshNow failed: %v", err)
+	}
+	omitSt := omitEng.Snapshot()
+	if len(omitSt.Messages) != 2 {
+		t.Fatalf("omit-messages expected 2 merged messages, got %d", len(omitSt.Messages))
+	}
+	if omitSt.UnreadSMSCount != 1 {
+		t.Fatalf("omit-messages expected UnreadSMSCount=1 (post-snapshot live SMS only), got %d", omitSt.UnreadSMSCount)
 	}
 }

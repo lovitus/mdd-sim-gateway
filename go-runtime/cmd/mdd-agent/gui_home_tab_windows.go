@@ -26,7 +26,7 @@ func (ws *windowsDesktopWorkspace) initHomeWidgets() {
 }
 
 func (ws *windowsDesktopWorkspace) buildHomeTab() fyne.CanvasObject {
-	return container.NewVScroll(container.NewVBox(
+	return container.NewScroll(container.NewVBox(
 		guiLabel("工作模式与远程 Core 会话", true),
 		ws.homeHeroTitle,
 		ws.homeHeroDetail,

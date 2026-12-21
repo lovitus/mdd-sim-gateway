@@ -121,7 +121,8 @@ func (ws *windowsDesktopWorkspace) initESIMWidgets() {
 			ws.refreshESIMInventoryAsync(readerName, false)
 		}
 	})
-	ws.esimElementSelect.Hide()
+	ws.esimElementRow = container.NewBorder(nil, nil, guiInlineLabel("eUICC 安全单元  ", false), nil, ws.esimElementSelect)
+	ws.setESIMElementRowVisible(false)
 
 	ws.esimSummaryLabel = guiStatus("请选择处于「本机独占 Local」模式的读卡器，或切换至「远程 Core 托管 eSIM」", widget.MediumImportance)
 	ws.esimModeActionBox = container.NewHBox()
@@ -155,14 +156,31 @@ func (ws *windowsDesktopWorkspace) initESIMWidgets() {
 	ws.esimDownloadBtn.Importance = widget.HighImportance
 }
 
+func (ws *windowsDesktopWorkspace) setESIMElementRowVisible(visible bool) {
+	if ws.esimElementSelect != nil {
+		if visible {
+			ws.esimElementSelect.Show()
+		} else {
+			ws.esimElementSelect.Hide()
+		}
+	}
+	if ws.esimElementRow != nil {
+		if visible {
+			ws.esimElementRow.Show()
+		} else {
+			ws.esimElementRow.Hide()
+		}
+	}
+}
+
 func (ws *windowsDesktopWorkspace) buildESIMTab() fyne.CanvasObject {
-	return container.NewVScroll(container.NewVBox(
+	return container.NewScroll(container.NewVBox(
 		guiLabel("eSIM 管理工作台 (LPAd / ES10 · 本机独占与远程 Core 统一管理)", true),
 		ws.esimSourceRadio,
 		widget.NewForm(
 			widget.NewFormItem("目标读卡器 / eUICC", ws.esimReaderSelect),
-			widget.NewFormItem("eUICC 安全单元", ws.esimElementSelect),
 		),
+		ws.esimElementRow,
 		ws.esimSummaryLabel,
 		container.NewHBox(ws.esimRefreshBtn, ws.esimDownloadBtn),
 		ws.esimModeActionBox,
@@ -321,7 +339,7 @@ func (ws *windowsDesktopWorkspace) renderLocalESIMTab(ls *localStatusResponse) {
 	rInfo, hasReader := readerByName[curReader]
 	ws.esimModeActionBox.Objects = nil
 	if !hasReader {
-		ws.esimElementSelect.Hide()
+		ws.setESIMElementRowVisible(false)
 		ws.esimSummaryLabel.Importance = widget.MediumImportance
 		ws.esimSummaryLabel.SetText("未检测到本机 PC/SC 读卡器；您仍可切换上方至「远程 Core 托管 eSIM」管理远端读卡器，或在下方查阅本机离线审计归档。")
 		ws.esimRefreshBtn.Disable()
@@ -335,7 +353,7 @@ func (ws *windowsDesktopWorkspace) renderLocalESIMTab(ls *localStatusResponse) {
 	}
 
 	if rInfo.SharingMode != readerModeLocal {
-		ws.esimElementSelect.Hide()
+		ws.setESIMElementRowVisible(false)
 		ws.esimSummaryLabel.Importance = widget.WarningImportance
 		ws.esimSummaryLabel.SetText(fmt.Sprintf("读卡器 %s 当前为「共享给 Core」模式：可直接切换至「远程 Core 托管 eSIM」在线管理，或先切换为「本机独占 Local」离线管理。", rInfo.ReaderName))
 		ws.esimRefreshBtn.Disable()
@@ -394,9 +412,7 @@ func (ws *windowsDesktopWorkspace) renderLocalESIMTab(ls *localStatusResponse) {
 	if esimSt.EUICC == nil || esimSt.EID == "" {
 		ws.esimModeActionBox.Objects = modeActions
 		ws.esimModeActionBox.Refresh()
-		if ws.esimElementSelect != nil {
-			ws.esimElementSelect.Hide()
-		}
+		ws.setESIMElementRowVisible(false)
 		ws.esimSummaryLabel.Importance = widget.WarningImportance
 		ws.esimSummaryLabel.SetText(fmt.Sprintf("读卡器 %s 当前卡片未识别为 eUICC（CardID: %s）", curReader, guiPresent(esimSt.CardID)))
 		ws.esimProfilesBox.Objects = []fyne.CanvasObject{guiLabel("该卡不是可管理的 eUICC（可能为普通实体 SIM 卡）", false)}
@@ -466,9 +482,9 @@ func (ws *windowsDesktopWorkspace) renderLocalESIMTab(ls *localStatusResponse) {
 			if ws.esimElementSelect.Selected != selSELabel {
 				ws.esimElementSelect.SetSelected(selSELabel)
 			}
-			ws.esimElementSelect.Show()
+			ws.setESIMElementRowVisible(true)
 		} else {
-			ws.esimElementSelect.Hide()
+			ws.setESIMElementRowVisible(false)
 		}
 	}
 
@@ -742,7 +758,7 @@ func (ws *windowsDesktopWorkspace) confirmRemoveLocalNonDeleteNotification(st lo
 // --- Remote Core Hosted eSIM (/v1/euiccs) ---
 
 func (ws *windowsDesktopWorkspace) renderRemoteESIMTab() {
-	ws.esimElementSelect.Hide()
+	ws.setESIMElementRowVisible(false)
 	ws.esimModeActionBox.Objects = nil
 
 	if ws.comms == nil || !ws.comms.Snapshot().Authenticated {

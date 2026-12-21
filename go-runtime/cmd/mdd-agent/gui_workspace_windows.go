@@ -180,6 +180,7 @@ type windowsDesktopWorkspace struct {
 	esimElementByLabel           map[string]string
 	esimReaderSelect             *widget.Select
 	esimElementSelect            *widget.Select
+	esimElementRow               *fyne.Container
 	esimSummaryLabel             *widget.Label
 	esimModeActionBox            *fyne.Container
 	esimProfilesBox              *fyne.Container
@@ -583,7 +584,7 @@ func (ws *windowsDesktopWorkspace) selectCommsTab() {
 }
 
 func (ws *windowsDesktopWorkspace) buildConnectionTab() fyne.CanvasObject {
-	return container.NewVScroll(container.NewVBox(
+	return container.NewScroll(container.NewVBox(
 		guiLabel("Core 操作员会话", true),
 		ws.authCardStatus,
 		container.NewHBox(ws.authCardBtn, ws.authCardPauseBtn, ws.authCardSwitchBtn),
@@ -635,10 +636,13 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 		}
 		if st.StreamPaused {
 			ws.operatorChip.Importance = widget.WarningImportance
-			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (已暂停%s)", st.Username, sessionNote))
+			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (暂停%s)", st.Username, sessionNote))
 		} else if st.PersistWarning != "" {
 			ws.operatorChip.Importance = widget.WarningImportance
-			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (%s·仅本次会话)", st.Username, st.WSState))
+			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (仅本次)", st.Username))
+		} else if st.WSState == "connected" {
+			ws.operatorChip.Importance = widget.SuccessImportance
+			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s", st.Username))
 		} else {
 			ws.operatorChip.Importance = widget.SuccessImportance
 			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (%s)", st.Username, st.WSState))

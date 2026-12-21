@@ -197,11 +197,13 @@ type desktopCommsEngine struct {
 	wsState        string
 	wssReconnects  int
 
-	seededMessages    bool
-	seenMessageIDs    map[string]struct{}
-	seenMessageOrder  []string
-	seenIncomingCalls map[string]struct{}
-	unreadSMSCount    int
+	seededMessages      bool
+	seededDeltaMessages bool
+	messageBaselineAt   time.Time
+	seenMessageIDs      map[string]struct{}
+	seenMessageOrder    []string
+	seenIncomingCalls   map[string]struct{}
+	unreadSMSCount      int
 
 	catalog             linecatalog.Snapshot
 	lineProjections     []browserLineProjection

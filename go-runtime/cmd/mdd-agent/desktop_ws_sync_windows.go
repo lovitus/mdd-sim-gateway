@@ -208,8 +208,23 @@ func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIden
 	if !sameCellularIncoming(e.cellularCalls, snap.CellularCalls) {
 		e.cellularCalls = append([]cellularmedia.IncomingCallView(nil), snap.CellularCalls...)
 	}
+	if !e.seededMessages {
+		baseline := snap.At
+		for _, m := range snap.Messages {
+			if ts := coreMessageOrderingTime(m); ts.After(baseline) {
+				baseline = ts
+			}
+		}
+		if baseline.IsZero() {
+			baseline = time.Now().UTC()
+		}
+		e.messageBaselineAt = baseline
+		if snap.Messages == nil {
+			e.seededMessages = true
+		}
+	}
 	if snap.Messages != nil {
-		newSMS = e.mergeMessagesLocked(snap.Messages)
+		newSMS = e.mergeMessagesWithBaselineLocked(snap.Messages, time.Time{})
 	}
 	allIncoming = e.collectIncomingCallsLocked()
 	newIncoming = e.detectIncomingCallsLocked()
@@ -234,15 +249,34 @@ func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIden
 	return true
 }
 
+func coreMessageOrderingTime(m providermessages.Record) time.Time {
+	if !m.ReceivedAt.IsZero() {
+		return m.ReceivedAt
+	}
+	return m.ObservedAt
+}
+
 func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Record) []providermessages.Record {
+	return e.mergeMessagesWithBaselineLocked(incoming, time.Time{})
+}
+
+func (e *desktopCommsEngine) mergeMessagesWithBaselineLocked(incoming []providermessages.Record, seedCutoff time.Time) []providermessages.Record {
 	var newlyReceived []providermessages.Record
 	if !e.seededMessages {
+		maxTS := e.messageBaselineAt
 		for _, m := range incoming {
 			if _, seen := e.seenMessageIDs[m.EventID]; !seen {
 				e.seenMessageIDs[m.EventID] = struct{}{}
 				e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
 			}
+			if ts := coreMessageOrderingTime(m); ts.After(maxTS) {
+				maxTS = ts
+			}
 		}
+		if maxTS.IsZero() {
+			maxTS = time.Now().UTC()
+		}
+		e.messageBaselineAt = maxTS
 		e.seededMessages = true
 		if !sameMessages(e.messages, incoming) {
 			e.messages = sortMessagesDesc(incoming)
@@ -260,7 +294,9 @@ func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Rec
 		if _, seen := e.seenMessageIDs[m.EventID]; !seen {
 			e.seenMessageIDs[m.EventID] = struct{}{}
 			e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
-			if m.Kind == providermessages.KindReceived {
+			ts := coreMessageOrderingTime(m)
+			isHistoricalBackfill := !seedCutoff.IsZero() && (ts.IsZero() || !ts.After(seedCutoff))
+			if !isHistoricalBackfill && m.Kind == providermessages.KindReceived {
 				newlyReceived = append(newlyReceived, m)
 				e.unreadSMSCount++
 			}
@@ -479,8 +515,9 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 	}
 
 	var errs []error
-	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages?limit=100", nil, &msgOut, nil); err != nil {
-		errs = append(errs, err)
+	_, msgErr := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages?limit=100", nil, &msgOut, nil)
+	if msgErr != nil {
+		errs = append(errs, msgErr)
 	}
 	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages/conversations?all=true", nil, &convOut, nil); err != nil {
 		// Older Core versions without ?all=true remain gracefully tolerated.
@@ -526,9 +563,17 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 	} else {
 		e.lastRefreshErr = ""
 	}
-	if msgOut.Messages != nil {
+	if msgErr == nil && msgOut.Messages != nil {
 		beforeLen := len(e.messages)
-		newSMS = e.mergeMessagesLocked(msgOut.Messages)
+		if !e.seededMessages {
+			e.seededDeltaMessages = true
+			newSMS = e.mergeMessagesWithBaselineLocked(msgOut.Messages, time.Time{})
+		} else if !e.seededDeltaMessages {
+			e.seededDeltaMessages = true
+			newSMS = e.mergeMessagesWithBaselineLocked(msgOut.Messages, e.messageBaselineAt)
+		} else {
+			newSMS = e.mergeMessagesWithBaselineLocked(msgOut.Messages, time.Time{})
+		}
 		if len(e.messages) != beforeLen || len(newSMS) > 0 {
 			changed = true
 		}
