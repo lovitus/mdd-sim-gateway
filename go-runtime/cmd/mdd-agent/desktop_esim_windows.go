@@ -705,8 +705,21 @@ func (ws *windowsDesktopWorkspace) downloadLocalESIMProfile(
 	}
 	const maxTransientPollFailures = 5
 	consecutivePollErrs := 0
+	defer func() {
+		ws.mu.Lock()
+		if ws.activeLocalESIMDownloadOp == opID {
+			ws.activeLocalESIMDownloadOp = ""
+			ws.activeLocalESIMDownloadStage = ""
+		}
+		ws.mu.Unlock()
+	}()
 	for dlResp.Job != nil && !isESIMDownloadTerminal(dlResp.Job.State) {
+		ws.mu.Lock()
+		ws.activeLocalESIMDownloadOp = opID
+		ws.activeLocalESIMDownloadStage = string(dlResp.Job.Stage)
+		ws.mu.Unlock()
 		ws.setESIMStatus(fmt.Sprintf("正在下载 eSIM Profile（状态：%s · 阶段：%s）…", dlResp.Job.State, dlResp.Job.Stage))
+		ws.scheduleRender()
 		select {
 		case <-ctx.Done():
 			cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -13,12 +14,16 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
 
 func (ws *windowsDesktopWorkspace) initCommsWidgets() {
+	ws.localVoWiFiBarBox = container.NewVBox()
+	ws.localVoWiFiBarBox.Hide()
 	ws.lineSelect = widget.NewSelect([]string{"未登录或暂无线路"}, func(label string) {
 		ws.mu.Lock()
 		opt, ok := ws.lineOptionByLabel[label]
@@ -77,20 +82,32 @@ func (ws *windowsDesktopWorkspace) initCommsWidgets() {
 
 	ws.activeCallLabel = guiLabel("当前无通话", false)
 	ws.muteBtn = widget.NewButtonWithIcon("静音", theme.VolumeMuteIcon(), ws.toggleMute)
+	ws.reconcileCallBtn = widget.NewButtonWithIcon("核对状态", theme.ViewRefreshIcon(), ws.reconcileCurrentCall)
 	ws.hangupBtn = widget.NewButtonWithIcon("挂断", theme.MediaStopIcon(), ws.hangupCurrentCall)
 	ws.hangupBtn.Importance = widget.DangerImportance
 	ws.secondaryCallsBox = container.NewVBox()
 	ws.activeCallBox = container.NewVBox(
 		ws.activeCallLabel,
-		container.NewHBox(ws.muteBtn, ws.hangupBtn),
+		container.NewHBox(ws.muteBtn, ws.reconcileCallBtn, ws.hangupBtn),
 		ws.secondaryCallsBox,
 	)
 	ws.activeCallBox.Hide()
 	ws.callStatusLabel = guiLabel("", false)
-	ws.recentCallsBox = container.NewVBox(guiLabel("登录后显示最近通话（最多 15 条）", false))
+	ws.recentCallsBox = container.NewVBox(guiLabel("登录后或本机 VoWiFi 通话后显示最近通话", false))
 
+	ws.smsSearchEntry = widget.NewEntry()
+	ws.smsSearchEntry.SetPlaceHolder("搜索号码、内容、线路名或 ICCID…")
+	ws.smsSearchEntry.OnChanged = func(string) {
+		if !ws.suppressSelectRender.Load() && ws.comms != nil {
+			ws.mu.Lock()
+			ws.lastRenderedDigest = ""
+			ws.mu.Unlock()
+			ws.renderSMSViews(ws.mergedCommsState(ws.comms.Snapshot()))
+		}
+	}
 	ws.convoListBox = container.NewVBox(guiLabel("登录后显示实时短信会话", false))
 	ws.threadBox = container.NewVBox(guiLabel("选择会话或直接发送新短信", false))
+	ws.smsReplyLineLbl = guiLabel("当前发送线路：未选择", false)
 	ws.smsTransportSel = widget.NewSelect([]string{"自动 (Auto)", "VoWiFi", "Cellular"}, nil)
 	ws.smsTransportSel.SetSelected("自动 (Auto)")
 	ws.smsTransportSel.OnChanged = func(val string) {
@@ -157,9 +174,33 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 		})
 	})
 	ws.probeAudioBtn = widget.NewButtonWithIcon("测试音频", theme.VolumeUpIcon(), ws.probeAudioEndpoints)
+	linesDirBtn := widget.NewButtonWithIcon("线路目录与托管", theme.ListIcon(), ws.showLinesDirectoryModal)
+
+	dialPlusBtn := widget.NewButton("+", func() {
+		ws.dialEntry.SetText(ws.dialEntry.Text + "+")
+	})
+	dialBackBtn := widget.NewButton("⌫ 退格", func() {
+		r := []rune(ws.dialEntry.Text)
+		if len(r) > 0 {
+			ws.dialEntry.SetText(string(r[:len(r)-1]))
+		}
+	})
+	dialClearBtn := widget.NewButton("清空", func() {
+		ws.dialEntry.SetText("")
+	})
+	dialToSMSBtn := widget.NewButton("发短信", func() {
+		num := strings.TrimSpace(ws.dialEntry.Text)
+		ws.resetSMSCompose()
+		if num != "" {
+			ws.smsRecipientEntry.SetText(num)
+			ws.smsStatusLabel.SetText("已从拨号盘填入号码：" + num)
+		}
+	})
+	allCallsBtn := widget.NewButton("全部记录", ws.showFullCallHistoryModal)
 
 	dialerCard := container.NewVBox(
-		guiLabel("语音拨号与音频", true),
+		ws.localVoWiFiBarBox,
+		container.NewBorder(nil, nil, guiInlineLabel("语音拨号与音频", true), linesDirBtn, nil),
 		widget.NewForm(
 			widget.NewFormItem("线路", ws.lineSelect),
 			widget.NewFormItem("通路", ws.callModeSelect),
@@ -169,17 +210,18 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 		ws.lineStatusBadge,
 		container.NewHBox(refreshAudioBtn, ws.probeAudioBtn),
 		ws.dialEntry,
+		container.NewGridWithColumns(4, dialPlusBtn, dialBackBtn, dialClearBtn, dialToSMSBtn),
 		keypad,
 		container.NewHBox(ws.callBtn),
 		ws.dialReadinessHint,
 		ws.activeCallBox,
 		ws.callStatusLabel,
 		widget.NewSeparator(),
-		guiLabel("最近通话 (点击回填号码，不自动拨号)", true),
+		container.NewBorder(nil, nil, guiInlineLabel("最近通话 (点击回填号码)", true), allCallsBtn, nil),
 		ws.recentCallsBox,
 	)
 
-	newSMSBtn := widget.NewButton("+ 新短信", ws.resetSMSCompose)
+	newSMSBtn := widget.NewButtonWithIcon("新短信", theme.ContentAddIcon(), ws.resetSMSCompose)
 	markReadBtn := widget.NewButton("全部标为已读", func() {
 		if _, err := ws.getAttentionStore().ClearAllSMS(); err != nil {
 			ws.smsStatusLabel.SetText("未读短信存储异常，无法标记已读：" + err.Error())
@@ -191,12 +233,14 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 	})
 	smsCard := container.NewVBox(
 		container.NewBorder(nil, nil, guiInlineLabel("短信收发", true), container.NewHBox(newSMSBtn, markReadBtn), nil),
+		ws.smsSearchEntry,
 		guiLabel("会话列表", true),
 		ws.convoListBox,
 		widget.NewSeparator(),
 		guiLabel("消息记录", true),
 		ws.threadBox,
 		widget.NewSeparator(),
+		ws.smsReplyLineLbl,
 		widget.NewForm(
 			widget.NewFormItem("传输", ws.smsTransportSel),
 			widget.NewFormItem("号码", ws.smsRecipientEntry),
@@ -243,12 +287,20 @@ func evaluateDialReadiness(st desktopCommsState, opt desktopLineOption, hasLine 
 	}
 	if callMode == "cellular" {
 		if !opt.CellularCall {
-			return false, fmt.Sprintf("线路 %s 的 4G 语音未就绪", opt.Name)
+			reason := fmt.Sprintf("线路 %s 的 4G 语音未就绪", opt.Name)
+			if opt.BlockedSummary != "" {
+				reason += "（" + opt.BlockedSummary + "）"
+			}
+			return false, reason
 		}
 		return true, ""
 	}
 	if !opt.VoWiFiReady {
-		return false, fmt.Sprintf("线路 %s 的 VoWiFi 未就绪", opt.Name)
+		reason := fmt.Sprintf("线路 %s 的 VoWiFi 未就绪", opt.Name)
+		if opt.BlockedSummary != "" {
+			reason += "（" + opt.BlockedSummary + "）"
+		}
+		return false, reason
 	}
 	return true, ""
 }
@@ -511,9 +563,23 @@ func (ws *windowsDesktopWorkspace) renderCommsViews(st desktopCommsState) {
 		} else {
 			ws.lineStatusBadge.Importance = widget.WarningImportance
 		}
-		ws.lineStatusBadge.SetText(fmt.Sprintf("线路状态：VoWiFi %s · 4G 语音 %s", vwText, cellText))
+		statusLine := fmt.Sprintf("线路状态：VoWiFi %s · 4G 语音 %s", vwText, cellText)
+		if selectedOpt.EgressCountry != "" {
+			statusLine += " · 出口:" + strings.ToUpper(selectedOpt.EgressCountry)
+		}
+		if !dialReady && selectedOpt.BlockedSummary != "" {
+			statusLine += " · 阻塞:" + selectedOpt.BlockedSummary
+		}
+		ws.lineStatusBadge.SetText(statusLine)
 	}
 	ws.lineStatusBadge.Refresh()
+	if ws.smsReplyLineLbl != nil {
+		if !hasSelectedLine || lineDisappeared {
+			ws.smsReplyLineLbl.SetText("当前发送线路：未绑定可用线路（请在上方选择线路）")
+		} else {
+			ws.smsReplyLineLbl.SetText("当前发送线路：" + formatDesktopLineOptionLabel(selectedOpt))
+		}
+	}
 
 	// Active call panel: keep Core and Local active calls strictly separated,
 	// bind primary controls to the selected source's active call, and render
@@ -630,22 +696,32 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 		return
 	}
 	objs := make([]fyne.CanvasObject, 0, limit)
+	lineNameByID := make(map[string]string, len(st.Lines))
+	for _, l := range st.Lines {
+		lineNameByID[l.LineID] = l.Name
+	}
 	for i := 0; i < limit; i++ {
 		rec := st.Calls[i]
 		dir := "呼出"
 		if rec.Direction == "in" {
 			dir = "呼入"
 		}
+		isMissed := strings.EqualFold(rec.Status, "missed") || strings.EqualFold(rec.Status, "no_answer")
+		if isMissed {
+			dir = "未接"
+		}
 		peer := firstNonEmpty(rec.Peer, "未知号码")
 		ts := rec.StartedAt
 		if ts.IsZero() && rec.EndedAt != nil {
 			ts = *rec.EndedAt
 		}
-		tsText := "--:--:--"
+		tsText := "-- --:--"
 		if !ts.IsZero() {
-			tsText = ts.Local().Format("15:04:05")
+			tsText = ts.Local().Format("01-02 15:04")
 		}
-		label := fmt.Sprintf("[%s %s] %s · %s · %s", dir, tsText, peer, strings.ToUpper(firstNonEmpty(rec.Transport, "vowifi")), firstNonEmpty(rec.Status, "unknown"))
+		durText := formatCallDuration(rec)
+		lineName := firstNonEmpty(lineNameByID[rec.LineID], rec.LineID)
+		label := fmt.Sprintf("[%s %s] %s · %s · %s (%s)", dir, tsText, peer, lineName, firstNonEmpty(rec.Status, "unknown"), durText)
 		targetPeer := strings.TrimSpace(rec.Peer)
 		btn := widget.NewButton(label, func() {
 			if targetPeer == "" {
@@ -654,6 +730,9 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 			ws.dialEntry.SetText(targetPeer)
 			ws.callStatusLabel.SetText("已回填号码：" + targetPeer + "（请点击拨号确认）")
 		})
+		if isMissed {
+			btn.Importance = widget.DangerImportance
+		}
 		if targetPeer == "" {
 			btn.Disable()
 		}
@@ -661,6 +740,169 @@ func (ws *windowsDesktopWorkspace) renderRecentCalls(st desktopCommsState) {
 	}
 	ws.recentCallsBox.Objects = objs
 	ws.recentCallsBox.Refresh()
+}
+
+func formatCallDuration(rec callhistory.Record) string {
+	if rec.StartedAt.IsZero() || rec.EndedAt == nil || rec.EndedAt.Before(rec.StartedAt) {
+		return "0s"
+	}
+	secs := int(rec.EndedAt.Sub(rec.StartedAt).Seconds())
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	return fmt.Sprintf("%dm%02ds", secs/60, secs%60)
+}
+
+func (ws *windowsDesktopWorkspace) renderLocalVoWiFiQuickBar(ls *localStatusResponse) {
+	if ws == nil || ws.localVoWiFiBarBox == nil {
+		return
+	}
+	if ls == nil || len(ls.Readers) == 0 {
+		ws.syncLocalVoWiFiTicker(false)
+		ws.localVoWiFiBarBox.Hide()
+		return
+	}
+	localStates := ws.localVoWiFiStates()
+	lvByReader := make(map[string]localVoWiFiSessionState, len(localStates))
+	anyRetrying := false
+	now := time.Now()
+	for _, lv := range localStates {
+		lvByReader[lv.ReaderName] = lv
+		if lv.State == "retrying" && !lv.NextRetryAt.IsZero() {
+			anyRetrying = true
+		}
+	}
+	ws.syncLocalVoWiFiTicker(anyRetrying)
+
+	// Include 1s bucket in digest ONLY when retrying so countdown updates cleanly without idle churn.
+	tickBucket := int64(0)
+	if anyRetrying {
+		tickBucket = now.Unix()
+	}
+	sigRaw, _ := json.Marshal(struct {
+		Readers []localReaderStatus
+		States  []localVoWiFiSessionState
+		HW      bool
+		Tick    int64
+	}{ls.Readers, localStates, ls.PipeCapabilities.HardwareControl, tickBucket})
+	sig := string(sigRaw)
+	ws.mu.Lock()
+	unchanged := ws.lastLocalVoWiFiDigest == sig
+	if !unchanged {
+		ws.lastLocalVoWiFiDigest = sig
+	}
+	ws.mu.Unlock()
+	if unchanged {
+		return
+	}
+
+	objs := []fyne.CanvasObject{guiLabel("本机 VoWiFi 快捷控制", true)}
+	for _, r := range ls.Readers {
+		reader := r
+		lv, running := lvByReader[reader.ReaderName]
+		statusText := fmt.Sprintf("%s · 模式: %s", reader.ReaderName, reader.SharingMode)
+		imp := widget.MediumImportance
+		btns := []fyne.CanvasObject{}
+		if reader.SharingMode == readerModeLocal {
+			if running && lv.State != "stopped" {
+				if lv.State == "registered" {
+					imp = widget.SuccessImportance
+					statusText = fmt.Sprintf("%s [已注册] · 出口: %s · IMEI: %s", reader.ReaderName, guiPresent(lv.ProxyLabel), guiPresent(lv.IMEI))
+				} else if lv.State == "retrying" {
+					imp = widget.WarningImportance
+					remSec := int(time.Until(lv.NextRetryAt).Seconds())
+					if remSec < 0 {
+						remSec = 0
+					}
+					statusText = fmt.Sprintf("%s [第 %d 次重连等待，剩余 %ds] · 出口: %s · %s",
+						reader.ReaderName, max(1, lv.Attempt), remSec, guiPresent(lv.ProxyLabel), firstNonEmpty(lv.Detail, lv.Code))
+					retryBtn := widget.NewButton("立即重试", func() {
+						if ws.localVoWiFi != nil {
+							ws.localVoWiFi.RetryNow(reader.ReaderName)
+						}
+					})
+					retryBtn.Importance = widget.HighImportance
+					btns = append(btns, retryBtn)
+				} else if lv.State == "permanent_failed" || lv.State == "pin_required" {
+					imp = widget.DangerImportance
+					statusText = fmt.Sprintf("%s [%s] · %s", reader.ReaderName, lv.State, firstNonEmpty(lv.Detail, lv.Code))
+				} else {
+					imp = widget.WarningImportance
+					statusText = fmt.Sprintf("%s [%s] · 出口: %s", reader.ReaderName, lv.State, guiPresent(lv.ProxyLabel))
+				}
+				btns = append(btns, widget.NewButton("停止", func() {
+					ws.stopLocalVoWiFiForReader(reader.ReaderName)
+				}))
+			} else if reader.CardPresent {
+				statusText = fmt.Sprintf("%s [本机独占 · 未启动 VoWiFi] · ICCID: %s", reader.ReaderName, middleRedactedICCID(guiPresent(reader.CardID)))
+				startBtn := widget.NewButton("启动本机 VoWiFi", func() {
+					ws.startLocalVoWiFiForReader(reader)
+				})
+				startBtn.Importance = widget.HighImportance
+				btns = append(btns, startBtn)
+			}
+		} else if ls.PipeCapabilities.HardwareControl && reader.SharingMode != "quarantined" {
+			statusText = fmt.Sprintf("%s [共享给 Core] · 切为本机独占后可离线注册 VoWiFi", reader.ReaderName)
+			toLocalBtn := widget.NewButton("切为本机独占", func() {
+				ws.requestSwitchReaderMode(reader, readerModeLocal)
+			})
+			btns = append(btns, toLocalBtn)
+		}
+		cardID := reader.CardID
+		btns = append(btns, widget.NewButton("运营商参数", func() {
+			ws.showLocalVoWiFiOverridesModal(cardID)
+		}))
+		objs = append(objs, guiStatus(statusText, imp), container.NewHBox(btns...))
+	}
+	objs = append(objs, widget.NewSeparator())
+	ws.localVoWiFiBarBox.Objects = objs
+	ws.localVoWiFiBarBox.Show()
+	ws.localVoWiFiBarBox.Refresh()
+}
+
+func (ws *windowsDesktopWorkspace) syncLocalVoWiFiTicker(shouldRun bool) {
+	if ws.closed.Load() {
+		shouldRun = false
+	}
+	ws.mu.Lock()
+	running := ws.localVoWiFiTickerCancel != nil
+	if !shouldRun {
+		cancel := ws.localVoWiFiTickerCancel
+		ws.localVoWiFiTickerCancel = nil
+		ws.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	if running {
+		ws.mu.Unlock()
+		return
+	}
+	tCtx, tCancel := context.WithCancel(ws.baseCtx())
+	ws.localVoWiFiTickerCancel = tCancel
+	ws.mu.Unlock()
+
+	ws.launchBG(func(context.Context) {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-tCtx.Done():
+				return
+			case <-ticker.C:
+				doFyneUI(func() {
+					if ws.closed.Load() || tCtx.Err() != nil {
+						return
+					}
+					ws.mu.Lock()
+					curLS := ws.localStatus
+					ws.mu.Unlock()
+					ws.renderLocalVoWiFiQuickBar(curLS)
+				})
+			}
+		}
+	})
 }
 
 func formatSMSDeliveryPill(state string) string {
@@ -771,7 +1013,11 @@ func (ws *windowsDesktopWorkspace) updateSMSUncertainBanner(st desktopCommsState
 }
 
 func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
-	sigParts := []string{fmt.Sprintf("auth=%t;msgs=%d;conv=%d;pend=%d", st.Authenticated, len(st.Messages), len(st.Conversations), len(st.PendingSMS))}
+	searchText := ""
+	if ws.smsSearchEntry != nil {
+		searchText = strings.ToLower(strings.TrimSpace(ws.smsSearchEntry.Text))
+	}
+	sigParts := []string{fmt.Sprintf("auth=%t;msgs=%d;conv=%d;pend=%d;q=%s", st.Authenticated, len(st.Messages), len(st.Conversations), len(st.PendingSMS), searchText)}
 	for _, m := range st.Messages {
 		sigParts = append(sigParts, m.EventID+":"+m.State+":"+m.Error)
 	}
@@ -782,7 +1028,8 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 	selectedKey := ws.selectedConvoKey
 	composing := ws.composeNewSMS
 	ws.mu.Unlock()
-	sig := strings.Join(sigParts, "|") + "#" + selectedKey + fmt.Sprintf("#new=%t", composing)
+	nextBefore := st.ConvoNextBefore[selectedKey]
+	sig := strings.Join(sigParts, "|") + "#" + selectedKey + fmt.Sprintf("#new=%t#nb=%s", composing, nextBefore)
 
 	ws.mu.Lock()
 	unchanged := ws.lastRenderedDigest == sig
@@ -811,11 +1058,33 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 		return
 	}
 
+	lineNameByID := make(map[string]string, len(st.Lines))
+	for _, l := range st.Lines {
+		lineNameByID[l.LineID] = l.Name
+	}
 	convoObjs := make([]fyne.CanvasObject, 0, len(st.Conversations))
 	var activeConvo *smsConversation
 	for i := range st.Conversations {
 		c := st.Conversations[i]
-		if selectedKey == "" && !composing && i == 0 {
+		lineName := firstNonEmpty(lineNameByID[c.LineID], c.LineID)
+		if searchText != "" {
+			matched := strings.Contains(strings.ToLower(c.Peer), searchText) ||
+				strings.Contains(strings.ToLower(c.Preview), searchText) ||
+				strings.Contains(strings.ToLower(lineName), searchText) ||
+				strings.Contains(strings.ToLower(c.CardID), searchText)
+			if !matched {
+				for _, m := range c.Messages {
+					if strings.Contains(strings.ToLower(m.Body), searchText) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if selectedKey == "" && !composing && len(convoObjs) == 0 {
 			selectedKey = c.Key
 			ws.mu.Lock()
 			ws.selectedConvoKey = selectedKey
@@ -826,15 +1095,15 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 			activeConvo = &cp
 		}
 		preview := c.Preview
-		if len([]rune(preview)) > 42 {
-			preview = string([]rune(preview)[:42]) + "…"
+		if len([]rune(preview)) > 40 {
+			preview = string([]rune(preview)[:40]) + "…"
 		}
 		unreadTag := ""
 		if c.Unread > 0 {
 			unreadTag = fmt.Sprintf(" [未读 %d]", c.Unread)
 		}
 		convoCopy := c
-		btn := widget.NewButton(fmt.Sprintf("%s [%s]%s — %s", c.Peer, c.Transport, unreadTag, preview), func() {
+		btn := widget.NewButton(fmt.Sprintf("%s (%s · %s)%s — %s", c.Peer, lineName, c.Transport, unreadTag, preview), func() {
 			ws.selectSMSConversation(convoCopy)
 		})
 		if c.Key == selectedKey {
@@ -843,7 +1112,11 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 		convoObjs = append(convoObjs, btn)
 	}
 	if len(convoObjs) == 0 {
-		convoObjs = []fyne.CanvasObject{guiLabel("暂无已落库短信会话", false)}
+		if searchText != "" {
+			convoObjs = []fyne.CanvasObject{guiLabel("没有匹配搜索条件的短信会话", false)}
+		} else {
+			convoObjs = []fyne.CanvasObject{guiLabel("暂无已落库短信会话", false)}
+		}
 	}
 	ws.convoListBox.Objects = convoObjs
 	ws.convoListBox.Refresh()
@@ -874,8 +1147,41 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 		}
 		ws.threadBox.Objects = threadObjs
 	} else {
-		threadObjs := make([]fyne.CanvasObject, 0, len(activeConvo.Messages)+len(st.PendingSMS))
+		threadObjs := make([]fyne.CanvasObject, 0, len(activeConvo.Messages)+len(st.PendingSMS)+4)
+		convoRef := *activeConvo
+		convoHeaderBtns := []fyne.CanvasObject{}
+		nbCursor := st.ConvoNextBefore[convoRef.Key]
+		if nbCursor == "" && convoRef.Source == "core" {
+			nbCursor = st.ConvoNextBefore[conversationThreadKey("core", convoRef.LineID, "", convoRef.Transport, convoRef.Peer)]
+		}
+		if convoRef.Source == "core" && (nbCursor != "" || convoRef.SummaryOnly || convoRef.TotalCount > len(convoRef.Messages)) {
+			cursorCopy := nbCursor
+			loadMoreBtn := widget.NewButtonWithIcon("加载更早消息", theme.HistoryIcon(), func() {
+				ws.smsStatusLabel.SetText("正在加载更早短信记录…")
+				ws.launchBG(func(baseCtx context.Context) {
+					ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+					defer cancel()
+					page, err := ws.comms.LoadCoreConversationPage(ctx, convoRef.LineID, convoRef.Transport, convoRef.Peer, cursorCopy)
+					doFyneUI(func() {
+						if err != nil {
+							ws.smsStatusLabel.SetText("加载历史短信失败：" + err.Error())
+						} else {
+							ws.smsStatusLabel.SetText(fmt.Sprintf("已加载 %d 条历史消息", len(page.Messages)))
+						}
+					})
+				})
+			})
+			convoHeaderBtns = append(convoHeaderBtns, loadMoreBtn)
+		}
+		clearThreadBtn := widget.NewButtonWithIcon("清空此会话历史", theme.DeleteIcon(), func() {
+			ws.confirmDeleteSMSThread(convoRef)
+		})
+		clearThreadBtn.Importance = widget.DangerImportance
+		convoHeaderBtns = append(convoHeaderBtns, clearThreadBtn)
+		threadObjs = append(threadObjs, container.NewHBox(convoHeaderBtns...), widget.NewSeparator())
+
 		for _, m := range activeConvo.Messages {
+			msgCopy := m
 			dir := "收"
 			if m.Kind == providermessages.KindSubmitted {
 				dir = "发"
@@ -884,7 +1190,7 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 			if ts.IsZero() {
 				ts = m.ReceivedAt
 			}
-			meta := []string{dir + " " + ts.Local().Format("15:04:05")}
+			meta := []string{dir + " " + ts.Local().Format("01-02 15:04:05")}
 			if m.Transport != "" {
 				meta = append(meta, m.Transport)
 			}
@@ -925,21 +1231,44 @@ func (ws *windowsDesktopWorkspace) renderSMSViews(st desktopCommsState) {
 					ws.smsStatusLabel.SetText("已复制短信全文")
 				}
 			})
-			copyRow = append(copyRow, fullBtn)
+			delMsgBtn := widget.NewButton("删除", func() {
+				ws.confirmDeleteSingleSMS(convoRef, msgCopy)
+			})
+			copyRow = append(copyRow, fullBtn, delMsgBtn)
 			threadObjs = append(threadObjs, container.NewVBox(msgObj, container.NewHBox(copyRow...)))
 		}
 		for _, p := range st.PendingSMS {
-			if p.LineID != activeConvo.LineID || p.Recipient != activeConvo.Peer || p.Transport != activeConvo.Transport {
+			pend := p
+			if pend.LineID != activeConvo.LineID || pend.Recipient != activeConvo.Peer || pend.Transport != activeConvo.Transport {
 				continue
 			}
-			pill := formatSMSDeliveryPill(p.State)
-			line := fmt.Sprintf("[发 · %s · %s] %s", p.Transport, pill, p.Body)
-			if p.Error != "" {
-				line += " — " + p.Error
+			pill := formatSMSDeliveryPill(pend.State)
+			line := fmt.Sprintf("[发 · %s · %s] %s", pend.Transport, pill, pend.Body)
+			if pend.Error != "" {
+				line += " — " + pend.Error
 			}
-			if p.State == "uncertain" {
-				threadObjs = append(threadObjs, guiStatus(line+" (结果未知 — 可安全重发同内容)", widget.WarningImportance))
-			} else if p.State == "failed" {
+			if pend.State == "uncertain" {
+				opID := pend.OperationID
+				checkBtn := widget.NewButton("核对发送状态", func() {
+					ws.smsStatusLabel.SetText("正在向 Core 核对短信操作 " + opID + "…")
+					ws.launchBG(func(baseCtx context.Context) {
+						ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+						defer cancel()
+						res, err := ws.comms.ReconcileCoreOperation(ctx, opID)
+						doFyneUI(func() {
+							if err != nil {
+								ws.smsStatusLabel.SetText("核对失败：" + err.Error())
+							} else {
+								ws.smsStatusLabel.SetText(fmt.Sprintf("核对结果：%v", res["state"]))
+							}
+						})
+					})
+				})
+				threadObjs = append(threadObjs, container.NewVBox(
+					guiStatus(line+" (结果未知 — 可先核对状态再决定是否重发)", widget.WarningImportance),
+					container.NewHBox(checkBtn),
+				))
+			} else if pend.State == "failed" {
 				threadObjs = append(threadObjs, guiStatus(line, widget.DangerImportance))
 			} else {
 				threadObjs = append(threadObjs, guiLabel(line, false))
@@ -960,28 +1289,58 @@ func (ws *windowsDesktopWorkspace) startOutboundCall() {
 	expectedSessGen := ws.selectedLineSessionGen
 	mode := ws.selectedCallMode
 	missing := ws.selectedLineMissing
+	paidHook := ws.confirmPaidActionFn
 	ws.mu.Unlock()
 	if missing || strings.TrimSpace(lineID) == "" {
 		ws.callStatusLabel.SetText("请先选择一条可用线路再拨号")
 		return
 	}
-	callee := ws.dialEntry.Text
-	ws.callStatusLabel.SetText("正在建立通话…")
-	ws.launchBG(func(baseCtx context.Context) {
-		ctx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
-		defer cancel()
-		var err error
-		if isLocalVoWiFiLineID(lineID) && ws.localVoWiFi != nil {
-			err = ws.localVoWiFi.DialWithExpected(ctx, lineID, expectedICCID, expectedSessGen, callee)
-		} else {
-			err = ws.comms.StartCall(ctx, lineID, mode, callee)
+	rawCallee := ws.dialEntry.Text
+	callee, normErr := normalizeDialTarget(rawCallee)
+	if normErr != nil {
+		ws.callStatusLabel.SetText(normErr.Error())
+		return
+	}
+	dispatch := func() {
+		ws.callStatusLabel.SetText("正在建立通话…")
+		ws.launchBG(func(baseCtx context.Context) {
+			ctx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
+			defer cancel()
+			var err error
+			if isLocalVoWiFiLineID(lineID) && ws.localVoWiFi != nil {
+				err = ws.localVoWiFi.DialWithExpected(ctx, lineID, expectedICCID, expectedSessGen, callee)
+			} else {
+				err = ws.comms.StartCall(ctx, lineID, mode, callee)
+			}
+			if err != nil {
+				ws.setCallStatus(err.Error())
+			} else {
+				ws.setCallStatus("通话已接通")
+			}
+		})
+	}
+	if paidHook != nil || (ws.ctrl != nil && ws.ctrl.window != nil) {
+		modeLabel := strings.ToUpper(firstNonEmpty(mode, "vowifi"))
+		if isLocalVoWiFiLineID(lineID) {
+			modeLabel = "本机 VoWiFi"
 		}
-		if err != nil {
-			ws.setCallStatus(err.Error())
-		} else {
-			ws.setCallStatus("通话已接通")
+		title := "确认发起计费语音呼叫"
+		prompt := fmt.Sprintf("即将通过线路 %s (%s) 呼叫 %s。\n\n运营商可能对此通话计费，确认拨出吗？", lineID, modeLabel, callee)
+		onConfirm := func(ok bool) {
+			if !ok {
+				ws.callStatusLabel.SetText("已取消拨号")
+				return
+			}
+			dispatch()
 		}
-	})
+		if paidHook != nil {
+			paidHook(title, prompt, onConfirm)
+		} else {
+			dialog.ShowConfirm(title, prompt, onConfirm, ws.ctrl.window)
+		}
+		return
+	}
+	dispatch()
 }
 
 func (ws *windowsDesktopWorkspace) answerBannerCall() {
@@ -994,7 +1353,13 @@ func (ws *windowsDesktopWorkspace) answerBannerCall() {
 	if inc == nil {
 		return
 	}
-	target := *inc
+	ws.answerSpecificIncoming(*inc)
+}
+
+func (ws *windowsDesktopWorkspace) answerSpecificIncoming(target incomingCallItem) {
+	if ws.comms == nil {
+		return
+	}
 	ws.callStatusLabel.SetText("正在接听来电…")
 	ws.launchBG(func(baseCtx context.Context) {
 		ctx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
@@ -1023,7 +1388,13 @@ func (ws *windowsDesktopWorkspace) rejectBannerCall() {
 	if inc == nil {
 		return
 	}
-	target := *inc
+	ws.rejectSpecificIncoming(*inc)
+}
+
+func (ws *windowsDesktopWorkspace) rejectSpecificIncoming(target incomingCallItem) {
+	if ws.comms == nil {
+		return
+	}
 	ws.launchBG(func(baseCtx context.Context) {
 		ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 		defer cancel()
@@ -1037,6 +1408,36 @@ func (ws *windowsDesktopWorkspace) rejectBannerCall() {
 			ws.setCallStatus(err.Error())
 		} else {
 			ws.setCallStatus("已拒接来电")
+		}
+	})
+}
+
+func (ws *windowsDesktopWorkspace) reconcileCurrentCall() {
+	if ws.comms == nil {
+		return
+	}
+	ws.mu.Lock()
+	primary := ws.primaryActiveCall
+	ws.mu.Unlock()
+	if primary == nil {
+		return
+	}
+	target := *primary
+	ws.callStatusLabel.SetText("正在核对通话状态…")
+	ws.launchBG(func(baseCtx context.Context) {
+		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+		defer cancel()
+		var msg string
+		var err error
+		if target.Source == "local" && ws.localVoWiFi != nil {
+			msg, err = ws.localVoWiFi.ReconcileActiveCall(ctx, target.LineID)
+		} else {
+			msg, err = ws.comms.ReconcileCurrentCall(ctx)
+		}
+		if err != nil {
+			ws.setCallStatus("核对通话状态失败：" + err.Error())
+		} else {
+			ws.setCallStatus(msg)
 		}
 	})
 }
@@ -1164,6 +1565,13 @@ func (ws *windowsDesktopWorkspace) selectSMSConversation(c smsConversation) {
 	}
 	ws.comms.markAllSMSReadSilent()
 	ws.renderNow()
+	if c.Source == "core" && c.SummaryOnly && ws.comms != nil && ws.comms.Snapshot().Authenticated {
+		ws.launchBG(func(baseCtx context.Context) {
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			defer cancel()
+			_, _ = ws.comms.LoadCoreConversationPage(ctx, c.LineID, c.Transport, c.Peer, "")
+		})
+	}
 }
 
 func (ws *windowsDesktopWorkspace) sendSMS() {
@@ -1224,7 +1632,259 @@ func (ws *windowsDesktopWorkspace) sendSMS() {
 		}
 		return
 	}
+	ws.mu.Lock()
+	paidHook := ws.confirmPaidActionFn
+	ws.mu.Unlock()
+	if paidHook != nil || (ws.ctrl != nil && ws.ctrl.window != nil) {
+		normRecip, normErr := normalizeDialTarget(recipient)
+		if normErr != nil {
+			ws.smsStatusLabel.SetText(normErr.Error())
+			return
+		}
+		if strings.TrimSpace(body) == "" {
+			ws.smsStatusLabel.SetText("短信内容不能为空")
+			return
+		}
+		title := "确认发送计费短信"
+		prompt := fmt.Sprintf("即将通过线路 %s (%s) 向 %s 发送短信。\n\n运营商可能对此短信计费，确认发送吗？", lineID, firstNonEmpty(mode, "auto"), normRecip)
+		onConfirm := func(ok bool) {
+			if !ok {
+				ws.smsStatusLabel.SetText("已取消发送")
+				return
+			}
+			ws.dispatchSendSMS(lineID, expectedICCID, expectedSessGen, mode, recipient, body, composeOpID, "")
+		}
+		if paidHook != nil {
+			paidHook(title, prompt, onConfirm)
+		} else {
+			dialog.ShowConfirm(title, prompt, onConfirm, ws.ctrl.window)
+		}
+		return
+	}
 	ws.dispatchSendSMS(lineID, expectedICCID, expectedSessGen, mode, recipient, body, composeOpID, "")
+}
+
+func (ws *windowsDesktopWorkspace) confirmDeleteSingleSMS(convo smsConversation, msg providermessages.Record) {
+	if ws.ctrl == nil || ws.ctrl.window == nil || msg.EventID == "" {
+		return
+	}
+	dialog.ShowConfirm("删除此条短信记录", "确认删除该条历史短信记录？（仅删除网关/本机历史记录，不影响运营商记录）", func(ok bool) {
+		if !ok {
+			return
+		}
+		ws.launchBG(func(baseCtx context.Context) {
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			defer cancel()
+			var err error
+			if convo.Source == "local" || isLocalVoWiFiLineID(convo.LineID) {
+				_, err = ws.getLocalJournalsStore().DeleteMessages([]string{msg.EventID}, convo.LineID, convo.Transport, convo.Peer, false)
+			} else {
+				_, err = ws.comms.DeleteCoreMessages(ctx, convo.LineID, convo.Transport, convo.Peer, []string{msg.EventID}, false)
+			}
+			doFyneUI(func() {
+				if err != nil {
+					ws.smsStatusLabel.SetText("删除短信失败：" + err.Error())
+				} else {
+					ws.smsStatusLabel.SetText("已删除该条短信记录")
+					ws.renderNow()
+				}
+			})
+		})
+	}, ws.ctrl.window)
+}
+
+func (ws *windowsDesktopWorkspace) confirmDeleteSMSThread(convo smsConversation) {
+	if ws.ctrl == nil || ws.ctrl.window == nil {
+		return
+	}
+	dialog.ShowConfirm("清空会话短信历史", fmt.Sprintf("确认清空与 %s (%s) 的全部历史短信记录吗？此操作不可撤销。", convo.Peer, convo.LineID), func(ok bool) {
+		if !ok {
+			return
+		}
+		ws.launchBG(func(baseCtx context.Context) {
+			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+			defer cancel()
+			var err error
+			if convo.Source == "local" || isLocalVoWiFiLineID(convo.LineID) {
+				_, err = ws.getLocalJournalsStore().DeleteMessages(nil, convo.LineID, convo.Transport, convo.Peer, true)
+			} else {
+				_, err = ws.comms.DeleteCoreMessages(ctx, convo.LineID, convo.Transport, convo.Peer, nil, true)
+			}
+			doFyneUI(func() {
+				if err != nil {
+					ws.smsStatusLabel.SetText("清空会话失败：" + err.Error())
+				} else {
+					ws.mu.Lock()
+					if ws.selectedConvoKey == convo.Key {
+						ws.selectedConvoKey = ""
+					}
+					ws.mu.Unlock()
+					ws.smsStatusLabel.SetText("已清空该会话历史")
+					ws.renderNow()
+				}
+			})
+		})
+	}, ws.ctrl.window)
+}
+
+func (ws *windowsDesktopWorkspace) showFullCallHistoryModal() {
+	if ws.ctrl == nil || ws.ctrl.window == nil || ws.comms == nil {
+		return
+	}
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("按号码、线路或状态搜索通话记录…")
+	statusLbl := guiLabel("", false)
+	listBox := container.NewVBox()
+	var d dialog.Dialog
+
+	var renderList func()
+	renderList = func() {
+		st := ws.mergedCommsState(ws.comms.Snapshot())
+		q := strings.ToLower(strings.TrimSpace(searchEntry.Text))
+		lineNameByID := make(map[string]string, len(st.Lines))
+		for _, l := range st.Lines {
+			lineNameByID[l.LineID] = l.Name
+		}
+		objs := []fyne.CanvasObject{}
+		for _, c := range st.Calls {
+			rec := c
+			lineName := firstNonEmpty(lineNameByID[rec.LineID], rec.LineID)
+			if q != "" {
+				hay := strings.ToLower(rec.Peer + " " + lineName + " " + rec.LineID + " " + rec.Status + " " + rec.Transport)
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			ts := rec.StartedAt
+			if ts.IsZero() && rec.EndedAt != nil {
+				ts = *rec.EndedAt
+			}
+			tsText := "-"
+			if !ts.IsZero() {
+				tsText = ts.Local().Format("2006-01-02 15:04:05")
+			}
+			dir := "呼出"
+			if rec.Direction == "in" {
+				dir = "呼入"
+			}
+			isMissed := strings.EqualFold(rec.Status, "missed") || strings.EqualFold(rec.Status, "no_answer")
+			header := fmt.Sprintf("[%s · %s] %s · %s · %s · 时长 %s", dir, tsText, firstNonEmpty(rec.Peer, "未知号码"), lineName, firstNonEmpty(rec.Status, "unknown"), formatCallDuration(rec))
+			var headObj fyne.CanvasObject
+			if isMissed {
+				headObj = guiStatus(header, widget.DangerImportance)
+			} else {
+				headObj = guiLabel(header, true)
+			}
+			peer := strings.TrimSpace(rec.Peer)
+			btns := []fyne.CanvasObject{}
+			if peer != "" {
+				btns = append(btns,
+					widget.NewButton("回填拨号", func() {
+						ws.dialEntry.SetText(peer)
+						ws.callStatusLabel.SetText("已回填号码：" + peer)
+						if d != nil {
+							d.Hide()
+						}
+					}),
+					widget.NewButton("发短信", func() {
+						ws.resetSMSCompose()
+						ws.smsRecipientEntry.SetText(peer)
+						if d != nil {
+							d.Hide()
+						}
+					}),
+					widget.NewButton("复制号码", func() {
+						if ws.ctrl != nil && ws.ctrl.window != nil && ws.ctrl.window.Clipboard() != nil {
+							ws.ctrl.window.Clipboard().SetContent(peer)
+							statusLbl.SetText("已复制号码：" + peer)
+						}
+					}),
+				)
+			}
+			delBtn := widget.NewButton("删除记录", func() {
+				dialog.ShowConfirm("删除通话记录", "确认删除该条通话记录？", func(ok bool) {
+					if !ok {
+						return
+					}
+					ws.launchBG(func(baseCtx context.Context) {
+						ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+						defer cancel()
+						var err error
+						if isLocalVoWiFiLineID(rec.LineID) || strings.HasPrefix(rec.ID, "local-call:") {
+							_, err = ws.getLocalJournalsStore().DeleteCalls([]string{rec.ID, rec.CallID}, "", false)
+						} else {
+							_, err = ws.comms.DeleteCoreCallHistory(ctx, []string{rec.ID}, "", "", false)
+						}
+						doFyneUI(func() {
+							if err != nil {
+								statusLbl.SetText("删除失败：" + err.Error())
+							} else {
+								statusLbl.SetText("已删除该通话记录")
+								renderList()
+								ws.renderNow()
+							}
+						})
+					})
+				}, ws.ctrl.window)
+			})
+			btns = append(btns, delBtn)
+			objs = append(objs, container.NewVBox(headObj, container.NewHBox(btns...), widget.NewSeparator()))
+		}
+		if len(objs) == 0 {
+			objs = append(objs, guiLabel("没有匹配的通话记录", false))
+		}
+		listBox.Objects = objs
+		listBox.Refresh()
+	}
+
+	searchEntry.OnChanged = func(string) { renderList() }
+	refreshBtn := widget.NewButtonWithIcon("刷新记录", theme.ViewRefreshIcon(), func() {
+		if ws.comms.Snapshot().Authenticated {
+			statusLbl.SetText("正在从 Core 拉取最多 200 条通话记录…")
+			ws.launchBG(func(baseCtx context.Context) {
+				ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+				defer cancel()
+				_, err := ws.comms.FetchCoreCalls(ctx, 200)
+				doFyneUI(func() {
+					if err != nil {
+						statusLbl.SetText("拉取失败：" + err.Error())
+					} else {
+						statusLbl.SetText("通话记录已刷新")
+						renderList()
+					}
+				})
+			})
+		} else {
+			renderList()
+		}
+	})
+	closeBtn := widget.NewButton("关闭", func() {
+		if d != nil {
+			d.Hide()
+		}
+	})
+	renderList()
+	if ws.comms.Snapshot().Authenticated {
+		ws.launchBG(func(baseCtx context.Context) {
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			defer cancel()
+			if _, err := ws.comms.FetchCoreCalls(ctx, 200); err == nil {
+				doFyneUI(renderList)
+			}
+		})
+	}
+
+	scroll := container.NewVScroll(listBox)
+	scroll.SetMinSize(fyne.NewSize(680, 420))
+	content := container.NewBorder(
+		container.NewVBox(container.NewBorder(nil, nil, nil, refreshBtn, searchEntry), statusLbl, widget.NewSeparator()),
+		container.NewVBox(widget.NewSeparator(), container.NewHBox(layout.NewSpacer(), closeBtn)),
+		nil, nil,
+		scroll,
+	)
+	d = dialog.NewCustomWithoutButtons("全部通话记录（本机 + 远程 Core）", content, ws.ctrl.window)
+	d.Resize(fyne.NewSize(720, 560))
+	d.Show()
 }
 
 func (ws *windowsDesktopWorkspace) dispatchSendSMS(lineID, expectedICCID, expectedSessGen, mode, recipient, body, composeOpID, confirmedPriorOpID string) {

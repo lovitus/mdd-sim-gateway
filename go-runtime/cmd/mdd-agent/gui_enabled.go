@@ -125,7 +125,11 @@ func runGUI(settings config, configPath string) error {
 	application.SetIcon(icon)
 	window := application.NewWindow("MDD Agent")
 	window.SetIcon(icon)
-	window.Resize(fyne.NewSize(820, 640))
+	if runtime.GOOS == "windows" {
+		window.Resize(fyne.NewSize(1120, 760))
+	} else {
+		window.Resize(fyne.NewSize(820, 640))
+	}
 	hostResult := make(chan guiHostResult, 1)
 	started := false
 	start := func(ready config, path string, serviceClient guiServiceClient) {

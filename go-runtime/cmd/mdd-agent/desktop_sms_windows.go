@@ -31,16 +31,18 @@ type smsJournalEntry struct {
 }
 
 type smsConversation struct {
-	Key       string
-	Source    string
-	CardID    string
-	LineID    string
-	Transport string
-	Peer      string
-	LastAt    time.Time
-	Preview   string
-	Unread    int
-	Messages  []providermessages.Record
+	Key         string
+	Source      string
+	CardID      string
+	LineID      string
+	Transport   string
+	Peer        string
+	LastAt      time.Time
+	Preview     string
+	Unread      int
+	TotalCount  int
+	SummaryOnly bool
+	Messages    []providermessages.Record
 }
 
 func conversationThreadKey(source, lineID, cardID, transport, peer string) string {

@@ -135,6 +135,21 @@ type statusResult struct {
 	SupportedCodecs []string            `json:"supported_codecs"`
 }
 
+type carrierCompatResult struct {
+	ProfileName       string `json:"profile_name,omitempty"`
+	Score             int    `json:"score,omitempty"`
+	EPDGFQDN          string `json:"epdg_fqdn,omitempty"`
+	IMSAPN            string `json:"ims_apn,omitempty"`
+	AccessNetworkInfo string `json:"access_network_info,omitempty"`
+	AccessType        string `json:"access_type,omitempty"`
+	PDNFamily         string `json:"pdn_family,omitempty"`
+	SIPNetwork        string `json:"sip_network,omitempty"`
+	Codec             string `json:"codec,omitempty"`
+	UserAgent         string `json:"user_agent,omitempty"`
+	VisitedNetworkID  string `json:"visited_network_id,omitempty"`
+	UserEqualsPhone   bool   `json:"user_equals_phone"`
+}
+
 type akaResponse struct {
 	res mobilevowifi.AKAResult
 	err error
@@ -514,6 +529,87 @@ func (s *helperServer) handleRPC(env ipcEnvelope) {
 		reply.Result = statusResult{Status: st, SupportedCodecs: mobilevowifi.SupportedCodecs()}
 		_ = s.sendControl(reply)
 
+	case "resolve_carrier_compat":
+		var params registerParams
+		if len(env.Params) > 0 {
+			if err := json.Unmarshal(env.Params, &params); err != nil {
+				setError(fmt.Errorf("decode resolve_carrier_compat params: %w", err))
+				_ = s.sendControl(reply)
+				return
+			}
+		}
+		mcc := strings.TrimSpace(params.MCC)
+		mnc := strings.TrimSpace(params.MNC)
+		hplmn := strings.TrimSpace(params.HPLMN)
+		if mcc != "" && !isExactASCIIDigits(mcc, 3, 3) {
+			setError(fmt.Errorf("invalid MCC %q: must be 3 ASCII digits", mcc))
+			_ = s.sendControl(reply)
+			return
+		}
+		if mnc != "" && !isExactASCIIDigits(mnc, 2, 3) {
+			setError(fmt.Errorf("invalid MNC %q: must be 2 or 3 ASCII digits", mnc))
+			_ = s.sendControl(reply)
+			return
+		}
+		if hplmn != "" {
+			clean := strings.ReplaceAll(strings.ReplaceAll(hplmn, "-", ""), "/", "")
+			if !isExactASCIIDigits(clean, 5, 6) {
+				setError(fmt.Errorf("invalid HPLMN %q: must be 5 or 6 ASCII digits", hplmn))
+				_ = s.sendControl(reply)
+				return
+			}
+			if mcc == "" {
+				mcc = clean[:3]
+			}
+			if mnc == "" {
+				mnc = clean[3:]
+			}
+			if mcc+mnc != clean {
+				setError(fmt.Errorf("HPLMN %q does not match MCC %q + MNC %q", hplmn, mcc, mnc))
+				_ = s.sendControl(reply)
+				return
+			}
+		}
+		if mcc == "" || mnc == "" {
+			setError(errors.New("valid MCC and MNC (or 5-6 digit HPLMN) are required to resolve carrier compatibility"))
+			_ = s.sendControl(reply)
+			return
+		}
+		epdgFQDN, fqdnErr := mobilevowifi.DeriveEPDGFQDN(mcc, mnc)
+		if fqdnErr != nil {
+			setError(fmt.Errorf("derive epdg fqdn: %w", fqdnErr))
+			_ = s.sendControl(reply)
+			return
+		}
+		cfg := mobilevowifi.Config{
+			CardID: strings.TrimSpace(params.CardID),
+			IMSI:   strings.TrimSpace(params.IMSI),
+			MCC:    mcc,
+			MNC:    mnc,
+			HPLMN:  mcc + mnc,
+			ICCID:  strings.TrimSpace(params.ICCID),
+			EFSPN:  strings.TrimSpace(params.EFSPN),
+			EFGID1: strings.TrimSpace(params.EFGID1),
+			EFGID2: strings.TrimSpace(params.EFGID2),
+		}
+		compat := mobilevowifi.ResolveCarrierCompat(cfg)
+		reply.OK = true
+		reply.Result = carrierCompatResult{
+			ProfileName:       compat.ProfileName,
+			Score:             compat.Score,
+			EPDGFQDN:          epdgFQDN,
+			IMSAPN:            compat.IMSAPN,
+			AccessNetworkInfo: compat.AccessNetworkInfo,
+			AccessType:        compat.AccessType,
+			PDNFamily:         compat.PDNFamily,
+			SIPNetwork:        compat.SIPNetwork,
+			Codec:             compat.Codec,
+			UserAgent:         compat.UserAgent,
+			VisitedNetworkID:  compat.VisitedNetworkID,
+			UserEqualsPhone:   compat.UserEqualsPhone,
+		}
+		_ = s.sendControl(reply)
+
 	case "register":
 		var params registerParams
 		if err := json.Unmarshal(env.Params, &params); err != nil {
@@ -840,6 +936,18 @@ done:
 	close(s.ctrlCh)
 	<-s.writerDone
 	return readErr
+}
+
+func isExactASCIIDigits(value string, minLen, maxLen int) bool {
+	if len(value) < minLen || len(value) > maxLen {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func runSelfTestCodecs(w io.Writer) int {

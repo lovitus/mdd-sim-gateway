@@ -603,7 +603,8 @@ func TestGuiWindowsCommsLayoutIncomingSMSDPAPIAnd4401(t *testing.T) {
 	_, ws, window, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
 	defer cleanup()
 
-	// Verify exact 5-tab Windows layout (including 本机 eSIM).
+	// Verify exact 6-tab Windows Android-parity layout (expanded from pre-parity 5 tabs
+	// to include the unified 概览 Home overview tab and dual-source Local + Remote Core eSIM tab).
 	var tabs *container.AppTabs
 	doFyneUIAndWait(func() {
 		for _, obj := range test.LaidOutObjects(window.Content()) {
@@ -613,11 +614,11 @@ func TestGuiWindowsCommsLayoutIncomingSMSDPAPIAnd4401(t *testing.T) {
 			}
 		}
 	})
-	if tabs == nil || len(tabs.Items) != 5 {
-		t.Fatalf("Windows tab count = %v, want 5", tabs)
+	if tabs == nil || len(tabs.Items) != 6 {
+		t.Fatalf("Windows tab count = %v, want 6", tabs)
 	}
-	gotTitles := []string{tabs.Items[0].Text, tabs.Items[1].Text, tabs.Items[2].Text, tabs.Items[3].Text, tabs.Items[4].Text}
-	wantTitles := []string{"通信", "本机 eSIM", "设备与4G", "连接与服务", "诊断"}
+	gotTitles := []string{tabs.Items[0].Text, tabs.Items[1].Text, tabs.Items[2].Text, tabs.Items[3].Text, tabs.Items[4].Text, tabs.Items[5].Text}
+	wantTitles := []string{"概览", "通信", "eSIM", "设备与4G", "连接与服务", "诊断"}
 	if !slices.Equal(gotTitles, wantTitles) {
 		t.Fatalf("Windows tabs = %v, want %v", gotTitles, wantTitles)
 	}

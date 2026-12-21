@@ -70,7 +70,7 @@ func (ws *windowsDesktopWorkspace) initProxyPoolWidgets() {
 	ws.proxySaveBindingBtn = widget.NewButtonWithIcon("保存该 SIM (ICCID) 绑定", theme.DocumentSaveIcon(), ws.saveLocalProxyBinding)
 	ws.proxySaveBindingBtn.Importance = widget.HighImportance
 
-	ws.proxyAddBtn = widget.NewButtonWithIcon("+ 添加代理", theme.ContentAddIcon(), func() {
+	ws.proxyAddBtn = widget.NewButtonWithIcon("添加代理", theme.ContentAddIcon(), func() {
 		ws.showProxyProfileModal(nil)
 	})
 

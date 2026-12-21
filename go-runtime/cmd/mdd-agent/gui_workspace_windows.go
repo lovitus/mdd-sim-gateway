@@ -13,6 +13,8 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
@@ -27,40 +29,45 @@ type windowsDesktopWorkspace struct {
 	standaloneOps *standaloneInProcessLocalOpsClient
 	localVoWiFi   *localVoWiFiManager
 
-	mu                     sync.Mutex
-	bgOnce                 sync.Once
-	started                atomic.Bool
-	closed                 atomic.Bool
-	bgCtx                  context.Context
-	bgCancel               context.CancelFunc
-	bgWG                   sync.WaitGroup
-	localStatus            *localStatusResponse
-	localStatusErr         string
-	lastAudioEnumAt        time.Time
-	selectedLineID         string
-	selectedLineSource     string
-	selectedLineICCID      string
-	selectedLineSessionGen string
-	selectedLineMissing    bool
-	userSelectedLine       bool
-	selectedCallMode       string
-	selectedSMSMode        string
-	selectedConvoKey       string
-	composeNewSMS          bool
-	smsComposeOpID         string
-	smsComposeDraftSig     string
-	smsSending             bool
-	lastRenderedDigest     string
-	lastRecentCallsDigest  string
-	lastDevicesDigest      string
-	lastCommsTabBadge      string
-	prefsPath              string
-	audioPrefsLoaded       bool
-	refreshingAudio        atomic.Bool
-	suppressSelectRender   atomic.Bool
-	suppressESIMSelect     atomic.Bool
-	callTickerCancel       context.CancelFunc
-	confirmUncertainSMSFn  func(title, body string, onConfirm func(bool))
+	mu                      sync.Mutex
+	bgOnce                  sync.Once
+	started                 atomic.Bool
+	closed                  atomic.Bool
+	bgCtx                   context.Context
+	bgCancel                context.CancelFunc
+	bgWG                    sync.WaitGroup
+	localStatus             *localStatusResponse
+	localStatusErr          string
+	lastAudioEnumAt         time.Time
+	selectedLineID          string
+	selectedLineSource      string
+	selectedLineICCID       string
+	selectedLineSessionGen  string
+	selectedLineMissing     bool
+	userSelectedLine        bool
+	selectedCallMode        string
+	selectedSMSMode         string
+	selectedConvoKey        string
+	composeNewSMS           bool
+	smsComposeOpID          string
+	smsComposeDraftSig      string
+	smsSending              bool
+	lastRenderedDigest      string
+	lastRecentCallsDigest   string
+	lastDevicesDigest       string
+	lastHomeDigest          string
+	lastLocalVoWiFiDigest   string
+	lastCommsTabBadge       string
+	prefsPath               string
+	audioPrefsLoaded        bool
+	autoRegCheckedOnce      bool
+	refreshingAudio         atomic.Bool
+	suppressSelectRender    atomic.Bool
+	suppressESIMSelect      atomic.Bool
+	callTickerCancel        context.CancelFunc
+	localVoWiFiTickerCancel context.CancelFunc
+	confirmUncertainSMSFn   func(title, body string, onConfirm func(bool))
+	confirmPaidActionFn     func(title, body string, onConfirm func(bool))
 
 	// Header widgets
 	operatorChip   *widget.Label
@@ -71,17 +78,28 @@ type windowsDesktopWorkspace struct {
 	incomingBanner *fyne.Container
 	incomingTitle  *widget.Label
 	incomingDetail *widget.Label
+	incomingAllBtn *widget.Button
 	incomingAnswer *widget.Button
 	incomingReject *widget.Button
 	activeIncoming *incomingCallItem
 	tabsRef        *container.AppTabs
+	homeTab        *container.TabItem
 	commsTab       *container.TabItem
 	esimTab        *container.TabItem
 	devicesTab     *container.TabItem
 	connectionTab  *container.TabItem
 	diagnosticsTab *container.TabItem
 
+	// Home Overview tab widgets
+	homeHeroTitle   *widget.Label
+	homeHeroDetail  *widget.Label
+	homeHeroActions *fyne.Container
+	homeReadersBox  *fyne.Container
+	homeLinesBox    *fyne.Container
+	homeAlertsBox   *fyne.Container
+
 	// Comms tab widgets
+	localVoWiFiBarBox  *fyne.Container
 	lineSelect         *widget.Select
 	lineStatusBadge    *widget.Label
 	callModeSelect     *widget.Select
@@ -94,13 +112,16 @@ type windowsDesktopWorkspace struct {
 	activeCallBox      *fyne.Container
 	activeCallLabel    *widget.Label
 	muteBtn            *widget.Button
+	reconcileCallBtn   *widget.Button
 	hangupBtn          *widget.Button
 	secondaryCallsBox  *fyne.Container
 	primaryActiveCall  *activeCallSession
 	callStatusLabel    *widget.Label
 	recentCallsBox     *fyne.Container
+	smsSearchEntry     *widget.Entry
 	convoListBox       *fyne.Container
 	threadBox          *fyne.Container
+	smsReplyLineLbl    *widget.Label
 	smsTransportSel    *widget.Select
 	smsRecipientEntry  *widget.Entry
 	smsBodyEntry       *widget.Entry
@@ -110,10 +131,14 @@ type windowsDesktopWorkspace struct {
 
 	// Devices & 4G tab widgets
 	localReadersBox *fyne.Container
+	remoteFleetBox  *fyne.Container
 	dataGuardLabel  *widget.Label
 	dataGuardBox    *fyne.Container
 	usbipBox        *fyne.Container
 	deviceStatusLbl *widget.Label
+
+	// Local VoWiFi carrier presets & overrides store
+	vowifiOverrides *dpapiVoWiFiOverridesStore
 
 	// Local Proxy Pool & Local Mode IMEI binding widgets (gui && windows)
 	proxyPoolStore        *dpapiProxyPoolStore
@@ -132,25 +157,36 @@ type windowsDesktopWorkspace struct {
 	proxyCardIDByLabel    map[string]string
 	proxyOptionIDByLabel  map[string]string
 
-	// Local eSIM tab state & widgets
-	esimStore             *dpapiESIMStore
-	esimState             *localESIMState
-	esimReqSeq            uint64
-	esimLoading           bool
-	activeDownloadBridges map[string]func()
-	selectedESIMReader    string
-	selectedESIMEID       string
-	esimReaderByLabel     map[string]string
-	esimElementByLabel    map[string]string
-	esimReaderSelect      *widget.Select
-	esimElementSelect     *widget.Select
-	esimSummaryLabel      *widget.Label
-	esimModeActionBox     *fyne.Container
-	esimProfilesBox       *fyne.Container
-	esimNotifsBox         *fyne.Container
-	esimStatusLabel       *widget.Label
-	esimRefreshBtn        *widget.Button
-	esimDownloadBtn       *widget.Button
+	// Local & Remote eSIM tab state & widgets
+	esimSourceMode               string // "local" | "remote"
+	esimSourceRadio              *widget.RadioGroup
+	esimStore                    *dpapiESIMStore
+	esimState                    *localESIMState
+	remoteESIM                   *remoteESIMState
+	remoteESIMLoading            bool
+	remoteESIMReqSeq             uint64
+	remoteESIMDetailSeq          map[string]uint64
+	selectedRemoteESIMEID        string
+	preferredRemoteESIMReader    string
+	esimRemoteByLabel            map[string]string
+	activeLocalESIMDownloadOp    string
+	activeLocalESIMDownloadStage string
+	esimReqSeq                   uint64
+	esimLoading                  bool
+	activeDownloadBridges        map[string]func()
+	selectedESIMReader           string
+	selectedESIMEID              string
+	esimReaderByLabel            map[string]string
+	esimElementByLabel           map[string]string
+	esimReaderSelect             *widget.Select
+	esimElementSelect            *widget.Select
+	esimSummaryLabel             *widget.Label
+	esimModeActionBox            *fyne.Container
+	esimProfilesBox              *fyne.Container
+	esimNotifsBox                *fyne.Container
+	esimStatusLabel              *widget.Label
+	esimRefreshBtn               *widget.Button
+	esimDownloadBtn              *widget.Button
 
 	// Local journals, unread attention & outbound notification widgets
 	localJournals          *dpapiLocalJournalsStore
@@ -180,9 +216,13 @@ type windowsDesktopWorkspace struct {
 	notifyStatusLbl        *widget.Label
 	notifyReceiptsBox      *fyne.Container
 
-	// Connection & Service tab operator auth card
-	authCardStatus *widget.Label
-	authCardBtn    *widget.Button
+	// Connection & Service tab operator auth & service access cards
+	authCardStatus     *widget.Label
+	authCardBtn        *widget.Button
+	authCardPauseBtn   *widget.Button
+	authCardSwitchBtn  *widget.Button
+	svcAccessStatusLbl *widget.Label
+	svcAccessActionBox *fyne.Container
 
 	lineOptionByLabel map[string]desktopLineOption
 	playbackIDByLabel map[string]string
@@ -227,16 +267,24 @@ func buildPlatformTabs(ctrl *guiController) ([]*container.TabItem, desktopViewHo
 	ws.comms = newDesktopCommsEngine(bgCtx, ctrl.settings, appInstance, nil, nil, nil)
 	ws.comms.SetCoreAttentionHooks(ws.handleCoreNewSMS, ws.handleCoreIncomingSnapshot)
 	ws.comms.SetOnCoreAuthChange(func(scope coreNotifyScope) {
+		ws.mu.Lock()
+		ws.remoteESIM = nil
+		ws.remoteESIMLoading = false
+		ws.selectedRemoteESIMEID = ""
+		ws.remoteESIMReqSeq++
+		ws.remoteESIMDetailSeq = make(map[string]uint64)
+		ws.mu.Unlock()
 		ws.getNotifyEngine().SyncCoreScope(scope)
 	})
 
+	ws.homeTab = container.NewTabItemWithIcon("概览", theme.HomeIcon(), ws.buildHomeTab())
 	ws.commsTab = container.NewTabItemWithIcon("通信", theme.MailSendIcon(), ws.buildCommsTab())
-	ws.esimTab = container.NewTabItemWithIcon("本机 eSIM", theme.ContentAddIcon(), ws.buildESIMTab())
+	ws.esimTab = container.NewTabItemWithIcon("eSIM", theme.ContentAddIcon(), ws.buildESIMTab())
 	ws.devicesTab = container.NewTabItemWithIcon("设备与4G", theme.StorageIcon(), ws.buildDevicesTab())
 	ws.connectionTab = container.NewTabItemWithIcon("连接与服务", theme.SettingsIcon(), ws.buildConnectionTab())
 	ws.diagnosticsTab = container.NewTabItemWithIcon("诊断", theme.InfoIcon(), ctrl.buildDiagnosticsPanel())
 
-	items := []*container.TabItem{ws.commsTab, ws.esimTab, ws.devicesTab, ws.connectionTab, ws.diagnosticsTab}
+	items := []*container.TabItem{ws.homeTab, ws.commsTab, ws.esimTab, ws.devicesTab, ws.connectionTab, ws.diagnosticsTab}
 
 	ws.comms.SetOnChange(ws.scheduleRender)
 	ws.renderNow()
@@ -337,26 +385,34 @@ func (ws *windowsDesktopWorkspace) initWidgets() {
 
 	ws.incomingTitle = guiStatus("来电", widget.WarningImportance)
 	ws.incomingDetail = guiLabel("", false)
+	ws.incomingAllBtn = widget.NewButton("全部来电", ws.showAllIncomingCallsModal)
+	ws.incomingAllBtn.Hide()
 	ws.incomingAnswer = widget.NewButtonWithIcon("接听", theme.ConfirmIcon(), ws.answerBannerCall)
 	ws.incomingAnswer.Importance = widget.SuccessImportance
 	ws.incomingReject = widget.NewButtonWithIcon("拒接", theme.CancelIcon(), ws.rejectBannerCall)
 	ws.incomingReject.Importance = widget.DangerImportance
 	ws.incomingBanner = container.NewBorder(
 		nil, widget.NewSeparator(), nil,
-		container.NewHBox(ws.incomingAnswer, ws.incomingReject),
+		container.NewHBox(ws.incomingAllBtn, ws.incomingAnswer, ws.incomingReject),
 		container.NewVBox(ws.incomingTitle, ws.incomingDetail),
 	)
 	ws.incomingBanner.Hide()
 
+	ws.initHomeWidgets()
 	ws.initCommsWidgets()
 	ws.initESIMWidgets()
 	ws.initDevicesWidgets()
 	ws.initProxyPoolWidgets()
 	ws.initNotifyWidgets()
+	ws.initServiceAccessWidgets()
 
 	// Auth card on connection tab
 	ws.authCardStatus = guiLabel("未登录 Core 操作员会话（仅本机管理模式 / Local-Only Mode）", false)
 	ws.authCardBtn = widget.NewButtonWithIcon("登录 Core", theme.LoginIcon(), ws.handleAuthButton)
+	ws.authCardPauseBtn = widget.NewButton("暂停实时流", ws.toggleCoreStreamPaused)
+	ws.authCardPauseBtn.Hide()
+	ws.authCardSwitchBtn = widget.NewButton("切换账号 / Core", ws.showLoginModal)
+	ws.authCardSwitchBtn.Hide()
 }
 
 func (ws *windowsDesktopWorkspace) headerControls() []fyne.CanvasObject {
@@ -416,6 +472,8 @@ func (ws *windowsDesktopWorkspace) onClosed() {
 	ws.started.Store(false)
 	tickerCancel := ws.callTickerCancel
 	ws.callTickerCancel = nil
+	lvTickerCancel := ws.localVoWiFiTickerCancel
+	ws.localVoWiFiTickerCancel = nil
 	cancel := ws.bgCancel
 	comms := ws.comms
 	lv := ws.localVoWiFi
@@ -434,6 +492,9 @@ func (ws *windowsDesktopWorkspace) onClosed() {
 	}
 	if tickerCancel != nil {
 		tickerCancel()
+	}
+	if lvTickerCancel != nil {
+		lvTickerCancel()
 	}
 	if notify != nil {
 		notify.Close()
@@ -525,7 +586,9 @@ func (ws *windowsDesktopWorkspace) buildConnectionTab() fyne.CanvasObject {
 	return container.NewVScroll(container.NewVBox(
 		guiLabel("Core 操作员会话", true),
 		ws.authCardStatus,
-		container.NewHBox(ws.authCardBtn),
+		container.NewHBox(ws.authCardBtn, ws.authCardPauseBtn, ws.authCardSwitchBtn),
+		widget.NewSeparator(),
+		ws.buildServiceAccessSection(),
 		widget.NewSeparator(),
 		ws.buildNotifySection(),
 		widget.NewSeparator(),
@@ -566,26 +629,65 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 	}
 
 	if st.Authenticated {
-		ws.operatorChip.Importance = widget.SuccessImportance
-		ws.operatorChip.SetText(fmt.Sprintf("Operator: %s (%s)", st.Username, st.WSState))
+		sessionNote := ""
+		if st.PersistWarning != "" {
+			sessionNote = " · 仅本次会话"
+		}
+		if st.StreamPaused {
+			ws.operatorChip.Importance = widget.WarningImportance
+			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (已暂停%s)", st.Username, sessionNote))
+		} else if st.PersistWarning != "" {
+			ws.operatorChip.Importance = widget.WarningImportance
+			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (%s·仅本次会话)", st.Username, st.WSState))
+		} else {
+			ws.operatorChip.Importance = widget.SuccessImportance
+			ws.operatorChip.SetText(fmt.Sprintf("已登录: %s (%s)", st.Username, st.WSState))
+		}
 		ws.loginBtn.SetText("退出登录")
 		ws.loginBtn.SetIcon(theme.LogoutIcon())
-		ws.authCardStatus.SetText(fmt.Sprintf("已登录操作员：%s · 流状态：%s", st.Username, st.WSState))
+		authDetail := fmt.Sprintf("已登录操作员：%s · 网关：%s · 实时流：%s", st.Username, guiPresent(st.BaseURL), st.WSState)
+		if st.PersistWarning != "" {
+			authDetail += "\n⚠ " + st.PersistWarning
+		}
+		ws.authCardStatus.SetText(authDetail)
 		ws.authCardBtn.SetText("退出登录")
+		if ws.authCardPauseBtn != nil {
+			if st.StreamPaused {
+				ws.authCardPauseBtn.SetText("恢复实时流")
+			} else {
+				ws.authCardPauseBtn.SetText("暂停实时流")
+			}
+			ws.authCardPauseBtn.Show()
+		}
+		if ws.authCardSwitchBtn != nil {
+			ws.authCardSwitchBtn.Show()
+		}
 	} else if isStandalone {
 		ws.operatorChip.Importance = widget.WarningImportance
-		ws.operatorChip.SetText("独立本机模式（未安装后台服务）")
+		ws.operatorChip.SetText("独立离线本机模式")
 		ws.loginBtn.SetText("登录 Core")
 		ws.loginBtn.SetIcon(theme.LoginIcon())
-		ws.authCardStatus.SetText("独立本机模式（未安装后台服务）：离线管理本机 eSIM 与本机 VoWiFi")
+		ws.authCardStatus.SetText("独立本机模式（未安装后台服务）：离线管理本机 eSIM 与本机 VoWiFi；也可随时登录远程 Core。")
 		ws.authCardBtn.SetText("登录 Core")
+		if ws.authCardPauseBtn != nil {
+			ws.authCardPauseBtn.Hide()
+		}
+		if ws.authCardSwitchBtn != nil {
+			ws.authCardSwitchBtn.Hide()
+		}
 	} else {
 		ws.operatorChip.Importance = widget.MediumImportance
-		ws.operatorChip.SetText("Local-Only")
+		ws.operatorChip.SetText("仅本机模式")
 		ws.loginBtn.SetText("登录 Core")
 		ws.loginBtn.SetIcon(theme.LoginIcon())
 		ws.authCardStatus.SetText("未登录 Core 操作员会话（仅本机管理模式 / Local-Only Mode）")
 		ws.authCardBtn.SetText("登录 Core")
+		if ws.authCardPauseBtn != nil {
+			ws.authCardPauseBtn.Hide()
+		}
+		if ws.authCardSwitchBtn != nil {
+			ws.authCardSwitchBtn.Hide()
+		}
 	}
 	ws.operatorChip.Refresh()
 
@@ -671,19 +773,33 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 		} else {
 			ws.incomingAnswer.Disable()
 		}
+		if ws.incomingAllBtn != nil {
+			if len(st.IncomingCalls) > 1 {
+				ws.incomingAllBtn.SetText(fmt.Sprintf("全部来电 (%d)", len(st.IncomingCalls)))
+				ws.incomingAllBtn.Show()
+			} else {
+				ws.incomingAllBtn.Hide()
+			}
+		}
 		ws.incomingBanner.Show()
 	} else {
 		ws.mu.Lock()
 		ws.activeIncoming = nil
 		ws.mu.Unlock()
+		if ws.incomingAllBtn != nil {
+			ws.incomingAllBtn.Hide()
+		}
 		ws.incomingBanner.Hide()
 	}
 
+	ws.renderHomeTab(st, ls, lsErr)
 	ws.renderCommsViews(st)
+	ws.renderLocalVoWiFiQuickBar(ls)
 	ws.renderESIMTab(ls)
 	ws.renderDevicesViews(st, ls, lsErr)
 	ws.renderProxyPoolSection(ls)
 	ws.renderNotifySection()
+	ws.renderServiceAccessSection()
 	if ws.ctrl != nil {
 		ws.ctrl.refreshDiagnosticsNow()
 	}
@@ -963,7 +1079,15 @@ func (ws *windowsDesktopWorkspace) mergedCommsState(coreSt desktopCommsState) de
 		allMsgs = append(allMsgs, merged.Messages...)
 		allMsgs = append(allMsgs, localMsgs...)
 		merged.Messages = sortMessagesDesc(allMsgs)
-		merged.Conversations = buildConversations(merged.Messages)
+		// Preserve summary-only server conversations while merging local threads.
+		localConvs := buildConversations(localMsgs)
+		merged.Conversations = append(append([]smsConversation(nil), localConvs...), merged.Conversations...)
+		sort.Slice(merged.Conversations, func(i, j int) bool {
+			if !merged.Conversations[i].LastAt.Equal(merged.Conversations[j].LastAt) {
+				return merged.Conversations[i].LastAt.After(merged.Conversations[j].LastAt)
+			}
+			return merged.Conversations[i].Key < merged.Conversations[j].Key
+		})
 	}
 	if len(localCalls) > 0 {
 		allCalls := make([]callhistory.Record, 0, len(merged.Calls)+len(localCalls))
@@ -1005,13 +1129,96 @@ func (ws *windowsDesktopWorkspace) refreshLocalStatusNow(ctx context.Context) {
 	}
 	st, err := ops.LocalStatus(ctx)
 	ws.mu.Lock()
+	needAutoRegCheck := false
 	if err != nil {
 		ws.localStatusErr = err.Error()
 	} else {
 		ws.localStatusErr = ""
 		ws.localStatus = &st
+		if !ws.autoRegCheckedOnce {
+			ws.autoRegCheckedOnce = true
+			needAutoRegCheck = true
+		}
 	}
 	ws.mu.Unlock()
+
+	if needAutoRegCheck && ws.localVoWiFi != nil {
+		if ws.getVoWiFiOverridesStore().Snapshot().AutoRegisterOnLocal {
+			running := make(map[string]bool)
+			for _, lv := range ws.localVoWiFi.SnapshotStates() {
+				if lv.State != "stopped" {
+					running[lv.ReaderName] = true
+				}
+			}
+			for _, r := range st.Readers {
+				if r.SharingMode == readerModeLocal && r.CardPresent && !running[r.ReaderName] {
+					ws.startLocalVoWiFiForReader(r)
+				}
+			}
+		}
+	}
+}
+
+func (ws *windowsDesktopWorkspace) showAllIncomingCallsModal() {
+	if ws.ctrl == nil || ws.ctrl.window == nil || ws.comms == nil {
+		return
+	}
+	st := ws.mergedCommsState(ws.comms.Snapshot())
+	var d dialog.Dialog
+	objs := []fyne.CanvasObject{}
+	for _, item := range st.IncomingCalls {
+		inc := item
+		modeText := "VoWiFi"
+		if inc.Source == "local" {
+			modeText = "本机 VoWiFi"
+		} else if inc.Mode == "cellular" {
+			modeText = "4G 蜂窝"
+		}
+		ansBtn := widget.NewButtonWithIcon("接听", theme.ConfirmIcon(), func() {
+			if d != nil {
+				d.Hide()
+			}
+			ws.answerSpecificIncoming(inc)
+		})
+		ansBtn.Importance = widget.SuccessImportance
+		if !inc.Actionable {
+			ansBtn.Disable()
+		}
+		rejBtn := widget.NewButtonWithIcon("拒接", theme.CancelIcon(), func() {
+			if d != nil {
+				d.Hide()
+			}
+			ws.rejectSpecificIncoming(inc)
+		})
+		rejBtn.Importance = widget.DangerImportance
+		detail := fmt.Sprintf("线路：%s · 模式：%s", inc.LineName, modeText)
+		if !inc.Actionable && inc.Blocked != "" {
+			detail += " · 不可接听 (" + inc.Blocked + ")"
+		}
+		objs = append(objs, container.NewVBox(
+			guiLabel(fmt.Sprintf("%s (%s)", inc.Caller, modeText), true),
+			guiLabel(detail, false),
+			container.NewHBox(ansBtn, rejBtn),
+			widget.NewSeparator(),
+		))
+	}
+	if len(objs) == 0 {
+		objs = append(objs, guiLabel("当前无响铃中的来电", false))
+	}
+	closeBtn := widget.NewButton("关闭", func() {
+		if d != nil {
+			d.Hide()
+		}
+	})
+	content := container.NewBorder(
+		nil,
+		container.NewHBox(layout.NewSpacer(), closeBtn),
+		nil, nil,
+		container.NewVScroll(container.NewVBox(objs...)),
+	)
+	d = dialog.NewCustomWithoutButtons(fmt.Sprintf("全部响铃来电 (%d)", len(st.IncomingCalls)), content, ws.ctrl.window)
+	d.Resize(fyne.NewSize(520, 360))
+	d.Show()
 }
 
 func equalStringSlices(a, b []string) bool {

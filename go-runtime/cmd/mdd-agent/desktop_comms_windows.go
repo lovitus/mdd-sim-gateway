@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
@@ -103,6 +104,8 @@ type desktopLineOption struct {
 	CardID            string
 	SessionGeneration string
 	MSISDN            string
+	EgressCountry     string
+	BlockedSummary    string
 	Enabled           bool
 	VoWiFiReady       bool
 	VoWiFiSMS         bool
@@ -116,12 +119,21 @@ type desktopCommsState struct {
 	Authenticated    bool
 	Username         string
 	BaseURL          string
+	TLSMode          string
+	TLSPin           string
+	RememberSession  bool
+	PersistWarning   string
+	StreamPaused     bool
 	AuthSessionGen   uint64
 	SessionExpired   bool
 	StatusBanner     string
-	WSState          string // "disconnected" | "connecting" | "connected" | "expired"
+	WSState          string // "disconnected" | "connecting" | "connected" | "paused" | "expired"
 	UnreadSMSCount   int
+	CatalogRevision  uint64
 	Lines            []desktopLineOption
+	LineProjections  []browserLineProjection
+	VoWiFiStatuses   map[string]vowifiipc.Snapshot
+	Agents           []agentlink.ConnectionStatus
 	IncomingCalls    []incomingCallItem
 	ActiveCall       *activeCallSession
 	CoreActiveCall   *activeCallSession
@@ -129,6 +141,7 @@ type desktopCommsState struct {
 	Devices          []coreDeviceProjection
 	Messages         []providermessages.Record
 	Conversations    []smsConversation
+	ConvoNextBefore  map[string]string
 	PendingSMS       []smsJournalEntry
 	Calls            []callhistory.Record
 	LastSnapshotAt   time.Time
@@ -142,6 +155,7 @@ type desktopCommsState struct {
 // refreshes, incoming call/SMS notifications, active calls, media leases, and
 // idempotent SMS sending).
 type desktopCommsEngine struct {
+	dpapiMu         sync.Mutex // Always acquired before mu when serializing DPAPI persistence with auth transitions.
 	mu              sync.Mutex
 	ctx             context.Context
 	app             fyne.App
@@ -149,15 +163,29 @@ type desktopCommsEngine struct {
 	dpapi           *dpapiSessionStore
 	reconnectDelays []time.Duration
 
-	baseURL      string
-	origin       string
-	secure       bool
-	tlsMode      string
-	tlsPin       string
-	httpClient   *http.Client
-	sessionToken string
-	csrfToken    string
-	username     string
+	baseURL          string
+	origin           string
+	secure           bool
+	tlsMode          string
+	tlsPin           string
+	operatorOverride bool
+	trustedPins      map[string]string
+	rememberSession  bool
+	persistWarning   string
+	streamPaused     bool
+	httpClient       *http.Client
+	sessionToken     string
+	csrfToken        string
+	username         string
+	lastAuthIdentity string
+
+	authOpGen             uint64
+	persistWriteSeq       uint64 // Guarded strictly by dpapiMu; tracks ownership of desktop-session.dpapi.
+	sessionCleanupPending bool   // Guarded strictly by dpapiMu; true when a prior DPAPI deletion failed.
+	restoreCancel         context.CancelFunc
+	sessionCtx            context.Context
+	sessionCancel         context.CancelFunc
+	sessionWG             *sync.WaitGroup
 
 	wsCancel context.CancelFunc
 	wsDone   chan struct{}
@@ -175,17 +203,20 @@ type desktopCommsEngine struct {
 	seenIncomingCalls map[string]struct{}
 	unreadSMSCount    int
 
-	catalog         linecatalog.Snapshot
-	lineProjections []browserLineProjection
-	vowifiStatuses  map[string]vowifiipc.Snapshot
-	cellularCalls   []cellularmedia.IncomingCallView
-	devices         []coreDeviceProjection
-	messages        []providermessages.Record
-	calls           []callhistory.Record
-	lastSnapshotAt  time.Time
-	lastRefreshAt   time.Time
-	lastRefreshErr  string
-	lastSnapshotID  uint64
+	catalog             linecatalog.Snapshot
+	lineProjections     []browserLineProjection
+	vowifiStatuses      map[string]vowifiipc.Snapshot
+	agents              []agentlink.ConnectionStatus
+	cellularCalls       []cellularmedia.IncomingCallView
+	devices             []coreDeviceProjection
+	messages            []providermessages.Record
+	serverConversations []providermessages.Conversation
+	convoNextBefore     map[string]string
+	calls               []callhistory.Record
+	lastSnapshotAt      time.Time
+	lastRefreshAt       time.Time
+	lastRefreshErr      string
+	lastSnapshotID      uint64
 
 	activeCall       *activeCallSession
 	selectedPlayback string
@@ -225,6 +256,8 @@ func newDesktopCommsEngine(ctx context.Context, settings config, appInstance fyn
 		dpapi:             dpapi,
 		reconnectDelays:   []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second},
 		wsState:           "disconnected",
+		trustedPins:       make(map[string]string),
+		convoNextBefore:   make(map[string]string),
 		seenMessageIDs:    make(map[string]struct{}),
 		seenIncomingCalls: make(map[string]struct{}),
 		answeredCalls:     make(map[string]bool),
@@ -238,6 +271,15 @@ func newDesktopCommsEngine(ctx context.Context, settings config, appInstance fyn
 }
 
 func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
+	// Never overwrite an active operator session or explicit operator-configured Core target
+	// when Plane A service settings refresh (or are empty in Standalone/HardwareControl-only mode).
+	e.mu.Lock()
+	if e.operatorOverride || e.authenticated {
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+
 	baseURL, origin, secure, err := pintls.ParseOriginURL(settings.Agent.ServerURL)
 	if err != nil {
 		return
@@ -254,6 +296,10 @@ func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
 	}
 
 	e.mu.Lock()
+	if e.operatorOverride || e.authenticated {
+		e.mu.Unlock()
+		return
+	}
 	if e.baseURL == baseURL && e.origin == origin && e.secure == secure &&
 		e.tlsMode == tlsMode && e.tlsPin == tlsPin && e.httpClient != nil {
 		e.mu.Unlock()
@@ -264,6 +310,13 @@ func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
 	client, _, _, _, clientErr := pintls.NewOriginHTTPClient(baseURL, tlsMode, tlsPin, 10*time.Second)
 
 	e.mu.Lock()
+	if e.operatorOverride || e.authenticated {
+		e.mu.Unlock()
+		if clientErr == nil && client != nil {
+			client.CloseIdleConnections()
+		}
+		return
+	}
 	if e.baseURL == baseURL && e.origin == origin && e.secure == secure &&
 		e.tlsMode == tlsMode && e.tlsPin == tlsPin && e.httpClient != nil {
 		e.mu.Unlock()
@@ -299,6 +352,365 @@ func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
 		}
 		e.emitChange()
 	}
+}
+
+// ConfigureOperatorEndpoint explicitly sets the Plane B Core operator endpoint and
+// TLS verification policy without modifying Plane A Agent service config.json.
+func (e *desktopCommsEngine) ConfigureOperatorEndpoint(rawURL, tlsMode, tlsPin string, markOverride bool) error {
+	return e.configureOperatorEndpointInternal(rawURL, tlsMode, tlsPin, markOverride, nil)
+}
+
+func (e *desktopCommsEngine) configureOperatorEndpointInternal(rawURL, tlsMode, tlsPin string, markOverride bool, expectedOpGen *uint64) error {
+	baseURL, origin, secure, err := pintls.ParseOriginURL(rawURL)
+	if err != nil {
+		return fmt.Errorf("Core 地址无效：%w", err)
+	}
+	mode := strings.ToLower(strings.TrimSpace(tlsMode))
+	pin := strings.TrimSpace(tlsPin)
+	if secure {
+		switch mode {
+		case "system":
+			pin = ""
+		case "", "pin":
+			mode = "pin"
+			normalized, normErr := pintls.NormalizePin(pin)
+			if normErr != nil {
+				return fmt.Errorf("TLS SHA-256 指纹无效：%w", normErr)
+			}
+			pin = normalized
+		default:
+			return fmt.Errorf("不支持的 TLS 校验模式：%q", mode)
+		}
+	} else {
+		mode = ""
+		pin = ""
+	}
+	client, _, _, _, clientErr := pintls.NewOriginHTTPClient(baseURL, mode, pin, 10*time.Second)
+	if clientErr != nil {
+		return fmt.Errorf("构建 Core HTTPS 客户端失败：%w", clientErr)
+	}
+
+	e.mu.Lock()
+	if expectedOpGen != nil && (e.authOpGen != *expectedOpGen || e.authenticated) {
+		e.mu.Unlock()
+		client.CloseIdleConnections()
+		return context.Canceled
+	}
+	var restoreCancel context.CancelFunc
+	if expectedOpGen == nil {
+		e.authOpGen++
+		restoreCancel = e.restoreCancel
+		e.restoreCancel = nil
+	}
+	changed := e.baseURL != baseURL || e.tlsMode != mode || e.tlsPin != pin
+	wasAuth := e.authenticated
+	e.mu.Unlock()
+
+	if restoreCancel != nil {
+		restoreCancel()
+	}
+	if changed && wasAuth && expectedOpGen == nil {
+		e.stopSessionWorkers()
+	}
+
+	e.mu.Lock()
+	if expectedOpGen != nil && (e.authOpGen != *expectedOpGen || e.authenticated) {
+		e.mu.Unlock()
+		client.CloseIdleConnections()
+		return context.Canceled
+	}
+	oldClient := e.httpClient
+	changed = e.baseURL != baseURL || e.tlsMode != mode || e.tlsPin != pin
+	e.baseURL = baseURL
+	e.origin = origin
+	e.secure = secure
+	e.tlsMode = mode
+	e.tlsPin = pin
+	e.httpClient = client
+	if markOverride {
+		e.operatorOverride = true
+	}
+	if secure && mode == "pin" && pin != "" {
+		if e.trustedPins == nil {
+			e.trustedPins = make(map[string]string)
+		}
+		e.trustedPins[strings.ToLower(origin)] = pin
+	}
+	var callToClose *activeCallSession
+	if changed {
+		e.authSessionGen++
+		if expectedOpGen == nil && e.authenticated {
+			if e.activeCall != nil && e.activeCall.Source != "local" {
+				callToClose = e.activeCall
+				e.activeCall = nil
+			}
+			e.authenticated = false
+			e.sessionToken = ""
+			e.csrfToken = ""
+			e.username = ""
+			e.lastAuthIdentity = ""
+			e.rememberSession = false
+			e.persistWarning = ""
+			e.streamPaused = false
+			e.wsState = "disconnected"
+			e.lastSnapshotAt = time.Time{}
+			e.lastRefreshAt = time.Time{}
+			e.lastRefreshErr = ""
+			e.lastSnapshotID = 0
+			e.smsJournal = make(map[string]*smsJournalEntry)
+			e.smsJournalOrder = nil
+			e.answeredCalls = make(map[string]bool)
+			e.linesClearLocked()
+		}
+	}
+	scope := e.coreScopeLocked()
+	onAuth := e.onCoreAuthChange
+	e.mu.Unlock()
+
+	if callToClose != nil && callToClose.Media != nil {
+		_ = callToClose.Media.Close()
+	}
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
+	if changed {
+		if onAuth != nil {
+			onAuth(scope)
+		}
+		e.emitChange()
+	}
+	return nil
+}
+
+func (e *desktopCommsEngine) TrustedPinForOrigin(origin string) string {
+	key := strings.ToLower(strings.TrimSpace(origin))
+	if key == "" {
+		return ""
+	}
+	e.mu.Lock()
+	pin := e.trustedPins[key]
+	e.mu.Unlock()
+	if pin != "" {
+		return pin
+	}
+	if dpapi := e.getDPAPI(); dpapi != nil {
+		if trustRec, err := dpapi.LoadTrust(); err == nil {
+			if p := strings.TrimSpace(trustRec.TrustedPins[key]); p != "" {
+				return p
+			}
+			if strings.EqualFold(trustRec.BaseURL, key) && strings.TrimSpace(trustRec.TLSPin) != "" {
+				return strings.TrimSpace(trustRec.TLSPin)
+			}
+		}
+		if rec, err := dpapi.Load(); err == nil {
+			if p := strings.TrimSpace(rec.TrustedPins[key]); p != "" {
+				return p
+			}
+			if strings.EqualFold(rec.BaseURL, key) && strings.TrimSpace(rec.TLSPin) != "" {
+				return strings.TrimSpace(rec.TLSPin)
+			}
+		}
+	}
+	return ""
+}
+
+func (e *desktopCommsEngine) SetTrustedPinForOrigin(origin, pin string) error {
+	key := strings.ToLower(strings.TrimSpace(origin))
+	if key == "" {
+		return errors.New("origin is required")
+	}
+	normalized, err := pintls.NormalizePin(pin)
+	if err != nil {
+		return err
+	}
+	e.dpapiMu.Lock()
+	defer e.dpapiMu.Unlock()
+	dpapi := e.getDPAPI()
+	if dpapi == nil {
+		return errors.New("DPAPI 持久化存储不可用，无法永久保存受信任证书指纹")
+	}
+	e.mu.Lock()
+	trustRec := e.buildDPAPITrustRecordLocked()
+	if trustRec.TrustedPins == nil {
+		trustRec.TrustedPins = make(map[string]string)
+	}
+	trustRec.TrustedPins[key] = normalized
+	e.mu.Unlock()
+	if saveErr := dpapi.SaveTrust(trustRec); saveErr != nil {
+		return fmt.Errorf("DPAPI 保存受信任证书指纹失败：%w", saveErr)
+	}
+	e.mu.Lock()
+	if e.trustedPins == nil {
+		e.trustedPins = make(map[string]string)
+	}
+	e.trustedPins[key] = normalized
+	e.mu.Unlock()
+	return nil
+}
+
+// SetSessionOnlyTrustedPinForOrigin records an operator-approved certificate pin
+// in process memory only when DPAPI persistence fails and the operator explicitly
+// elects to continue in session-only mode.
+func (e *desktopCommsEngine) SetSessionOnlyTrustedPinForOrigin(origin, pin string) error {
+	key := strings.ToLower(strings.TrimSpace(origin))
+	if key == "" {
+		return errors.New("origin is required")
+	}
+	normalized, err := pintls.NormalizePin(pin)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.trustedPins == nil {
+		e.trustedPins = make(map[string]string)
+	}
+	e.trustedPins[key] = normalized
+	e.persistWarning = "受信任 TLS 证书指纹仅本次会话生效（DPAPI 持久化失败，重启后需重新确认）"
+	e.mu.Unlock()
+	e.emitChange()
+	return nil
+}
+
+func (e *desktopCommsEngine) LastPersistWarning() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.persistWarning
+}
+
+func (e *desktopCommsEngine) RetryPersistSession() error {
+	e.dpapiMu.Lock()
+	dpapi := e.getDPAPI()
+	if dpapi == nil {
+		e.dpapiMu.Unlock()
+		return errors.New("DPAPI session store unavailable")
+	}
+	e.mu.Lock()
+	if !e.authenticated {
+		e.mu.Unlock()
+		e.dpapiMu.Unlock()
+		return errors.New("Core operator session is not active")
+	}
+	sessGen := e.authSessionGen
+	rec := e.buildDPAPIRecordLocked()
+	rec.Remember = true
+	rec.SessionToken = e.sessionToken
+	rec.CSRFToken = e.csrfToken
+	trustRec := e.buildDPAPITrustRecordLocked()
+	e.mu.Unlock()
+
+	if err := dpapi.Save(rec); err != nil {
+		rmErr := e.clearDPAPISessionLocked(dpapi)
+		e.mu.Lock()
+		if e.authenticated && e.authSessionGen == sessGen {
+			e.rememberSession = false
+			if rmErr != nil {
+				e.persistWarning = fmt.Sprintf("DPAPI 记住登录写入失败且清理旧文件失败（仅本次会话有效）：%v；清理：%v", err, rmErr)
+			} else {
+				e.persistWarning = fmt.Sprintf("DPAPI 记住登录写入失败（仅本次会话有效）：%v", err)
+			}
+		}
+		e.mu.Unlock()
+		e.dpapiMu.Unlock()
+		e.emitChange()
+		return err
+	}
+	e.sessionCleanupPending = false
+	e.persistWriteSeq++
+	myWriteSeq := e.persistWriteSeq
+	e.mu.Lock()
+	if !e.authenticated || e.authSessionGen != sessGen {
+		e.mu.Unlock()
+		if e.persistWriteSeq == myWriteSeq {
+			_ = e.clearDPAPISessionLocked(dpapi)
+		}
+		e.dpapiMu.Unlock()
+		return context.Canceled
+	}
+	e.mu.Unlock()
+	if len(trustRec.TrustedPins) > 0 || trustRec.OperatorOverride {
+		if err := dpapi.SaveTrust(trustRec); err != nil {
+			e.mu.Lock()
+			if e.authenticated && e.authSessionGen == sessGen {
+				e.rememberSession = true
+				e.persistWarning = fmt.Sprintf("DPAPI 证书指纹写入失败（重启后需重新确认）：%v", err)
+			}
+			e.mu.Unlock()
+			e.dpapiMu.Unlock()
+			e.emitChange()
+			return err
+		}
+	}
+	e.mu.Lock()
+	if e.authenticated && e.authSessionGen == sessGen {
+		e.rememberSession = true
+		e.persistWarning = ""
+	}
+	e.mu.Unlock()
+	e.dpapiMu.Unlock()
+	e.emitChange()
+	return nil
+}
+
+func (e *desktopCommsEngine) OperatorConnectionDefaults(serviceSettings config) (rawURL, tlsMode, tlsPin, username string, remember bool) {
+	if dpapi := e.getDPAPI(); dpapi != nil {
+		if rec, err := dpapi.Load(); err == nil {
+			rawURL = strings.TrimSpace(rec.BaseURL)
+			tlsMode = strings.TrimSpace(rec.TLSMode)
+			tlsPin = strings.TrimSpace(rec.TLSPin)
+			username = strings.TrimSpace(rec.Username)
+			remember = rec.Remember || rec.SessionToken != ""
+		}
+		if trustRec, err := dpapi.LoadTrust(); err == nil {
+			if rawURL == "" {
+				rawURL = strings.TrimSpace(trustRec.BaseURL)
+			}
+			if tlsMode == "" {
+				tlsMode = strings.TrimSpace(trustRec.TLSMode)
+			}
+			if tlsPin == "" {
+				tlsPin = strings.TrimSpace(trustRec.TLSPin)
+			}
+			if username == "" {
+				username = strings.TrimSpace(trustRec.Username)
+			}
+		}
+	}
+	e.mu.Lock()
+	if rawURL == "" {
+		rawURL = e.baseURL
+	}
+	if tlsMode == "" {
+		tlsMode = e.tlsMode
+	}
+	if tlsPin == "" {
+		tlsPin = e.tlsPin
+	}
+	if username == "" {
+		username = e.username
+	}
+	e.mu.Unlock()
+
+	if rawURL == "" && strings.TrimSpace(serviceSettings.Agent.ServerURL) != "" {
+		if baseURL, _, _, err := pintls.ParseOriginURL(serviceSettings.Agent.ServerURL); err == nil {
+			rawURL = baseURL
+		}
+	}
+	if tlsMode == "" {
+		tlsMode = strings.TrimSpace(serviceSettings.Agent.TLSMode)
+	}
+	if tlsPin == "" && strings.TrimSpace(serviceSettings.Agent.ServerURL) != "" {
+		if svcBase, _, _, err := pintls.ParseOriginURL(serviceSettings.Agent.ServerURL); err == nil && strings.EqualFold(svcBase, rawURL) {
+			tlsPin = strings.TrimSpace(serviceSettings.Agent.TLSFingerprint)
+		}
+	}
+	if username == "" {
+		username = "admin"
+	}
+	return rawURL, tlsMode, tlsPin, username, remember
+}
+
+func (e *desktopCommsEngine) RefreshNow(ctx context.Context) error {
+	return e.refreshDeltas(ctx)
 }
 
 func (e *desktopCommsEngine) SetOnChange(fn func()) {
@@ -390,14 +802,20 @@ func (e *desktopCommsEngine) SetAudioEndpoints(playbackID, captureID string) {
 func (e *desktopCommsEngine) Close() {
 	e.mu.Lock()
 	e.closed = true
+	e.authOpGen++
 	cancel := e.bgCancel
+	restoreCancel := e.restoreCancel
+	e.restoreCancel = nil
 	call := e.activeCall
 	e.activeCall = nil
 	e.mu.Unlock()
+	if restoreCancel != nil {
+		restoreCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
-	e.stopWS()
+	e.stopSessionWorkers()
 	e.bgWG.Wait()
 	if call != nil && call.Media != nil {
 		_ = call.Media.Close()
@@ -440,17 +858,20 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		if msisdn == "" {
 			msisdn = modemMSISDNByCard[strings.TrimSpace(line.CardID)]
 		}
+		blockedSummary := summarizeLineBlockers(lp, e.vowifiStatuses[line.ID])
 		lines = append(lines, desktopLineOption{
-			Source:       "core",
-			LineID:       line.ID,
-			Name:         firstNonEmpty(line.Name, line.ID),
-			CardID:       line.CardID,
-			MSISDN:       msisdn,
-			Enabled:      line.Enabled,
-			VoWiFiReady:  lp.Operations["vowifi_call"].Ready,
-			VoWiFiSMS:    lp.Operations["vowifi_sms"].Ready,
-			CellularCall: lp.Operations["cellular_call"].Ready,
-			CellularSMS:  lp.Operations["cellular_sms"].Ready,
+			Source:         "core",
+			LineID:         line.ID,
+			Name:           firstNonEmpty(line.Name, line.ID),
+			CardID:         line.CardID,
+			MSISDN:         msisdn,
+			EgressCountry:  strings.ToLower(strings.TrimSpace(line.Network.EgressCountry)),
+			BlockedSummary: blockedSummary,
+			Enabled:        line.Enabled,
+			VoWiFiReady:    lp.Operations["vowifi_call"].Ready,
+			VoWiFiSMS:      lp.Operations["vowifi_sms"].Ready,
+			CellularCall:   lp.Operations["cellular_call"].Ready,
+			CellularSMS:    lp.Operations["cellular_sms"].Ready,
 		})
 	}
 	lineSortRank := func(o desktopLineOption) int {
@@ -510,22 +931,42 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		pendingSMS = pendingSMS[:50]
 	}
 
+	vowifiCopy := make(map[string]vowifiipc.Snapshot, len(e.vowifiStatuses))
+	for k, v := range e.vowifiStatuses {
+		vowifiCopy[k] = v
+	}
+	nextBeforeCopy := make(map[string]string, len(e.convoNextBefore))
+	for k, v := range e.convoNextBefore {
+		nextBeforeCopy[k] = v
+	}
+	convs := mergeServerConversationSummaries(buildConversations(e.messages), e.serverConversations, e.catalog.Lines)
+
 	return desktopCommsState{
 		Authenticated:   e.authenticated,
 		Username:        e.username,
 		BaseURL:         e.baseURL,
+		TLSMode:         e.tlsMode,
+		TLSPin:          e.tlsPin,
+		RememberSession: e.rememberSession,
+		PersistWarning:  e.persistWarning,
+		StreamPaused:    e.streamPaused,
 		AuthSessionGen:  e.authSessionGen,
 		SessionExpired:  e.sessionExpired,
 		StatusBanner:    e.statusBanner,
 		WSState:         e.wsState,
 		UnreadSMSCount:  e.unreadSMSCount,
+		CatalogRevision: e.catalog.Revision,
 		Lines:           lines,
+		LineProjections: append([]browserLineProjection(nil), e.lineProjections...),
+		VoWiFiStatuses:  vowifiCopy,
+		Agents:          append([]agentlink.ConnectionStatus(nil), e.agents...),
 		IncomingCalls:   e.collectIncomingCallsLocked(),
 		ActiveCall:      callCopy,
 		CoreActiveCall:  callCopy,
 		Devices:         append([]coreDeviceProjection(nil), e.devices...),
 		Messages:        append([]providermessages.Record(nil), e.messages...),
-		Conversations:   buildConversations(e.messages),
+		Conversations:   convs,
+		ConvoNextBefore: nextBeforeCopy,
 		PendingSMS:      pendingSMS,
 		Calls:           append([]callhistory.Record(nil), e.calls...),
 		LastSnapshotAt:  e.lastSnapshotAt,

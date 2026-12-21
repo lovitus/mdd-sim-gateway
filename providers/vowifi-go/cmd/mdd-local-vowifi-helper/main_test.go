@@ -315,3 +315,94 @@ func TestHelperIPCControlPriorityOverBackpressuredDownlinkPCMAndEOFCleanup(t *te
 		t.Fatal("helper did not exit on stdin EOF")
 	}
 }
+
+func TestHelperIPCResolveCarrierCompatRPC(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	srv := newHelperServer(inR, outW, nil)
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.Run()
+		_ = outW.Close()
+	}()
+
+	// UK EE (234-30) should resolve GB carrier compat defaults and derived 3GPP ePDG FQDN.
+	ukParams, _ := json.Marshal(registerParams{
+		MCC:   "234",
+		MNC:   "30",
+		HPLMN: "23430",
+		IMSI:  "234300000000001",
+		EFSPN: "CTExcel",
+	})
+	mustSendControl(t, inW, ipcEnvelope{Type: "rpc", ID: "compat-uk", Method: "resolve_carrier_compat", Params: ukParams})
+	ukResp := mustReadControl(t, outR)
+	if ukResp.Type != "rpc_result" || ukResp.ID != "compat-uk" || !ukResp.OK {
+		t.Fatalf("resolve_carrier_compat UK failed: %+v", ukResp)
+	}
+	ukMap, ok := ukResp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected UK result type: %T", ukResp.Result)
+	}
+	if epdg, _ := ukMap["epdg_fqdn"].(string); epdg != "epdg.epc.mnc030.mcc234.pub.3gppnetwork.org" {
+		t.Fatalf("UK epdg_fqdn = %q, want epdg.epc.mnc030.mcc234.pub.3gppnetwork.org", epdg)
+	}
+	if pani, _ := ukMap["access_network_info"].(string); pani == "" {
+		t.Fatalf("expected non-empty UK access_network_info in %+v", ukMap)
+	}
+	if prof, _ := ukMap["profile_name"].(string); prof == "" {
+		t.Fatalf("expected non-empty UK profile_name in %+v", ukMap)
+	}
+	if uep, _ := ukMap["user_equals_phone"].(bool); !uep {
+		t.Fatalf("expected UK user_equals_phone=true in %+v", ukMap)
+	}
+
+	// FR Free Mobile (208-15) should resolve FR carrier compat profile and ePDG FQDN.
+	frParams, _ := json.Marshal(registerParams{
+		MCC:   "208",
+		MNC:   "15",
+		HPLMN: "20815",
+		IMSI:  "208150000000001",
+		EFSPN: "Free",
+	})
+	mustSendControl(t, inW, ipcEnvelope{Type: "rpc", ID: "compat-fr", Method: "resolve_carrier_compat", Params: frParams})
+	frResp := mustReadControl(t, outR)
+	if frResp.Type != "rpc_result" || frResp.ID != "compat-fr" || !frResp.OK {
+		t.Fatalf("resolve_carrier_compat FR failed: %+v", frResp)
+	}
+	frMap, ok := frResp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected FR result type: %T", frResp.Result)
+	}
+	if epdg, _ := frMap["epdg_fqdn"].(string); epdg != "epdg.epc.mnc015.mcc208.pub.3gppnetwork.org" {
+		t.Fatalf("FR epdg_fqdn = %q, want epdg.epc.mnc015.mcc208.pub.3gppnetwork.org", epdg)
+	}
+	if pani, _ := frMap["access_network_info"].(string); pani == "" {
+		t.Fatalf("expected non-empty FR access_network_info in %+v", frMap)
+	}
+
+	// Malformed HPLMN ("abcde") and malformed MCC ("23a") must return explicit RPC errors, never OK.
+	badHPLMN, _ := json.Marshal(registerParams{HPLMN: "abcde"})
+	mustSendControl(t, inW, ipcEnvelope{Type: "rpc", ID: "compat-bad-hplmn", Method: "resolve_carrier_compat", Params: badHPLMN})
+	badHPLMNResp := mustReadControl(t, outR)
+	if badHPLMNResp.Type != "rpc_result" || badHPLMNResp.ID != "compat-bad-hplmn" || badHPLMNResp.OK || badHPLMNResp.Error == "" {
+		t.Fatalf("expected error for malformed HPLMN abcde, got %+v", badHPLMNResp)
+	}
+
+	badMCC, _ := json.Marshal(registerParams{MCC: "23a", MNC: "30"})
+	mustSendControl(t, inW, ipcEnvelope{Type: "rpc", ID: "compat-bad-mcc", Method: "resolve_carrier_compat", Params: badMCC})
+	badMCCResp := mustReadControl(t, outR)
+	if badMCCResp.Type != "rpc_result" || badMCCResp.ID != "compat-bad-mcc" || badMCCResp.OK || badMCCResp.Error == "" {
+		t.Fatalf("expected error for malformed MCC 23a, got %+v", badMCCResp)
+	}
+
+	_ = inW.Close()
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("server Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("helper did not exit after EOF")
+	}
+}

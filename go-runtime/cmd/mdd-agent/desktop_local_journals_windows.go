@@ -431,3 +431,71 @@ func (s *dpapiLocalJournalsStore) UncertainSMSIntents() ([]localSMSIntent, error
 	}
 	return out, nil
 }
+
+func (s *dpapiLocalJournalsStore) DeleteMessages(eventIDs []string, lineID, transport, peer string, allThread bool) (int, error) {
+	if s == nil {
+		return 0, errors.New("local comms journal store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return 0, err
+	}
+	idSet := make(map[string]bool, len(eventIDs))
+	for _, id := range eventIDs {
+		idSet[strings.TrimSpace(id)] = true
+	}
+	kept := make([]providermessages.Record, 0, len(s.state.Messages))
+	deleted := 0
+	for _, m := range s.state.Messages {
+		if len(idSet) > 0 && idSet[m.EventID] {
+			deleted++
+			continue
+		}
+		if allThread && m.LineID == lineID &&
+			(transport == "" || m.Transport == transport) &&
+			(peer == "" || m.Sender == peer || m.Recipient == peer) {
+			deleted++
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	s.state.Messages = kept
+	return deleted, s.commitLocked()
+}
+
+func (s *dpapiLocalJournalsStore) DeleteCalls(ids []string, lineID string, allLine bool) (int, error) {
+	if s == nil {
+		return 0, errors.New("local comms journal store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return 0, err
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		idSet[strings.TrimSpace(id)] = true
+	}
+	kept := make([]callhistory.Record, 0, len(s.state.Calls))
+	deleted := 0
+	for _, c := range s.state.Calls {
+		if !allLine && (idSet[c.ID] || (c.CallID != "" && idSet[c.CallID])) {
+			deleted++
+			continue
+		}
+		if allLine && (lineID == "" || c.LineID == lineID) {
+			deleted++
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	s.state.Calls = kept
+	return deleted, s.commitLocked()
+}

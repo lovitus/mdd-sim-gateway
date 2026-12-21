@@ -16,6 +16,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"github.com/coder/websocket"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
@@ -30,16 +31,16 @@ const (
 
 // --- WebSocket Snapshot & Delta Sync ---
 
-func (e *desktopCommsEngine) runBrowserWSLoop(ctx context.Context, done chan struct{}) {
+func (e *desktopCommsEngine) runBrowserWSLoop(ctx context.Context, done chan struct{}, ident commsSessionIdentity) {
 	defer close(done)
 	attempt := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		authExpired, gotSnapshot, err := e.runBrowserWSOnce(ctx)
+		authExpired, gotSnapshot, err := e.runBrowserWSOnce(ctx, ident)
 		if authExpired {
-			e.handleAuthExpired()
+			e.handleAuthExpiredForGen(ident.gen)
 			return
 		}
 		if ctx.Err() != nil {
@@ -49,7 +50,7 @@ func (e *desktopCommsEngine) runBrowserWSLoop(ctx context.Context, done chan str
 			attempt = 0
 		}
 		e.mu.Lock()
-		if ctx.Err() != nil || !e.authenticated {
+		if ctx.Err() != nil || !e.matchesSessionLocked(ident) {
 			e.mu.Unlock()
 			return
 		}
@@ -78,25 +79,22 @@ func (e *desktopCommsEngine) runBrowserWSLoop(ctx context.Context, done chan str
 	}
 }
 
-func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context) (authExpired bool, gotSnapshot bool, err error) {
+func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context, ident commsSessionIdentity) (authExpired bool, gotSnapshot bool, err error) {
 	e.mu.Lock()
-	baseURL := e.baseURL
-	origin := e.origin
-	client := e.httpClient
-	tok := e.sessionToken
+	matched := e.matchesSessionLocked(ident)
 	e.mu.Unlock()
-	if baseURL == "" || client == nil || tok == "" {
-		return true, false, errors.New("missing authenticated session")
+	if !matched || ident.baseURL == "" || ident.client == nil || ident.token == "" {
+		return false, false, context.Canceled
 	}
 
-	wsURL := strings.Replace(strings.Replace(baseURL, "https://", "wss://", 1), "http://", "ws://", 1) + "/v1/browser/ws?auth_close=1"
+	wsURL := strings.Replace(strings.Replace(ident.baseURL, "https://", "wss://", 1), "http://", "ws://", 1) + "/v1/browser/ws?auth_close=1"
 	headers := http.Header{
-		"Origin": []string{origin},
-		"Cookie": []string{"mdd_session=" + tok},
+		"Origin": []string{ident.origin},
+		"Cookie": []string{"mdd_session=" + ident.token},
 	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
 	sock, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPClient:      client,
+		HTTPClient:      ident.client,
 		HTTPHeader:      headers,
 		CompressionMode: websocket.CompressionDisabled,
 	})
@@ -111,6 +109,10 @@ func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context) (authExpired 
 	sock.SetReadLimit(4 << 20)
 
 	e.mu.Lock()
+	if !e.matchesSessionLocked(ident) {
+		e.mu.Unlock()
+		return false, false, context.Canceled
+	}
 	e.wsState = "connected"
 	e.lastRefreshErr = ""
 	e.mu.Unlock()
@@ -133,20 +135,25 @@ func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context) (authExpired 
 			continue
 		}
 		if snap.Type == "browser.heartbeat" {
-			e.applyBrowserHeartbeat(snap, gotSnapshot)
+			e.applyBrowserHeartbeat(ident, snap, gotSnapshot)
 			continue
 		}
 		if snap.Type != "" && snap.Type != "browser.snapshot" {
 			continue
 		}
 		gotSnapshot = true
-		e.applyBrowserSnapshot(snap)
-		e.triggerDeltaRefresh()
+		if e.applyBrowserSnapshotForSession(ident, snap) {
+			e.triggerDeltaRefreshFor(ident)
+		}
 	}
 }
 
-func (e *desktopCommsEngine) applyBrowserHeartbeat(snap browserSnapshot, gotSnapshot bool) {
+func (e *desktopCommsEngine) applyBrowserHeartbeat(ident commsSessionIdentity, snap browserSnapshot, gotSnapshot bool) {
 	e.mu.Lock()
+	if !e.matchesSessionLocked(ident) {
+		e.mu.Unlock()
+		return
+	}
 	if !gotSnapshot && e.lastSnapshotID == 0 && len(e.devices) == 0 && e.lastSnapshotAt.IsZero() {
 		e.mu.Unlock()
 		return
@@ -161,6 +168,14 @@ func (e *desktopCommsEngine) applyBrowserHeartbeat(snap browserSnapshot, gotSnap
 }
 
 func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
+	e.applyBrowserSnapshotGuarded(nil, snap)
+}
+
+func (e *desktopCommsEngine) applyBrowserSnapshotForSession(ident commsSessionIdentity, snap browserSnapshot) bool {
+	return e.applyBrowserSnapshotGuarded(&ident, snap)
+}
+
+func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIdentity, snap browserSnapshot) bool {
 	var newSMS []providermessages.Record
 	var newIncoming []incomingCallItem
 
@@ -169,6 +184,10 @@ func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
 	var allIncoming []incomingCallItem
 	var scope coreNotifyScope
 	e.mu.Lock()
+	if ident != nil && !e.matchesSessionLocked(*ident) {
+		e.mu.Unlock()
+		return false
+	}
 	e.lastSnapshotAt = snap.At
 	if e.lastSnapshotAt.IsZero() {
 		e.lastSnapshotAt = time.Now().UTC()
@@ -182,6 +201,9 @@ func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
 	}
 	if snap.Devices != nil && !sameDevices(e.devices, snap.Devices) {
 		e.devices = append([]coreDeviceProjection(nil), snap.Devices...)
+	}
+	if snap.Agents != nil && !sameAgents(e.agents, snap.Agents) {
+		e.agents = append([]agentlink.ConnectionStatus(nil), snap.Agents...)
 	}
 	if !sameCellularIncoming(e.cellularCalls, snap.CellularCalls) {
 		e.cellularCalls = append([]cellularmedia.IncomingCallView(nil), snap.CellularCalls...)
@@ -209,6 +231,7 @@ func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
 		onIncoming(scope, allIncoming)
 	}
 	e.emitChange()
+	return true
 }
 
 func (e *desktopCommsEngine) mergeMessagesLocked(incoming []providermessages.Record) []providermessages.Record {
@@ -379,20 +402,41 @@ func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
 
 func (e *desktopCommsEngine) triggerDeltaRefresh() {
 	e.mu.Lock()
-	if e.closed {
+	ident := e.currentSessionIdentityLocked()
+	e.mu.Unlock()
+	if !ident.valid {
+		return
+	}
+	e.triggerDeltaRefreshFor(ident)
+}
+
+func (e *desktopCommsEngine) triggerDeltaRefreshFor(ident commsSessionIdentity) {
+	e.mu.Lock()
+	if e.closed || !e.matchesSessionLocked(ident) {
 		e.mu.Unlock()
 		return
 	}
+	baseCtx := e.sessionCtx
+	if baseCtx == nil {
+		baseCtx = e.bgCtx
+	}
+	sessWG := e.sessionWG
 	select {
 	case e.deltaRefreshSem <- struct{}{}:
 		e.bgWG.Add(1)
+		if sessWG != nil {
+			sessWG.Add(1)
+		}
 		e.mu.Unlock()
 		go func() {
 			defer e.bgWG.Done()
+			if sessWG != nil {
+				defer sessWG.Done()
+			}
 			defer func() { <-e.deltaRefreshSem }()
-			ctx, cancel := context.WithTimeout(e.bgCtx, 10*time.Second)
+			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
-			_ = e.refreshDeltas(ctx)
+			_ = e.refreshDeltasForSession(ctx, ident)
 		}()
 	default:
 		e.mu.Unlock()
@@ -401,15 +445,28 @@ func (e *desktopCommsEngine) triggerDeltaRefresh() {
 
 func (e *desktopCommsEngine) refreshDeltas(ctx context.Context) error {
 	e.mu.Lock()
-	auth := e.authenticated
-	lines := append([]linecatalog.Line(nil), e.catalog.Lines...)
+	ident := e.currentSessionIdentityLocked()
 	e.mu.Unlock()
-	if !auth {
+	if !ident.valid {
 		return nil
 	}
+	return e.refreshDeltasForSession(ctx, ident)
+}
+
+func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident commsSessionIdentity) error {
+	e.mu.Lock()
+	if !e.matchesSessionLocked(ident) {
+		e.mu.Unlock()
+		return nil
+	}
+	lines := append([]linecatalog.Line(nil), e.catalog.Lines...)
+	e.mu.Unlock()
 
 	var msgOut struct {
 		Messages []providermessages.Record `json:"messages"`
+	}
+	var convOut struct {
+		Conversations []providermessages.Conversation `json:"conversations"`
 	}
 	var callsOut struct {
 		Calls []callhistory.Record `json:"calls"`
@@ -417,16 +474,26 @@ func (e *desktopCommsEngine) refreshDeltas(ctx context.Context) error {
 	var devOut struct {
 		Devices []coreDeviceProjection `json:"devices"`
 	}
+	var agentsOut struct {
+		Agents []agentlink.ConnectionStatus `json:"agents"`
+	}
 
 	var errs []error
-	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/messages?limit=50", nil, &msgOut, nil); err != nil {
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages?limit=100", nil, &msgOut, nil); err != nil {
 		errs = append(errs, err)
 	}
-	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/calls?limit=50", nil, &callsOut, nil); err != nil {
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages/conversations?all=true", nil, &convOut, nil); err != nil {
+		// Older Core versions without ?all=true remain gracefully tolerated.
+		_ = err
+	}
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/calls?limit=100", nil, &callsOut, nil); err != nil {
 		errs = append(errs, err)
 	}
-	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/devices", nil, &devOut, nil); err != nil {
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/devices", nil, &devOut, nil); err != nil {
 		errs = append(errs, err)
+	}
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/agents", nil, &agentsOut, nil); err != nil {
+		_ = err
 	}
 
 	vowifiUpdated := make(map[string]vowifiipc.Snapshot)
@@ -435,17 +502,21 @@ func (e *desktopCommsEngine) refreshDeltas(ctx context.Context) error {
 			continue
 		}
 		var st vowifiipc.Snapshot
-		if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/lines/"+url.PathEscape(line.ID)+"/vowifi/status", nil, &st, nil); err == nil {
+		if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/lines/"+url.PathEscape(line.ID)+"/vowifi/status", nil, &st, nil); err == nil {
 			vowifiUpdated[line.ID] = st
 		}
 	}
 
 	var newSMS []providermessages.Record
 	var newIncoming []incomingCallItem
+	var allIncoming []incomingCallItem
+	var onNewSMS func(coreNotifyScope, providermessages.Record)
+	var onIncoming func(coreNotifyScope, []incomingCallItem)
+	var scope coreNotifyScope
 	changed := false
 
 	e.mu.Lock()
-	if !e.authenticated {
+	if !e.matchesSessionLocked(ident) {
 		e.mu.Unlock()
 		return nil
 	}
@@ -462,12 +533,20 @@ func (e *desktopCommsEngine) refreshDeltas(ctx context.Context) error {
 			changed = true
 		}
 	}
+	if convOut.Conversations != nil && !sameServerConversations(e.serverConversations, convOut.Conversations) {
+		e.serverConversations = append([]providermessages.Conversation(nil), convOut.Conversations...)
+		changed = true
+	}
 	if callsOut.Calls != nil && !sameCalls(e.calls, callsOut.Calls) {
 		e.calls = append([]callhistory.Record(nil), callsOut.Calls...)
 		changed = true
 	}
 	if devOut.Devices != nil && !sameDevices(e.devices, devOut.Devices) {
 		e.devices = append([]coreDeviceProjection(nil), devOut.Devices...)
+		changed = true
+	}
+	if agentsOut.Agents != nil && !sameAgents(e.agents, agentsOut.Agents) {
+		e.agents = append([]agentlink.ConnectionStatus(nil), agentsOut.Agents...)
 		changed = true
 	}
 	for lineID, st := range vowifiUpdated {
@@ -477,14 +556,24 @@ func (e *desktopCommsEngine) refreshDeltas(ctx context.Context) error {
 			changed = true
 		}
 	}
+	allIncoming = e.collectIncomingCallsLocked()
 	newIncoming = e.detectIncomingCallsLocked()
+	onNewSMS = e.onCoreNewSMS
+	onIncoming = e.onCoreIncoming
+	scope = e.coreScopeLocked()
 	e.mu.Unlock()
 
 	for _, msg := range newSMS {
 		e.notifyIncomingSMS(msg)
+		if onNewSMS != nil {
+			onNewSMS(scope, msg)
+		}
 	}
 	for _, call := range newIncoming {
 		e.notifyIncomingCall(call)
+	}
+	if onIncoming != nil && (changed || len(newIncoming) > 0) {
+		onIncoming(scope, allIncoming)
 	}
 	if changed || len(newSMS) > 0 || len(newIncoming) > 0 || len(errs) > 0 {
 		e.emitChange()
@@ -517,6 +606,14 @@ func sameCatalog(a, b linecatalog.Snapshot) bool {
 }
 
 func sameDevices(a, b []coreDeviceProjection) bool {
+	return len(a) == len(b) && reflect.DeepEqual(a, b)
+}
+
+func sameAgents(a, b []agentlink.ConnectionStatus) bool {
+	return len(a) == len(b) && reflect.DeepEqual(a, b)
+}
+
+func sameServerConversations(a, b []providermessages.Conversation) bool {
 	return len(a) == len(b) && reflect.DeepEqual(a, b)
 }
 

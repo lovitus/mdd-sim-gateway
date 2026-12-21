@@ -543,3 +543,44 @@ func (s *dpapiESIMStore) ListDownloadReceiptsByEID(eid string) ([]localESIMDownl
 	})
 	return out, nil
 }
+
+// ListAllSummary returns all DPAPI-retained notifications and download receipts
+// across all EIDs so offline audit records remain visible even when no reader is
+// currently attached or switched to Local mode.
+func (s *dpapiESIMStore) ListAllSummary() ([]localESIMArchivedNotification, []localESIMDownloadReceipt, error) {
+	if s == nil {
+		return nil, nil, errors.New("local eSIM store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return nil, nil, err
+	}
+	notifs := make([]localESIMArchivedNotification, 0, len(s.state.Notifications))
+	for _, n := range s.state.Notifications {
+		if n != nil {
+			cp := *n
+			cp.ReplayReceipts = append([]localESIMReplayReceipt(nil), n.ReplayReceipts...)
+			notifs = append(notifs, cp)
+		}
+	}
+	sort.Slice(notifs, func(i, j int) bool {
+		if !notifs[i].LastSeenAt.Equal(notifs[j].LastSeenAt) {
+			return notifs[i].LastSeenAt.After(notifs[j].LastSeenAt)
+		}
+		if notifs[i].EID != notifs[j].EID {
+			return notifs[i].EID < notifs[j].EID
+		}
+		return notifs[i].SeqNumber > notifs[j].SeqNumber
+	})
+	receipts := make([]localESIMDownloadReceipt, 0, len(s.state.DownloadReceipts))
+	for _, r := range s.state.DownloadReceipts {
+		if r != nil {
+			receipts = append(receipts, *r)
+		}
+	}
+	sort.Slice(receipts, func(i, j int) bool {
+		return receipts[i].UpdatedAt.After(receipts[j].UpdatedAt)
+	})
+	return notifs, receipts, nil
+}

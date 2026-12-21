@@ -128,7 +128,9 @@ func TestGUIOverviewSeparatesRuntimeConnectionAndDevices(t *testing.T) {
 	}
 	expectedTabs := 3
 	if runtime.GOOS == "windows" {
-		expectedTabs = 5
+		// Windows Desktop expanded from 5 tabs to 6 Android-parity tabs:
+		// 概览, 通信, eSIM (Local + Remote Core), 设备与4G, 连接与服务, 诊断.
+		expectedTabs = 6
 	}
 	if tabs == nil || len(tabs.Items) != expectedTabs {
 		t.Fatalf("navigation tabs = %v, want %d", tabs, expectedTabs)

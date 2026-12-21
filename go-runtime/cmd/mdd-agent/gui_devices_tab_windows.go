@@ -21,6 +21,7 @@ import (
 
 func (ws *windowsDesktopWorkspace) initDevicesWidgets() {
 	ws.localReadersBox = container.NewVBox(guiLabel("正在读取本机读卡器状态", false))
+	ws.remoteFleetBox = container.NewVBox(guiLabel("登录远程 Core 后显示全网托管主机、共享读卡器与 Modem", false))
 	ws.dataGuardLabel = guiStatus("4G 隔离状态待核验", widget.WarningImportance)
 	ws.dataGuardBox = container.NewVBox(guiLabel("等待连接或状态读回", false))
 	ws.usbipBox = container.NewVBox(guiLabel("暂无 USB/IP 设备", false))
@@ -28,23 +29,29 @@ func (ws *windowsDesktopWorkspace) initDevicesWidgets() {
 }
 
 func (ws *windowsDesktopWorkspace) buildDevicesTab() fyne.CanvasObject {
-	rescanBtn := widget.NewButtonWithIcon("Rescan Readers", theme.ViewRefreshIcon(), ws.rescanLocalReaders)
-	verifyGuardBtn := widget.NewButtonWithIcon("Verify 4G Quarantine", theme.ConfirmIcon(), ws.reconcileDataGuard)
+	rescanBtn := widget.NewButtonWithIcon("重新扫描读卡器", theme.ViewRefreshIcon(), ws.rescanLocalReaders)
+	overridesBtn := widget.NewButtonWithIcon("本机 VoWiFi 运营商预设与参数", theme.SettingsIcon(), func() {
+		ws.showLocalVoWiFiOverridesModal("")
+	})
+	verifyGuardBtn := widget.NewButtonWithIcon("核验 4G WFP 隔离", theme.ConfirmIcon(), ws.reconcileDataGuard)
 	verifyGuardBtn.Importance = widget.HighImportance
 
 	return container.NewVScroll(container.NewVBox(
-		guiLabel("Local Readers & SIM PIN", true),
-		container.NewHBox(rescanBtn),
+		guiLabel("本机读卡器与 SIM PIN", true),
+		container.NewHBox(rescanBtn, overridesBtn),
 		ws.localReadersBox,
 		widget.NewSeparator(),
 		ws.buildProxyPoolSection(),
 		widget.NewSeparator(),
-		guiLabel("Modem & 4G Isolation (Fail-Closed WFP)", true),
+		guiLabel("远程 Core 托管主机与读卡器 / Modem 总览", true),
+		ws.remoteFleetBox,
+		widget.NewSeparator(),
+		guiLabel("Modem 与 4G 网卡隔离 (Fail-Closed WFP)", true),
 		ws.dataGuardLabel,
 		container.NewHBox(verifyGuardBtn),
 		ws.dataGuardBox,
 		widget.NewSeparator(),
-		guiLabel("USB/IP Raw Mode Controls", true),
+		guiLabel("USB/IP 整机穿透控制", true),
 		ws.usbipBox,
 		ws.deviceStatusLbl,
 		widget.NewSeparator(),
@@ -55,27 +62,58 @@ func (ws *windowsDesktopWorkspace) buildDevicesTab() fyne.CanvasObject {
 
 func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *localStatusResponse, lsErr string) {
 	type renderedDeviceDigest struct {
-		ID      string
-		Kind    string
-		Mode    string
-		LineID  string
-		Modem   *agentlink.ModemFact
-		RawMode string
-		RawEq   string
-		RawCard string
-		RawImp  string
+		ID           string
+		Kind         string
+		Mode         string
+		ObservedOnly bool
+		AgentID      string
+		LineID       string
+		ReaderCard   string
+		ReaderPIN    string
+		Modem        *agentlink.ModemFact
+		RawMode      string
+		RawEq        string
+		RawCard      string
+		RawImp       string
+	}
+	type renderedAgentDigest struct {
+		AgentID           string
+		ProcessGeneration string
+		Online            bool
+		Hostname          string
+		Platform          string
+		Architecture      string
+		BuildVersion      string
+	}
+	agentDigests := make([]renderedAgentDigest, 0, len(st.Agents))
+	for _, ag := range st.Agents {
+		item := renderedAgentDigest{
+			AgentID:           ag.AgentID,
+			ProcessGeneration: ag.ProcessGeneration,
+			Online:            ag.ProcessGeneration != "" && !ag.LastSeen.IsZero(),
+		}
+		if ag.Topology != nil {
+			item.Hostname = ag.Topology.Host.Hostname
+			item.Platform = ag.Topology.Host.Platform
+			item.Architecture = ag.Topology.Host.Architecture
+			item.BuildVersion = ag.Topology.Host.BuildVersion
+		}
+		agentDigests = append(agentDigests, item)
 	}
 	devDigests := make([]renderedDeviceDigest, 0, len(st.Devices))
 	for _, dev := range st.Devices {
-		if dev.ObservedOnly {
-			continue
-		}
 		item := renderedDeviceDigest{
-			ID:     dev.ID,
-			Kind:   dev.Kind,
-			Mode:   dev.Mode,
-			LineID: exactCoreDeviceLineID(dev),
-			Modem:  dev.Modem,
+			ID:           dev.ID,
+			Kind:         dev.Kind,
+			Mode:         dev.Mode,
+			ObservedOnly: dev.ObservedOnly,
+			AgentID:      dev.AgentID,
+			LineID:       exactCoreDeviceLineID(dev),
+			Modem:        dev.Modem,
+		}
+		if dev.Reader != nil {
+			item.ReaderCard = dev.Reader.CardID
+			item.ReaderPIN = string(dev.Reader.IdentityState)
 		}
 		if dev.Raw != nil {
 			item.RawImp = dev.Raw.ImporterAgentID
@@ -93,12 +131,14 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 		Authenticated bool                      `json:"authenticated"`
 		LocalStatus   *localStatusResponse      `json:"local_status,omitempty"`
 		LocalErr      string                    `json:"local_err,omitempty"`
+		Agents        []renderedAgentDigest     `json:"agents,omitempty"`
 		Devices       []renderedDeviceDigest    `json:"devices,omitempty"`
 		LocalVoWiFi   []localVoWiFiSessionState `json:"local_vowifi,omitempty"`
 	}{
 		Authenticated: st.Authenticated,
 		LocalStatus:   ls,
 		LocalErr:      lsErr,
+		Agents:        agentDigests,
 		Devices:       devDigests,
 		LocalVoWiFi:   ws.localVoWiFiStates(),
 	})
@@ -170,7 +210,16 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 							localPINBtn.Importance = widget.WarningImportance
 							actions = append(actions, localPINBtn)
 						}
-						reconnBtn := widget.NewButton("重连本机 VoWiFi", func() {
+						if lv.State == "retrying" {
+							retryNowBtn := widget.NewButton("立即重试", func() {
+								if ws.localVoWiFi != nil {
+									ws.localVoWiFi.RetryNow(reader.ReaderName)
+								}
+							})
+							retryNowBtn.Importance = widget.HighImportance
+							actions = append(actions, retryNowBtn)
+						}
+						reconnBtn := widget.NewButton("重启本机 VoWiFi", func() {
 							ws.startLocalVoWiFiForReader(reader)
 						})
 						stopBtn := widget.NewButton("停止本机 VoWiFi", func() {
@@ -250,42 +299,204 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 		readerObjs = append(readerObjs, guiLabel("等待读取本机 PC/SC 读卡器", false))
 	}
 
-	// Core devices readers & modems SMS refresh / SIM PIN
-	if st.Authenticated {
-		for _, dev := range st.Devices {
-			if dev.ObservedOnly {
-				continue
-			}
-			if dev.Kind == "modem" && dev.Modem != nil {
-				d := dev
-				actions := []fyne.CanvasObject{}
-				refreshSMSBtn := widget.NewButton("Refresh SMS", func() {
-					ws.runDeviceAction(func(ctx context.Context) error {
-						return ws.comms.RefreshDeviceSMS(ctx, d.ID)
-					}, "正在刷新 Modem 短信…")
-				})
-				actions = append(actions, refreshSMSBtn)
-				if d.Modem.SIM.PINState == "pin_required" || d.Modem.SIM.PINState == "retry_counter" {
-					eqID := d.Modem.EquipmentID
-					cardID := d.Modem.SIM.ICCID
-					pinBtn := widget.NewButton("SIM PIN Unlock", func() {
-						ws.showSIMPINModal(cardID, "", eqID)
-					})
-					pinBtn.Importance = widget.WarningImportance
-					actions = append(actions, pinBtn)
-				}
-				readerObjs = append(readerObjs, container.NewVBox(
-					guiLabel(fmt.Sprintf("Core Modem: %s (Equipment: %s)", d.ID, d.Modem.EquipmentID), true),
-					guiLabel(fmt.Sprintf("SIM: %s · PIN: %s · 注册: %s",
-						guiPresent(d.Modem.SIM.ICCID), guiPresent(d.Modem.SIM.PINState), guiPresent(d.Modem.Network.Registration)), false),
-					container.NewHBox(actions...),
-					widget.NewSeparator(),
-				))
-			}
-		}
-	}
 	ws.localReadersBox.Objects = readerObjs
 	ws.localReadersBox.Refresh()
+
+	// 1b. Remote Core Fleet: Agents, Remote Readers, Remote Modems & Proven-Offline devices.
+	if ws.remoteFleetBox != nil {
+		fleetObjs := []fyne.CanvasObject{}
+		if !st.Authenticated {
+			loginBtn := widget.NewButtonWithIcon("登录远程 Core 查看全网主机与设备", theme.LoginIcon(), ws.showLoginModal)
+			fleetObjs = append(fleetObjs, guiLabel("未登录远程 Core 操作员会话（登录后可管理全部在线 Agent、共享读卡器与远端 Modem）", false), container.NewHBox(loginBtn))
+		} else {
+			if len(st.Agents) > 0 {
+				fleetObjs = append(fleetObjs, guiLabel(fmt.Sprintf("远程 Agent 主机 (%d 台)", len(st.Agents)), true))
+				for _, a := range st.Agents {
+					ag := a
+					connected := ag.ProcessGeneration != "" && !ag.LastSeen.IsZero()
+					stateStr := "离线"
+					imp := widget.WarningImportance
+					if connected {
+						stateStr = "在线"
+						imp = widget.SuccessImportance
+					}
+					host := ag.AgentID
+					plat := ""
+					ver := ""
+					readerCnt := 0
+					modemCnt := 0
+					if ag.Topology != nil {
+						if ag.Topology.Host != nil {
+							if ag.Topology.Host.Hostname != "" {
+								host = fmt.Sprintf("%s (%s)", ag.AgentID, ag.Topology.Host.Hostname)
+							}
+							plat = strings.Trim(ag.Topology.Host.Platform+"/"+ag.Topology.Host.Architecture, "/")
+							ver = ag.Topology.Host.BuildVersion
+						}
+						readerCnt = len(ag.Topology.Readers)
+						modemCnt = len(ag.Topology.Modems)
+					}
+					summary := fmt.Sprintf("[%s] %s · 平台:%s · 版本:%s · 读卡器:%d · Modem:%d",
+						stateStr, host, guiPresent(plat), guiPresent(ver), readerCnt, modemCnt)
+					card := container.NewVBox(guiStatus(summary, imp))
+					if connected && ag.ProcessGeneration != "" {
+						agID := ag.AgentID
+						procGen := ag.ProcessGeneration
+						restartBtn := widget.NewButton("受控维护重启 Agent", func() {
+							if ws.ctrl == nil || ws.ctrl.window == nil {
+								return
+							}
+							dialog.ShowConfirm("确认受控维护重启 Agent",
+								fmt.Sprintf("确认重启远程 Agent %s？重启会短暂中断该主机上的所有读卡器与 Modem 共享连接（存在活跃通话时 Core 会拒绝重启）。", agID),
+								func(ok bool) {
+									if !ok {
+										return
+									}
+									ws.runDeviceAction(func(ctx context.Context) error {
+										return ws.comms.RestartCoreAgent(ctx, agID, procGen)
+									}, "正在通过 Core 受控重启 Agent "+agID+"…")
+								}, ws.ctrl.window)
+						})
+						restartBtn.Importance = widget.WarningImportance
+						card.Add(container.NewHBox(restartBtn))
+					}
+					card.Add(widget.NewSeparator())
+					fleetObjs = append(fleetObjs, card)
+				}
+			}
+
+			var remoteReaders, remoteModems, offlineDevs []coreDeviceProjection
+			for _, dev := range st.Devices {
+				if dev.ObservedOnly {
+					offlineDevs = append(offlineDevs, dev)
+					continue
+				}
+				if dev.Kind == "reader" && dev.Reader != nil {
+					remoteReaders = append(remoteReaders, dev)
+				} else if dev.Kind == "modem" && dev.Modem != nil {
+					remoteModems = append(remoteModems, dev)
+				}
+			}
+
+			if len(remoteReaders) > 0 {
+				fleetObjs = append(fleetObjs, guiLabel(fmt.Sprintf("远程共享读卡器 (%d 个)", len(remoteReaders)), true))
+				for _, dev := range remoteReaders {
+					d := dev
+					r := d.Reader
+					cardID := strings.TrimSpace(r.CardID)
+					hasEUICC := r.EUICC != nil || len(r.SecureElements) > 0
+					idState := string(r.IdentityState)
+					info := fmt.Sprintf("Agent: %s · 读卡器: %s · 卡状态: %t · ICCID: %s · 身份状态: %s",
+						d.AgentID, r.ReaderName, r.CardPresent, middleRedactedICCID(guiPresent(cardID)), guiPresent(idState))
+					actions := []fyne.CanvasObject{}
+					if r.CardPresent && cardID != "" {
+						actions = append(actions, widget.NewButton("重新读回卡片", func() {
+							ws.runDeviceAction(func(ctx context.Context) error {
+								return ws.comms.ReadbackCoreReader(ctx, d)
+							}, "正在重新读回远程读卡器 "+r.ReaderName+"…")
+						}))
+						pinBtn := widget.NewButton("Core SIM PIN 解锁", func() {
+							ws.showSIMPINModal(cardID, r.ReaderName, "")
+						})
+						if strings.Contains(strings.ToLower(idState), "pin") {
+							pinBtn.Importance = widget.WarningImportance
+						}
+						actions = append(actions, pinBtn)
+					}
+					if hasEUICC {
+						rName := r.ReaderName
+						esimBtn := widget.NewButton("远程 eSIM 管理", func() {
+							ws.openRemoteESIMTabForReader(rName)
+						})
+						esimBtn.Importance = widget.HighImportance
+						actions = append(actions, esimBtn)
+					}
+					box := container.NewVBox(guiLabel(info, false))
+					if len(actions) > 0 {
+						box.Add(container.NewHBox(actions...))
+					}
+					box.Add(widget.NewSeparator())
+					fleetObjs = append(fleetObjs, box)
+				}
+			}
+
+			if len(remoteModems) > 0 {
+				fleetObjs = append(fleetObjs, guiLabel(fmt.Sprintf("远程 Modem 设备 (%d 个)", len(remoteModems)), true))
+				for _, dev := range remoteModems {
+					d := dev
+					lineID := exactCoreDeviceLineID(d)
+					actions := []fyne.CanvasObject{
+						widget.NewButton("刷新短信", func() {
+							ws.runDeviceAction(func(ctx context.Context) error {
+								return ws.comms.RefreshDeviceSMS(ctx, d.ID)
+							}, "正在刷新 Modem 短信…")
+						}),
+					}
+					if d.Modem.SIM.PINState == "pin_required" || d.Modem.SIM.PINState == "retry_counter" {
+						eqID := d.Modem.EquipmentID
+						cardID := d.Modem.SIM.ICCID
+						pinBtn := widget.NewButton("解锁 SIM PIN", func() {
+							ws.showSIMPINModal(cardID, "", eqID)
+						})
+						pinBtn.Importance = widget.WarningImportance
+						actions = append(actions, pinBtn)
+					}
+					if lineID != "" {
+						lID := lineID
+						actions = append(actions,
+							widget.NewButton("查看流量预算", func() {
+								ws.showCoreDonorBudgetModal(lID)
+							}),
+							widget.NewButton("软重启 Modem", func() {
+								if ws.ctrl == nil || ws.ctrl.window == nil {
+									return
+								}
+								dialog.ShowConfirm("确认软重启远程 Modem",
+									fmt.Sprintf("确认对线路 %s 的 Modem (%s) 执行软重启？会短暂中断该 Modem 的蜂窝注册与短信/语音通道。", lID, d.Modem.EquipmentID),
+									func(ok bool) {
+										if !ok {
+											return
+										}
+										ws.runDeviceAction(func(ctx context.Context) error {
+											return ws.comms.SoftRestartCoreModem(ctx, lID, d)
+										}, "正在软重启远程 Modem…")
+									}, ws.ctrl.window)
+							}),
+						)
+					}
+					fleetObjs = append(fleetObjs, container.NewVBox(
+						guiLabel(fmt.Sprintf("[%s] Core Modem: %s (Equipment: %s)", d.AgentID, d.ID, d.Modem.EquipmentID), true),
+						guiLabel(fmt.Sprintf("SIM: %s · PIN: %s · 注册: %s · 线路: %s",
+							middleRedactedICCID(guiPresent(d.Modem.SIM.ICCID)), guiPresent(d.Modem.SIM.PINState), guiPresent(d.Modem.Network.Registration), guiPresent(lineID)), false),
+						container.NewHBox(actions...),
+						widget.NewSeparator(),
+					))
+				}
+			}
+
+			if len(offlineDevs) > 0 {
+				fleetObjs = append(fleetObjs, guiLabel(fmt.Sprintf("已确认离线的历史设备 (%d 个)", len(offlineDevs)), true))
+				for _, dev := range offlineDevs {
+					d := dev
+					hideBtn := widget.NewButton("隐藏已离线设备", func() {
+						ws.runDeviceAction(func(ctx context.Context) error {
+							return ws.comms.HideOfflineCoreDevice(ctx, d)
+						}, "正在隐藏已离线历史设备…")
+					})
+					fleetObjs = append(fleetObjs, container.NewBorder(
+						nil, widget.NewSeparator(), nil, hideBtn,
+						guiLabel(fmt.Sprintf("[%s] %s (%s · 上次在线 %s)", d.AgentID, d.ID, d.Kind, d.LastObservedAt.Local().Format("01-02 15:04")), false),
+					))
+				}
+			}
+
+			if len(fleetObjs) == 0 {
+				fleetObjs = append(fleetObjs, guiLabel("远程 Core 当前暂无在线 Agent 或设备", false))
+			}
+		}
+		ws.remoteFleetBox.Objects = fleetObjs
+		ws.remoteFleetBox.Refresh()
+	}
 
 	// 2. Modem & 4G Isolation card.
 	guardObjs := []fyne.CanvasObject{}
@@ -340,14 +551,19 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 			}
 			apnEntry := widget.NewEntry()
 			apnEntry.SetText(pol.SelectedProfile)
-			apnEntry.SetPlaceHolder("APN Profile Name")
+			apnEntry.SetPlaceHolder("APN 配置名称")
+			pickAPNBtn := widget.NewButton("选择列表", func() {
+				ws.showCoreModemProfilesModal(d, func(profName string) {
+					apnEntry.SetText(profName)
+				})
+			})
 			apnBtn := widget.NewButton("应用 APN", func() {
 				p := strings.TrimSpace(apnEntry.Text)
 				ws.patchPolicyField(d.ID, agentlink.ModemPolicyPatch{SelectedProfile: &p})
 			})
 			guardObjs = append(guardObjs,
 				container.NewGridWithColumns(2, cellChk, connChk, flightChk, roamChk),
-				container.NewBorder(nil, nil, guiInlineLabel("APN 配置:", false), apnBtn, apnEntry),
+				container.NewBorder(nil, nil, guiInlineLabel("APN 配置:", false), container.NewHBox(pickAPNBtn, apnBtn), apnEntry),
 				widget.NewSeparator(),
 			)
 		}
@@ -415,7 +631,7 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 			info := fmt.Sprintf("Core Raw Device: %s · 绑定线路: %s · Importer: %s", d.ID, guiPresent(lineID), guiPresent(importer))
 			box := container.NewVBox(guiLabel(info, false))
 			if lineID != "" {
-				coreRelBtn := widget.NewButton("Release USB/IP to Adapted", func() {
+				coreRelBtn := widget.NewButton("释放 USB/IP 回本机适配模式", func() {
 					ws.runDeviceAction(func(ctx context.Context) error {
 						return ws.comms.ReleaseLineRawModem(ctx, lineID, eqID, cardID)
 					}, "正在通过 Core 释放 USB/IP 穿透…")
@@ -433,89 +649,7 @@ func (ws *windowsDesktopWorkspace) renderDevicesViews(st desktopCommsState, ls *
 	ws.usbipBox.Refresh()
 }
 
-// --- Interactive UI Handlers (Auth, SIM PIN, Local Devices) ---
-
-func (ws *windowsDesktopWorkspace) handleAuthButton() {
-	if ws.comms.Snapshot().Authenticated {
-		ws.launchBG(func(baseCtx context.Context) {
-			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
-			defer cancel()
-			_ = ws.comms.Logout(ctx)
-		})
-		return
-	}
-	ws.showLoginModal()
-}
-
-func (ws *windowsDesktopWorkspace) showLoginModal() {
-	if ws.ctrl == nil || ws.ctrl.window == nil {
-		return
-	}
-	userEntry := widget.NewEntry()
-	userEntry.SetText("admin")
-	passEntry := widget.NewPasswordEntry()
-	rememberChk := widget.NewCheck("记住登录会话（Windows 当前用户 DPAPI 加密）", nil)
-	statusLbl := guiLabel("", false)
-
-	form := widget.NewForm(
-		widget.NewFormItem("操作员用户名", userEntry),
-		widget.NewFormItem("密码", passEntry),
-		widget.NewFormItem("", rememberChk),
-	)
-	var popup dialog.Dialog
-	var inFlight, closed atomic.Bool
-	var submitBtn *widget.Button
-	submitBtn = widget.NewButtonWithIcon("登录", theme.LoginIcon(), func() {
-		if closed.Load() || !inFlight.CompareAndSwap(false, true) {
-			return
-		}
-		u := userEntry.Text
-		p := passEntry.Text
-		rem := rememberChk.Checked
-		passEntry.SetText("")
-		userEntry.Disable()
-		passEntry.Disable()
-		rememberChk.Disable()
-		submitBtn.Disable()
-		statusLbl.SetText("正在登录 Core…")
-		ws.launchBG(func(baseCtx context.Context) {
-			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
-			defer cancel()
-			err := ws.comms.Login(ctx, u, p, rem)
-			doFyneUI(func() {
-				if closed.Load() || ws.closed.Load() || baseCtx.Err() != nil {
-					inFlight.Store(false)
-					return
-				}
-				inFlight.Store(false)
-				if err != nil {
-					userEntry.Enable()
-					passEntry.Enable()
-					rememberChk.Enable()
-					submitBtn.Enable()
-					statusLbl.SetText(err.Error())
-					return
-				}
-				if popup != nil {
-					popup.Hide()
-				}
-			})
-		})
-	})
-	submitBtn.Importance = widget.HighImportance
-	content := container.NewVBox(
-		guiLabel("登录 Core 网关（仅操作员会话，不修改 Agent 凭据）", false),
-		form,
-		statusLbl,
-		container.NewHBox(submitBtn),
-	)
-	popup = dialog.NewCustom("Core 操作员登录", "取消", content, ws.ctrl.window)
-	popup.SetOnClosed(func() {
-		closed.Store(true)
-	})
-	popup.Resize(fyne.NewSize(460, 280))
-	popup.Show()
-}
+// --- Interactive UI Handlers (SIM PIN, Local Devices) ---
 
 func (ws *windowsDesktopWorkspace) showSIMPINModal(cardID, readerName, equipmentID string) {
 	if ws.ctrl == nil || ws.ctrl.window == nil {
@@ -677,6 +811,24 @@ func (ws *windowsDesktopWorkspace) requestSwitchReaderMode(reader localReaderSta
 			ws.selectedESIMReader = reader.ReaderName
 			ws.mu.Unlock()
 			ws.refreshESIMInventoryAsync(reader.ReaderName, false)
+			if reader.CardPresent && ws.getVoWiFiOverridesStore().Snapshot().AutoRegisterOnLocal {
+				ws.refreshLocalStatusNow(ctx)
+				ws.mu.Lock()
+				var updated *localReaderStatus
+				if ws.localStatus != nil {
+					for i := range ws.localStatus.Readers {
+						if ws.localStatus.Readers[i].ReaderName == reader.ReaderName {
+							cp := ws.localStatus.Readers[i]
+							updated = &cp
+							break
+						}
+					}
+				}
+				ws.mu.Unlock()
+				if updated != nil && updated.SharingMode == readerModeLocal && updated.CardPresent {
+					ws.startLocalVoWiFiForReader(*updated)
+				}
+			}
 		}
 		return nil
 	}, msg)
