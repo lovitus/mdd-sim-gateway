@@ -97,6 +97,10 @@ func installGUILogCapture() {
 }
 
 func runGUI(settings config, configPath string) error {
+	return runGUIWithOptions(settings, configPath, guiLaunchOptions{})
+}
+
+func runGUIWithOptions(settings config, configPath string, opts guiLaunchOptions) error {
 	installGUILogCapture()
 	lockScope, _ := explicitOrEnvironmentPath(configPath)
 	if lockScope == "" {
@@ -107,7 +111,9 @@ func runGUI(settings config, configPath string) error {
 	instanceLock, lockErr := acquireGUIInstanceLock(lockScope)
 	if lockErr != nil {
 		if errors.Is(lockErr, errGUIAlreadyRunning) {
-			showGUIAlreadyRunningNotice("MDD Agent GUI 已在运行中，请检查系统托盘或已打开窗口。")
+			if !notifyExistingGUIInstance(opts) {
+				showGUIAlreadyRunningNotice("MDD Agent GUI 已在运行中，请检查系统托盘或已打开窗口。")
+			}
 			return nil
 		}
 		log.Printf("mdd-agent gui instance lock skipped: %v", lockErr)
@@ -115,7 +121,10 @@ func runGUI(settings config, configPath string) error {
 	if instanceLock != nil {
 		defer instanceLock.Close()
 	}
+	return runPlatformGUI(settings, configPath, opts)
+}
 
+func runFyneGUI(settings config, configPath string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

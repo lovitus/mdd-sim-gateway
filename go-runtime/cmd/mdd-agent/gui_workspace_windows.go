@@ -354,6 +354,19 @@ func (ws *windowsDesktopWorkspace) setLocalOps(ops localOpsPipeClient) {
 	ws.mu.Unlock()
 }
 
+func (ws *windowsDesktopWorkspace) getComms() *desktopCommsEngine {
+	if ws == nil {
+		return nil
+	}
+	return ws.comms
+}
+
+func (ws *windowsDesktopWorkspace) onLocalIncomingCall(inc incomingCallItem) {
+	if ws != nil && ws.comms != nil {
+		ws.comms.notifyIncomingCall(inc)
+	}
+}
+
 func (ws *windowsDesktopWorkspace) initWidgets() {
 	ws.operatorChip = guiStatus("未登录（Local-Only）", widget.MediumImportance)
 	ws.operatorChip.Wrapping = fyne.TextWrapOff

@@ -259,14 +259,21 @@ func (e *desktopCommsEngine) markAllSMSReadSilent() bool {
 }
 
 func (e *desktopCommsEngine) notifyIncomingSMS(msg providermessages.Record) {
-	if e.app == nil {
-		return
-	}
 	preview := strings.TrimSpace(msg.Body)
 	if len([]rune(preview)) > 80 {
 		preview = string([]rune(preview)[:80]) + "…"
 	}
-	e.app.SendNotification(fyne.NewNotification("新短信 · "+firstNonEmpty(msg.Sender, msg.LineID), preview))
+	title := "新短信 · " + firstNonEmpty(msg.Sender, msg.LineID)
+	e.mu.Lock()
+	cb := e.onDesktopNotify
+	e.mu.Unlock()
+	if cb != nil {
+		cb("incoming_sms", title, preview)
+	}
+	if e.app == nil {
+		return
+	}
+	e.app.SendNotification(fyne.NewNotification(title, preview))
 }
 
 func sortMessagesDesc(in []providermessages.Record) []providermessages.Record {

@@ -1474,7 +1474,11 @@ func TestWindowsParityRound2ProductionBoundaries(t *testing.T) {
 	_ = writeHelperFrame(h2cW, helperFrameControl, evH4End)
 	h4Wait := time.Now().Add(3 * time.Second)
 	for time.Now().Before(h4Wait) {
-		if _, exists, _ := realCoord.leases.Get("Reader B"); !exists {
+		_, exists, _ := realCoord.leases.Get("Reader B")
+		rt.mu.Lock()
+		pending := rt.state.PendingLeaseConfirmCallID != "" || rt.state.ActiveCall != nil
+		rt.mu.Unlock()
+		if !exists && !pending {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1500,6 +1504,16 @@ func TestWindowsParityRound2ProductionBoundaries(t *testing.T) {
 	rt.mu.Unlock()
 	if l, stillExists, _ := realCoord.leases.Get("Reader B"); stillExists {
 		t.Fatalf("H2/M2 regression: racing call_ended left lingering real lease: %+v", l)
+	}
+	raceWait := time.Now().Add(3 * time.Second)
+	for time.Now().Before(raceWait) {
+		rt.mu.Lock()
+		pending := rt.state.PendingLeaseConfirmCallID != ""
+		rt.mu.Unlock()
+		if !pending {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 
 	// H2/M2 late successful hangup for Call A MUST NOT tear down Call B's active
@@ -1527,7 +1541,11 @@ func TestWindowsParityRound2ProductionBoundaries(t *testing.T) {
 	_ = writeHelperFrame(h2cW, helperFrameControl, evAEnd)
 	waitAClear := time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitAClear) {
-		if _, exists, _ := realCoord.leases.Get("Reader B"); !exists {
+		_, exists, _ := realCoord.leases.Get("Reader B")
+		rt.mu.Lock()
+		pending := rt.state.PendingLeaseConfirmCallID != "" || rt.state.ActiveCall != nil
+		rt.mu.Unlock()
+		if !exists && !pending {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

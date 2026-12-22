@@ -38,17 +38,27 @@ var (
 	ErrInvalidIMEI     = errors.New("IMEI must be 15 digits with a valid Luhn check digit")
 )
 
+type SubscriptionSource struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	NodeCount int    `json:"node_count,omitempty"`
+	LastError string `json:"last_error,omitempty"`
+}
+
 // Profile defines one reusable proxy entry in the client-local proxy pool,
 // matching the WebUI proxy library formats (SOCKS5 form or node URI/JSON).
 type Profile struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Type     string `json:"type"` // "socks5" | "node"
-	Server   string `json:"server,omitempty"`
-	Port     int    `json:"port,omitempty"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-	Value    string `json:"value,omitempty"` // ss://, socks5://, trojan://, vless://, vmess://, or sing-box outbound JSON (1..4 hops)
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Type           string `json:"type"` // "socks5" | "node"
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	Server         string `json:"server,omitempty"`
+	Port           int    `json:"port,omitempty"`
+	Username       string `json:"username,omitempty"`
+	Password       string `json:"password,omitempty"`
+	Value          string `json:"value,omitempty"` // ss://, socks5://, trojan://, vless://, vmess://, or sing-box outbound JSON (1..4 hops)
 }
 
 // CardBinding persists the client-local egress selection ("direct" or Profile.ID)
@@ -73,6 +83,7 @@ type PoolConfig struct {
 	DefaultIMEI    string                 `json:"default_imei,omitempty"`
 	DefaultProxyID string                 `json:"default_proxy_id,omitempty"`
 	Profiles       []Profile              `json:"profiles,omitempty"`
+	Subscriptions  []SubscriptionSource   `json:"subscriptions,omitempty"`
 	CardBindings   map[string]CardBinding `json:"card_bindings,omitempty"` // ICCID/CardID -> CardBinding
 }
 
@@ -82,6 +93,7 @@ func DefaultPoolConfig() PoolConfig {
 		DefaultIMEI:    PresetDefaultIMEI,
 		DefaultProxyID: ModeDirect,
 		Profiles:       []Profile{},
+		Subscriptions:  []SubscriptionSource{},
 		CardBindings:   map[string]CardBinding{},
 	}
 }
@@ -151,6 +163,16 @@ func (c *PoolConfig) Normalize() {
 	for i := range c.Profiles {
 		c.Profiles[i] = c.Profiles[i].Normalized()
 	}
+	if c.Subscriptions == nil {
+		c.Subscriptions = []SubscriptionSource{}
+	}
+	for i := range c.Subscriptions {
+		c.Subscriptions[i].ID = strings.TrimSpace(c.Subscriptions[i].ID)
+		c.Subscriptions[i].Name = strings.TrimSpace(c.Subscriptions[i].Name)
+		c.Subscriptions[i].URL = strings.TrimSpace(c.Subscriptions[i].URL)
+		c.Subscriptions[i].UpdatedAt = strings.TrimSpace(c.Subscriptions[i].UpdatedAt)
+		c.Subscriptions[i].LastError = strings.TrimSpace(c.Subscriptions[i].LastError)
+	}
 }
 
 func normalizeProxyID(id string) string {
@@ -179,9 +201,11 @@ func (c PoolConfig) Clone() PoolConfig {
 		DefaultIMEI:    c.DefaultIMEI,
 		DefaultProxyID: c.DefaultProxyID,
 		Profiles:       make([]Profile, len(c.Profiles)),
+		Subscriptions:  make([]SubscriptionSource, len(c.Subscriptions)),
 		CardBindings:   make(map[string]CardBinding, len(c.CardBindings)),
 	}
 	copy(out.Profiles, c.Profiles)
+	copy(out.Subscriptions, c.Subscriptions)
 	for k, v := range c.CardBindings {
 		out.CardBindings[k] = v
 	}
@@ -407,6 +431,7 @@ func (p Profile) Normalized() Profile {
 	p.ID = strings.TrimSpace(p.ID)
 	p.Name = strings.TrimSpace(p.Name)
 	p.Type = strings.ToLower(strings.TrimSpace(p.Type))
+	p.SubscriptionID = strings.TrimSpace(p.SubscriptionID)
 	p.Server = strings.TrimSpace(p.Server)
 	p.Username = strings.TrimSpace(p.Username)
 	p.Value = strings.TrimSpace(p.Value)

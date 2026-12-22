@@ -91,6 +91,11 @@ type modemProberOptions struct {
 	RecoveryOnly   bool
 }
 
+type guiLaunchOptions struct {
+	UI        string
+	Minimized bool
+}
+
 func main() {
 	arguments := os.Args[1:]
 	if len(arguments) == 0 {
@@ -98,6 +103,10 @@ func main() {
 			arguments = []string{command}
 		} else if interactiveTerminal(os.Stdin) {
 			arguments = []string{"run"}
+		}
+	} else if strings.HasPrefix(arguments[0], "-") {
+		if command := defaultLaunchCommand(); command == "gui" {
+			arguments = append([]string{"gui"}, arguments...)
 		}
 	}
 	if len(arguments) == 0 {
@@ -163,8 +172,14 @@ func main() {
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	var statusSummary *bool
+	var guiUI *string
+	var guiMinimized *bool
 	if command == "status" {
 		statusSummary = flags.Bool("summary", false, "print human-readable status summary")
+	}
+	if command == "gui" {
+		guiUI = flags.String("ui", "", "desktop UI shell (webview2 or fyne)")
+		guiMinimized = flags.Bool("minimized", false, "start resident in system tray without creating the UI window until opened")
 	}
 	requested, flagArguments, err := explicitConfigPath(arguments[1:])
 	if err != nil {
@@ -187,7 +202,14 @@ func main() {
 		return
 	}
 	if command == "gui" {
-		if err := runGUI(config{}, requested); err != nil {
+		opts := guiLaunchOptions{}
+		if guiUI != nil {
+			opts.UI = strings.ToLower(strings.TrimSpace(*guiUI))
+		}
+		if guiMinimized != nil {
+			opts.Minimized = *guiMinimized
+		}
+		if err := runGUIWithOptions(config{}, requested, opts); err != nil {
 			fatalf("gui: %v", err)
 		}
 		return

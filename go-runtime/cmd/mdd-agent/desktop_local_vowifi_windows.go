@@ -731,10 +731,28 @@ var (
 	errLocalCallBlocksLifecycle   = errors.New("当前存在进行中或未确认挂断的本机通话，已拒绝停止或重建 VoWiFi 引擎")
 )
 
+// localVoWiFiHost decouples localVoWiFiManager from the Fyne UI workspace so
+// both the WebView2 resident desktop core and the legacy Fyne fallback share one
+// authoritative local VoWiFi engine.
+type localVoWiFiHost interface {
+	getLocalOps() localOpsPipeClient
+	baseCtx() context.Context
+	scheduleRender()
+	setCallStatus(string)
+	getProxyPoolStore() *dpapiProxyPoolStore
+	getVoWiFiOverridesStore() *dpapiVoWiFiOverridesStore
+	getLocalJournalsStore() *dpapiLocalJournalsStore
+	getAttentionStore() *dpapiAttentionStore
+	dispatchLocalFaultAlert(readerName, code, detail string)
+	dispatchDesktopNotification(ev desktopNotifyEvent)
+	getComms() *desktopCommsEngine
+	onLocalIncomingCall(inc incomingCallItem)
+}
+
 // localVoWiFiManager supervises client-local standalone VoWiFi sessions for
 // readers switched into local exclusive mode.
 type localVoWiFiManager struct {
-	ws *windowsDesktopWorkspace
+	ws localVoWiFiHost
 
 	mu        sync.Mutex
 	sessions  map[string]*localVoWiFiRuntime // keyed by readerName
@@ -799,7 +817,7 @@ func (rt *localVoWiFiRuntime) isCallTerminatedLocked(instID uint64, callID strin
 	return ok && termInst == instID
 }
 
-func newLocalVoWiFiManager(ws *windowsDesktopWorkspace) *localVoWiFiManager {
+func newLocalVoWiFiManager(ws localVoWiFiHost) *localVoWiFiManager {
 	return &localVoWiFiManager{
 		ws:        ws,
 		sessions:  make(map[string]*localVoWiFiRuntime),
@@ -2020,9 +2038,7 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 		}
 		rt.state.IncomingCall = &inc
 		rt.mu.Unlock()
-		if m.ws.comms != nil {
-			m.ws.comms.notifyIncomingCall(inc)
-		}
+		m.ws.onLocalIncomingCall(inc)
 
 	case "call_ending_unknown":
 		// Unconfirmed termination: NEVER treat as confirmed ended, NEVER clear
@@ -2204,8 +2220,8 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 		threadKey := conversationThreadKey("local", rt.lineID, smsICCID, "vowifi", firstNonEmpty(ev.Sender, "unknown"))
 		added, attErr := m.ws.getAttentionStore().RecordIncomingSMS("local", rec.EventID, threadKey)
 		if attErr == nil && added {
-			if m.ws.comms != nil {
-				m.ws.comms.notifyIncomingSMS(rec)
+			if comms := m.ws.getComms(); comms != nil {
+				comms.notifyIncomingSMS(rec)
 			}
 			m.ws.dispatchDesktopNotification(desktopNotifyEvent{
 				DedupKey: "local:sms:" + rec.EventID,
@@ -2223,14 +2239,18 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 }
 
 func (m *localVoWiFiManager) openLocalAudio(rt *localVoWiFiRuntime) (desktopmedia.AudioDevice, error) {
-	factory := m.ws.comms.getAudioFactory()
+	comms := m.ws.getComms()
+	if comms == nil {
+		return nil, errors.New("本机音频设备不可用")
+	}
+	factory := comms.getAudioFactory()
 	if factory == nil {
 		return nil, errors.New("本机音频设备不可用")
 	}
-	m.ws.comms.mu.Lock()
-	playID := m.ws.comms.selectedPlayback
-	capID := m.ws.comms.selectedCapture
-	m.ws.comms.mu.Unlock()
+	comms.mu.Lock()
+	playID := comms.selectedPlayback
+	capID := comms.selectedCapture
+	comms.mu.Unlock()
 	dev, err := factory.OpenDuplex(playID, capID)
 	if err != nil {
 		return nil, err

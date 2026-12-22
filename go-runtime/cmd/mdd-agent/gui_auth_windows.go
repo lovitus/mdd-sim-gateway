@@ -107,6 +107,30 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 	var inFlight, closed atomic.Bool
 	var submitBtn, cancelBtn, pasteBtn, probeBtn, fromSvcBtn, forgetBtn *widget.Button
 
+	autoDiscoverUsername := func(rawURL, tlsMode, tlsPin string) {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			return
+		}
+		ws.launchBG(func(baseCtx context.Context) {
+			ctx, cancel := context.WithTimeout(baseCtx, 6*time.Second)
+			defer cancel()
+			discovered, _, err := ws.comms.ProbeAccountUsername(ctx, rawURL, tlsMode, tlsPin)
+			if err != nil || discovered == "" {
+				return
+			}
+			doFyneUI(func() {
+				if closed.Load() || ws.closed.Load() || baseCtx.Err() != nil {
+					return
+				}
+				cur := strings.TrimSpace(userEntry.Text)
+				if cur == "" || strings.EqualFold(cur, "admin") {
+					userEntry.SetText(discovered)
+				}
+			})
+		})
+	}
+
 	setBusy := func(busy bool) {
 		if busy {
 			urlEntry.Disable()
@@ -172,6 +196,7 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 					(remember && persistWarn != "" && !strings.Contains(persistWarn, "证书指纹仅本次会话生效"))
 				if shouldShowPersistModal {
 					setBusy(false)
+					passEntry.SetText("")
 					rememberChk.SetChecked(false)
 					statusLbl.SetText(persistWarn)
 					ws.showDPAPIPersistFailureModal(persistWarn, func() {
@@ -181,6 +206,7 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 					})
 					return
 				}
+				passEntry.SetText("")
 				if popup != nil {
 					popup.Hide()
 				}
@@ -220,7 +246,6 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 		svcBase, _, _, _ := pintls.ParseOriginURL(ws.ctrl.settings.Agent.ServerURL)
 		markOverride := svcBase == "" || !strings.EqualFold(svcBase, baseURL) || strings.TrimSpace(manualPin) != ""
 
-		passEntry.SetText("")
 		setBusy(true)
 
 		if !secure {
@@ -342,10 +367,12 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 			pinEntry.SetText(parsedPin)
 			tlsPolicySel.SetSelected(loginTLSPolicyAutoPin)
 			pinEntry.Enable()
+			autoDiscoverUsername(parsedURL, "pin", parsedPin)
 		} else if parsedMode == "system" {
 			pinEntry.SetText("")
 			tlsPolicySel.SetSelected(loginTLSPolicySystemCA)
 			pinEntry.Disable()
+			autoDiscoverUsername(parsedURL, "system", "")
 		}
 		statusLbl.SetText("已从剪贴板填入 Core 地址与证书指纹（不修改本机 Agent 服务凭据）")
 	})
@@ -410,6 +437,7 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 					tlsPolicySel.SetSelected(loginTLSPolicyAutoPin)
 					pinEntry.Enable()
 					statusLbl.SetText("已确认并固定叶证书 SHA-256 指纹，请点击登录")
+					autoDiscoverUsername(baseURL, "pin", probe.LeafSHA256)
 				})
 			})
 		})
@@ -489,6 +517,13 @@ func (ws *windowsDesktopWorkspace) showLoginModal() {
 	})
 	popup.Resize(fyne.NewSize(590, 480))
 	popup.Show()
+	if strings.TrimSpace(defURL) != "" {
+		if strings.EqualFold(strings.TrimSpace(defTLSMode), "system") {
+			autoDiscoverUsername(defURL, "system", "")
+		} else if strings.TrimSpace(defPin) != "" {
+			autoDiscoverUsername(defURL, "pin", defPin)
+		}
+	}
 }
 
 func (ws *windowsDesktopWorkspace) showCertTrustConfirmModal(probe CertProbeResult, previousPin string, onDecision func(approved bool)) {

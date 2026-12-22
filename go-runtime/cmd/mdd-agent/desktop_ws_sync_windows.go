@@ -630,14 +630,22 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 }
 
 func (e *desktopCommsEngine) notifyIncomingCall(call incomingCallItem) {
-	if e.app == nil {
-		return
-	}
 	modeLabel := "VoWiFi"
 	if call.Mode == "cellular" {
 		modeLabel = "蜂窝"
 	}
-	e.app.SendNotification(fyne.NewNotification("来电 · "+modeLabel, fmt.Sprintf("%s (%s)", call.Caller, call.LineName)))
+	title := "来电 · " + modeLabel
+	body := fmt.Sprintf("%s (%s)", call.Caller, call.LineName)
+	e.mu.Lock()
+	cb := e.onDesktopNotify
+	e.mu.Unlock()
+	if cb != nil {
+		cb("incoming_call", title, body)
+	}
+	if e.app == nil {
+		return
+	}
+	e.app.SendNotification(fyne.NewNotification(title, body))
 }
 
 // --- sameRows Equality Checks (zero idle scroll thrashing / zero idle disk writes) ---

@@ -271,3 +271,111 @@ func (s *dpapiProxyPoolStore) ProbeProfile(ctx context.Context, p clientproxy.Pr
 	}
 	return clientproxy.TestProfile(ctx, p, opts)
 }
+
+func (s *dpapiProxyPoolStore) ProbeAllProfiles(ctx context.Context, checkExit bool) (map[string]clientproxy.TestResult, error) {
+	snap, err := s.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	opts := clientproxy.ProbeOptions{CheckExit: checkExit}
+	if s != nil && s.probeOpts != nil {
+		opts = *s.probeOpts
+	}
+	return clientproxy.TestProfilesBatch(ctx, snap.Profiles, opts, 4), nil
+}
+
+func (s *dpapiProxyPoolStore) ImportBatch(raw string, asChain bool, customName string) (added int, updated int, skipped int, err error) {
+	if s == nil {
+		return 0, 0, 0, errors.New("local proxy pool store unavailable")
+	}
+	if asChain {
+		p := clientproxy.Profile{
+			Name:  strings.TrimSpace(customName),
+			Type:  clientproxy.ProfileTypeNode,
+			Value: strings.TrimSpace(raw),
+		}
+		if _, err := s.UpsertProfile(p); err != nil {
+			return 0, 0, 0, err
+		}
+		return 1, 0, 0, nil
+	}
+	profiles, skipCnt, parseErr := clientproxy.ParseBatchAndSubscriptionPayload([]byte(raw), "", strings.TrimSpace(customName))
+	if parseErr != nil {
+		return 0, 0, skipCnt, parseErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return 0, 0, skipCnt, err
+	}
+	next := s.cached.Clone()
+	addCnt, updCnt, impErr := next.ImportBatchProfiles(profiles)
+	if impErr != nil {
+		return 0, 0, skipCnt, impErr
+	}
+	if err := s.commitLocked(next); err != nil {
+		return 0, 0, skipCnt, err
+	}
+	return addCnt, updCnt, skipCnt, nil
+}
+
+func (s *dpapiProxyPoolStore) UpsertAndSyncSubscription(ctx context.Context, sub clientproxy.SubscriptionSource, dialViaProxyID string) (clientproxy.SubscriptionSource, int, error) {
+	if s == nil {
+		return clientproxy.SubscriptionSource{}, 0, errors.New("local proxy pool store unavailable")
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		return clientproxy.SubscriptionSource{}, 0, err
+	}
+	var dialVia *clientproxy.Profile
+	if pid := strings.TrimSpace(dialViaProxyID); pid != "" && !strings.EqualFold(pid, clientproxy.ModeDirect) {
+		p, ok := snap.FindProfile(pid)
+		if !ok {
+			return clientproxy.SubscriptionSource{}, 0, clientproxy.ErrProfileNotFound
+		}
+		dialVia = p
+	}
+	opts := clientproxy.ProbeOptions{}
+	if s.probeOpts != nil {
+		opts = *s.probeOpts
+	}
+	payload, fetchErr := clientproxy.FetchSubscriptionPayload(ctx, sub.URL, dialVia, opts)
+	if fetchErr != nil {
+		return clientproxy.SubscriptionSource{}, 0, fetchErr
+	}
+	profiles, skipped, parseErr := clientproxy.ParseBatchAndSubscriptionPayload(payload, sub.ID, "")
+	if parseErr != nil {
+		return clientproxy.SubscriptionSource{}, skipped, parseErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return clientproxy.SubscriptionSource{}, skipped, err
+	}
+	next := s.cached.Clone()
+	savedSub, syncErr := next.SyncSubscription(sub, profiles)
+	if syncErr != nil {
+		return clientproxy.SubscriptionSource{}, skipped, syncErr
+	}
+	if err := s.commitLocked(next); err != nil {
+		return clientproxy.SubscriptionSource{}, skipped, err
+	}
+	return savedSub, skipped, nil
+}
+
+func (s *dpapiProxyPoolStore) DeleteSubscription(subID string) (removedNodes int, keptBound int, err error) {
+	if s == nil {
+		return 0, 0, errors.New("local proxy pool store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return 0, 0, err
+	}
+	next := s.cached.Clone()
+	rem, kept := next.DeleteSubscription(subID)
+	if err := s.commitLocked(next); err != nil {
+		return 0, 0, err
+	}
+	return rem, kept, nil
+}

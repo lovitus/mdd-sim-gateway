@@ -117,6 +117,9 @@ func (e *coreAPIError) Error() string {
 	if e.Code != "" {
 		return fmt.Sprintf("HTTP %d (%s)", e.Status, e.Code)
 	}
+	if e.Detail != "" {
+		return fmt.Sprintf("HTTP %d: %s", e.Status, e.Detail)
+	}
 	return fmt.Sprintf("HTTP %d", e.Status)
 }
 
@@ -621,6 +624,72 @@ func (e *desktopCommsEngine) RestoreSavedSession(ctx context.Context) error {
 	e.mu.Unlock()
 	e.activateSessionWithPauseGuarded(user, tok, csrf, rec.StreamPaused, &myOpGen)
 	return nil
+}
+
+// ProbeAccountUsername queries Core's public GET /api/auth/status endpoint
+// using an isolated TLS-verified client (sending zero credentials and never
+// mutating active session state) to auto-discover Core's configured operator
+// username just like the Web UI login screen.
+func (e *desktopCommsEngine) ProbeAccountUsername(ctx context.Context, rawURL, tlsMode, tlsPin string) (username string, configured bool, err error) {
+	baseURL, origin, secure, urlErr := pintls.ParseOriginURL(rawURL)
+	if urlErr != nil {
+		return "", false, urlErr
+	}
+	mode := strings.ToLower(strings.TrimSpace(tlsMode))
+	pin := strings.TrimSpace(tlsPin)
+	if secure {
+		switch mode {
+		case "system":
+			pin = ""
+		case "", "pin":
+			if pin == "" {
+				pin = e.TrustedPinForOrigin(origin)
+			}
+			norm, normErr := pintls.NormalizePin(pin)
+			if normErr != nil {
+				return "", false, normErr
+			}
+			mode = "pin"
+			pin = norm
+		default:
+			return "", false, fmt.Errorf("unsupported TLS mode %q", mode)
+		}
+	} else {
+		mode = ""
+		pin = ""
+	}
+	client, _, _, _, clientErr := pintls.NewOriginHTTPClient(baseURL, mode, pin, 8*time.Second)
+	if clientErr != nil {
+		return "", false, clientErr
+	}
+	defer client.CloseIdleConnections()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/auth/status", nil)
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("Origin", origin)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		return "", false, parseCoreError(resp.StatusCode, raw)
+	}
+	var out struct {
+		Configured bool   `json:"configured"`
+		Username   string `json:"username"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<10)).Decode(&out); err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(out.Username), out.Configured, nil
 }
 
 func (e *desktopCommsEngine) Login(ctx context.Context, username, password string, remember bool) error {

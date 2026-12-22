@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -119,6 +120,56 @@ func TestProfile(ctx context.Context, profile Profile, opts ProbeOptions) TestRe
 		res.ExitCountry = loc
 	}
 	return res
+}
+
+// TestProfilesBatch probes multiple proxy profiles concurrently with a bounded
+// worker pool (default concurrency 4, max 8) and returns results keyed by ID.
+func TestProfilesBatch(ctx context.Context, profiles []Profile, opts ProbeOptions, concurrency int) map[string]TestResult {
+	results := make(map[string]TestResult, len(profiles))
+	if len(profiles) == 0 {
+		return results
+	}
+	if concurrency <= 0 {
+		concurrency = 4
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
+	if concurrency > len(profiles) {
+		concurrency = len(profiles)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	jobs := make(chan Profile, len(profiles))
+	for _, p := range profiles {
+		jobs <- p
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for prof := range jobs {
+				if ctx.Err() != nil {
+					mu.Lock()
+					results[prof.ID] = TestResult{OK: false, Error: "probe cancelled"}
+					mu.Unlock()
+					continue
+				}
+				res := TestProfile(ctx, prof, opts)
+				mu.Lock()
+				results[prof.ID] = res
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return results
 }
 
 func socks5TCPDNSProbe(ctx context.Context, proxyURL, dnsServer, qname string) error {
@@ -434,7 +485,13 @@ func scrubError(err error, p Profile) string {
 		return ""
 	}
 	msg := err.Error()
-	for _, secret := range []string{p.Password, p.Username, p.Value} {
+	secrets := []string{p.Password, p.Username, p.Value}
+	if hops, _, hErr := parseProfileHops(p); hErr == nil {
+		for _, h := range hops {
+			secrets = append(secrets, h.Password, h.Username, h.UUID)
+		}
+	}
+	for _, secret := range secrets {
 		secret = strings.TrimSpace(secret)
 		if len(secret) >= 3 {
 			msg = strings.ReplaceAll(msg, secret, "[redacted]")

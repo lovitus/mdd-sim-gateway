@@ -228,6 +228,7 @@ type desktopCommsEngine struct {
 
 	deltaRefreshSem  chan struct{}
 	onStateChange    func()
+	onDesktopNotify  func(kind, title, body string)
 	onCoreNewSMS     func(coreNotifyScope, providermessages.Record)
 	onCoreIncoming   func(coreNotifyScope, []incomingCallItem)
 	onCoreAuthChange func(coreNotifyScope)
@@ -718,6 +719,12 @@ func (e *desktopCommsEngine) RefreshNow(ctx context.Context) error {
 func (e *desktopCommsEngine) SetOnChange(fn func()) {
 	e.mu.Lock()
 	e.onStateChange = fn
+	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) SetOnDesktopNotify(fn func(kind, title, body string)) {
+	e.mu.Lock()
+	e.onDesktopNotify = fn
 	e.mu.Unlock()
 }
 

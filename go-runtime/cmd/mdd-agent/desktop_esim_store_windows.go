@@ -52,6 +52,7 @@ type localESIMReplayIntent struct {
 type localESIMDownloadReceipt struct {
 	OperationID         string    `json:"operation_id"`
 	ReaderName          string    `json:"reader_name"`
+	OwnershipGeneration uint64    `json:"ownership_generation,omitempty"`
 	EID                 string    `json:"eid"`
 	SMDPAddress         string    `json:"smdp_address,omitempty"`
 	State               string    `json:"state"` // "queued" | "running" | "completed" | "failed" | "canceled" | "uncertain"
@@ -410,9 +411,22 @@ func (s *dpapiESIMStore) UpsertReplayIntent(intent localESIMReplayIntent) error 
 		intent.CreatedAt = now
 	}
 	intent.UpdatedAt = now
+	var prevCopy *localESIMReplayIntent
+	if prev, ok := s.state.ReplayIntents[opID]; ok && prev != nil {
+		p := *prev
+		prevCopy = &p
+	}
 	cp := intent
 	s.state.ReplayIntents[opID] = &cp
-	return s.commitLocked()
+	if err := s.commitLocked(); err != nil {
+		if prevCopy != nil {
+			s.state.ReplayIntents[opID] = prevCopy
+		} else {
+			delete(s.state.ReplayIntents, opID)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *dpapiESIMStore) HasUnresolvedReplayIntent(eid string, seq int64, payloadSHA, receiver string) bool {
@@ -508,14 +522,63 @@ func (s *dpapiESIMStore) UpsertDownloadReceipt(receipt localESIMDownloadReceipt)
 		if receipt.ServiceProviderName == "" {
 			receipt.ServiceProviderName = existing.ServiceProviderName
 		}
+		if receipt.OwnershipGeneration == 0 && existing.OwnershipGeneration > 0 {
+			receipt.OwnershipGeneration = existing.OwnershipGeneration
+		}
 	}
 	if receipt.StartedAt.IsZero() {
 		receipt.StartedAt = now
 	}
 	receipt.UpdatedAt = now
+	var prevCopy *localESIMDownloadReceipt
+	if prev, ok := s.state.DownloadReceipts[opID]; ok && prev != nil {
+		p := *prev
+		prevCopy = &p
+	}
 	cp := receipt
 	s.state.DownloadReceipts[opID] = &cp
-	return s.commitLocked()
+	if err := s.commitLocked(); err != nil {
+		if prevCopy != nil {
+			s.state.DownloadReceipts[opID] = prevCopy
+		} else {
+			delete(s.state.DownloadReceipts, opID)
+		}
+		return err
+	}
+	return nil
+}
+
+func isUnresolvedESIMDownloadReceiptState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "completed", "failed", "canceled", "cancelled":
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *dpapiESIMStore) HasUnresolvedDownloadReceipt(eid string) (string, bool, error) {
+	if s == nil {
+		return "", true, errors.New("local eSIM store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return "", true, err
+	}
+	wantEID := strings.ToUpper(strings.TrimSpace(eid))
+	for _, r := range s.state.DownloadReceipts {
+		if r == nil {
+			continue
+		}
+		if wantEID != "" && !strings.EqualFold(strings.TrimSpace(r.EID), wantEID) {
+			continue
+		}
+		if isUnresolvedESIMDownloadReceiptState(r.State) {
+			return r.OperationID, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 func (s *dpapiESIMStore) ListDownloadReceiptsByEID(eid string) ([]localESIMDownloadReceipt, error) {

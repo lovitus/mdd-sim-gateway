@@ -282,8 +282,8 @@ fi
 	# The headless service intentionally links sing-box: it owns the SM-DP+
 	# proxy bridge for accepted eSIM downloads so quitting the GUI never severs
 	# the proxy path (H7). GUI/audio stacks and AGPL vowifi-go stay excluded.
-	if CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go list -deps -tags="$windows_usbip_tags" ./cmd/mdd-agent | grep -Eq 'github\.com/gen2brain/malgo|fyne\.io/fyne/v2|github\.com/lovitus/mdd-sim-gateway/providers/vowifi-go|github\.com/boa-z/vowifi-go'; then
-		printf '%s\n' "CGO_ENABLED=0 mdd-agent.exe unexpectedly depends on malgo, Fyne, or vowifi-go" >&2
+	if CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go list -deps -tags="$windows_usbip_tags" ./cmd/mdd-agent | grep -Eq 'github\.com/gen2brain/malgo|fyne\.io/fyne/v2|github\.com/jchv/go-webview2|github\.com/lovitus/mdd-sim-gateway/providers/vowifi-go|github\.com/boa-z/vowifi-go'; then
+		printf '%s\n' "CGO_ENABLED=0 mdd-agent.exe unexpectedly depends on malgo, Fyne, go-webview2, or vowifi-go" >&2
 		exit 1
 	fi
 	if ! CGO_ENABLED=0 GOOS=windows GOARCH="$architecture" go list -deps -tags="$windows_usbip_tags" ./cmd/mdd-agent | grep -Fxq 'github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy'; then

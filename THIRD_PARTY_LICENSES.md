@@ -28,6 +28,7 @@ used here as proof of license compliance.
 | Tailwind CSS | Web interface styling | MIT | https://github.com/tailwindlabs/tailwindcss |
 | Twemoji Mozilla | Bundled color Emoji font used for country flags in proxy node names | Apache-2.0 (font tooling/code); Twemoji artwork CC-BY-4.0 | https://github.com/mozilla/twemoji-colr |
 | gen2brain/malgo / miniaudio | Native capture/playback backend for the Agent call-audio helper and Windows desktop GUI audio (`//go:build gui && windows` in `go-runtime/go.mod`, excluded from `CGO_ENABLED=0` CLI/service builds) | Unlicense / public-domain-compatible | https://github.com/gen2brain/malgo |
+| jchv/go-webview2 (`v0.0.0-20260205173254-56598839c808`) / jchv/go-winloader | On-demand Windows Evergreen WebView2 host (`//go:build gui && windows` only; excluded from `CGO_ENABLED=0` CLI/service builds and macOS GUI; loads `WebView2Loader.dll` in-memory without adding non-system static PE DLL imports) | MIT; ISC | https://github.com/jchv/go-webview2 ; https://github.com/jchv/go-winloader |
 | opencore-amr (`0.1.6`) / vo-amrwbenc (`0.1.3`) | cgo AMR-NB and AMR-WB media codecs statically linked into Linux `mdd-vowifi` and Windows `mdd-local-vowifi-helper.exe` | Apache-2.0 | https://sourceforge.net/projects/opencore-amr/ |
 | mobile-broadband-provider-info | Embedded APN advisory data; dedication retained in XML | Public domain | https://gitlab.gnome.org/GNOME/mobile-broadband-provider-info |
 
@@ -110,13 +111,13 @@ Because `libmddmobile.so` combines `AGPL-3.0-only` (`providers/vowifi-go/**`), `
 retain the full `GPL-3.0-only` / `AGPL-3.0-only` notices, `providers/vowifi-go/LICENSE-NOTICE.md`, `euicc-go` MIT
 notices, and corresponding source availability for the exact release commit.
 
-### Windows desktop GUI audio and local proxy pool (`github.com/gen2brain/malgo`, `github.com/sagernet/sing-box`)
+### Windows desktop GUI audio, on-demand WebView2 host, and local proxy pool (`github.com/gen2brain/malgo`, `github.com/jchv/go-webview2`, `github.com/sagernet/sing-box`)
 
-`go-runtime/go.mod` includes `github.com/gen2brain/malgo` (`Unlicense`) and `github.com/sagernet/sing-box`
+`go-runtime/go.mod` includes `github.com/gen2brain/malgo` (`Unlicense`), `github.com/jchv/go-webview2` (`MIT`, with `github.com/jchv/go-winloader` `ISC`), and `github.com/sagernet/sing-box`
 (`GPL-3.0-or-later`), imported exclusively behind `//go:build gui && windows`
-(`go-runtime/cmd/mdd-agent/desktop_audio_windows.go` and `desktop_proxypool_windows.go`) for Windows WASAPI desktop
-softphone capture/playback and DPAPI-persisted client-local proxy pools. `CGO_ENABLED=0` CLI/service builds of
-`mdd-agent` and macOS `//go:build gui && darwin` builds do not import `malgo`, `clientproxy`, or `sing-box`.
+(`go-runtime/cmd/mdd-agent/desktop_audio_windows.go`, `webview2_host_windows.go`, and `desktop_proxypool_windows.go`) for Windows WASAPI desktop
+softphone capture/playback, on-demand WebView2 UI hosting, and DPAPI-persisted client-local proxy pools. `CGO_ENABLED=0` CLI/service builds of
+`mdd-agent` and macOS `//go:build gui && darwin` builds do not import `malgo`, `go-webview2`, `clientproxy`, or `sing-box`.
 `go-runtime/release/build-windows-agent.sh` packages curated `sagernet-*-GPL-3.0-or-later.txt` notices alongside
 `go-licenses save`.
 

@@ -582,6 +582,33 @@ jobs:
           if ($exit -ne 0 -or $missing.Count -ne 0 -or $bad.Count -ne 0) { $output | Write-Output; throw "Windows parity behavioral journey failed or incomplete (passed=$($passed.Count)/$($required.Count), missing=$($missing -join ','), bad=$($bad.Count))" }
           Write-Output "Windows parity behavioral journey: passed=$($passed.Count)/$($required.Count), failed=0, skipped=0"
 
+      - name: Test Windows WebView2 on-demand lifecycle and bridge contracts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:CGO_ENABLED = '1'
+          $env:MDD_REQUIRE_WEBVIEW2_LIFECYCLE_TEST = '1'
+          $required = @(
+            'TestDesktopBridgeRedactsProxyCredentialsAndPreservesBlankSecrets',
+            'TestDesktopBridgeEnforcesBootstrapGateFailClosed',
+            'TestDesktopBridgeRejectsGETOnAllActionRoutes',
+            'TestDesktopBridgeStandaloneSetupAllowsRemoteCoreLoginWithoutLocalHardware',
+            'TestDesktopCoreUpsertProxyProfileFailsClosedOnTransientSnapshotError',
+            'TestDesktopCoreLocalESIMPersistenceFailureFailsClosed',
+            'TestDesktopCoreLocalESIMReplayRequiresExactArchiveSHA256',
+            'TestDesktopCoreLocalESIMDownloadPostDispatchReceiptFailureRecoveryAndDuplicateBlock',
+            'TestWebView2HostOpenReleaseReopenLifecycle'
+          )
+          $output = & go -C go-runtime test -tags gui -count=1 -timeout 3m -json ./cmd/mdd-agent -run '^(TestDesktopBridge|TestDesktopCore|TestWebView2HostOpenReleaseReopenLifecycle)' 2>&1
+          $exit = $LASTEXITCODE
+          $events = @($output | ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} })
+          $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -in $required })
+          $missing = @($required | Where-Object { $name = $_; -not ($passed | Where-Object { $_.Test -eq $name }) })
+          $bad = @($events | Where-Object { $_.Action -in @('fail', 'skip') })
+          if ($exit -ne 0 -or $missing.Count -ne 0 -or $bad.Count -ne 0) { $output | Write-Output; throw "Windows WebView2 lifecycle/bridge tests failed or skipped (passed=$($passed.Count)/$($required.Count), missing=$($missing -join ','), bad=$($bad.Count))" }
+          Write-Output "Windows WebView2 lifecycle/bridge tests: passed=$($passed.Count)/$($required.Count), failed=0, skipped=0"
+
   validate-provider:
     name: Validate VoWiFi Provider
     runs-on: ubuntu-latest
