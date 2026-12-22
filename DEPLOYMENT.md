@@ -196,7 +196,17 @@ server {
 
 ---
 
-## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 定向升级回执）
+## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 / 2026-12-22 定向升级回执）
+
+- **Windows 桌面端纯 Win32 托盘 + 按需 WebView2 重构与完整本地代理池定向升级回执（2026-12-22，客户端增量批次）**：
+  - 源码：`76652be14bbf7d36536a50205810a60b8934d983`（tree `33d23d66f9bda79a23d81716ecba9fd78864267c`；Hosted CI `go-runtime.yml` 运行 `51041403085` 12/12 全绿，并在 `windows-latest` 强制开启 `MDD_REQUIRE_WEBVIEW2_LIFECYCLE_TEST=1` 实跑 WebView2 打开/释放/重开与桥接/全流程测试；固定独立 Codex 评审第 6 轮终审返回 `APPROVE`、`0` 残余项）。本批仅升级 Windows AMD64 客户端与本机 VoWiFi helper，Linux amd64 网关服务端保持 `1bc137130351` 零改动零重启，公开 `Latest` 发布基线仍为 `v2.3.0`。
+  - 定向部署校验产物 SHA-256（工作流 `51041403085`，`version=2.3.0` / `build=781` / `source_tree=clean`）：
+    - `MDD-Agent-Windows-amd64.tar.gz`：`d36c79e8a42ac1dcda7a01544e3ee7d97d9d4edf055bcb6857c8c5bc6321cf8d`
+    - `mdd-agent.exe`：`a42dabb6168d30a925cea737b6bb66d2b019262d7658c397078e8ffe489267a4`
+    - `MDD Agent.exe`：`a8d0fd2a78303b68470c7e7beebc527b8995aa0a21c200b792828b4e14e97e72`
+    - `mdd-local-vowifi-helper.exe`：`6310d1ff782e3990d5689af9f1cdf52a9c035540c3051cecd04303f21a4189ef`
+  - **Windows AMD64 主机升级与零残留 WebView2 生命周期实机核验**：通过 `install-windows-agent.ps1` 预检并升级至 `76652be14bbf7d36536a50205810a60b8934d983`（保留回滚指针指向 `694c2e38de107789b65c7489ae9643e968196dec`，既有 `config.json` SHA-256、`%APPDATA%\MDD\` DPAPI 文件及用户升级前已持久化的 `reader-modes.json` 本机模式保持不变）；`MDDAgent` 服务正常运行并重连至 Core（`/v1/agents` 回读 `build_version=76652be14bbf7d36536a50205810a60b8934d983`、`reader_condition=ready`、`modem_condition=ready`，本机 `mdd-agent status` 识别在位读卡器与 SIM，Core 侧其余 2 条在线共享英国 VoWiFi 线路保持 `ims_registered=true` / `200 OK`、`0` 活跃通话）；实机复验 `mdd-local-vowifi-helper.exe -selftest-codecs` 4/4 通过、`mdd-agent.exe capabilities` 6/6 为 `true`。在交互会话（Session 1）完成全链路零进程按需释放实机取证：① 冷启动 `MDD Agent.exe gui -minimized` 驻留托盘工作集 `38.8 MB`（较旧版 Fyne 隐藏托盘 `219.5 MB` 降低约 `82%`），`0` 个子 `msedgewebview2.exe` 进程、`0` 个回环监听端口、`0` 主窗口；② 首次单实例唤醒创建 `MDDAgentWebView2Window`（`23.4 MB` 宿主 + `6` 个临时 `msedgewebview2.exe` 共 `174.3 MB`、`1` 个临时回环监听端口），经 `PrintWindow(PW_RENDERFULLCONTENT)` 截屏视觉核验 `1280×860` 概览工作台清晰渲染在位读卡器（`Local` 模式）、自动预置默认 15 位 IMEI、WFP Fail-Closed 隔离状态与 `Go 堆内存 3.4 MB / 活跃界面订阅 1`；③ 发送 `WM_CLOSE` 关闭至托盘后，同 PID 常驻工作集降至 `24.5 MB`（降幅约 `89%`），子 `msedgewebview2.exe` 降至 `0`、回环监听端口降至 `0`；④ 第二次唤醒于全新临时回环端口重建 WebView2（`6` 个子进程），二次 `WM_CLOSE` 再次完整释放至 `30.9 MB`、`0` 子 `msedgewebview2.exe`、`0` 监听端口；核验后已彻底删除临时计划任务与暂存目录，保留新托盘进程零 WebView2 驻留。
+  - **边界声明**：本增量核验全程 `0` 通付费通话、`0` 条付费短信、`0` 次 eSIM profile 写操作、`0` 次 Core 重启；由于升级时 Windows 主机交互桌面处于系统锁屏状态（`LogonUI.exe`），遵循不绕过系统锁屏边界，未在锁屏主机上合成跨页鼠标/键盘交互点击（初始概览页已由 `PrintWindow` 实机视觉核验，完整 WebView2 桥接/代理池/读卡器/双源 eSIM/Core 登录全流程已在 Hosted CI `51041403085` 强制真 WebView2 门禁下通过）。
 
 - **Windows 桌面端 Android 全能力对齐与 Core 登录重构定向升级回执（2026-12-21，客户端增量批次）**：
   - 源码：`694c2e38de107789b65c7489ae9643e968196dec`（tree `63d5a36d68de1a349a53615f799a6437ff8e5f1d`，构建于 `3d4dd86f404cf4c1755eae7a5a8d025d631799ad` 之上；Hosted CI `go-runtime.yml` 运行 `50786023710` 与 `50806741184` 均 12/12 全绿、固定独立评审会话最终返回 `APPROVE`）。本批仅升级 Windows AMD64 桌面端与本机 VoWiFi helper，Linux amd64 网关服务端保持 `1bc137130351` 零改动零重启，公开 `Latest` 发布基线仍为 `v2.3.0`。
