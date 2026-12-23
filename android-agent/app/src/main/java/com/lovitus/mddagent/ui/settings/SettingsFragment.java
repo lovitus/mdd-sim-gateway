@@ -334,7 +334,19 @@ public final class SettingsFragment extends Fragment {
                 @Override public void onNothingSelected(AdapterView<?> parent) {}
             });
 
-            MaterialButton saveOv = ThemeTokens.tonalButton(c, getString(R.string.save_settings), 0);
+            LocalVowifiController.State ovLvState = lv.state();
+            boolean ovPolicyUnrecoverable = ovLvState != null && ovLvState.policyStorageUnrecoverable;
+            if (ovPolicyUnrecoverable) {
+                TextView ovCorruptWarn = ThemeTokens.text(c, getString(R.string.guide_policy_storage_unrecoverable_msg), 12f);
+                ovCorruptWarn.setTextColor(ThemeTokens.error(c));
+                ovCorruptWarn.setSingleLine(false);
+                LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(-1, -2);
+                wlp.topMargin = ThemeTokens.dp(c, 8);
+                lvCard.addView(ovCorruptWarn, wlp);
+            }
+
+            MaterialButton saveOv = ThemeTokens.tonalButton(c,
+                getString(ovPolicyUnrecoverable ? R.string.guide_save_only_overrides : R.string.guide_save_and_apply_overrides), 0);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
             slp.topMargin = ThemeTokens.dp(c, 8);
             saveOv.setOnClickListener(v -> {
@@ -354,12 +366,56 @@ public final class SettingsFragment extends Fragment {
                     presetIds[selIdx]
                 );
                 bridge.ioExecutor().execute(() -> {
-                    lv.saveOverrides(nextOv);
+                    int toastRes = R.string.settings_saved_toast;
+                    String errMsg = null;
+                    try {
+                        lv.saveOverridesChecked(nextOv);
+                        LocalVowifiController.State liveSt = lv.state();
+                        if (liveSt != null && liveSt.policyStorageUnrecoverable) {
+                            toastRes = R.string.settings_saved_toast;
+                        } else {
+                            try {
+                                // Apply updated overrides ONLY to a running session or an unstopped auto-start session;
+                                // NEVER clear an explicit user Stop just because autoRegisterOnLocal is checked!
+                                LocalVowifiController.ApplyResult applied =
+                                    lv.applyConfigAndReconnect("", "", false);
+                                if (applied == LocalVowifiController.ApplyResult.APPLIED) {
+                                    toastRes = R.string.guide_apply_applied_toast;
+                                } else if (applied == LocalVowifiController.ApplyResult.DEFERRED_BUSY) {
+                                    toastRes = R.string.guide_apply_deferred_busy_toast;
+                                } else if (applied == LocalVowifiController.ApplyResult.DEFERRED_HOLDOFF) {
+                                    toastRes = R.string.guide_apply_deferred_holdoff_toast;
+                                } else if (applied == LocalVowifiController.ApplyResult.PERMANENT_BLOCKED) {
+                                    toastRes = R.string.guide_apply_permanent_blocked_toast;
+                                } else if (applied == LocalVowifiController.ApplyResult.SUPERSEDED) {
+                                    toastRes = R.string.guide_apply_superseded_toast;
+                                } else if (applied == LocalVowifiController.ApplyResult.NO_MATCHING_LOCAL_READER) {
+                                    toastRes = R.string.guide_apply_no_reader_toast;
+                                } else {
+                                    toastRes = R.string.settings_saved_toast;
+                                }
+                            } catch (Exception applyEx) {
+                                LocalVowifiController.State cur = lv.state();
+                                if (cur != null && cur.reconnecting && cur.nextRetryAtMs > 0) {
+                                    toastRes = R.string.guide_apply_applied_toast;
+                                } else {
+                                    errMsg = applyEx.getMessage();
+                                }
+                            }
+                        }
+                    } catch (Exception saveEx) {
+                        errMsg = saveEx.getMessage();
+                    }
+                    final int finalToast = toastRes;
+                    final String finalErr = errMsg;
                     android.app.Activity act = getActivity();
                     if (act != null) {
                         act.runOnUiThread(() -> {
-                            if (isAdded()) {
-                                Toast.makeText(requireContext(), R.string.settings_saved_toast, Toast.LENGTH_SHORT).show();
+                            if (!isAdded()) return;
+                            if (finalErr != null && !finalErr.isEmpty()) {
+                                bridge.showError(finalErr);
+                            } else {
+                                Toast.makeText(requireContext(), finalToast, Toast.LENGTH_SHORT).show();
                             }
                         });
                     }

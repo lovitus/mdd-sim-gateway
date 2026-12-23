@@ -21,8 +21,10 @@ type DnsResolveFunc func(host string) ([]string, error)
 // explicit ResolveContext / HTTP transports because GOOS=android lacks /etc/resolv.conf.
 type DnsBridge struct {
 	mu              sync.RWMutex
+	closed          bool
 	resolveFn       DnsResolveFunc
 	fallbackServers []string
+	inflight        sync.WaitGroup
 }
 
 var (
@@ -38,14 +40,17 @@ func NewDnsBridge(resolveFn DnsResolveFunc, servers []string) *DnsBridge {
 	return b
 }
 
-// Close clears the resolve callback so closed runtimes retain no freed callback closures.
+// Close clears the resolve callback and waits for any in-flight JNI callback
+// invocations to finish so closed runtimes retain no freed callback closures.
 func (b *DnsBridge) Close() {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
+	b.closed = true
 	b.resolveFn = nil
 	b.mu.Unlock()
+	b.inflight.Wait()
 }
 
 func (b *DnsBridge) SetServers(servers []string) {
@@ -93,11 +98,21 @@ func (b *DnsBridge) ResolveContext(ctx context.Context, network, host string) ([
 	}
 
 	b.mu.RLock()
-	fn := b.resolveFn
+	var fn DnsResolveFunc
+	if !b.closed && b.resolveFn != nil {
+		fn = b.resolveFn
+		b.inflight.Add(1)
+	}
 	b.mu.RUnlock()
 
 	if fn != nil {
-		if ips, err := fn(host); err == nil && len(ips) > 0 {
+		var ips []string
+		var fnErr error
+		func() {
+			defer b.inflight.Done()
+			ips, fnErr = fn(host)
+		}()
+		if fnErr == nil && len(ips) > 0 {
 			addrs := filterAddrs(ips, network)
 			if len(addrs) > 0 {
 				return addrs, nil

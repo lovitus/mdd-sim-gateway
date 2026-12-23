@@ -379,7 +379,7 @@ public final class AgentService extends Service {
                 LocalEsimController le=localEsim;
                 if(le!=null)le.closeRuntimeForReader(readerKey);
                 LocalVowifiController lv=localVowifi;
-                if(lv!=null)lv.unregisterForReader(readerKey);
+                if(lv!=null)lv.unregisterForReader(readerKey,forceEndCall);
             }
             @Override public boolean isLocalCallActive(String readerKey){
                 LocalVowifiController lv=localVowifi;
@@ -492,10 +492,17 @@ public final class AgentService extends Service {
         if(st.imsRegistered){
             lastLocalFaultKey="";
         }else if(st.registrationState==LocalVowifiController.RegistrationState.FAILED){
-            boolean blocking="pin_required".equals(st.failedLayer)||"proxy_binding_invalid".equals(st.failedLayer);
+            boolean blocking=st.permanentFailure
+                ||"pin_required".equals(st.statusCode)
+                ||"proxy_binding_invalid".equals(st.statusCode)
+                ||"proxy_pool_unreadable".equals(st.statusCode)
+                ||"stale_runtime_blocked".equals(st.statusCode)
+                ||"pin_required".equals(st.failedLayer)
+                ||"proxy_binding_invalid".equals(st.failedLayer);
             boolean sustained=st.reconnectAttempt==3;
             if(blocking||sustained){
-                String faultKey="local_fault:"+(st.failedLayer==null||st.failedLayer.isEmpty()?"vowifi":st.failedLayer);
+                String keyPart=st.permanentFailure?"permanent":(st.statusCode==null||st.statusCode.isEmpty()?(st.failedLayer==null||st.failedLayer.isEmpty()?"vowifi":st.failedLayer):st.statusCode);
+                String faultKey="local_fault:"+keyPart;
                 if(!faultKey.equals(lastLocalFaultKey)){
                     lastLocalFaultKey=faultKey;
                     String detail=(st.failureDetail==null||st.failureDetail.isEmpty())?st.statusCode:st.failureDetail;
@@ -712,6 +719,10 @@ public final class AgentService extends Service {
     public String readerConnectionText(Context c){return readerConnection.render(c);}
     public JSONObject publicConfig(){return config();}
     public JSONObject publicReaders(){return readers();}
+    public String sharedCardIdForReader(String readerKey){
+        ReaderHub h=hub;
+        return h==null?"":h.sharedCardIdForReader(readerKey,readers());
+    }
     public boolean isIntentSaving(){return intentSaving();}
 
     public void syncAttachedUsbWithArbiter(boolean forceAutoConnect){

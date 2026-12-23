@@ -178,6 +178,12 @@ public final class MddCoreBridge {
         return nativeProxyTest(handle, requestJson);
     }
 
+    public static String proxyPoolOp(String requestJson) {
+        ensureLoaded();
+        byte[] utf8 = (requestJson == null ? "{}" : requestJson).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return nativeProxyPoolOp(utf8);
+    }
+
     public static String notifyDeliver(String requestJson) {
         ensureLoaded();
         byte[] utf8 = (requestJson == null ? "{}" : requestJson).getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -244,6 +250,7 @@ public final class MddCoreBridge {
     private static native String nativeVowifiRegister(long handle, String configJson);
     private static native String nativeVowifiResolveCarrierCompat(String configJson);
     private static native String nativeProxyTest(long handle, String requestJson);
+    private static native String nativeProxyPoolOp(byte[] requestUtf8);
     private static native String nativeNotifyDeliver(byte[] requestUtf8);
     private static native String nativeVowifiUnregister(long handle);
     private static native String nativeVowifiStatus(long handle);

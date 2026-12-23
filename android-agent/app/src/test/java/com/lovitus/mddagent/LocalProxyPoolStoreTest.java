@@ -12,6 +12,8 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -314,5 +316,226 @@ public class LocalProxyPoolStoreTest {
         assertEquals("proxy_binding_invalid", failed.statusCode);
         assertEquals("proxy", failed.failedLayer);
         assertEquals("", failed.activeProxyName);
+    }
+
+    @Test
+    public void unreadableStoreFailsClosedWithoutDirectFallback() throws Exception {
+        EncryptedJsonStore failingStore = new EncryptedJsonStore(new EncryptedJsonStore.Backend() {
+            @Override public JSONObject read() throws IOException { throw new IOException("Keystore AEADTagMismatch"); }
+            @Override public void write(JSONObject root) throws IOException { throw new IOException("read-only"); }
+        }, "unreadable-pool");
+        LocalProxyPoolStore pool = new LocalProxyPoolStore(failingStore);
+
+        assertFalse(pool.isHealthy());
+        assertFalse(pool.snapshot().healthy);
+        assertThrows(LocalProxyPoolStore.PoolUnreadableException.class, () -> pool.resolveForCard(CARD_UK, ""));
+
+        UsbReaderArbiter arbiter = new UsbReaderArbiter(
+            (key, reset) -> new UsbReaderArbiter.CardTransport() {
+                @Override public byte[] transmit(byte[] command) { return new byte[]{(byte) 0x90, 0x00}; }
+                @Override public void select(String application) {}
+                @Override public byte[] getAtr() { return new byte[]{0x3B, 0x00}; }
+                @Override public long getInsertionGeneration() { return 1L; }
+                @Override public boolean isClosed() { return false; }
+                @Override public void status() {}
+                @Override public void close() {}
+            }, null, null);
+        arbiter.onAttached(READER, "CCID Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+        SpyVowifiBridge spy = new SpyVowifiBridge();
+        LocalVowifiController ctrl = new LocalVowifiController(
+            null, arbiter, spy, false, LocalHistoryStore.inMemory(), pool);
+
+        assertThrows(LocalProxyPoolStore.PoolUnreadableException.class, () -> ctrl.register(READER, null));
+        assertEquals(0, spy.registerCalls.get());
+        assertEquals("proxy_pool_unreadable", ctrl.state().statusCode);
+        assertEquals("proxy", ctrl.state().failedLayer);
+        assertFalse(ctrl.state().desiredRegistered);
+    }
+
+    @Test
+    public void legacyImeiBindingsMigrateAllSiblingCardsAtomically() throws Exception {
+        final String CARD_FR = "8933100000000008811";
+        EncryptedJsonStore.InMemoryBackend mem = new EncryptedJsonStore.InMemoryBackend();
+        EncryptedJsonStore rawStore = new EncryptedJsonStore(mem, "legacy-migrate");
+        LocalProxyPoolStore pool = new LocalProxyPoolStore(rawStore);
+        pool.upsertProfile(new LocalProxyPoolStore.ProxyProfile(
+            "prof-uk", "UK Exit", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.1", 1080, "", "", ""));
+        pool.upsertProfile(new LocalProxyPoolStore.ProxyProfile(
+            "prof-fr", "FR Exit", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.2", 1080, "", "", ""));
+
+        rawStore.update(root -> {
+            JSONObject legacy = new JSONObject();
+            legacy.put(VALID_IMEI_1, "prof-uk");
+            legacy.put(VALID_IMEI_2, "prof-fr");
+            root.put("imei_bindings", legacy);
+
+            JSONObject cards = new JSONObject();
+            cards.put(CARD_UK, Json.obj("card_id", CARD_UK, "imei", VALID_IMEI_1, "proxy_id", LocalProxyPoolStore.MODE_DIRECT));
+            cards.put(CARD_FR, Json.obj("card_id", CARD_FR, "imei", VALID_IMEI_2, "proxy_id", LocalProxyPoolStore.MODE_DIRECT));
+            root.put("card_bindings", cards);
+            return true;
+        });
+
+        // Saving only CARD_UK must migrate CARD_FR too before stripping legacy imei_bindings!
+        pool.saveLocalBinding(CARD_UK, VALID_IMEI_1, "prof-uk");
+        assertFalse(rawStore.snapshot().has("imei_bindings"));
+        LocalProxyPoolStore.ResolvedRoute frRoute = pool.resolveForCard(CARD_FR, "");
+        assertFalse("Sibling card's legacy binding must not be stripped to Direct", frRoute.isDirect());
+        assertEquals("prof-fr", frRoute.proxyId);
+    }
+
+    @Test
+    public void batchImportSubscriptionSyncDeletePreserveBoundNodesAndRedactUrl() throws Exception {
+        LocalProxyPoolStore pool = LocalProxyPoolStore.inMemory();
+
+        // 1. Batch import preserves IDs on update
+        LocalProxyPoolStore.ProxyProfile p1 = new LocalProxyPoolStore.ProxyProfile(
+            "", "UK Node A", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.10", 1080, "", "", "");
+        LocalProxyPoolStore.ProxyProfile p2 = new LocalProxyPoolStore.ProxyProfile(
+            "", "DE Node B", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.11", 1080, "", "", "");
+        LocalProxyPoolStore.ImportBatchResult r1 = pool.importBatchProfiles(Arrays.asList(p1, p2));
+        assertEquals(2, r1.added);
+        assertEquals(0, r1.updated);
+        String origUkId = pool.snapshot().profiles.get(0).id;
+
+        LocalProxyPoolStore.ProxyProfile p1Updated = new LocalProxyPoolStore.ProxyProfile(
+            "", "UK Node A", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.99", 1081, "", "", "");
+        LocalProxyPoolStore.ProxyProfile p3 = new LocalProxyPoolStore.ProxyProfile(
+            "", "JP Node C", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.12", 1080, "", "", "");
+        LocalProxyPoolStore.ImportBatchResult r2 = pool.importBatchProfiles(Arrays.asList(p1Updated, p3));
+        assertEquals(1, r2.added);
+        assertEquals(1, r2.updated);
+        assertEquals(origUkId, pool.snapshot().findProfile(origUkId).id);
+        assertEquals("198.51.100.99", pool.snapshot().findProfile(origUkId).server);
+
+        // 2. Subscription sync + path-token redaction + bound-node hijack protection + conditional delete guard
+        LocalProxyPoolStore.SubscriptionSource sub = pool.syncSubscription(
+            "", "Test Feed", "https://user:supersecret@sub.example.test/api/v1/secretpathtoken888/feed?token=topsecret999&type=clash",
+            Arrays.asList(
+                new LocalProxyPoolStore.ProxyProfile("", "Sub UK", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.21", 1080, "", "", ""),
+                new LocalProxyPoolStore.ProxyProfile("", "Sub US", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.22", 1080, "", "", "")
+            )
+        );
+        assertFalse(sub.redactedUrl().contains("supersecret"));
+        assertFalse(sub.redactedUrl().contains("topsecret999"));
+        assertFalse(sub.redactedUrl().contains("secretpathtoken888"));
+        assertEquals("https://sub.example.test/...", sub.redactedUrl());
+        assertEquals(2, sub.nodeCount);
+
+        String subUkId = "";
+        for (LocalProxyPoolStore.ProxyProfile p : pool.snapshot().profiles) {
+            if ("Sub UK".equals(p.name)) subUkId = p.id;
+        }
+        assertFalse(subUkId.isEmpty());
+        pool.saveLocalBinding(CARD_UK, "", subUkId);
+
+        // Modified feed reuses display name "Sub UK" with a DIFFERENT server IP -> MUST NOT hijack CARD_UK's pinned server!
+        // Original bound "Sub UK" (198.51.100.21) detaches intact; modified "Sub UK" (203.0.113.99) gets a fresh ID.
+        LocalProxyPoolStore.SubscriptionSource subV2 = pool.syncExistingSubscription(
+            sub.id, sub.revision, sub.name, sub.url,
+            Arrays.asList(
+                new LocalProxyPoolStore.ProxyProfile("", "Sub UK", LocalProxyPoolStore.TYPE_SOCKS5, "203.0.113.99", 1080, "", "", ""),
+                new LocalProxyPoolStore.ProxyProfile("", "Sub SG", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.23", 1080, "", "", ""),
+                new LocalProxyPoolStore.ProxyProfile("", "Sub FR", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.24", 1080, "", "", "")
+            )
+        );
+        LocalProxyPoolStore.ResolvedRoute stillResolved = pool.resolveForCard(CARD_UK, "");
+        assertEquals(subUkId, stillResolved.proxyId);
+        assertEquals("198.51.100.21", stillResolved.profile.server);
+        assertEquals("", stillResolved.profile.subscriptionId);
+
+        // Late failure from stale revision 1 MUST NOT overwrite newer successful revision 2!
+        assertFalse(pool.recordSubscriptionError(sub.id, sub.revision, "late stale timeout"));
+        LocalProxyPoolStore.SubscriptionSource afterStaleErr = pool.snapshot().subscriptions.get(0);
+        assertEquals("", afterStaleErr.lastError);
+        assertEquals(subV2.revision, afterStaleErr.revision);
+        // Current-revision error IS recorded properly
+        assertTrue(pool.recordSubscriptionError(sub.id, subV2.revision, "current failure"));
+        assertEquals("current failure", pool.snapshot().subscriptions.get(0).lastError);
+
+        // Now bind CARD_UK to "Sub SG", capture revision before a paused sync, delete subscription,
+        // and verify late conditional sync discards cleanly without resurrecting the deleted source!
+        String subSgId = "";
+        for (LocalProxyPoolStore.ProxyProfile p : pool.snapshot().profiles) {
+            if ("Sub SG".equals(p.name)) subSgId = p.id;
+        }
+        pool.saveLocalBinding(CARD_UK, "", subSgId);
+        long revBeforeDelete = subV2.revision;
+        LocalProxyPoolStore.DeleteSubscriptionResult delRes = pool.deleteSubscription(sub.id);
+        assertEquals(2, delRes.removedNodes); // Sub UK (hijacked) + Sub FR pruned
+        assertEquals(1, delRes.keptBoundNodes); // Sub SG detached & retained
+        assertEquals(0, pool.snapshot().subscriptions.size());
+        assertEquals("", pool.resolveForCard(CARD_UK, "").profile.subscriptionId);
+
+        assertThrows(LocalProxyPoolStore.SubscriptionDeletedException.class, () ->
+            pool.syncExistingSubscription(sub.id, revBeforeDelete, sub.name, sub.url,
+                Collections.singletonList(new LocalProxyPoolStore.ProxyProfile("", "Ghost", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.55", 1080, "", "", ""))));
+        assertEquals("Deleted subscription must never be resurrected by late sync",
+            0, pool.snapshot().subscriptions.size());
+    }
+
+    @Test
+    public void batchImportNeverHijacksBoundStandaloneProfileByDisplayName() throws Exception {
+        LocalProxyPoolStore pool = LocalProxyPoolStore.inMemory();
+        pool.upsertProfile(new LocalProxyPoolStore.ProxyProfile(
+            "pinned-uk", "UK-1", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.10", 1080, "u1", "p1", ""));
+        pool.saveLocalBinding(CARD_UK, "", "pinned-uk");
+
+        // Import a node with the same display name "UK-1" but a DIFFERENT server endpoint ->
+        // MUST preserve pinned-uk untouched and import the new endpoint under a fresh ID!
+        LocalProxyPoolStore.ImportBatchResult res = pool.importBatchProfiles(Collections.singletonList(
+            new LocalProxyPoolStore.ProxyProfile("", "UK-1", LocalProxyPoolStore.TYPE_SOCKS5, "203.0.113.77", 1080, "u2", "p2", "")
+        ));
+        assertEquals(1, res.added);
+        assertEquals(0, res.updated);
+        assertEquals(2, pool.snapshot().profiles.size());
+        LocalProxyPoolStore.ResolvedRoute bound = pool.resolveForCard(CARD_UK, "");
+        assertEquals("pinned-uk", bound.proxyId);
+        assertEquals("198.51.100.10", bound.profile.server);
+    }
+
+    @Test
+    public void socks5EndpointKeyIsUnambiguousAcrossColonBearingCredentials() throws Exception {
+        LocalProxyPoolStore pool = LocalProxyPoolStore.inMemory();
+        // Bound profile: username="alice:team", password="secret"
+        pool.upsertProfile(new LocalProxyPoolStore.ProxyProfile(
+            "pinned-colon", "UK-Creds", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.10", 1080, "alice:team", "secret", ""));
+        pool.saveLocalBinding(CARD_UK, "", "pinned-colon");
+
+        // Batch import with username="alice", password="team:secret" on the SAME host & port MUST NOT match pinned-colon!
+        LocalProxyPoolStore.ImportBatchResult res = pool.importBatchProfiles(Collections.singletonList(
+            new LocalProxyPoolStore.ProxyProfile("", "UK-Creds", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.10", 1080, "alice", "team:secret", "")
+        ));
+        assertEquals(1, res.added);
+        assertEquals(0, res.updated);
+        LocalProxyPoolStore.ResolvedRoute bound = pool.resolveForCard(CARD_UK, "");
+        assertEquals("pinned-colon", bound.proxyId);
+        assertEquals("alice:team", bound.profile.username);
+        assertEquals("secret", bound.profile.password);
+
+        // Subscription sync with the same colon-split ambiguity must ALSO preserve the bound node intact!
+        LocalProxyPoolStore.SubscriptionSource sub = pool.syncSubscription(
+            "", "Cred Sub", "https://sub.example.test/feed",
+            Collections.singletonList(new LocalProxyPoolStore.ProxyProfile(
+                "", "SubNode", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.20", 1080, "alice:team", "secret", ""))
+        );
+        String subNodeId = "";
+        for (LocalProxyPoolStore.ProxyProfile p : pool.snapshot().profiles) {
+            if (sub.id.equals(p.subscriptionId)) subNodeId = p.id;
+        }
+        assertFalse(subNodeId.isEmpty());
+        String secondCard = "8933100000000000002";
+        pool.saveLocalBinding(secondCard, "", subNodeId);
+
+        pool.syncExistingSubscription(
+            sub.id, sub.revision, sub.name, sub.url,
+            Collections.singletonList(new LocalProxyPoolStore.ProxyProfile(
+                "", "SubNode", LocalProxyPoolStore.TYPE_SOCKS5, "198.51.100.20", 1080, "alice", "team:secret", ""))
+        );
+        LocalProxyPoolStore.ResolvedRoute boundSub = pool.resolveForCard(secondCard, "");
+        assertEquals(subNodeId, boundSub.proxyId);
+        assertEquals("alice:team", boundSub.profile.username);
+        assertEquals("secret", boundSub.profile.password);
+        assertEquals("", boundSub.profile.subscriptionId);
     }
 }

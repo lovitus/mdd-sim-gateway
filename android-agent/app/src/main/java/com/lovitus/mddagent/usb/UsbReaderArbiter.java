@@ -83,6 +83,7 @@ public final class UsbReaderArbiter {
         String esimDownloadProfile(long handle, String requestJson);
         default String vowifiResolveCarrierCompat(String configJson) { return "{\"ok\":false}"; }
         default String proxyTest(long handle, String requestJson) { return "{\"ok\":false,\"error\":\"unavailable\"}"; }
+        default String proxyPoolOp(String requestJson) { return "{\"ok\":false,\"error\":\"unavailable\"}"; }
         String vowifiRegister(long handle, String configJson);
         String vowifiUnregister(long handle);
         String vowifiStatus(long handle);
@@ -127,6 +128,8 @@ public final class UsbReaderArbiter {
         public String vowifiResolveCarrierCompat(String configJson) { return MddCoreBridge.vowifiResolveCarrierCompat(configJson); }
         @Override
         public String proxyTest(long handle, String requestJson) { return MddCoreBridge.proxyTest(handle, requestJson); }
+        @Override
+        public String proxyPoolOp(String requestJson) { return MddCoreBridge.proxyPoolOp(requestJson); }
         @Override
         public String vowifiRegister(long handle, String configJson) { return MddCoreBridge.vowifiRegister(handle, configJson); }
         @Override
@@ -189,23 +192,65 @@ public final class UsbReaderArbiter {
         public final int queueDepth;
         public final String transportType;
         public final String resetStage;
+        public final long ownershipGeneration;
+        public final long insertionGeneration;
+        public final boolean barrierQueued;
+        public final boolean transitionPending;
 
         ReaderSnapshot(ReaderEntry e) {
-            this.readerKey = e.readerKey;
-            this.label = e.label;
-            this.state = e.state;
-            this.ownerMode = e.ownerMode;
-            this.attached = e.attached;
-            this.hasPermission = e.hasPermission;
-            this.activeApduClass = e.activeLease == null ? null : e.activeLease.apduClass;
-            this.barrierActive = e.activeBarrier != null;
-            this.barrierOwner = e.activeBarrier == null ? "" : e.activeBarrier.owner;
-            this.atrHex = e.atrHex;
-            this.lastError = e.lastError;
-            this.queueDepth = e.queue.size();
-            String t = e.card != null ? e.card.transportType() : e.lastTransportType;
-            this.transportType = (t == null || t.isEmpty()) ? "usb" : t;
-            this.resetStage = extractResetStage(e.lastFailure);
+            this(
+                e.readerKey, e.label, e.state, e.ownerMode, e.attached, e.hasPermission,
+                e.activeLease == null ? null : e.activeLease.apduClass,
+                e.activeBarrier != null,
+                e.activeBarrier == null ? "" : e.activeBarrier.owner,
+                e.atrHex, e.lastError, e.queue.size(),
+                (e.card != null ? e.card.transportType() : e.lastTransportType),
+                extractResetStage(e.lastFailure),
+                e.generation,
+                e.card != null ? e.card.getInsertionGeneration() : 0L,
+                hasQueuedBarrierLocked(e),
+                isTransitionPendingLocked(e)
+            );
+        }
+
+        public ReaderSnapshot(String readerKey, String label, ReaderState state, OwnerMode ownerMode,
+                              boolean attached, boolean hasPermission, ApduClass activeApduClass,
+                              boolean barrierActive, String barrierOwner, String atrHex, String lastError,
+                              int queueDepth, String transportType, String resetStage,
+                              long ownershipGeneration, long insertionGeneration, boolean barrierQueued) {
+            this(readerKey, label, state, ownerMode, attached, hasPermission, activeApduClass,
+                barrierActive, barrierOwner, atrHex, lastError, queueDepth, transportType, resetStage,
+                ownershipGeneration, insertionGeneration, barrierQueued, false);
+        }
+
+        public ReaderSnapshot(String readerKey, String label, ReaderState state, OwnerMode ownerMode,
+                              boolean attached, boolean hasPermission, ApduClass activeApduClass,
+                              boolean barrierActive, String barrierOwner, String atrHex, String lastError,
+                              int queueDepth, String transportType, String resetStage,
+                              long ownershipGeneration, long insertionGeneration, boolean barrierQueued,
+                              boolean transitionPending) {
+            this.readerKey = readerKey == null ? "" : readerKey;
+            this.label = label == null ? "" : label;
+            this.state = state == null ? ReaderState.DETACHED : state;
+            this.ownerMode = ownerMode == null ? OwnerMode.NONE : ownerMode;
+            this.attached = attached;
+            this.hasPermission = hasPermission;
+            this.activeApduClass = activeApduClass;
+            this.barrierActive = barrierActive;
+            this.barrierOwner = barrierOwner == null ? "" : barrierOwner;
+            this.atrHex = atrHex == null ? "" : atrHex;
+            this.lastError = lastError == null ? "" : lastError;
+            this.queueDepth = queueDepth;
+            this.transportType = (transportType == null || transportType.isEmpty()) ? "usb" : transportType;
+            this.resetStage = resetStage == null ? "" : resetStage;
+            this.ownershipGeneration = ownershipGeneration;
+            this.insertionGeneration = insertionGeneration;
+            this.barrierQueued = barrierQueued;
+            this.transitionPending = transitionPending;
+        }
+
+        public boolean hasActiveOrQueuedBarrier() {
+            return barrierActive || barrierQueued || activeApduClass == ApduClass.EUICC_WRITE;
         }
 
         private static String extractResetStage(Exception failure) {
@@ -224,13 +269,22 @@ public final class UsbReaderArbiter {
     public final class ApduLease implements AutoCloseable {
         private final ReaderEntry entry;
         private final long id;
+        private final long expectedOwnershipGen;
+        private final long expectedInsertionGen;
         public final ApduClass apduClass;
         public final String owner;
         private final AtomicBoolean released = new AtomicBoolean();
 
         ApduLease(ReaderEntry entry, long id, ApduClass apduClass, String owner) {
+            this(entry, id, 0L, 0L, apduClass, owner);
+        }
+
+        ApduLease(ReaderEntry entry, long id, long expectedOwnershipGen, long expectedInsertionGen,
+                  ApduClass apduClass, String owner) {
             this.entry = entry;
             this.id = id;
+            this.expectedOwnershipGen = expectedOwnershipGen;
+            this.expectedInsertionGen = expectedInsertionGen;
             this.apduClass = apduClass;
             this.owner = owner;
         }
@@ -239,6 +293,12 @@ public final class UsbReaderArbiter {
             synchronized (entry.lock) {
                 if (released.get() || entry.activeLease == null || entry.activeLease.id != id || entry.card == null) {
                     throw new IOException("APDU lease no longer active");
+                }
+                if (expectedOwnershipGen > 0L && entry.generation != expectedOwnershipGen) {
+                    throw new IOException("Reader ownership generation changed");
+                }
+                if (expectedInsertionGen > 0L && entry.card.getInsertionGeneration() != expectedInsertionGen) {
+                    throw new IOException("SIM card insertion generation changed");
                 }
                 return entry.card;
             }
@@ -332,6 +392,8 @@ public final class UsbReaderArbiter {
         boolean attached;
         boolean hasPermission;
         boolean acquiringInFlight;
+        long transitionReserveId;
+        long transitionReserveGen;
         CardTransport card;
         String atrHex = "";
         String lastTransportType = "usb";
@@ -378,6 +440,10 @@ public final class UsbReaderArbiter {
 
     public void removeListener(StateListener listener) {
         listeners.remove(listener);
+    }
+
+    private static boolean isTransitionPendingLocked(ReaderEntry e) {
+        return e.transitionReserveId != 0L && e.transitionReserveGen == e.generation;
     }
 
     private ReaderEntry entryFor(String readerKey, String label) {
@@ -429,6 +495,7 @@ public final class UsbReaderArbiter {
         for (ReaderEntry e : copy) {
             synchronized (e.lock) {
                 if (e.activeBarrier != null
+                        || hasQueuedBarrierLocked(e)
                         || (e.activeLease != null && e.activeLease.apduClass == ApduClass.EUICC_WRITE)) {
                     return true;
                 }
@@ -499,6 +566,8 @@ public final class UsbReaderArbiter {
             e.attached = false;
             e.hasPermission = false;
             e.acquiringInFlight = false;
+            e.transitionReserveId = 0L;
+            e.transitionReserveGen = 0L;
             e.state = ReaderState.DETACHED;
             e.ownerMode = OwnerMode.NONE;
             e.activeBarrier = null;
@@ -543,6 +612,9 @@ public final class UsbReaderArbiter {
 
         OwnerMode previousMode;
         long switchGeneration;
+        final long reserveId = seq.incrementAndGet();
+        final long reserveGen;
+        boolean reserved = false;
         synchronized (e.lock) {
             if (!e.attached) {
                 throw new IOException("Reader is detached");
@@ -550,14 +622,14 @@ public final class UsbReaderArbiter {
             if (!e.hasPermission) {
                 throw new IOException("USB permission not granted");
             }
-            if (e.state == ReaderState.SWITCHING) {
+            if (e.state == ReaderState.SWITCHING || isTransitionPendingLocked(e)) {
                 throw new BusyException("switch_in_progress", "Mode switch already in progress");
             }
             if (e.ownerMode == targetMode && e.state == modeToState(targetMode)
                     && e.card != null && !e.card.isClosed()) {
                 return new ReaderSnapshot(e);
             }
-            if (e.activeBarrier != null) {
+            if (e.activeBarrier != null || hasQueuedBarrierLocked(e)) {
                 throw new BusyException("esim_write_in_progress",
                     "Cannot switch mode while eSIM write operation is active");
             }
@@ -588,13 +660,71 @@ public final class UsbReaderArbiter {
                 }
             }
             previousMode = e.ownerMode;
-            e.state = ReaderState.SWITCHING;
-            e.ownerMode = OwnerMode.NONE;
-            e.acquiringInFlight = true;
-            e.lastError = "";
-            e.queue.clear();
-            switchGeneration = ++e.generation;
-            e.lock.notifyAll();
+            // Reserve the transition bound to (reserveId, reserveGen) WITHOUT mutating committed
+            // e.state or e.generation yet. If the reader detaches/reattaches or a call enters
+            // admission, we detect generation drift or roll back cleanly without disturbing e.generation.
+            reserveGen = e.generation;
+            e.transitionReserveId = reserveId;
+            e.transitionReserveGen = reserveGen;
+            reserved = true;
+        }
+        try {
+            if (previousMode == OwnerMode.LOCAL_OWNED && !force) {
+                LocalOwnerHooks lh = localHooks;
+                if (lh != null && lh.isLocalCallActive(readerKey)) {
+                    throw new BusyException("local_call_active",
+                        "Active local VoWiFi call must be ended before switching to remote mode");
+                }
+            }
+            synchronized (e.lock) {
+                if (!e.attached || e.generation != reserveGen || e.transitionReserveId != reserveId) {
+                    throw new IOException("Reader detached or reattached during mode switch");
+                }
+                if (e.activeBarrier != null || hasQueuedBarrierLocked(e)) {
+                    throw new BusyException("esim_write_in_progress",
+                        "Cannot switch mode while eSIM write operation is active");
+                }
+                if (e.ownerMode == OwnerMode.REMOTE_SHARED) {
+                    RemoteOwnerHooks rh = remoteHooks;
+                    if ((rh != null && rh.isRemoteBusy(readerKey)) || e.activeLease != null) {
+                        throw new BusyException("remote_aka_or_readback_active",
+                            "Cannot switch mode while remote SIM authentication or readback is active");
+                    }
+                }
+                if (e.ownerMode == OwnerMode.LOCAL_OWNED && e.activeLease != null) {
+                    if (e.activeLease.apduClass == ApduClass.EUICC_WRITE) {
+                        throw new BusyException("esim_write_in_progress",
+                            "Cannot switch mode while eSIM write operation is active");
+                    }
+                    if (!force) {
+                        throw new BusyException(
+                            e.activeLease.apduClass == ApduClass.VOWIFI_AUTH
+                                ? "vowifi_auth_active" : "apdu_active",
+                            "Cannot switch mode while a local APDU operation is active");
+                    }
+                }
+                previousMode = e.ownerMode;
+                e.state = ReaderState.SWITCHING;
+                e.ownerMode = OwnerMode.NONE;
+                e.acquiringInFlight = true;
+                e.transitionReserveId = 0L;
+                e.transitionReserveGen = 0L;
+                reserved = false;
+                e.lastError = "";
+                e.queue.clear();
+                switchGeneration = ++e.generation;
+                e.lock.notifyAll();
+            }
+        } finally {
+            if (reserved) {
+                synchronized (e.lock) {
+                    if (e.transitionReserveId == reserveId) {
+                        e.transitionReserveId = 0L;
+                        e.transitionReserveGen = 0L;
+                        e.lock.notifyAll();
+                    }
+                }
+            }
         }
         notifyListeners(e);
 
@@ -621,6 +751,9 @@ public final class UsbReaderArbiter {
             // Re-open card & verify ATR cleanly on target handoff
             acquireAndEnterMode(e, targetMode, false, switchGeneration);
             synchronized (e.lock) {
+                if (e.generation != switchGeneration) {
+                    throw new IOException("Mode switch superseded by newer attachment or transition");
+                }
                 if (e.state == ReaderState.ERROR_RECOVERY) {
                     throw new IOException(e.lastError.isEmpty() ? "Failed to reopen USB card" : e.lastError);
                 }
@@ -648,10 +781,13 @@ public final class UsbReaderArbiter {
         if (e == null) throw new IOException("Reader not attached");
         OwnerMode restoreMode;
         long gen;
+        final long reserveId = seq.incrementAndGet();
+        final long reserveGen;
+        boolean reserved = false;
         synchronized (e.lock) {
             if (!e.attached || !e.hasPermission) throw new IOException("Reader unavailable");
-            if (e.state == ReaderState.SWITCHING) throw new BusyException("switch_in_progress", "Mode switch in progress");
-            if (e.activeBarrier != null) throw new BusyException("esim_write_in_progress", "eSIM write active");
+            if (e.state == ReaderState.SWITCHING || isTransitionPendingLocked(e)) throw new BusyException("switch_in_progress", "Mode switch in progress");
+            if (e.activeBarrier != null || hasQueuedBarrierLocked(e)) throw new BusyException("esim_write_in_progress", "eSIM write active");
             if (e.ownerMode == OwnerMode.LOCAL_OWNED) {
                 LocalOwnerHooks lh = localHooks;
                 if (!force && lh != null && lh.isLocalCallActive(readerKey)) {
@@ -668,11 +804,53 @@ public final class UsbReaderArbiter {
                 }
             }
             restoreMode = e.ownerMode == OwnerMode.NONE ? OwnerMode.LOCAL_OWNED : e.ownerMode;
-            e.state = ReaderState.SWITCHING;
-            e.ownerMode = OwnerMode.NONE;
-            e.acquiringInFlight = true;
-            gen = ++e.generation;
-            e.lock.notifyAll();
+            reserveGen = e.generation;
+            e.transitionReserveId = reserveId;
+            e.transitionReserveGen = reserveGen;
+            reserved = true;
+        }
+        try {
+            if (restoreMode == OwnerMode.LOCAL_OWNED && !force) {
+                LocalOwnerHooks lh = localHooks;
+                if (lh != null && lh.isLocalCallActive(readerKey)) {
+                    throw new BusyException("local_call_active", "Active call on reader");
+                }
+            }
+            synchronized (e.lock) {
+                if (!e.attached || !e.hasPermission || e.generation != reserveGen || e.transitionReserveId != reserveId) {
+                    throw new IOException("Reader detached or reattached during reset");
+                }
+                if (e.activeBarrier != null || hasQueuedBarrierLocked(e)) throw new BusyException("esim_write_in_progress", "eSIM write active");
+                if (e.ownerMode == OwnerMode.LOCAL_OWNED && e.activeLease != null
+                        && (!force || e.activeLease.apduClass == ApduClass.EUICC_WRITE)) {
+                    throw new BusyException("apdu_active", "Local APDU operation active");
+                }
+                if (e.ownerMode == OwnerMode.REMOTE_SHARED) {
+                    RemoteOwnerHooks rh = remoteHooks;
+                    if ((rh != null && rh.isRemoteBusy(readerKey)) || e.activeLease != null) {
+                        throw new BusyException("remote_aka_or_readback_active", "Remote operation active");
+                    }
+                }
+                restoreMode = e.ownerMode == OwnerMode.NONE ? OwnerMode.LOCAL_OWNED : e.ownerMode;
+                e.state = ReaderState.SWITCHING;
+                e.ownerMode = OwnerMode.NONE;
+                e.acquiringInFlight = true;
+                e.transitionReserveId = 0L;
+                e.transitionReserveGen = 0L;
+                reserved = false;
+                gen = ++e.generation;
+                e.lock.notifyAll();
+            }
+        } finally {
+            if (reserved) {
+                synchronized (e.lock) {
+                    if (e.transitionReserveId == reserveId) {
+                        e.transitionReserveId = 0L;
+                        e.transitionReserveGen = 0L;
+                        e.lock.notifyAll();
+                    }
+                }
+            }
         }
         notifyListeners(e);
 
@@ -684,10 +862,16 @@ public final class UsbReaderArbiter {
             }
 
             synchronized (e.lock) {
+                if (!e.attached || e.generation != gen || e.state != ReaderState.SWITCHING) {
+                    throw new IOException("Reader detached or reattached during reset");
+                }
                 closeCardLocked(e);
             }
             acquireAndEnterMode(e, restoreMode, true, gen);
             synchronized (e.lock) {
+                if (e.generation != gen) {
+                    throw new IOException("USB reset superseded by newer attachment or transition");
+                }
                 if (e.state == ReaderState.ERROR_RECOVERY) {
                     throw new IOException(e.lastError.isEmpty() ? "USB reset failed" : e.lastError);
                 }
@@ -721,7 +905,7 @@ public final class UsbReaderArbiter {
         synchronized (e.lock) {
             if (!e.attached || !e.hasPermission) throw new IOException("Reader unavailable");
             if (e.state == ReaderState.SWITCHING) throw new BusyException("switch_in_progress", "Mode switch in progress");
-            if (e.activeBarrier != null) throw new BusyException("esim_write_in_progress", "eSIM write active");
+            if (e.activeBarrier != null || hasQueuedBarrierLocked(e)) throw new BusyException("esim_write_in_progress", "eSIM write active");
             if (e.ownerMode == OwnerMode.LOCAL_OWNED || e.state == ReaderState.LOCAL_OWNED) {
                 throw new BusyException("reader_local_owned", "Reader is locally owned");
             }
@@ -789,7 +973,7 @@ public final class UsbReaderArbiter {
                     if (!e.attached || e.state != ReaderState.LOCAL_OWNED || e.ownerMode != OwnerMode.LOCAL_OWNED) {
                         throw new IOException("Reader is not in LOCAL_OWNED mode");
                     }
-                    if (e.activeBarrier == null && e.activeLease == null && firstBarrierTicketIdLocked(e) == ticketId) {
+                    if (!isTransitionPendingLocked(e) && e.activeBarrier == null && e.activeLease == null && firstBarrierTicketIdLocked(e) == ticketId) {
                         e.queue.remove(ticket);
                         e.activeBarrier = new ActiveBarrier(ticketId, ticket.owner);
                         e.lock.notifyAll();
@@ -822,6 +1006,16 @@ public final class UsbReaderArbiter {
      */
     public ApduLease acquireApduLease(String readerKey, String owner, ApduClass apduClass,
                                       OwnerMode requiredOwner, long timeoutMs) throws Exception {
+        return acquireApduLeaseFenced(readerKey, 0L, 0L, owner, apduClass, requiredOwner, timeoutMs);
+    }
+
+    /**
+     * Generation-fenced variant of {@link #acquireApduLease}: rejects immediately if the reader's
+     * ownership generation or card insertion generation diverged from the caller's bound session.
+     */
+    public ApduLease acquireApduLeaseFenced(String readerKey, long expectedOwnershipGen, long expectedInsertionGen,
+                                            String owner, ApduClass apduClass,
+                                            OwnerMode requiredOwner, long timeoutMs) throws Exception {
         ReaderEntry e = getEntry(readerKey);
         if (e == null) throw new IOException("Reader unavailable");
         ApduClass effectiveClass = apduClass == null ? ApduClass.READ_INFO : apduClass;
@@ -840,6 +1034,12 @@ public final class UsbReaderArbiter {
                     }
                     if (e.ownerMode != requiredOwner || e.state != modeToState(requiredOwner)) {
                         throw new IOException("Reader owner changed (" + e.state + ")");
+                    }
+                    if (expectedOwnershipGen > 0L && e.generation != expectedOwnershipGen) {
+                        throw new IOException("Reader ownership generation changed (" + e.generation + " != " + expectedOwnershipGen + ")");
+                    }
+                    if (expectedInsertionGen > 0L && e.card.getInsertionGeneration() != expectedInsertionGen) {
+                        throw new IOException("SIM card insertion generation changed");
                     }
                     boolean blockedByBarrier = e.activeBarrier != null && effectiveClass != ApduClass.EUICC_WRITE;
                     boolean pendingBarrierAhead = hasPendingBarrierAheadLocked(e, ticketId) && effectiveClass != ApduClass.EUICC_WRITE;
@@ -868,11 +1068,17 @@ public final class UsbReaderArbiter {
             }
         }
         notifyListeners(e);
-        return new ApduLease(e, ticketId, effectiveClass, ticket.owner);
+        return new ApduLease(e, ticketId, expectedOwnershipGen, expectedInsertionGen, effectiveClass, ticket.owner);
     }
 
     public byte[] transmitLocalApdu(String readerKey, String owner, ApduClass apduClass, byte[] command) throws Exception {
-        try (ApduLease lease = acquireApduLease(readerKey, owner, apduClass, OwnerMode.LOCAL_OWNED, 15000L)) {
+        return transmitLocalApduFenced(readerKey, 0L, 0L, owner, apduClass, command);
+    }
+
+    public byte[] transmitLocalApduFenced(String readerKey, long expectedOwnershipGen, long expectedInsertionGen,
+                                          String owner, ApduClass apduClass, byte[] command) throws Exception {
+        try (ApduLease lease = acquireApduLeaseFenced(
+                readerKey, expectedOwnershipGen, expectedInsertionGen, owner, apduClass, OwnerMode.LOCAL_OWNED, 15000L)) {
             return lease.transport().transmit(command);
         }
     }
@@ -1040,6 +1246,13 @@ public final class UsbReaderArbiter {
             if (t.isBarrier) return t.id;
         }
         return -1L;
+    }
+
+    private static boolean hasQueuedBarrierLocked(ReaderEntry e) {
+        for (WaitTicket t : e.queue) {
+            if (t.isBarrier) return true;
+        }
+        return false;
     }
 
     private static boolean hasPendingBarrierAheadLocked(ReaderEntry e, long ticketId) {

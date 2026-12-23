@@ -1,15 +1,26 @@
 package com.lovitus.mddagent.ui.readers;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -22,8 +33,11 @@ import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentReadersBinding;
+import com.lovitus.mddagent.local.LocalProxyPoolStore;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
+import com.lovitus.mddagent.ui.common.CardLifecycleGuide;
+import com.lovitus.mddagent.ui.common.CardLifecycleGuideView;
 import com.lovitus.mddagent.ui.common.EmptyStateView;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
 import com.lovitus.mddagent.ui.common.ReaderModeSwitcher;
@@ -35,12 +49,14 @@ import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Dual-mode USB CCID Reader & OMAPI manager backed by UsbReaderArbiter and UsbPreferences.
+ * Dual-mode USB CCID Reader & OMAPI manager backed by UsbReaderArbiter, UsbPreferences,
+ * CardLifecycleGuide, and LocalVowifiController with focus-safe incremental updates.
  */
 public final class ReadersFragment extends Fragment {
     private FragmentReadersBinding binding;
@@ -51,7 +67,102 @@ public final class ReadersFragment extends Fragment {
     private MaterialButton sharingButton;
     private LinearLayout ccidCardsBox;
     private LinearLayout omapiCardsBox;
-    private String lastSnapshotSignature = "";
+
+    private String lastCcidStructuralSig = "";
+    private String lastOmapiSig = "";
+    private final Map<String, ReaderCardHolder> ccidHolders = new LinkedHashMap<>();
+    private final Map<String, DraftBinding> draftsByCard = new LinkedHashMap<>();
+
+    private final Handler countdownHandler = new Handler(Looper.getMainLooper());
+    private boolean countdownArmed;
+    private final Runnable countdownTick = new Runnable() {
+        @Override
+        public void run() {
+            countdownArmed = false;
+            if (!isResumed() || binding == null || bridge == null || getContext() == null) return;
+            // refreshState() owns re-arming scheduleCountdownIfNeeded() once (single scheduler owner).
+            refreshState();
+        }
+    };
+
+    private static final class DraftBinding {
+        String proxyId;
+        String imei;
+        boolean dirty;
+
+        DraftBinding(String proxyId, String imei, boolean dirty) {
+            this.proxyId = proxyId == null ? LocalProxyPoolStore.MODE_DIRECT : proxyId;
+            this.imei = imei == null ? "" : imei;
+            this.dirty = dirty;
+        }
+    }
+
+    private static final class ReaderCardHolder {
+        final String readerKey;
+        final String label;
+        final StatusBadgeView stateBadge;
+        final TextView atrTv;
+        final TextView simTv;
+        final StatusBadgeView apduBadge;
+        final TextView errTv;
+        final TextView shapeTv;
+        final CardLifecycleGuideView guideView;
+        final MaterialButtonToggleGroup modeGroup;
+        final int localBtnId;
+        final int remoteBtnId;
+        final MaterialButton localBtn;
+        final MaterialButton remoteBtn;
+        boolean updatingMode;
+
+        // Quick Config views (present only in LOCAL_OWNED)
+        final MaterialSwitch autoRegSw;
+        final Spinner proxySpinner;
+        final EditText imeiInput;
+        final TextView effectiveRouteTv;
+        final MaterialButton saveStartBtn;
+        final MaterialButton saveOnlyBtn;
+        final MaterialButton vowifiToggleBtn;
+        final List<String> proxyOptionIds;
+        final String draftKey;
+        final String targetCardId;
+        boolean updatingControls;
+
+        ReaderCardHolder(String readerKey, String label,
+                         StatusBadgeView stateBadge, TextView atrTv, TextView simTv,
+                         StatusBadgeView apduBadge, TextView errTv, TextView shapeTv,
+                         CardLifecycleGuideView guideView,
+                         MaterialButtonToggleGroup modeGroup, int localBtnId, int remoteBtnId,
+                         MaterialButton localBtn, MaterialButton remoteBtn,
+                         MaterialSwitch autoRegSw, Spinner proxySpinner, EditText imeiInput,
+                         TextView effectiveRouteTv, MaterialButton saveStartBtn,
+                         MaterialButton saveOnlyBtn, MaterialButton vowifiToggleBtn,
+                         List<String> proxyOptionIds, String draftKey, String targetCardId) {
+            this.readerKey = readerKey;
+            this.label = label;
+            this.stateBadge = stateBadge;
+            this.atrTv = atrTv;
+            this.simTv = simTv;
+            this.apduBadge = apduBadge;
+            this.errTv = errTv;
+            this.shapeTv = shapeTv;
+            this.guideView = guideView;
+            this.modeGroup = modeGroup;
+            this.localBtnId = localBtnId;
+            this.remoteBtnId = remoteBtnId;
+            this.localBtn = localBtn;
+            this.remoteBtn = remoteBtn;
+            this.autoRegSw = autoRegSw;
+            this.proxySpinner = proxySpinner;
+            this.imeiInput = imeiInput;
+            this.effectiveRouteTv = effectiveRouteTv;
+            this.saveStartBtn = saveStartBtn;
+            this.saveOnlyBtn = saveOnlyBtn;
+            this.vowifiToggleBtn = vowifiToggleBtn;
+            this.proxyOptionIds = proxyOptionIds;
+            this.draftKey = draftKey;
+            this.targetCardId = targetCardId;
+        }
+    }
 
     @Override
     public void onAttach(@NonNull Context context) {
@@ -64,14 +175,29 @@ public final class ReadersFragment extends Fragment {
     public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container,
                              @Nullable Bundle savedInstanceState) {
         binding = FragmentReadersBinding.inflate(inflater, container, false);
-        lastSnapshotSignature = "";
+        lastCcidStructuralSig = "";
+        lastOmapiSig = "";
+        ccidHolders.clear();
         buildShell();
         refreshState();
         return binding.getRoot();
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        scheduleCountdownIfNeeded();
+    }
+
+    @Override
+    public void onPause() {
+        stopCountdown();
+        super.onPause();
+    }
+
+    @Override
     public void onDestroyView() {
+        stopCountdown();
         super.onDestroyView();
         binding = null;
         readerSummary = null;
@@ -79,6 +205,32 @@ public final class ReadersFragment extends Fragment {
         sharingButton = null;
         ccidCardsBox = null;
         omapiCardsBox = null;
+        ccidHolders.clear();
+        lastCcidStructuralSig = "";
+        lastOmapiSig = "";
+    }
+
+    private void stopCountdown() {
+        countdownArmed = false;
+        countdownHandler.removeCallbacks(countdownTick);
+    }
+
+    private void scheduleCountdownIfNeeded() {
+        if (!isResumed() || bridge == null) {
+            stopCountdown();
+            return;
+        }
+        LocalVowifiController lv = bridge.localVowifi();
+        LocalVowifiController.State st = lv == null ? null : lv.state();
+        long now = System.currentTimeMillis();
+        if (st != null && st.reconnecting && !st.endingUnknown && st.nextRetryAtMs > now) {
+            if (!countdownArmed) {
+                countdownArmed = true;
+                countdownHandler.postDelayed(countdownTick, 1000L);
+            }
+        } else {
+            stopCountdown();
+        }
     }
 
     public void refreshState() {
@@ -135,12 +287,26 @@ public final class ReadersFragment extends Fragment {
         sharingButton.setText(bridge.isSharing() ? getString(R.string.stop_sharing) : getString(R.string.share));
         sharingButton.setEnabled(bridge.isLoggedIn() && bridge.isAvailable());
 
-        String sig = buildSignature(devices, snaps, svc.publicReaders());
-        if (sig.equals(lastSnapshotSignature)) return;
-        lastSnapshotSignature = sig;
+        LocalVowifiController lv = bridge.localVowifi();
+        LocalProxyPoolStore.Snapshot poolSnap = (lv != null && lv.proxyPool() != null)
+            ? lv.proxyPool().snapshot() : null;
 
-        renderCcidCards(c, svc, devices, snaps);
-        renderOmapiCards(c, svc.publicReaders());
+        String ccidSig = buildCcidStructuralSignature(devices, snaps, lv, poolSnap);
+        if (!ccidSig.equals(lastCcidStructuralSig)) {
+            lastCcidStructuralSig = ccidSig;
+            renderCcidCards(c, svc, devices, snaps, lv, poolSnap);
+        } else {
+            updateCcidCardsDynamic(c, svc, devices, snaps, lv, poolSnap);
+        }
+
+        JSONObject omapiJson = svc.publicReaders();
+        String omapiSig = omapiJson == null ? "" : omapiJson.toString();
+        if (!omapiSig.equals(lastOmapiSig) || omapiCardsBox.getChildCount() == 0) {
+            lastOmapiSig = omapiSig;
+            renderOmapiCards(c, omapiJson);
+        }
+
+        scheduleCountdownIfNeeded();
     }
 
     private void buildShell() {
@@ -189,7 +355,7 @@ public final class ReadersFragment extends Fragment {
         refreshBtn.setOnClickListener(v -> {
             if (bridge.service() != null) bridge.service().syncAttachedUsbWithArbiter(false);
             bridge.refreshReaderMetadata();
-            lastSnapshotSignature = "";
+            lastCcidStructuralSig = "";
             refreshState();
         });
         ThemeTokens.addWeighted(tools, refreshBtn, 0);
@@ -213,8 +379,11 @@ public final class ReadersFragment extends Fragment {
     }
 
     private void renderCcidCards(Context c, AgentService svc, List<UsbDevice> devices,
-                                 List<UsbReaderArbiter.ReaderSnapshot> snaps) {
+                                 List<UsbReaderArbiter.ReaderSnapshot> snaps,
+                                 LocalVowifiController lv, LocalProxyPoolStore.Snapshot poolSnap) {
         ccidCardsBox.removeAllViews();
+        ccidHolders.clear();
+
         Map<String, UsbDevice> keyToDevice = new LinkedHashMap<>();
         for (UsbDevice d : devices) {
             keyToDevice.put(bridge.usbReaderKey(d), d);
@@ -232,6 +401,7 @@ public final class ReadersFragment extends Fragment {
                 getString(R.string.refresh),
                 () -> {
                     svc.syncAttachedUsbWithArbiter(false);
+                    lastCcidStructuralSig = "";
                     refreshState();
                 });
             LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
@@ -240,7 +410,6 @@ public final class ReadersFragment extends Fragment {
             return;
         }
 
-        // Union of attached devices and arbiter snapshots
         LinkedHashMap<String, UsbReaderArbiter.ReaderSnapshot> merged = new LinkedHashMap<>(snapMap);
         for (Map.Entry<String, UsbDevice> entry : keyToDevice.entrySet()) {
             if (!merged.containsKey(entry.getKey())) {
@@ -250,11 +419,11 @@ public final class ReadersFragment extends Fragment {
 
         UsbPreferences prefs = bridge.usbPreferences();
         for (Map.Entry<String, UsbReaderArbiter.ReaderSnapshot> entry : merged.entrySet()) {
-            String key = entry.getKey();
-            UsbReaderArbiter.ReaderSnapshot snap = entry.getValue();
-            UsbDevice dev = keyToDevice.get(key);
-            boolean hasPerm = snap != null ? snap.hasPermission : (dev != null && bridge.hasUsbPermission(dev));
-            String label = snap != null && !snap.label.isEmpty() ? snap.label : ("USB CCID " + key);
+            final String key = entry.getKey();
+            final UsbReaderArbiter.ReaderSnapshot snap = entry.getValue();
+            final UsbDevice dev = keyToDevice.get(key);
+            final boolean hasPerm = snap != null ? snap.hasPermission : (dev != null && bridge.hasUsbPermission(dev));
+            final String label = snap != null && !snap.label.isEmpty() ? snap.label : ("USB CCID " + key);
             UsbPreferences.ReaderPref pref = prefs == null
                 ? new UsbPreferences.ReaderPref(key, label, true, UsbPreferences.PreferredMode.AUTO, false)
                 : prefs.getReaderPref(key, label);
@@ -273,45 +442,42 @@ public final class ReadersFragment extends Fragment {
             top.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
 
             StatusBadgeView stateBadge = new StatusBadgeView(c);
-            bindReaderStateBadge(stateBadge, snap, hasPerm, pref.autoConnect);
             top.addView(stateBadge);
             card.addView(top);
 
-            if (snap != null && !snap.atrHex.isEmpty()) {
-                TextView atrTv = ThemeTokens.text(c, getString(R.string.usb_atr_label, snap.atrHex), 11.5f);
-                atrTv.setTypeface(Typeface.MONOSPACE);
-                atrTv.setTextColor(ThemeTokens.textSecondary(c));
-                card.addView(atrTv);
-            }
-            if (snap != null && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED && bridge.localVowifi() != null) {
-                LocalVowifiController.SimIdentity sim = bridge.localVowifi().state().simIdentity;
-                if (sim != null && !sim.iccid.isEmpty()) {
-                    String numPart = sim.msisdn.isEmpty() ? getString(R.string.number_unavailable) : sim.msisdn;
-                    String spnPart = sim.efSpn.isEmpty() ? "" : (sim.efSpn + " · ");
-                    TextView simTv = ThemeTokens.text(c, spnPart + numPart + " · " + UiLabels.middleIccid(sim.iccid), 12.5f);
-                    simTv.setTextColor(ThemeTokens.textPrimary(c));
-                    card.addView(simTv);
-                }
-            }
+            TextView atrTv = ThemeTokens.text(c, "", 11.5f);
+            atrTv.setTypeface(Typeface.MONOSPACE);
+            atrTv.setTextColor(ThemeTokens.textSecondary(c));
+            atrTv.setVisibility(View.GONE);
+            card.addView(atrTv);
 
-            // APDU Lock / Barrier Indicator
+            TextView simTv = ThemeTokens.text(c, "", 12.5f);
+            simTv.setTextColor(ThemeTokens.textPrimary(c));
+            simTv.setVisibility(View.GONE);
+            card.addView(simTv);
+
             StatusBadgeView apduBadge = new StatusBadgeView(c);
-            bindApduBadge(apduBadge, snap);
             LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-2, -2);
             alp.topMargin = ThemeTokens.dp(c, 4);
             alp.bottomMargin = ThemeTokens.dp(c, 6);
             card.addView(apduBadge, alp);
 
-            if (snap != null && !snap.lastError.isEmpty()) {
-                TextView errTv = ThemeTokens.text(c, snap.lastError, 12f);
-                errTv.setTextColor(ThemeTokens.error(c));
-                card.addView(errTv);
-            }
-            if ((snap != null && "device_shape".equals(snap.resetStage)) || isCompositeUsbDevice(dev)) {
-                TextView shapeTv = ThemeTokens.text(c, getString(R.string.usb_device_shape_hint), 12f);
-                shapeTv.setTextColor(ThemeTokens.textSecondary(c));
-                card.addView(shapeTv);
-            }
+            TextView errTv = ThemeTokens.text(c, "", 12f);
+            errTv.setTextColor(ThemeTokens.error(c));
+            errTv.setVisibility(View.GONE);
+            card.addView(errTv);
+
+            TextView shapeTv = ThemeTokens.text(c, getString(R.string.usb_device_shape_hint), 12f);
+            shapeTv.setTextColor(ThemeTokens.textSecondary(c));
+            shapeTv.setVisibility(View.GONE);
+            card.addView(shapeTv);
+
+            // Guided SIM/Card Lifecycle Stepper & Diagnosis
+            CardLifecycleGuideView guideView = new CardLifecycleGuideView(c, false);
+            LinearLayout.LayoutParams gvlp = new LinearLayout.LayoutParams(-1, -2);
+            gvlp.topMargin = ThemeTokens.dp(c, 4);
+            gvlp.bottomMargin = ThemeTokens.dp(c, 8);
+            card.addView(guideView, gvlp);
 
             if (!hasPerm && dev != null) {
                 MaterialButton permBtn = ThemeTokens.primaryButton(c, getString(R.string.usb_grant_permission), R.drawable.ic_mdd_usb);
@@ -319,6 +485,13 @@ public final class ReadersFragment extends Fragment {
                 permBtn.setEnabled(bridge.readerAccessCanRequest(attachKey));
                 permBtn.setOnClickListener(v -> bridge.requestReaderAccess(attachKey));
                 card.addView(permBtn);
+
+                ReaderCardHolder holder = new ReaderCardHolder(
+                    key, label, stateBadge, atrTv, simTv, apduBadge, errTv, shapeTv, guideView,
+                    null, 0, 0, null, null,
+                    null, null, null, null, null, null, null, null, "", ""
+                );
+                ccidHolders.put(key, holder);
                 ccidCardsBox.addView(card);
                 continue;
             }
@@ -329,9 +502,133 @@ public final class ReadersFragment extends Fragment {
                 clp.bottomMargin = ThemeTokens.dp(c, 6);
                 connectBtn.setOnClickListener(v -> {
                     svc.syncAttachedUsbWithArbiter(true);
-                    lastSnapshotSignature = "";
+                    lastCcidStructuralSig = "";
+                    refreshState();
                 });
                 card.addView(connectBtn, clp);
+            }
+
+            // Inline Local VoWiFi Quick Config sub-card (shown in LOCAL_OWNED)
+            MaterialSwitch autoRegSw = null;
+            Spinner proxySpinner = null;
+            EditText imeiInput = null;
+            TextView effectiveRouteTv = null;
+            MaterialButton saveStartBtn = null;
+            MaterialButton saveOnlyBtn = null;
+            MaterialButton vowifiToggleBtn = null;
+            List<String> proxyOptionIds = null;
+            String draftKey = "";
+            String targetCardId = "";
+
+            if (snap != null && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED && lv != null && lv.proxyPool() != null) {
+                final LocalProxyPoolStore poolStore = lv.proxyPool();
+                LocalVowifiController.SimIdentity obsSim = lv.simForReader(key);
+                targetCardId = obsSim != null ? obsSim.iccid.trim() : "";
+                draftKey = key + "|" + targetCardId;
+
+                LinearLayout cfgCard = ThemeTokens.slateCard(c);
+                LinearLayout.LayoutParams cclp = new LinearLayout.LayoutParams(-1, -2);
+                cclp.bottomMargin = ThemeTokens.dp(c, 8);
+                cfgCard.setLayoutParams(cclp);
+                cfgCard.addView(ThemeTokens.sectionTitle(c, R.string.guide_quick_config_title));
+
+                autoRegSw = new MaterialSwitch(c);
+                autoRegSw.setText(R.string.local_vowifi_auto_reg);
+                autoRegSw.setMinHeight(ThemeTokens.dp(c, 48));
+                autoRegSw.setChecked(lv.getOverrides().autoRegisterOnLocal);
+                cfgCard.addView(autoRegSw, new LinearLayout.LayoutParams(-1, -2));
+
+                TextView egressLbl = ThemeTokens.text(c, getString(R.string.local_proxy_egress_label), 12f);
+                egressLbl.setTextColor(ThemeTokens.textSecondary(c));
+                LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
+                elp.topMargin = ThemeTokens.dp(c, 4);
+                cfgCard.addView(egressLbl, elp);
+
+                proxyOptionIds = new ArrayList<>();
+                List<String> proxyOptionLabels = new ArrayList<>();
+                proxyOptionIds.add(LocalProxyPoolStore.MODE_DIRECT);
+                proxyOptionLabels.add(getString(R.string.local_proxy_direct_option));
+                if (poolSnap != null) {
+                    for (LocalProxyPoolStore.ProxyProfile p : poolSnap.profiles) {
+                        proxyOptionIds.add(p.id);
+                        proxyOptionLabels.add(p.name + " (" + p.redactedSummary() + ")");
+                    }
+                }
+
+                proxySpinner = new Spinner(c);
+                ArrayAdapter<String> spAdapter = new ArrayAdapter<>(c, android.R.layout.simple_spinner_item, proxyOptionLabels);
+                spAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                proxySpinner.setAdapter(spAdapter);
+                cfgCard.addView(proxySpinner, new LinearLayout.LayoutParams(-1, -2));
+
+                MaterialButton managePoolBtn = ThemeTokens.outlinedButton(c, getString(R.string.guide_manage_proxy_pool));
+                managePoolBtn.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_SETTINGS));
+                LinearLayout.LayoutParams mplp = new LinearLayout.LayoutParams(-1, -2);
+                mplp.topMargin = ThemeTokens.dp(c, 4);
+                mplp.bottomMargin = ThemeTokens.dp(c, 6);
+                cfgCard.addView(managePoolBtn, mplp);
+
+                // Resolve initial values (preferring unsaved dirty draft for this exact reader+ICCID)
+                String savedProxy = LocalProxyPoolStore.MODE_DIRECT;
+                String savedImei = LocalProxyPoolStore.PRESET_DEFAULT_IMEI;
+                if (poolSnap != null && poolSnap.healthy) {
+                    LocalProxyPoolStore.CardBinding cb = targetCardId.isEmpty() ? null : poolSnap.cardBindings.get(targetCardId);
+                    savedProxy = cb != null ? cb.proxyId : poolSnap.defaultProxyId;
+                    savedImei = (cb != null && !cb.imei.isEmpty()) ? cb.imei : poolSnap.defaultImei;
+                }
+                DraftBinding existingDraft = draftsByCard.get(draftKey);
+                String initProxy = (existingDraft != null && existingDraft.dirty) ? existingDraft.proxyId : savedProxy;
+                String initImei = (existingDraft != null && existingDraft.dirty) ? existingDraft.imei : savedImei;
+
+                int initProxyIdx = proxyOptionIds.indexOf(initProxy);
+                proxySpinner.setSelection(initProxyIdx >= 0 ? initProxyIdx : 0, false);
+
+                imeiInput = ThemeTokens.outlinedInput(c, cfgCard, 0, R.string.local_proxy_imei_hint,
+                    InputType.TYPE_CLASS_NUMBER, true, initImei);
+
+                LinearLayout imeiBtns = ThemeTokens.horizontalRow(c, 4, 6);
+                final EditText finalImeiInput = imeiInput;
+                MaterialButton genImeiBtn = ThemeTokens.outlinedButton(c, getString(R.string.local_proxy_generate_imei));
+                genImeiBtn.setOnClickListener(v -> finalImeiInput.setText(LocalProxyPoolStore.generateValidImei()));
+                ThemeTokens.addWeighted(imeiBtns, genImeiBtn, 0);
+
+                MaterialButton presetImeiBtn = ThemeTokens.outlinedButton(c, getString(R.string.guide_preset_default_imei));
+                presetImeiBtn.setOnClickListener(v -> finalImeiInput.setText(LocalProxyPoolStore.PRESET_DEFAULT_IMEI));
+                ThemeTokens.addWeighted(imeiBtns, presetImeiBtn, 8);
+                cfgCard.addView(imeiBtns);
+
+                effectiveRouteTv = ThemeTokens.text(c, "", 11.5f);
+                effectiveRouteTv.setTypeface(Typeface.MONOSPACE);
+                effectiveRouteTv.setTextColor(ThemeTokens.textSecondary(c));
+                effectiveRouteTv.setSingleLine(false);
+                LinearLayout.LayoutParams erlp = new LinearLayout.LayoutParams(-1, -2);
+                erlp.bottomMargin = ThemeTokens.dp(c, 6);
+                cfgCard.addView(effectiveRouteTv, erlp);
+
+                saveStartBtn = ThemeTokens.primaryButton(c, getString(R.string.guide_save_and_start_vowifi), 0);
+                saveStartBtn.setSingleLine(false);
+                saveStartBtn.setMaxLines(2);
+                cfgCard.addView(saveStartBtn, new LinearLayout.LayoutParams(-1, -2));
+
+                LinearLayout secRow = ThemeTokens.horizontalRow(c, 6, 4);
+                saveOnlyBtn = ThemeTokens.outlinedButton(c, getString(R.string.guide_save_only_binding));
+                saveOnlyBtn.setSingleLine(false);
+                saveOnlyBtn.setMaxLines(2);
+                ThemeTokens.addWeighted(secRow, saveOnlyBtn, 0);
+
+                vowifiToggleBtn = ThemeTokens.outlinedButton(c, getString(R.string.local_vowifi_retry_now));
+                vowifiToggleBtn.setSingleLine(false);
+                vowifiToggleBtn.setMaxLines(2);
+                ThemeTokens.addWeighted(secRow, vowifiToggleBtn, 8);
+                cfgCard.addView(secRow);
+
+                MaterialButton overridesBtn = ThemeTokens.outlinedButton(c, getString(R.string.guide_carrier_overrides));
+                overridesBtn.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_SETTINGS));
+                LinearLayout.LayoutParams ovlp = new LinearLayout.LayoutParams(-1, -2);
+                ovlp.topMargin = ThemeTokens.dp(c, 4);
+                cfgCard.addView(overridesBtn, ovlp);
+
+                card.addView(cfgCard);
             }
 
             // Mode Segmented Toggle: Local eSIM/VoWiFi vs Remote Server Share
@@ -353,20 +650,6 @@ public final class ReadersFragment extends Fragment {
             modeGroup.addView(localBtn, new LinearLayout.LayoutParams(0, -2, 1));
             modeGroup.addView(remoteBtn, new LinearLayout.LayoutParams(0, -2, 1));
 
-            boolean isRemote = snap != null && snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
-            modeGroup.check(isRemote ? remoteBtn.getId() : localBtn.getId());
-            modeGroup.setEnabled(snap != null && snap.attached);
-            localBtn.setEnabled(snap != null && snap.attached);
-            remoteBtn.setEnabled(snap != null && snap.attached);
-            modeGroup.addOnButtonCheckedListener((g, id, checked) -> {
-                if (!checked) return;
-                UsbReaderArbiter.OwnerMode target = id == remoteBtn.getId()
-                    ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
-                if (snap != null && snap.ownerMode == target) return;
-                ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, target,
-                    () -> { lastSnapshotSignature = ""; refreshState(); },
-                    () -> { lastSnapshotSignature = ""; refreshState(); });
-            });
             LinearLayout.LayoutParams mglp = new LinearLayout.LayoutParams(-1, -2);
             mglp.topMargin = ThemeTokens.dp(c, 4);
             mglp.bottomMargin = ThemeTokens.dp(c, 6);
@@ -375,6 +658,7 @@ public final class ReadersFragment extends Fragment {
             // Auto-connect & Auto-share switches
             MaterialSwitch autoConnectSw = new MaterialSwitch(c);
             autoConnectSw.setText(R.string.usb_auto_connect);
+            autoConnectSw.setMinHeight(ThemeTokens.dp(c, 48));
             autoConnectSw.setChecked(pref.autoConnect);
             autoConnectSw.setOnCheckedChangeListener((btn, checked) -> {
                 if (prefs != null) {
@@ -382,7 +666,7 @@ public final class ReadersFragment extends Fragment {
                         try {
                             prefs.saveReaderPref(prefs.getReaderPref(key, label).withAutoConnect(checked));
                         } catch (RuntimeException ex) {
-                            android.app.Activity act = getActivity();
+                            Activity act = getActivity();
                             if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(ex.getMessage()); });
                         }
                     });
@@ -392,6 +676,7 @@ public final class ReadersFragment extends Fragment {
 
             MaterialSwitch autoShareSw = new MaterialSwitch(c);
             autoShareSw.setText(R.string.usb_auto_share_online);
+            autoShareSw.setMinHeight(ThemeTokens.dp(c, 48));
             autoShareSw.setChecked(pref.autoShareWhenOnline);
             autoShareSw.setOnCheckedChangeListener((btn, checked) -> {
                 if (prefs != null) {
@@ -399,7 +684,7 @@ public final class ReadersFragment extends Fragment {
                         try {
                             prefs.saveReaderPref(prefs.getReaderPref(key, label).withAutoShareWhenOnline(checked));
                         } catch (RuntimeException ex) {
-                            android.app.Activity act = getActivity();
+                            Activity act = getActivity();
                             if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(ex.getMessage()); });
                         }
                     });
@@ -415,13 +700,479 @@ public final class ReadersFragment extends Fragment {
 
             MaterialButton resetBtn = ThemeTokens.outlinedButton(c, getString(R.string.usb_port_reset));
             resetBtn.setOnClickListener(v -> svc.resetUsbReader(key, false,
-                s -> { if (!isAdded()) return; lastSnapshotSignature = ""; refreshState(); },
+                s -> { if (!isAdded()) return; lastCcidStructuralSig = ""; refreshState(); },
                 err -> { if (isAdded()) bridge.showError(err.getMessage()); }));
             ThemeTokens.addWeighted(actions, resetBtn, 8);
             card.addView(actions);
 
+            final ReaderCardHolder holder = new ReaderCardHolder(
+                key, label, stateBadge, atrTv, simTv, apduBadge, errTv, shapeTv, guideView,
+                modeGroup, localBtn.getId(), remoteBtn.getId(), localBtn, remoteBtn,
+                autoRegSw, proxySpinner, imeiInput, effectiveRouteTv, saveStartBtn, saveOnlyBtn,
+                vowifiToggleBtn, proxyOptionIds, draftKey, targetCardId
+            );
+
+            modeGroup.addOnButtonCheckedListener((g, id, checked) -> {
+                if (!checked || holder.updatingMode) return;
+                UsbReaderArbiter.OwnerMode target = id == holder.remoteBtnId
+                    ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
+                UsbReaderArbiter.ReaderSnapshot curSnap = bridge.arbiter() == null ? null : bridge.arbiter().snapshot(key);
+                if (curSnap != null && curSnap.ownerMode == target) return;
+                ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, target,
+                    () -> { lastCcidStructuralSig = ""; refreshState(); },
+                    () -> { lastCcidStructuralSig = ""; refreshState(); });
+            });
+
+            if (autoRegSw != null && proxySpinner != null && imeiInput != null && lv != null) {
+                wireQuickConfigListeners(c, holder, lv);
+            }
+
+            ccidHolders.put(key, holder);
             ccidCardsBox.addView(card);
         }
+
+        updateCcidCardsDynamic(c, svc, devices, snaps, lv, poolSnap);
+    }
+
+    private void wireQuickConfigListeners(Context c, ReaderCardHolder holder, LocalVowifiController lv) {
+        final LocalProxyPoolStore poolStore = lv.proxyPool();
+        holder.autoRegSw.setOnCheckedChangeListener((btn, checked) -> {
+            if (holder.updatingControls) return;
+            bridge.ioExecutor().execute(() -> {
+                try {
+                    LocalVowifiController.Overrides cur = lv.getOverrides();
+                    LocalVowifiController.Overrides next = new LocalVowifiController.Overrides(
+                        cur.epdgAddress, cur.pcscf, cur.imsApn, cur.pani, cur.codec,
+                        checked, cur.idrMode, cur.pdnFamily, cur.sipNetwork, cur.userAgent,
+                        cur.userEqualsPhone, cur.presetId
+                    );
+                    lv.saveOverridesChecked(next);
+                    if (checked) {
+                        lv.onLocalReaderAvailable(holder.readerKey);
+                    }
+                    Activity act = getActivity();
+                    if (act != null) act.runOnUiThread(() -> { if (isAdded()) refreshState(); });
+                } catch (Exception ex) {
+                    Activity act = getActivity();
+                    if (act != null) {
+                        act.runOnUiThread(() -> {
+                            if (!isAdded()) return;
+                            bridge.showError(ex.getMessage());
+                            refreshState();
+                        });
+                    }
+                }
+            });
+        });
+
+        holder.proxySpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            private boolean first = true;
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (first) {
+                    first = false;
+                    return;
+                }
+                if (holder.updatingControls) return;
+                String chosenProxy = (position >= 0 && position < holder.proxyOptionIds.size())
+                    ? holder.proxyOptionIds.get(position) : LocalProxyPoolStore.MODE_DIRECT;
+                draftsByCard.put(holder.draftKey, new DraftBinding(chosenProxy, holder.imeiInput.getText().toString().trim(), true));
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
+        holder.imeiInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (holder.updatingControls) return;
+                int pos = holder.proxySpinner.getSelectedItemPosition();
+                String chosenProxy = (pos >= 0 && pos < holder.proxyOptionIds.size())
+                    ? holder.proxyOptionIds.get(pos) : LocalProxyPoolStore.MODE_DIRECT;
+                draftsByCard.put(holder.draftKey, new DraftBinding(chosenProxy, s == null ? "" : s.toString().trim(), true));
+            }
+        });
+
+        holder.saveStartBtn.setOnClickListener(v -> saveAndApplyQuickConfig(c, holder, lv, poolStore, true));
+        holder.saveOnlyBtn.setOnClickListener(v -> saveAndApplyQuickConfig(c, holder, lv, poolStore, false));
+    }
+
+    private void saveAndApplyQuickConfig(Context c, ReaderCardHolder holder, LocalVowifiController lv,
+                                         LocalProxyPoolStore poolStore, boolean applyAndStart) {
+        int pos = holder.proxySpinner.getSelectedItemPosition();
+        final String chosenProxyId = (pos >= 0 && pos < holder.proxyOptionIds.size())
+            ? holder.proxyOptionIds.get(pos) : LocalProxyPoolStore.MODE_DIRECT;
+        final String enteredImei = holder.imeiInput.getText().toString().trim();
+        final String targetCardId = holder.targetCardId;
+        if (targetCardId == null || targetCardId.isEmpty()) {
+            bridge.showError(getString(R.string.guide_waiting_iccid_for_binding));
+            return;
+        }
+        holder.saveStartBtn.setEnabled(false);
+        holder.saveOnlyBtn.setEnabled(false);
+
+        bridge.ioExecutor().execute(() -> {
+            int toastRes = R.string.guide_apply_saved_only_toast;
+            String errMsg = null;
+            boolean savedOk = false;
+            try {
+                poolStore.saveLocalBinding(targetCardId, enteredImei, chosenProxyId);
+                savedOk = true;
+                if (applyAndStart) {
+                    try {
+                        LocalVowifiController.ApplyResult applied =
+                            lv.applyConfigAndReconnect(holder.readerKey, targetCardId, true);
+                        if (applied == LocalVowifiController.ApplyResult.APPLIED) {
+                            toastRes = R.string.guide_apply_applied_toast;
+                        } else if (applied == LocalVowifiController.ApplyResult.DEFERRED_BUSY) {
+                            toastRes = R.string.guide_apply_deferred_busy_toast;
+                        } else if (applied == LocalVowifiController.ApplyResult.DEFERRED_HOLDOFF) {
+                            toastRes = R.string.guide_apply_deferred_holdoff_toast;
+                        } else if (applied == LocalVowifiController.ApplyResult.PERMANENT_BLOCKED) {
+                            toastRes = R.string.guide_apply_permanent_blocked_toast;
+                        } else if (applied == LocalVowifiController.ApplyResult.SUPERSEDED) {
+                            toastRes = R.string.guide_apply_superseded_toast;
+                        } else if (applied == LocalVowifiController.ApplyResult.NO_MATCHING_LOCAL_READER) {
+                            toastRes = R.string.guide_apply_no_reader_toast;
+                        } else {
+                            toastRes = R.string.guide_apply_saved_only_toast;
+                        }
+                    } catch (Exception applyEx) {
+                        LocalVowifiController.State cur = lv.state();
+                        if (cur != null && cur.reconnecting && !cur.permanentFailure && cur.nextRetryAtMs > 0) {
+                            toastRes = R.string.guide_apply_applied_toast;
+                        } else {
+                            errMsg = applyEx.getMessage();
+                        }
+                    }
+                }
+            } catch (Exception saveEx) {
+                errMsg = saveEx.getMessage();
+            }
+            final boolean finalSaved = savedOk;
+            final int finalToast = toastRes;
+            final String finalErr = errMsg;
+            Activity act = getActivity();
+            if (act != null) {
+                act.runOnUiThread(() -> {
+                    if (!isAdded()) return;
+                    holder.saveStartBtn.setEnabled(true);
+                    holder.saveOnlyBtn.setEnabled(true);
+                    if (finalSaved) {
+                        draftsByCard.remove(holder.draftKey);
+                    }
+                    if (finalErr != null && !finalErr.isEmpty()) {
+                        bridge.showError(finalErr);
+                    } else {
+                        Toast.makeText(c, finalToast, Toast.LENGTH_SHORT).show();
+                    }
+                    refreshState();
+                });
+            }
+        });
+    }
+
+    private void updateCcidCardsDynamic(Context c, AgentService svc, List<UsbDevice> devices,
+                                        List<UsbReaderArbiter.ReaderSnapshot> snaps,
+                                        LocalVowifiController lv, LocalProxyPoolStore.Snapshot poolSnap) {
+        Map<String, UsbDevice> keyToDevice = new LinkedHashMap<>();
+        for (UsbDevice d : devices) {
+            keyToDevice.put(bridge.usbReaderKey(d), d);
+        }
+        Map<String, UsbReaderArbiter.ReaderSnapshot> snapMap = new LinkedHashMap<>();
+        for (UsbReaderArbiter.ReaderSnapshot s : snaps) {
+            if (s.attached) snapMap.put(s.readerKey, s);
+        }
+        UsbPreferences prefs = bridge.usbPreferences();
+        boolean zh = CardLifecycleGuideView.isZh(c);
+        LocalVowifiController.State lvState = lv == null ? null : lv.state();
+
+        for (ReaderCardHolder holder : ccidHolders.values()) {
+            String key = holder.readerKey;
+            UsbReaderArbiter.ReaderSnapshot snap = snapMap.get(key);
+            UsbDevice dev = keyToDevice.get(key);
+            boolean hasPerm = snap != null ? snap.hasPermission : (dev != null && bridge.hasUsbPermission(dev));
+            UsbPreferences.ReaderPref pref = prefs == null
+                ? new UsbPreferences.ReaderPref(key, holder.label, true, UsbPreferences.PreferredMode.AUTO, false)
+                : prefs.getReaderPref(key, holder.label);
+
+            bindReaderStateBadge(holder.stateBadge, snap, hasPerm, pref.autoConnect);
+
+            if (snap != null && !snap.atrHex.isEmpty()) {
+                holder.atrTv.setText(getString(R.string.usb_atr_label, snap.atrHex));
+                holder.atrTv.setVisibility(View.VISIBLE);
+            } else {
+                holder.atrTv.setVisibility(View.GONE);
+            }
+
+            LocalVowifiController.SimIdentity sim = lv == null ? null : lv.simForReader(key);
+            if (snap != null && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED && sim != null && !sim.iccid.isEmpty()) {
+                String numPart = sim.msisdn.isEmpty() ? getString(R.string.number_unavailable) : sim.msisdn;
+                String spnPart = sim.efSpn.isEmpty() ? "" : (sim.efSpn + " · ");
+                holder.simTv.setText(spnPart + numPart + " · " + UiLabels.middleIccid(sim.iccid));
+                holder.simTv.setVisibility(View.VISIBLE);
+            } else {
+                holder.simTv.setVisibility(View.GONE);
+            }
+
+            bindApduBadge(holder.apduBadge, snap);
+
+            if (snap != null && !snap.lastError.isEmpty()) {
+                holder.errTv.setText(snap.lastError);
+                holder.errTv.setVisibility(View.VISIBLE);
+            } else {
+                holder.errTv.setVisibility(View.GONE);
+            }
+
+            boolean showShape = (snap != null && "device_shape".equals(snap.resetStage)) || isCompositeUsbDevice(dev);
+            holder.shapeTv.setVisibility(showShape ? View.VISIBLE : View.GONE);
+
+            CardLifecycleGuide.Input guideInput = CardLifecycleGuideView.buildInput(
+                bridge, key, holder.label, snap, hasPerm);
+            CardLifecycleGuide.GuideModel guideModel = CardLifecycleGuide.deriveForReader(guideInput, zh);
+            holder.guideView.bind(guideModel, actionId -> handleGuideAction(c, svc, key, dev, lv, actionId));
+
+            if (holder.modeGroup != null) {
+                holder.updatingMode = true;
+                boolean isRemote = snap != null && snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
+                holder.modeGroup.check(isRemote ? holder.remoteBtnId : holder.localBtnId);
+                boolean enabled = snap != null && snap.attached;
+                holder.modeGroup.setEnabled(enabled);
+                holder.localBtn.setEnabled(enabled);
+                holder.remoteBtn.setEnabled(enabled);
+                holder.updatingMode = false;
+            }
+
+            if (holder.autoRegSw != null && lv != null) {
+                holder.updatingControls = true;
+                boolean autoRegVal = lv.getOverrides().autoRegisterOnLocal;
+                if (holder.autoRegSw.isChecked() != autoRegVal) {
+                    holder.autoRegSw.setChecked(autoRegVal);
+                }
+                holder.updatingControls = false;
+
+                boolean hasKnownCard = holder.targetCardId != null && !holder.targetCardId.isEmpty();
+                boolean storageUnrecoverable = lvState != null && lvState.policyStorageUnrecoverable;
+                if (holder.saveStartBtn != null) holder.saveStartBtn.setEnabled(hasKnownCard && !storageUnrecoverable);
+                if (holder.saveOnlyBtn != null) holder.saveOnlyBtn.setEnabled(hasKnownCard);
+
+                if (holder.effectiveRouteTv != null) {
+                    if (!hasKnownCard) {
+                        holder.effectiveRouteTv.setText(R.string.guide_waiting_iccid_for_binding);
+                        holder.effectiveRouteTv.setTextColor(ThemeTokens.warning(c));
+                    } else if (poolSnap != null && !poolSnap.healthy) {
+                        holder.effectiveRouteTv.setText(R.string.guide_effective_route_unreadable);
+                        holder.effectiveRouteTv.setTextColor(ThemeTokens.error(c));
+                    } else if (poolSnap != null) {
+                        LocalProxyPoolStore.CardBinding cb = poolSnap.cardBindings.get(holder.targetCardId);
+                        String effProxyId = cb != null ? cb.proxyId : poolSnap.defaultProxyId;
+                        String effImei = (cb != null && !cb.imei.isEmpty()) ? cb.imei : poolSnap.defaultImei;
+                        LocalProxyPoolStore.ProxyProfile prof = LocalProxyPoolStore.MODE_DIRECT.equals(effProxyId)
+                            ? null : poolSnap.findProfile(effProxyId);
+                        String effProxyLabel = LocalProxyPoolStore.MODE_DIRECT.equals(effProxyId)
+                            ? getString(R.string.local_proxy_direct_tag)
+                            : (prof != null ? prof.name : ("Missing (" + effProxyId + ")"));
+                        holder.effectiveRouteTv.setText(getString(R.string.guide_effective_route_summary, effProxyLabel, effImei));
+                        holder.effectiveRouteTv.setTextColor(ThemeTokens.textSecondary(c));
+                    }
+                }
+
+                if (holder.vowifiToggleBtn != null) {
+                    boolean ownsSession = lvState != null && (key.equals(lvState.readerKey) || lvState.readerKey.isEmpty());
+                    boolean activeOrRetrying = ownsSession && lvState != null && (
+                        lvState.imsRegistered
+                            || lvState.registrationState == LocalVowifiController.RegistrationState.REGISTERING
+                            || lvState.reconnecting);
+                    if (storageUnrecoverable && !activeOrRetrying) {
+                        holder.vowifiToggleBtn.setText(R.string.guide_policy_storage_unrecoverable_btn);
+                        holder.vowifiToggleBtn.setEnabled(false);
+                        holder.vowifiToggleBtn.setOnClickListener(null);
+                    } else if (activeOrRetrying) {
+                        holder.vowifiToggleBtn.setEnabled(true);
+                        holder.vowifiToggleBtn.setText(R.string.local_vowifi_stop_retry);
+                        holder.vowifiToggleBtn.setOnClickListener(v -> stopVoWiFiChecked(lv));
+                    } else {
+                        holder.vowifiToggleBtn.setEnabled(true);
+                        holder.vowifiToggleBtn.setText(R.string.local_vowifi_retry_now);
+                        final String cardForRecover = holder.targetCardId;
+                        final boolean needsRecovery = lvState != null
+                            && (lvState.isCarrierPolicyUnknownFor(cardForRecover, key)
+                                || lvState.isPermanentFailureFor(cardForRecover, key));
+                        holder.vowifiToggleBtn.setOnClickListener(v -> {
+                            if (needsRecovery) {
+                                confirmPermanentRecovery(lv, key, cardForRecover);
+                            } else {
+                                startOrRetryVoWiFi(lv, key, cardForRecover, false);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleGuideAction(Context c, AgentService svc, String key, UsbDevice dev,
+                                   LocalVowifiController lv, CardLifecycleGuide.ActionId actionId) {
+        if (actionId == null) return;
+        switch (actionId) {
+            case GRANT_USB:
+                if (dev != null) {
+                    bridge.requestReaderAccess(bridge.usbLegacyAttachmentKey(dev));
+                }
+                break;
+            case CONNECT_USB:
+            case RESCAN_USB:
+                svc.syncAttachedUsbWithArbiter(true);
+                lastCcidStructuralSig = "";
+                refreshState();
+                break;
+            case RESET_USB:
+                svc.resetUsbReader(key, false,
+                    s -> { if (!isAdded()) return; lastCcidStructuralSig = ""; refreshState(); },
+                    err -> { if (isAdded()) bridge.showError(err.getMessage()); });
+                break;
+            case READ_SIM:
+                if (lv != null) {
+                    bridge.ioExecutor().execute(() -> {
+                        try {
+                            lv.observeSimIdentity(key);
+                            Activity act = getActivity();
+                            if (act != null) act.runOnUiThread(() -> { if (isAdded()) refreshState(); });
+                        } catch (Exception ex) {
+                            Activity act = getActivity();
+                            if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(ex.getMessage()); });
+                        }
+                    });
+                }
+                break;
+            case START_VOWIFI:
+                if (lv != null) {
+                    LocalVowifiController.State st = lv.state();
+                    if (st != null && st.policyStorageUnrecoverable) {
+                        bridge.showError(getString(R.string.guide_policy_storage_unrecoverable_msg));
+                    } else {
+                        startOrRetryVoWiFi(lv, key, "", false);
+                    }
+                }
+                break;
+            case RECOVER_PERMANENT:
+                if (lv != null) {
+                    LocalVowifiController.State st = lv.state();
+                    if (st != null && st.policyStorageUnrecoverable) {
+                        bridge.showError(getString(R.string.guide_policy_storage_unrecoverable_msg));
+                    } else {
+                        LocalVowifiController.SimIdentity obs = lv.simForReader(key);
+                        confirmPermanentRecovery(lv, key, obs == null ? "" : obs.iccid);
+                    }
+                }
+                break;
+            case RECONNECT_VOWIFI:
+                if (lv != null) {
+                    LocalVowifiController.State st = lv.state();
+                    LocalVowifiController.SimIdentity obs = lv.simForReader(key);
+                    String obsCard = obs == null ? "" : obs.iccid;
+                    if (st != null && st.policyStorageUnrecoverable) {
+                        bridge.showError(getString(R.string.guide_policy_storage_unrecoverable_msg));
+                    } else if (st != null && (st.isPermanentFailureFor(obsCard, key) || st.isCarrierPolicyUnknownFor(obsCard, key))) {
+                        confirmPermanentRecovery(lv, key, obsCard);
+                    } else if (st != null && st.reconnecting && key.equals(st.readerKey)) {
+                        lv.retryNow();
+                        refreshState();
+                    } else {
+                        startOrRetryVoWiFi(lv, key, "", false);
+                    }
+                }
+                break;
+            case STOP_VOWIFI:
+                if (lv != null) {
+                    stopVoWiFiChecked(lv);
+                }
+                break;
+            case OPEN_PROXY_POOL:
+            case OPEN_OVERRIDES:
+                bridge.openTab(AppBridge.TAB_SETTINGS);
+                break;
+            case GO_CALLS:
+                bridge.openTab(AppBridge.TAB_CALLS);
+                break;
+            case GO_MESSAGES:
+                bridge.openTab(AppBridge.TAB_MESSAGES);
+                break;
+            case SWITCH_LOCAL:
+                ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, UsbReaderArbiter.OwnerMode.LOCAL_OWNED,
+                    () -> { lastCcidStructuralSig = ""; refreshState(); },
+                    () -> { lastCcidStructuralSig = ""; refreshState(); });
+                break;
+            case SWITCH_REMOTE:
+                ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, UsbReaderArbiter.OwnerMode.REMOTE_SHARED,
+                    () -> { lastCcidStructuralSig = ""; refreshState(); },
+                    () -> { lastCcidStructuralSig = ""; refreshState(); });
+                break;
+            case OPEN_LOGIN:
+                bridge.openTab(AppBridge.TAB_HOME);
+                break;
+        }
+    }
+
+    private void stopVoWiFiChecked(LocalVowifiController lv) {
+        bridge.ioExecutor().execute(() -> {
+            String err = null;
+            try {
+                lv.unregisterChecked();
+            } catch (Exception ex) {
+                err = ex.getMessage();
+            }
+            final String finalErr = err;
+            Activity act = getActivity();
+            if (act != null) {
+                act.runOnUiThread(() -> {
+                    if (!isAdded()) return;
+                    if (finalErr != null && !finalErr.isEmpty()) {
+                        bridge.showError(finalErr);
+                    }
+                    refreshState();
+                });
+            }
+        });
+    }
+
+    private void confirmPermanentRecovery(LocalVowifiController lv, String key, String cardId) {
+        String cleanCard = cardId == null ? "" : cardId.trim();
+        if (cleanCard.isEmpty()) {
+            bridge.showError(getString(R.string.guide_waiting_iccid_for_binding));
+            return;
+        }
+        bridge.showConfirm(
+            getString(R.string.guide_permanent_recover_confirm, UiLabels.middleIccid(cleanCard)),
+            () -> startOrRetryVoWiFi(lv, key, cleanCard, true));
+    }
+
+    private void startOrRetryVoWiFi(LocalVowifiController lv, String key, String expectedCardId, boolean clearPermanent) {
+        bridge.ioExecutor().execute(() -> {
+            try {
+                if (clearPermanent) {
+                    lv.acknowledgePermanentFailureAndRegister(key, expectedCardId);
+                } else {
+                    lv.register(key, null);
+                }
+                Activity act = getActivity();
+                if (act != null) act.runOnUiThread(() -> { if (isAdded()) refreshState(); });
+            } catch (Exception e) {
+                LocalVowifiController.State cur = lv.state();
+                Activity act = getActivity();
+                if (act != null) {
+                    act.runOnUiThread(() -> {
+                        if (!isAdded()) return;
+                        if (!(cur != null && cur.reconnecting && !cur.permanentFailure && cur.nextRetryAtMs > 0)) {
+                            bridge.showError(e.getMessage());
+                        }
+                        refreshState();
+                    });
+                }
+            }
+        });
     }
 
     private static boolean isCompositeUsbDevice(UsbDevice dev) {
@@ -439,7 +1190,6 @@ public final class ReadersFragment extends Fragment {
     private void renderOmapiCards(Context c, JSONObject readersJson) {
         omapiCardsBox.removeAllViews();
         JSONArray rows = readersJson == null ? null : readersJson.optJSONArray("readers");
-        int omapiCount = 0;
         LinearLayout section = ThemeTokens.slateCard(c);
         section.addView(ThemeTokens.sectionTitle(c, R.string.usb_omapi_section));
         if (rows != null) {
@@ -448,7 +1198,6 @@ public final class ReadersFragment extends Fragment {
                 if (r == null) continue;
                 String name = r.optString("reader_name");
                 if (!name.startsWith("OMAPI-")) continue;
-                omapiCount++;
                 String cardId = r.optString("card_id");
                 JSONObject sim = r.optJSONObject("sim");
                 String st = sim == null ? "unavailable" : sim.optString("identity_state");
@@ -499,7 +1248,7 @@ public final class ReadersFragment extends Fragment {
             badge.setBadge(getString(R.string.usb_apdu_idle), StatusBadgeView.Tone.NEUTRAL);
             return;
         }
-        if (snap.barrierActive || snap.activeApduClass == UsbReaderArbiter.ApduClass.EUICC_WRITE) {
+        if (snap.hasActiveOrQueuedBarrier()) {
             badge.setBadge(getString(R.string.usb_apdu_euicc_write), StatusBadgeView.Tone.WARNING);
         } else if (snap.activeApduClass == UsbReaderArbiter.ApduClass.VOWIFI_AUTH) {
             badge.setBadge(getString(R.string.usb_apdu_vowifi_auth), StatusBadgeView.Tone.INFO);
@@ -519,19 +1268,40 @@ public final class ReadersFragment extends Fragment {
             new int[]{ThemeTokens.tonalTealText(c), ThemeTokens.textSecondary(c)}));
     }
 
-    private String buildSignature(List<UsbDevice> devices, List<UsbReaderArbiter.ReaderSnapshot> snaps, JSONObject omapi) {
+    /**
+     * Structural signature intentionally excludes telemetry ticks (atrHex, APDU class,
+     * barrier state, VoWiFi stage, retry countdown) so dynamic updates run in place
+     * without destroying EditText focus or cursor position.
+     */
+    private String buildCcidStructuralSignature(List<UsbDevice> devices,
+                                                List<UsbReaderArbiter.ReaderSnapshot> snaps,
+                                                LocalVowifiController lv,
+                                                LocalProxyPoolStore.Snapshot poolSnap) {
         StringBuilder sb = new StringBuilder();
+        Map<String, UsbDevice> devMap = new LinkedHashMap<>();
         for (UsbDevice d : devices) {
-            sb.append(bridge.usbReaderKey(d)).append(':').append(bridge.hasUsbPermission(d)).append(';');
+            String k = bridge.usbReaderKey(d);
+            devMap.put(k, d);
+            sb.append("D:").append(k).append(':').append(bridge.hasUsbPermission(d))
+                .append(':').append(isCompositeUsbDevice(d)).append(';');
         }
         for (UsbReaderArbiter.ReaderSnapshot s : snaps) {
-            sb.append(s.readerKey).append(':').append(s.state).append(':').append(s.attached)
-                .append(':').append(s.hasPermission).append(':').append(s.barrierActive)
-                .append(':').append(s.activeApduClass).append(':').append(s.atrHex)
-                .append(':').append(s.transportType).append(':').append(s.resetStage)
-                .append(':').append(s.lastError).append(';');
+            if (!s.attached) continue;
+            String bucket = s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED ? "L"
+                : s.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED ? "R"
+                : s.state == UsbReaderArbiter.ReaderState.DETACHED ? "X"
+                : s.state == UsbReaderArbiter.ReaderState.ERROR_RECOVERY ? "E" : "O";
+            String obsIccid = (lv != null && s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED)
+                ? lv.simForReader(s.readerKey).iccid : "";
+            sb.append("S:").append(s.readerKey).append(':').append(bucket)
+                .append(':').append(s.hasPermission).append(':').append(obsIccid).append(';');
         }
-        if (omapi != null) sb.append(omapi.toString());
+        if (poolSnap != null) {
+            sb.append("P:").append(poolSnap.healthy).append(':');
+            for (LocalProxyPoolStore.ProxyProfile p : poolSnap.profiles) {
+                sb.append(p.id).append('=').append(p.name).append(',');
+            }
+        }
         return sb.toString();
     }
 

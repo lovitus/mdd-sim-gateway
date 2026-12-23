@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -484,5 +488,557 @@ func TestOverlappingRuntimesPreserveRemainingGlobalDnsBridge(t *testing.T) {
 	globalDnsMu.RUnlock()
 	if got != nil {
 		t.Fatalf("expected globalDnsBridge == nil after rt3.Close(), got %v", got)
+	}
+}
+
+type recordingEventSink struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (s *recordingEventSink) OnEvent(raw string) {
+	s.mu.Lock()
+	s.events = append(s.events, raw)
+	s.mu.Unlock()
+}
+
+func (s *recordingEventSink) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.events...)
+}
+
+func TestVoWiFiRegisterFailureStatusAndAttemptTagging(t *testing.T) {
+	sink := &recordingEventSink{}
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, sink, nil, nil)
+	defer rt.Close()
+
+	// Invalid IMSI triggers failStartWithMeta("sim", "identity_invalid", permanent=true) inside mobilevowifi.
+	st, err := rt.VoWiFiRegister(VoWiFiRegisterConfig{
+		IMSI: "not-an-imsi",
+		MCC:  "234",
+		MNC:  "30",
+	})
+	if err == nil {
+		t.Fatal("expected VoWiFiRegister to fail on invalid IMSI")
+	}
+	if st.FailedLayer != "sim" || st.Code != "identity_invalid" || !st.PermanentFailure {
+		t.Fatalf("expected structured failure status, got %+v", st)
+	}
+	events := sink.snapshot()
+	if len(events) == 0 {
+		t.Fatal("expected at least one registration_state event")
+	}
+	sawAttemptTag := false
+	for _, raw := range events {
+		var m map[string]any
+		if uErr := json.Unmarshal([]byte(raw), &m); uErr != nil {
+			t.Fatalf("invalid event JSON %q: %v", raw, uErr)
+		}
+		if aid, ok := m["attempt_id"].(float64); ok && aid > 0 {
+			sawAttemptTag = true
+		}
+	}
+	if !sawAttemptTag {
+		t.Fatalf("expected emitted events to carry positive attempt_id, got %v", events)
+	}
+
+	// Verify VoWiFiRegisterResponse preserves structured status & attempt_id even when ok==false.
+	resp := rt.VoWiFiRegisterResponse(VoWiFiRegisterConfig{
+		AttemptID: 42,
+		IMSI:      "not-an-imsi",
+		MCC:       "234",
+		MNC:       "30",
+	})
+	if ok, _ := resp["ok"].(bool); ok {
+		t.Fatalf("expected ok=false response, got %+v", resp)
+	}
+	if aid, _ := resp["attempt_id"].(int64); aid != 42 {
+		t.Fatalf("expected attempt_id=42 in response, got %+v", resp)
+	}
+	rawResp, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal response: %v", err)
+	}
+	var decoded struct {
+		OK        bool   `json:"ok"`
+		Error     string `json:"error"`
+		AttemptID int64  `json:"attempt_id"`
+		Status    struct {
+			FailedLayer      string `json:"failed_layer"`
+			Code             string `json:"code"`
+			PermanentFailure bool   `json:"permanent_failure"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(rawResp, &decoded); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if decoded.OK || decoded.AttemptID != 42 || decoded.Status.FailedLayer != "sim" || decoded.Status.Code != "identity_invalid" || !decoded.Status.PermanentFailure {
+		t.Fatalf("structured failure status lost across response envelope: %+v", decoded)
+	}
+}
+
+func TestVoWiFiRegisterAttemptFencingOnUnregister(t *testing.T) {
+	apduStarted := make(chan struct{}, 1)
+	releaseAPDU := make(chan struct{})
+	sink := &recordingEventSink{}
+	rt := NewRuntime(&mockBridgeTransport{handler: func(cmd []byte) ([]byte, error) {
+		select {
+		case apduStarted <- struct{}{}:
+		default:
+		}
+		<-releaseAPDU
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, sink, nil, nil)
+	defer rt.Close()
+
+	// Start registration attempt 10 with empty IMSI so it blocks in ReadSIMIdentity APDU.
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.VoWiFiRegisterResponse(VoWiFiRegisterConfig{AttemptID: 10})
+	}()
+
+	select {
+	case <-apduStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for attempt 10 to enter APDU read")
+	}
+
+	// Unregister concurrently while attempt 10 is in flight.
+	unregDone := make(chan error, 1)
+	go func() {
+		unregDone <- rt.VoWiFiUnregister()
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseAPDU)
+
+	resp := <-done
+	if uErr := <-unregDone; uErr != nil {
+		t.Fatalf("VoWiFiUnregister error: %v", uErr)
+	}
+	if ok, _ := resp["ok"].(bool); ok {
+		t.Fatalf("expected superseded attempt 10 to fail, got %+v", resp)
+	}
+	if st := rt.VoWiFiStatus(); st.State != "stopped" {
+		t.Fatalf("expected stopped runtime after unregister fence, got %+v", st)
+	}
+}
+
+func TestProxyPoolOpStandaloneBatchSubscriptionAndRedaction(t *testing.T) {
+	// 1. parse_batch: multi-line share URIs + Clash YAML + Base64
+	uriReq, _ := json.Marshal(map[string]any{
+		"action":      "parse_batch",
+		"payload":     "socks5://198.51.100.1:1080#UK-A\nss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.2:8388#UK-B\ninvalid://bad",
+		"name_prefix": "Batch",
+	})
+	uriRes := ProxyPoolOpStandalone(uriReq)
+	if ok, _ := uriRes["ok"].(bool); !ok {
+		t.Fatalf("expected URI parse_batch ok, got %+v", uriRes)
+	}
+	if skipped, _ := uriRes["skipped"].(int); skipped != 1 {
+		t.Fatalf("expected 1 skipped line, got %+v", uriRes)
+	}
+
+	clashYAML := "proxies:\n  - name: London-1\n    type: socks5\n    server: 198.51.100.3\n    port: 1080\n    udp: true\n"
+	clashReq, _ := json.Marshal(map[string]any{
+		"action":  "parse_batch",
+		"payload": clashYAML,
+		"sub_id":  "sub-test",
+	})
+	clashRes := ProxyPoolOpStandalone(clashReq)
+	if ok, _ := clashRes["ok"].(bool); !ok {
+		t.Fatalf("expected Clash YAML parse_batch ok, got %+v", clashRes)
+	}
+
+	// Base64-encoded subscription body
+	b64Payload := "c29ja3M1Oi8vMTk4LjUxLjEwMC40OjEwODAjQmFzZTY0LVVL" // socks5://198.51.100.4:1080#Base64-UK
+	b64Req, _ := json.Marshal(map[string]any{
+		"action":  "parse_batch",
+		"payload": b64Payload,
+	})
+	b64Res := ProxyPoolOpStandalone(b64Req)
+	if ok, _ := b64Res["ok"].(bool); !ok {
+		t.Fatalf("expected Base64 parse_batch ok, got %+v", b64Res)
+	}
+
+	// 2. fetch_subscription: success + URL secret redaction on error
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			_, _ = w.Write([]byte("socks5://198.51.100.9:1080#Sub-London\n"))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	okFetchReq, _ := json.Marshal(map[string]any{
+		"action": "fetch_subscription",
+		"url":    srv.URL + "/ok?token=topsecret12345",
+		"sub_id": "sub-1",
+	})
+	okFetchRes := ProxyPoolOpStandalone(okFetchReq)
+	if ok, _ := okFetchRes["ok"].(bool); !ok {
+		t.Fatalf("expected fetch_subscription ok, got %+v", okFetchRes)
+	}
+
+	// Trigger a dial error with userinfo + path bearer token + secret query token so net/http includes the URL in the error string.
+	badURL := "http://user:supersecretpass@127.0.0.1:1/sub/pathbearertoken888/feed?token=mysecretvalue999"
+	errFetchReq, _ := json.Marshal(map[string]any{
+		"action": "fetch_subscription",
+		"url":    badURL,
+	})
+	errFetchRes := ProxyPoolOpStandalone(errFetchReq)
+	if ok, _ := errFetchRes["ok"].(bool); ok {
+		t.Fatalf("expected fetch_subscription error, got %+v", errFetchRes)
+	}
+	errStr, _ := errFetchRes["error"].(string)
+	if strings.Contains(errStr, "supersecretpass") || strings.Contains(errStr, "mysecretvalue999") || strings.Contains(errStr, "pathbearertoken888") {
+		t.Fatalf("subscription fetch error leaked secrets: %q", errStr)
+	}
+
+	// Non-loopback cleartext HTTP with path/query token must be rejected before dialing.
+	cleartextReq, _ := json.Marshal(map[string]any{
+		"action": "fetch_subscription",
+		"url":    "http://sub.example.test/api/v1/secretfeedtoken?token=abc123",
+	})
+	cleartextRes := ProxyPoolOpStandalone(cleartextReq)
+	if ok, _ := cleartextRes["ok"].(bool); ok {
+		t.Fatalf("expected cleartext non-loopback subscription to be rejected, got %+v", cleartextRes)
+	}
+	if errMsg, _ := cleartextRes["error"].(string); strings.Contains(errMsg, "secretfeedtoken") || strings.Contains(errMsg, "abc123") {
+		t.Fatalf("cleartext rejection leaked secret: %q", errMsg)
+	}
+
+	// 3. batch_test: bounded concurrent probe returns map keyed by profile ID.
+	batchTestReq, _ := json.Marshal(map[string]any{
+		"action":     "batch_test",
+		"check_exit": false,
+		"profiles": []map[string]any{
+			{"id": "p1", "name": "Dead-1", "type": "socks5", "server": "127.0.0.1", "port": 1},
+			{"id": "p2", "name": "Dead-2", "type": "socks5", "server": "127.0.0.1", "port": 2},
+		},
+	})
+	btRes := ProxyPoolOpStandalone(batchTestReq)
+	if ok, _ := btRes["ok"].(bool); !ok {
+		t.Fatalf("expected batch_test envelope ok, got %+v", btRes)
+	}
+	rawBT, _ := json.Marshal(btRes)
+	var decodedBT struct {
+		OK      bool                      `json:"ok"`
+		Results map[string]map[string]any `json:"results"`
+	}
+	if err := json.Unmarshal(rawBT, &decodedBT); err != nil {
+		t.Fatalf("unmarshal batch_test: %v", err)
+	}
+	if len(decodedBT.Results) != 2 || decodedBT.Results["p1"] == nil || decodedBT.Results["p2"] == nil {
+		t.Fatalf("expected results for p1 and p2, got %+v", decodedBT.Results)
+	}
+}
+
+func TestDnsBridgeCloseDrainsInFlightLookupAndStandaloneNeverBorrowsRuntimeCallback(t *testing.T) {
+	globalDnsMu.Lock()
+	globalDnsBridge = nil
+	installedDnsBridges = nil
+	globalDnsMu.Unlock()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runtimeDnsCalls int32
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		if atomic.AddInt32(&runtimeDnsCalls, 1) == 1 {
+			close(started)
+			<-release
+		}
+		return []string{"203.0.113.55"}, nil
+	}, []string{"127.0.0.1:1"})
+
+	// 1. Standalone resolver must NEVER invoke the active runtime's JNI DNS callback.
+	standalone := resolveStandaloneHostResolver([]string{"127.0.0.1:1"})
+	sCtx, sCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	_, _ = standalone(sCtx, "ip4", "standalone-host.invalid")
+	sCancel()
+	if got := atomic.LoadInt32(&runtimeDnsCalls); got != 0 {
+		t.Fatalf("standalone host resolver borrowed runtime DNS callback (%d calls)", got)
+	}
+
+	// 2. Runtime.Close() must block until an in-flight DnsBridge.ResolveContext callback completes.
+	lookupDone := make(chan struct{})
+	go func() {
+		defer close(lookupDone)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = rt.dns.ResolveContext(ctx, "ip4", "inflight.example.test")
+	}()
+	<-started
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		rt.Close()
+	}()
+
+	select {
+	case <-closeDone:
+		t.Fatal("Runtime.Close returned while DnsBridge JNI resolve callback was still in flight")
+	case <-time.After(35 * time.Millisecond):
+	}
+	close(release)
+	<-lookupDone
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Runtime.Close did not finish after in-flight DNS callback returned")
+	}
+}
+
+func TestVoWiFiRegisterPreservesEFProvidedIMSIdentityAndRejectsICCIDMismatch(t *testing.T) {
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, nil, nil)
+	defer rt.Close()
+
+	// Seed cached EF identity with custom ISIM IMPI/IMPU/IMSDomain distinct from default derived values.
+	rt.mu.Lock()
+	rt.lastSimID = &SIMIdentity{
+		ICCID:     "8944110000000002420",
+		IMSI:      "234330000000001",
+		MCC:       "234",
+		MNC:       "33",
+		IMPI:      "custom.impi@ims.mnc033.mcc234.3gppnetwork.org",
+		IMPU:      []string{"sip:custom.impu@ims.mnc033.mcc234.3gppnetwork.org"},
+		IMSDomain: "custom-ims.mnc033.mcc234.3gppnetwork.org",
+	}
+	rt.mu.Unlock()
+
+	// Mismatched ICCID must abort explicitly rather than silently skipping EF merge.
+	status, err := rt.VoWiFiRegister(VoWiFiRegisterConfig{
+		ICCID: "8933100000000009999",
+		IMSI:  "234330000000001",
+		MCC:   "234",
+		MNC:   "33",
+		IMEI:  "358240056438096",
+	})
+	if err == nil || status.Code != "sim_identity_mismatch" {
+		t.Fatalf("expected sim_identity_mismatch, got status=%+v err=%v", status, err)
+	}
+
+	// Custom IMPI/IMPU/IMSDomain forwarded via VoWiFiRegisterConfig must flow into mobilevowifi.Config unchanged.
+	mcfg := toMobileConfigWithAttempt(VoWiFiRegisterConfig{
+		ICCID:     "8944110000000002420",
+		IMSI:      "234330000000001",
+		MCC:       "234",
+		MNC:       "33",
+		IMEI:      "358240056438096",
+		IMPI:      "custom.impi@ims.mnc033.mcc234.3gppnetwork.org",
+		IMPU:      "sip:custom.impu@ims.mnc033.mcc234.3gppnetwork.org",
+		IMSDomain: "custom-ims.mnc033.mcc234.3gppnetwork.org",
+	}, rt, 7)
+	if mcfg.IMPI != "custom.impi@ims.mnc033.mcc234.3gppnetwork.org" ||
+		mcfg.IMPU != "sip:custom.impu@ims.mnc033.mcc234.3gppnetwork.org" ||
+		mcfg.IMSDomain != "custom-ims.mnc033.mcc234.3gppnetwork.org" {
+		t.Fatalf("expected EF IMS identity fields preserved in mobilevowifi.Config, got %+v", mcfg)
+	}
+}
+
+func TestProxyPoolDirectFetchUsesStandaloneDNSAfterRuntimeTeardown(t *testing.T) {
+	// Start a local HTTP subscription server on 127.0.0.1.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("socks5://198.51.100.77:1080#DirectDNSNode\n"))
+	}))
+	defer srv.Close()
+	_, httpPort, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("split http addr: %v", err)
+	}
+
+	// Start a minimal UDP DNS server returning 127.0.0.1 for any A query.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp dns: %v", err)
+	}
+	defer pc.Close()
+	var dnsQueries int32
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, rErr := pc.ReadFrom(buf)
+			if rErr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			atomic.AddInt32(&dnsQueries, 1)
+			// Build minimal valid DNS A response echoing question + 127.0.0.1 answer.
+			qEnd := 12
+			for qEnd < n && buf[qEnd] != 0 {
+				qEnd += int(buf[qEnd]) + 1
+			}
+			qEnd += 5 // null label + QTYPE(2) + QCLASS(2)
+			if qEnd > n {
+				continue
+			}
+			resp := make([]byte, 0, qEnd+16)
+			resp = append(resp, buf[0], buf[1]) // ID
+			resp = append(resp, 0x81, 0x80)     // QR=1, RD=1, RA=1, NOERROR
+			resp = append(resp, 0x00, 0x01)     // QDCOUNT=1
+			resp = append(resp, 0x00, 0x01)     // ANCOUNT=1
+			resp = append(resp, 0x00, 0x00)     // NSCOUNT=0
+			resp = append(resp, 0x00, 0x00)     // ARCOUNT=0
+			resp = append(resp, buf[12:qEnd]...)
+			// Pointer to name at offset 12, Type A, Class IN, TTL 30, RDLEN 4, 127.0.0.1
+			resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x04, 127, 0, 0, 1)
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	// Create and completely tear down a runtime first so process-global DNS bridge is nil.
+	var runtimeDnsCalls int32
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		atomic.AddInt32(&runtimeDnsCalls, 1)
+		return []string{"203.0.113.1"}, nil
+	}, []string{"127.0.0.1:1"})
+	rt.Close()
+
+	reqJSON, _ := json.Marshal(map[string]any{
+		"action":      "fetch_subscription",
+		"url":         "http://direct-after-close.example.invalid:" + httpPort + "/",
+		"sub_id":      "sub-dns",
+		"dns_servers": []string{pc.LocalAddr().String()},
+	})
+	res := ProxyPoolOpStandalone(reqJSON)
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("expected direct subscription fetch after runtime Close to succeed via standalone dns_servers, got %+v", res)
+	}
+	if atomic.LoadInt32(&dnsQueries) == 0 {
+		t.Fatal("expected standalone UDP DNS server to be queried for direct subscription fetch")
+	}
+	if atomic.LoadInt32(&runtimeDnsCalls) != 0 {
+		t.Fatalf("standalone direct fetch must not call torn-down runtime DNS callback (%d calls)", runtimeDnsCalls)
+	}
+}
+
+func TestVoWiFiRegisterRejectsStaleOrDuplicateAttemptID(t *testing.T) {
+	bEntered := make(chan struct{}, 1)
+	releaseB := make(chan struct{})
+
+	rt := NewRuntime(&mockBridgeTransport{handler: func(cmd []byte) ([]byte, error) {
+		select {
+		case bEntered <- struct{}{}:
+		default:
+		}
+		<-releaseB
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, nil, nil)
+	defer rt.Close()
+
+	// Start attempt B with attempt_id=10; pause it inside APDU read so it holds regMu & activeAttemptID=10.
+	type regRes struct {
+		code string
+		err  error
+	}
+	bDone := make(chan regRes, 1)
+	go func() {
+		st, err := rt.VoWiFiRegister(VoWiFiRegisterConfig{
+			AttemptID: 10,
+			LineID:    "local:usb-1",
+		})
+		bDone <- regRes{code: st.Code, err: err}
+	}()
+
+	select {
+	case <-bEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("attempt B did not reach APDU transport")
+	}
+
+	rt.mu.Lock()
+	origActive := rt.activeAttemptID
+	origSeq := rt.attemptSeq
+	origCancel := rt.activeRegCancel
+	rt.mu.Unlock()
+	if origActive != 10 || origSeq != 10 || origCancel == nil {
+		t.Fatalf("expected attempt B active=10 seq=10 non-nil cancel, got active=%d seq=%d cancel=%v", origActive, origSeq, origCancel)
+	}
+
+	// Deliver stale attempt A (attempt_id=4 < 10) AND duplicate attempt (attempt_id=10 == 10):
+	// both MUST be rejected immediately under r.mu WITHOUT canceling attempt B or changing ownership!
+	for _, badID := range []int64{4, 10} {
+		st, err := rt.VoWiFiRegister(VoWiFiRegisterConfig{
+			AttemptID: badID,
+			LineID:    "local:usb-1",
+		})
+		if err == nil {
+			t.Fatalf("expected error for stale/duplicate attempt_id=%d, got nil", badID)
+		}
+		if st.Code != "superseded" {
+			t.Fatalf("expected code=superseded for attempt_id=%d, got %q", badID, st.Code)
+		}
+	}
+
+	// Verify attempt B still owns activeAttemptID=10 and its cancel func was NOT cleared or replaced.
+	rt.mu.Lock()
+	stillActive := rt.activeAttemptID
+	stillSeq := rt.attemptSeq
+	stillCancel := rt.activeRegCancel
+	rt.mu.Unlock()
+	if stillActive != 10 || stillSeq != 10 || stillCancel == nil {
+		t.Fatalf("attempt B lost ownership after stale/duplicate attempt: active=%d seq=%d cancel=%v", stillActive, stillSeq, stillCancel)
+	}
+
+	close(releaseB)
+	select {
+	case res := <-bDone:
+		if res.code == "superseded" {
+			t.Fatalf("attempt B must retain ownership and not exit as superseded, got code=%q err=%v", res.code, res.err)
+		}
+		if errors.Is(res.err, context.Canceled) {
+			t.Fatalf("attempt B context must not have been canceled by stale attempt, err=%v", res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("attempt B did not exit after release")
+	}
+}
+
+func TestVoWiFiRegisterResponseOmittingAttemptIDAdmitsGeneratedID(t *testing.T) {
+	var apduCalls int32
+	rt := NewRuntime(&mockBridgeTransport{handler: func(cmd []byte) ([]byte, error) {
+		atomic.AddInt32(&apduCalls, 1)
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, nil, nil)
+	defer rt.Close()
+
+	// Call VoWiFiRegisterResponse with AttemptID omitted (0) twice:
+	// both must allocate & admit monotonically increasing IDs and actually reach SIM I/O (never "superseded").
+	for wantID := int64(1); wantID <= 2; wantID++ {
+		before := atomic.LoadInt32(&apduCalls)
+		resp := rt.VoWiFiRegisterResponse(VoWiFiRegisterConfig{
+			LineID: "local:usb-1",
+		})
+		gotID, _ := resp["attempt_id"].(int64)
+		if gotID != wantID {
+			t.Fatalf("call %d: expected admitted attempt_id=%d, got %v (resp=%+v)", wantID, wantID, resp["attempt_id"], resp)
+		}
+		rawBytes, _ := json.Marshal(resp)
+		var decoded struct {
+			Status struct {
+				Code string `json:"code"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(rawBytes, &decoded); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if decoded.Status.Code == "superseded" {
+			t.Fatalf("call %d: omitted attempt_id must not be rejected as superseded (resp=%+v)", wantID, resp)
+		}
+		if atomic.LoadInt32(&apduCalls) <= before {
+			t.Fatalf("call %d: omitted attempt_id did not proceed into SIM/network I/O", wantID)
+		}
 	}
 }

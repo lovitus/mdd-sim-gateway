@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -187,5 +189,77 @@ func TestFetchSubscriptionAndImportBatchAndBatchProbe(t *testing.T) {
 		if !ok || r.OK {
 			t.Fatalf("expected cancelled probe failure for %s, got ok=%v res=%+v", p.ID, ok, r)
 		}
+	}
+}
+
+func TestFetchSubscriptionRejectsCleartextCredentialsAndHttpsDowngrade(t *testing.T) {
+	if _, err := FetchSubscriptionPayload(context.Background(), "http://sub.example.test/api/secret-token?k=v", nil, ProbeOptions{Timeout: time.Second}); err == nil {
+		t.Fatal("expected cleartext non-loopback subscription with token to fail")
+	}
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://sub.example.test/feed", nil)
+	httpNext, _ := http.NewRequest(http.MethodGet, "http://sub.example.test/feed", nil)
+	if err := validateSubscriptionRedirect(httpNext, []*http.Request{httpsReq}); err == nil {
+		t.Fatal("expected HTTPS-to-HTTP redirect downgrade to be rejected")
+	}
+	httpsNext, _ := http.NewRequest(http.MethodGet, "https://cdn.example.test/feed", nil)
+	httpsNext.Header.Set("Referer", "https://sub.example.test/secret-token?k=v")
+	if err := validateSubscriptionRedirect(httpsNext, []*http.Request{httpsReq}); err != nil {
+		t.Fatalf("expected HTTPS-to-HTTPS redirect to succeed, got %v", err)
+	}
+	if got := httpsNext.Header.Get("Referer"); got != "" {
+		t.Fatalf("expected Referer stripped on redirect, got %q", got)
+	}
+}
+
+func TestFetchSubscriptionStripsRefererAcrossOriginsAndUsesDirectHostResolver(t *testing.T) {
+	var seenReferer string
+	origin2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenReferer = r.Header.Get("Referer")
+		_, _ = w.Write([]byte("socks5://198.51.100.88:1080#Redirected\n"))
+	}))
+	defer origin2.Close()
+
+	origin1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, origin2.URL+"/public-feed", http.StatusFound)
+	}))
+	defer origin1.Close()
+
+	raw, err := FetchSubscriptionPayload(context.Background(), origin1.URL+"/sub/super-secret?token=abc", nil, ProbeOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("two-origin subscription redirect failed: %v", err)
+	}
+	if !strings.Contains(string(raw), "Redirected") {
+		t.Fatalf("unexpected redirected payload: %q", string(raw))
+	}
+	if seenReferer != "" {
+		t.Fatalf("two-origin subscription redirect leaked Referer header: %q", seenReferer)
+	}
+
+	// Verify direct fetch uses opts.HostResolver for non-IP hostnames.
+	u2, err := url.Parse(origin2.URL)
+	if err != nil {
+		t.Fatalf("parse origin2 URL: %v", err)
+	}
+	var resolvedHosts []string
+	raw2, err := FetchSubscriptionPayload(
+		context.Background(),
+		"http://direct-sub.example.invalid:"+u2.Port()+"/",
+		nil,
+		ProbeOptions{
+			Timeout: 5 * time.Second,
+			HostResolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				resolvedHosts = append(resolvedHosts, host)
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("direct fetch with HostResolver failed: %v", err)
+	}
+	if !strings.Contains(string(raw2), "Redirected") {
+		t.Fatalf("unexpected direct HostResolver payload: %q", string(raw2))
+	}
+	if len(resolvedHosts) == 0 || resolvedHosts[0] != "direct-sub.example.invalid" {
+		t.Fatalf("expected opts.HostResolver to resolve direct-sub.example.invalid, got %v", resolvedHosts)
 	}
 }

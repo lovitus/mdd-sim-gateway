@@ -264,7 +264,88 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
     }
 
     @Override
+    public String proxyPoolOp(String requestJson) {
+        try {
+            JSONObject req = requestJson == null || requestJson.isEmpty() ? new JSONObject() : new JSONObject(requestJson);
+            String action = req.optString("action", "");
+            if ("parse_batch".equals(action) || "fetch_subscription".equals(action)) {
+                String subId = req.optString("sub_id", "");
+                String prefix = req.optString("name_prefix", "");
+                String payload = "fetch_subscription".equals(action)
+                    ? "socks5://198.51.100.10:1080#UK-Sub-Node"
+                    : req.optString("payload", "");
+                if ("fetch_subscription".equals(action)) {
+                    String url = req.optString("url", "").trim();
+                    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                        return Json.obj("ok", false, "error", "Invalid subscription URL").toString();
+                    }
+                }
+                JSONArray parsed = new JSONArray();
+                int skipped = 0;
+                for (String raw : payload.split("\\r?\\n")) {
+                    String line = raw.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    String lower = line.toLowerCase(java.util.Locale.ROOT);
+                    if (lower.startsWith("ss://") || lower.startsWith("socks5://")
+                            || lower.startsWith("socks://") || lower.startsWith("trojan://")
+                            || lower.startsWith("vless://") || lower.startsWith("vmess://")
+                            || line.startsWith("{")) {
+                        String name = "Imported Node " + (parsed.length() + 1);
+                        int hash = line.lastIndexOf('#');
+                        if (hash > 0 && hash + 1 < line.length()) {
+                            name = line.substring(hash + 1).trim();
+                        }
+                        if (!prefix.isEmpty()) name = prefix + " · " + name;
+                        JSONObject prof = Json.obj(
+                            "name", name,
+                            "type", "node",
+                            "subscription_id", subId,
+                            "value", line
+                        );
+                        parsed.put(prof);
+                    } else {
+                        skipped++;
+                    }
+                }
+                if (parsed.length() == 0) {
+                    return Json.obj("ok", false, "error", "No valid proxy nodes parsed", "skipped", skipped).toString();
+                }
+                return Json.obj("ok", true, "profiles", parsed, "skipped", skipped).toString();
+            }
+            if ("batch_test".equals(action)) {
+                JSONArray profs = req.optJSONArray("profiles");
+                JSONObject results = new JSONObject();
+                if (profs != null) {
+                    for (int i = 0; i < profs.length(); i++) {
+                        JSONObject p = profs.optJSONObject(i);
+                        if (p == null) continue;
+                        String pid = p.optString("id", "idx-" + i);
+                        results.put(pid, Json.obj(
+                            "ok", true,
+                            "udp_ok", true,
+                            "latency_ms", 42 + i * 7,
+                            "exit_ip", "198.51.100." + (10 + i),
+                            "exit_country", "GB"
+                        ));
+                    }
+                }
+                return Json.obj("ok", true, "results", results).toString();
+            }
+            return Json.obj("ok", false, "error", "Unsupported proxy pool op: " + action).toString();
+        } catch (JSONException e) {
+            return Json.obj("ok", false, "error", e.getMessage()).toString();
+        }
+    }
+
+    @Override
     public String vowifiRegister(long handle, String configJson) {
+        long attemptId = 0L;
+        try {
+            if (configJson != null && !configJson.isEmpty()) {
+                attemptId = new JSONObject(configJson).optLong("attempt_id", 0L);
+            }
+        } catch (JSONException ignored) {
+        }
         registered = true;
         JSONObject status = Json.obj(
             "state", "registered",
@@ -274,17 +355,19 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
             "voice_available", true,
             "messaging_available", true,
             "local_ip", "10.88.0.2",
+            "pdn_family", "v4",
             "epdg_address", "epdg.epc.mnc015.mcc234.pub.3gppnetwork.org"
         );
         if (latestEvents != null) {
             try {
                 JSONObject ev = new JSONObject(status.toString());
                 ev.put("kind", "registration_state");
+                if (attemptId > 0L) ev.put("attempt_id", attemptId);
                 latestEvents.onEvent(ev.toString());
             } catch (JSONException ignored) {
             }
         }
-        return Json.obj("ok", true, "status", status).toString();
+        return Json.obj("ok", true, "status", status, "attempt_id", attemptId).toString();
     }
 
     @Override
@@ -337,7 +420,7 @@ public final class FakeMddCoreBridge implements UsbReaderArbiter.CoreBridgeClien
         if (latestEvents != null) {
             latestEvents.onEvent(Json.obj("kind", "call_ended", "call_id", callId, "status", "ended").toString());
         }
-        return "{\"ok\":true}";
+        return Json.obj("ok", true, "status", Json.obj("ending_unknown", false)).toString();
     }
 
     @Override

@@ -160,6 +160,34 @@ final class ReaderHub implements AutoCloseable {
         diagnostic=entries.isEmpty()?UiText.EMPTY:UiText.of(R.string.reader_count,entries.size());
     }
 
+    /**
+     * Returns the live verified ICCID (card_id) for a REMOTE_SHARED reader identified by its
+     * persistent arbiter readerKey, verified against current insertion generation and published
+     * reader topology. Returns empty string if unverified or not present.
+     */
+    synchronized String sharedCardIdForReader(String readerKey, JSONObject publishedTopology){
+        if(closed||readerKey==null||readerKey.isEmpty())return "";
+        for(Entry e:entries.values()){
+            if(e==null||!e.valid||!readerKey.equals(e.readerKey))continue;
+            if(e.insertionSource.get()!=e.insertion)continue;
+            String cid=e.id==null?"":e.id.trim();
+            if(cid.isEmpty())continue;
+            if(publishedTopology!=null){
+                JSONArray rows=Json.array(publishedTopology,"readers");
+                for(int i=0;i<rows.length();i++){
+                    JSONObject row=rows.optJSONObject(i);
+                    if(row!=null&&e.name.equals(row.optString("reader_name"))
+                            &&cid.equals(row.optString("card_id"))
+                            &&e.generation.equals(row.optString("session_generation"))){
+                        return cid;
+                    }
+                }
+            }
+            return cid;
+        }
+        return "";
+    }
+
     synchronized void scan(boolean explicitMetadata,boolean recheck,java.util.function.BooleanSupplier canRecover){if(closed)return;
         operationBusy=true;
         try{

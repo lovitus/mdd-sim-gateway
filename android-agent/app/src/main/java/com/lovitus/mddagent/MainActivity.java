@@ -76,7 +76,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     private long storageReadVersion, savedStorageEpoch = ConfigStore.currentEpoch();
 
     // Draft & selection state shared between Calls/Messages
-    private String selectedLine = "", selectedCard = "", draftNumber = "", draftMessage = "";
+    private String selectedLine = "", selectedCard = "", selectedLocalToken = "", draftNumber = "", draftMessage = "";
     private int selectedRoute;
     private boolean composingMessage;
     private JSONObject pinnedLine;
@@ -97,6 +97,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
     // Preserved exact field name for LoginFlowTest reflection
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService proxyIo = Executors.newFixedThreadPool(2);
     private final Runnable update = this::updateState;
 
     private GatewayAuthController auth;
@@ -138,6 +139,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             draftMessage = state.getString("message", "");
             selectedLine = state.getString("line", "");
             selectedCard = state.getString("card", "");
+            selectedLocalToken = state.getString("local_token", "");
             selectedRoute = state.getInt("route");
             composingMessage = state.getBoolean("compose_message");
             replyBannerPeer = state.getString("reply_peer", "");
@@ -428,6 +430,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     protected void onDestroy() {
         auth.onDestroy();
         io.shutdown();
+        proxyIo.shutdownNow();
         super.onDestroy();
     }
 
@@ -441,6 +444,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         state.putString("message", draftMessage);
         state.putString("line", selectedLine);
         state.putString("card", selectedCard);
+        state.putString("local_token", selectedLocalToken);
         state.putInt("route", selectedRoute);
         state.putString("reply_peer", replyBannerPeer);
         state.putBoolean("startup_notif_prompted", startupNotifPrompted);
@@ -814,6 +818,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
     @Override public AgentService service() { return service; }
     @Override public ExecutorService ioExecutor() { return io; }
+    @Override public ExecutorService proxyExecutor() { return proxyIo; }
     @Override public boolean isStorageLoaded() { return storageLoaded; }
     @Override public boolean isResettingStorage() { return resettingStorage; }
     @Override public String storageError() { return storageError; }
@@ -1048,7 +1053,15 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     @Override public void setDraftMessage(String value) { draftMessage = value == null ? "" : value; }
     @Override public String getSelectedLineId() { return selectedLine; }
     @Override public String getSelectedCardId() { return selectedCard; }
-    @Override public void setSelectedLine(String lineId, String cardId) { selectedLine = lineId == null ? "" : lineId; selectedCard = cardId == null ? "" : cardId; }
+    @Override public String getSelectedLocalToken() { return selectedLocalToken; }
+    @Override public void setSelectedLine(String lineId, String cardId) {
+        setSelectedLine(lineId, cardId, "");
+    }
+    @Override public void setSelectedLine(String lineId, String cardId, String localToken) {
+        selectedLine = lineId == null ? "" : lineId;
+        selectedCard = cardId == null ? "" : cardId;
+        selectedLocalToken = localToken == null ? "" : localToken;
+    }
     @Override public int getSelectedRoute() { return selectedRoute; }
     @Override public void setSelectedRoute(int route) { selectedRoute = route; }
     @Override public boolean isComposingMessage() { return composingMessage; }

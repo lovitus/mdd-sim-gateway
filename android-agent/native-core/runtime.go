@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ type AudioSink interface {
 }
 
 type VoWiFiRegisterConfig struct {
+	AttemptID         int64                `json:"attempt_id,omitempty"`
 	LineID            string               `json:"line_id,omitempty"`
 	DeviceID          string               `json:"device_id,omitempty"`
 	CardID            string               `json:"card_id,omitempty"`
@@ -69,11 +72,20 @@ type Runtime struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	apduMu    sync.Mutex
-	mu        sync.Mutex
-	vowifi    *mobilevowifi.Client
-	lastSimID *SIMIdentity
-	closed    bool
+	apduMu          sync.Mutex
+	regMu           sync.Mutex
+	mu              sync.Mutex
+	vowifi          *mobilevowifi.Client
+	lastSimID       *SIMIdentity
+	activeAttemptID int64
+	attemptSeq      int64
+	activeRegCancel context.CancelFunc
+	closed          bool
+}
+
+type taggedEvent struct {
+	mobilevowifi.Event
+	AttemptID int64 `json:"attempt_id,omitempty"`
 }
 
 func NewRuntime(apdu ApduTransport, audio AudioSink, events EventSink, dnsFn DnsResolveFunc, dnsServers []string) *Runtime {
@@ -111,23 +123,43 @@ func (r *Runtime) Close() {
 		return
 	}
 	r.closed = true
+	r.activeAttemptID = -1
 	cancel := r.cancel
-	client := r.vowifi
-	r.vowifi = nil
+	regCancel := r.activeRegCancel
+	r.activeRegCancel = nil
 	dns := r.dns
 	r.mu.Unlock()
 	if dns != nil {
 		dns.Close()
 		UninstallGlobalDnsBridge(dns)
 	}
+	if regCancel != nil {
+		regCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
+	r.regMu.Lock()
+	defer r.regMu.Unlock()
+	r.mu.Lock()
+	client := r.vowifi
+	r.vowifi = nil
+	r.mu.Unlock()
 	if client != nil {
 		ctx, teardownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer teardownCancel()
 		_ = client.Unregister(ctx)
 	}
+}
+
+func (r *Runtime) NextAttemptID() int64 {
+	if r == nil {
+		return 1
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.attemptSeq++
+	return r.attemptSeq
 }
 
 func (r *Runtime) UpdateDnsServers(servers []string) {
@@ -232,104 +264,256 @@ func (r *Runtime) EsimDownloadProfile(req DownloadProfileRequest) (*DownloadProf
 }
 
 func (r *Runtime) VoWiFiRegister(cfg VoWiFiRegisterConfig) (mobilevowifi.Status, error) {
-	if len(cfg.DnsServers) > 0 {
-		r.UpdateDnsServers(cfg.DnsServers)
-	}
-	// If offline SIM identity was not pre-supplied, extract EF_IMSI, EF_AD, EF_MSISDN, EF_SPN, EF_GID1, EF_GID2, EF_UST/EF_IST via APDU.
-	if strings.TrimSpace(cfg.IMSI) == "" || strings.TrimSpace(cfg.MCC) == "" || strings.TrimSpace(cfg.MNC) == "" {
-		if _, err := r.ReadSIMIdentity(); err != nil {
-			return mobilevowifi.Status{}, fmt.Errorf("read local SIM EF identity: %w", err)
-		}
-	}
-	if simID := r.cachedSIMIdentity(); simID != nil {
-		reqICCID := strings.TrimSpace(cfg.ICCID)
-		reqIMSI := strings.TrimSpace(cfg.IMSI)
-		sameCard := (reqICCID == "" || simID.ICCID == "" || reqICCID == simID.ICCID) &&
-			(reqIMSI == "" || simID.IMSI == "" || reqIMSI == simID.IMSI)
-		if sameCard {
-			if cfg.IMSI == "" {
-				cfg.IMSI = simID.IMSI
-			}
-			if cfg.MCC == "" {
-				cfg.MCC = simID.MCC
-			}
-			if cfg.MNC == "" {
-				cfg.MNC = simID.MNC
-			}
-			if cfg.HPLMN == "" && simID.MCC != "" && simID.MNC != "" {
-				cfg.HPLMN = simID.MCC + simID.MNC
-			}
-			if cfg.ICCID == "" {
-				cfg.ICCID = simID.ICCID
-			}
-			if cfg.CardID == "" {
-				cfg.CardID = simID.ICCID
-			}
-			if cfg.SMSC == "" && simID.SMSC != "" {
-				cfg.SMSC = simID.SMSC
-			}
-			if cfg.EFSPN == "" {
-				cfg.EFSPN = simID.SPN
-			}
-			if cfg.EFGID1 == "" {
-				cfg.EFGID1 = simID.GID1
-			}
-			if cfg.EFGID2 == "" {
-				cfg.EFGID2 = simID.GID2
-			}
-			if cfg.EPDGAddress == "" {
-				cfg.EPDGAddress = simID.EPDGFQDN
-			}
-			if cfg.AccessNetworkInfo == "" {
-				cfg.AccessNetworkInfo = simID.PANI
-			}
-			if cfg.AccessType == "" {
-				cfg.AccessType = simID.AccessType
-			}
-			if cfg.IMPI == "" && simID.IMPI != "" {
-				cfg.IMPI = simID.IMPI
-			}
-			if cfg.IMSDomain == "" && simID.IMSDomain != "" {
-				cfg.IMSDomain = simID.IMSDomain
-			}
-			if cfg.IMPU == "" && len(simID.IMPU) > 0 {
-				cfg.IMPU = simID.IMPU[0]
-			}
-		}
-	}
+	_, status, err := r.voWiFiRegisterWithID(cfg)
+	return status, err
+}
 
-	clientCfg := toMobileConfig(cfg, r)
-
-	client, err := mobilevowifi.NewClient(clientCfg)
-	if err != nil {
-		return mobilevowifi.Status{}, err
+func (r *Runtime) voWiFiRegisterWithID(cfg VoWiFiRegisterConfig) (int64, mobilevowifi.Status, error) {
+	if r == nil {
+		return cfg.AttemptID, mobilevowifi.Status{State: "stopped", Code: "runtime_closed"}, errors.New("runtime unavailable")
 	}
 
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return mobilevowifi.Status{}, errors.New("runtime closed")
+		return cfg.AttemptID, mobilevowifi.Status{State: "stopped", Code: "runtime_closed"}, errors.New("runtime closed")
+	}
+	attemptID := cfg.AttemptID
+	if attemptID <= 0 {
+		r.attemptSeq++
+		attemptID = r.attemptSeq
+	} else if attemptID <= r.attemptSeq {
+		r.mu.Unlock()
+		return attemptID, mobilevowifi.Status{State: "stopped", Code: "superseded"}, errors.New("stale or duplicate registration attempt_id")
+	} else {
+		r.attemptSeq = attemptID
+	}
+	r.activeAttemptID = attemptID
+	prevCancel := r.activeRegCancel
+	baseCtx := r.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	regCtx, regCancel := context.WithCancel(baseCtx)
+	r.activeRegCancel = regCancel
+	r.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		regCancel()
+		r.mu.Lock()
+		if r.activeAttemptID == attemptID {
+			r.activeRegCancel = nil
+		}
+		r.mu.Unlock()
+	}()
+
+	r.regMu.Lock()
+	defer r.regMu.Unlock()
+
+	isSuperseded := func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.closed || r.activeAttemptID != attemptID
+	}
+	if isSuperseded() {
+		return attemptID, mobilevowifi.Status{State: "stopped", Code: "superseded"}, errors.New("registration attempt superseded")
+	}
+
+	if len(cfg.DnsServers) > 0 {
+		r.UpdateDnsServers(cfg.DnsServers)
+	}
+	// If offline SIM identity was not pre-supplied (or EF IMS defaults like IMPI/IMSDomain are absent),
+	// extract EF_IMSI, EF_AD, EF_MSISDN, EF_SPN, EF_GID1, EF_GID2, EF_UST/EF_IST/ISIM via APDU.
+	needEFRead := strings.TrimSpace(cfg.IMSI) == "" || strings.TrimSpace(cfg.MCC) == "" || strings.TrimSpace(cfg.MNC) == ""
+	if needEFRead {
+		if _, err := r.ReadSIMIdentity(); err != nil {
+			return attemptID, mobilevowifi.Status{
+				State:         "failed",
+				FailedLayer:   "sim",
+				Code:          "sim_read_failed",
+				FailureDetail: err.Error(),
+			}, fmt.Errorf("read local SIM EF identity: %w", err)
+		}
+	}
+	if isSuperseded() {
+		return attemptID, mobilevowifi.Status{State: "stopped", Code: "superseded"}, errors.New("registration attempt superseded")
+	}
+	if simID := r.cachedSIMIdentity(); simID != nil {
+		reqICCID := strings.TrimSpace(cfg.ICCID)
+		reqIMSI := strings.TrimSpace(cfg.IMSI)
+		iccidMismatch := reqICCID != "" && simID.ICCID != "" && reqICCID != simID.ICCID
+		imsiMismatch := reqIMSI != "" && simID.IMSI != "" && reqIMSI != simID.IMSI
+		if iccidMismatch || imsiMismatch {
+			return attemptID, mobilevowifi.Status{
+				State:         "failed",
+				FailedLayer:   "sim",
+				Code:          "sim_identity_mismatch",
+				FailureDetail: "SIM card identity changed between observation and registration",
+			}, errors.New("SIM card identity mismatch between observation and registration")
+		}
+		if cfg.IMSI == "" {
+			cfg.IMSI = simID.IMSI
+		}
+		if cfg.MCC == "" {
+			cfg.MCC = simID.MCC
+		}
+		if cfg.MNC == "" {
+			cfg.MNC = simID.MNC
+		}
+		if cfg.HPLMN == "" && simID.MCC != "" && simID.MNC != "" {
+			cfg.HPLMN = simID.MCC + simID.MNC
+		}
+		if cfg.ICCID == "" {
+			cfg.ICCID = simID.ICCID
+		}
+		if cfg.CardID == "" {
+			cfg.CardID = simID.ICCID
+		}
+		if cfg.SMSC == "" && simID.SMSC != "" {
+			cfg.SMSC = simID.SMSC
+		}
+		if cfg.EFSPN == "" {
+			cfg.EFSPN = simID.SPN
+		}
+		if cfg.EFGID1 == "" {
+			cfg.EFGID1 = simID.GID1
+		}
+		if cfg.EFGID2 == "" {
+			cfg.EFGID2 = simID.GID2
+		}
+		if cfg.EPDGAddress == "" {
+			cfg.EPDGAddress = simID.EPDGFQDN
+		}
+		if cfg.AccessNetworkInfo == "" {
+			cfg.AccessNetworkInfo = simID.PANI
+		}
+		if cfg.AccessType == "" {
+			cfg.AccessType = simID.AccessType
+		}
+		if cfg.IMPI == "" && simID.IMPI != "" {
+			cfg.IMPI = simID.IMPI
+		}
+		if cfg.IMSDomain == "" && simID.IMSDomain != "" {
+			cfg.IMSDomain = simID.IMSDomain
+		}
+		if cfg.IMPU == "" && len(simID.IMPU) > 0 {
+			cfg.IMPU = simID.IMPU[0]
+		}
+	}
+
+	clientCfg := toMobileConfigWithAttempt(cfg, r, attemptID)
+
+	client, err := mobilevowifi.NewClient(clientCfg)
+	if err != nil {
+		return attemptID, mobilevowifi.Status{
+			State:         "failed",
+			FailedLayer:   "sim",
+			Code:          "invalid_config",
+			FailureDetail: err.Error(),
+		}, err
+	}
+
+	r.mu.Lock()
+	if r.closed || r.activeAttemptID != attemptID {
+		r.mu.Unlock()
+		return attemptID, mobilevowifi.Status{State: "stopped", Code: "superseded"}, errors.New("registration attempt superseded")
 	}
 	old := r.vowifi
+	r.vowifi = nil
+	r.mu.Unlock()
+
 	if old != nil {
 		client.CarryRetryStateFrom(old)
+		oldCtx, oldCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = old.Unregister(oldCtx)
+		oldCancel()
+	}
+
+	r.mu.Lock()
+	if r.closed || r.activeAttemptID != attemptID {
+		r.mu.Unlock()
+		return attemptID, mobilevowifi.Status{State: "stopped", Code: "superseded"}, errors.New("registration attempt superseded")
 	}
 	r.vowifi = client
 	r.mu.Unlock()
 
-	if old != nil {
-		_ = old.Unregister(context.Background())
-	}
+	opCtx, opCancel := context.WithTimeout(regCtx, 45*time.Second)
+	defer opCancel()
+	regErr := client.Register(opCtx)
 
-	ctx, cancel := r.opCtx(45 * time.Second)
-	defer cancel()
-	if err := client.Register(ctx); err != nil {
-		return client.Status(), err
+	r.mu.Lock()
+	superseded := r.closed || r.activeAttemptID != attemptID
+	if superseded && r.vowifi == client {
+		r.vowifi = nil
 	}
-	return client.Status(), nil
+	r.mu.Unlock()
+
+	if superseded {
+		tdCtx, tdCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = client.Unregister(tdCtx)
+		tdCancel()
+		return attemptID, mobilevowifi.Status{State: "stopped", Code: "superseded"}, errors.New("registration attempt superseded")
+	}
+	return attemptID, client.Status(), regErr
+}
+
+func (r *Runtime) VoWiFiRegisterResponse(cfg VoWiFiRegisterConfig) map[string]any {
+	admittedID, status, err := r.voWiFiRegisterWithID(cfg)
+	if err != nil {
+		sipCode := 0
+		var regErr *mobilevowifi.RegistrationError
+		if errors.As(err, &regErr) && regErr != nil {
+			if status.FailedLayer == "" && regErr.Layer != "" {
+				status.FailedLayer = regErr.Layer
+			}
+			if (status.Code == "" || status.Code == "stopped") && regErr.Code != "" {
+				status.Code = regErr.Code
+			}
+			if status.RetryAfterMS <= 0 && regErr.RetryAfterMS > 0 {
+				status.RetryAfterMS = regErr.RetryAfterMS
+			}
+			if !status.PermanentFailure && regErr.Permanent {
+				status.PermanentFailure = true
+			}
+			sipCode = regErr.StatusCode
+		}
+		resp := map[string]any{
+			"ok":         false,
+			"error":      err.Error(),
+			"status":     status,
+			"attempt_id": admittedID,
+		}
+		if sipCode > 0 {
+			resp["sip_code"] = sipCode
+		}
+		return resp
+	}
+	return map[string]any{
+		"ok":         true,
+		"status":     status,
+		"attempt_id": admittedID,
+	}
 }
 
 func (r *Runtime) VoWiFiUnregister() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.attemptSeq++
+	r.activeAttemptID = r.attemptSeq
+	regCancel := r.activeRegCancel
+	r.activeRegCancel = nil
+	r.mu.Unlock()
+	if regCancel != nil {
+		regCancel()
+	}
+
+	r.regMu.Lock()
+	defer r.regMu.Unlock()
 	r.mu.Lock()
 	client := r.vowifi
 	r.vowifi = nil
@@ -390,14 +574,30 @@ func (r *Runtime) VoWiFiReject(callID string) error {
 	return client.Reject(callID)
 }
 
-func (r *Runtime) VoWiFiHangup(callID string) error {
+func (r *Runtime) VoWiFiHangup(callID string) (mobilevowifi.Status, error) {
 	client, err := r.getVoWiFi()
 	if err != nil {
-		return err
+		return r.VoWiFiStatus(), err
 	}
 	ctx, cancel := r.opCtx(10 * time.Second)
 	defer cancel()
-	return client.Hangup(ctx, callID)
+	hangErr := client.Hangup(ctx, callID)
+	return client.Status(), hangErr
+}
+
+func (r *Runtime) VoWiFiHangupResponse(callID string) map[string]any {
+	st, err := r.VoWiFiHangup(callID)
+	if err != nil {
+		return map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"status": st,
+		}
+	}
+	return map[string]any{
+		"ok":     true,
+		"status": st,
+	}
 }
 
 func (r *Runtime) VoWiFiSendDTMF(callID, signal string, durationMS int) error {
@@ -410,14 +610,36 @@ func (r *Runtime) VoWiFiSendDTMF(callID, signal string, durationMS int) error {
 	return client.SendDTMF(ctx, callID, signal, durationMS)
 }
 
-func (r *Runtime) VoWiFiSendSMS(messageID, recipient, body string) error {
+func (r *Runtime) VoWiFiSendSMSWithResult(messageID, recipient, body string) (mobilevowifi.SMSSendOutcome, error) {
 	client, err := r.getVoWiFi()
 	if err != nil {
-		return err
+		return mobilevowifi.SMSSendOutcome{MessageID: strings.TrimSpace(messageID), State: "failed"}, err
 	}
 	ctx, cancel := r.opCtx(20 * time.Second)
 	defer cancel()
-	return client.SendSMS(ctx, messageID, recipient, body)
+	return client.SendSMSWithResult(ctx, messageID, recipient, body)
+}
+
+func (r *Runtime) VoWiFiSendSMS(messageID, recipient, body string) error {
+	_, err := r.VoWiFiSendSMSWithResult(messageID, recipient, body)
+	return err
+}
+
+func (r *Runtime) VoWiFiSendSMSResponse(messageID, recipient, body string) map[string]any {
+	out, err := r.VoWiFiSendSMSWithResult(messageID, recipient, body)
+	if err != nil {
+		return map[string]any{
+			"ok":         false,
+			"error":      err.Error(),
+			"message_id": out.MessageID,
+			"outcome":    out,
+		}
+	}
+	return map[string]any{
+		"ok":         true,
+		"message_id": out.MessageID,
+		"outcome":    out,
+	}
 }
 
 func (r *Runtime) PushUplinkPCM(sampleRate int, pcm []byte) error {
@@ -429,6 +651,10 @@ func (r *Runtime) PushUplinkPCM(sampleRate int, pcm []byte) error {
 }
 
 func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
+	return toMobileConfigWithAttempt(cfg, r, cfg.AttemptID)
+}
+
+func toMobileConfigWithAttempt(cfg VoWiFiRegisterConfig, r *Runtime, attemptID int64) mobilevowifi.Config {
 	hplmn := strings.TrimSpace(cfg.HPLMN)
 	if hplmn == "" && cfg.MCC != "" && cfg.MNC != "" {
 		hplmn = cfg.MCC + cfg.MNC
@@ -484,7 +710,13 @@ func toMobileConfig(cfg VoWiFiRegisterConfig, r *Runtime) mobilevowifi.Config {
 		out.SIMAuth = newLocalSIMAKA(r.lockedApdu())
 		out.ResolveContext = r.dns.ResolveContext
 		out.OnEvent = func(ev mobilevowifi.Event) {
-			raw, _ := json.Marshal(ev)
+			r.mu.Lock()
+			drop := r.closed || (attemptID > 0 && r.activeAttemptID != attemptID)
+			r.mu.Unlock()
+			if drop {
+				return
+			}
+			raw, _ := json.Marshal(taggedEvent{Event: ev, AttemptID: attemptID})
 			r.emitEvent(string(ev.Kind), string(raw))
 		}
 		out.Audio = r.audio
@@ -510,18 +742,221 @@ func (r *Runtime) TestProxyProfile(profile clientproxy.Profile, checkExit bool) 
 	})
 }
 
-func TestProxyProfileStandalone(profile clientproxy.Profile, checkExit bool, dnsServers []string) clientproxy.TestResult {
-	globalDnsMu.RLock()
-	active := globalDnsBridge
-	globalDnsMu.RUnlock()
-
-	var resolver clientproxy.HostResolveFunc
-	if active != nil {
-		resolver = active.ResolveContext
-	} else if len(dnsServers) > 0 {
-		tmpBridge := NewDnsBridge(nil, dnsServers)
-		resolver = tmpBridge.ResolveContext
+// resolveStandaloneHostResolver builds a request-owned Go-only DNS resolver with
+// zero borrowed runtime JNI callbacks so standalone operations (proxy probes,
+// subscription fetches, notifications) can never UAF a runtime's freed C context.
+func resolveStandaloneHostResolver(dnsServers []string) clientproxy.HostResolveFunc {
+	servers := dnsServers
+	if len(servers) == 0 {
+		globalDnsMu.RLock()
+		active := globalDnsBridge
+		globalDnsMu.RUnlock()
+		if active != nil {
+			servers = active.Servers()
+		}
 	}
+	tmpBridge := NewDnsBridge(nil, servers)
+	return tmpBridge.ResolveContext
+}
+
+var embeddedHTTPURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// redactSingleURL strips userinfo, path tokens, query parameters, and fragments,
+// exposing only the safe origin (scheme://host[:port]) so path-embedded bearer
+// tokens can never leak into UI rows or error strings.
+func redactSingleURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || u.Scheme == "" || u.Host == "" {
+		return "redacted-url"
+	}
+	out := u.Scheme + "://" + u.Host
+	if u.Path != "" && u.Path != "/" {
+		out += "/..."
+	}
+	return out
+}
+
+func redactURLSecrets(rawURL, errMsg string) string {
+	if errMsg == "" {
+		return ""
+	}
+	out := errMsg
+	trimmedURL := strings.TrimSpace(rawURL)
+	if trimmedURL != "" {
+		redacted := redactSingleURL(trimmedURL)
+		out = strings.ReplaceAll(out, trimmedURL, redacted)
+		if u, err := url.Parse(trimmedURL); err == nil && u != nil {
+			if u.User != nil {
+				if user := u.User.Username(); len(user) >= 3 {
+					out = strings.ReplaceAll(out, user, "***")
+				}
+				if pass, ok := u.User.Password(); ok && len(pass) >= 3 {
+					out = strings.ReplaceAll(out, pass, "***")
+				}
+			}
+			if u.RawPath != "" && u.RawPath != "/" {
+				out = strings.ReplaceAll(out, u.RawPath, "/...")
+			}
+			if u.Path != "" && u.Path != "/" {
+				out = strings.ReplaceAll(out, u.Path, "/...")
+				for _, seg := range strings.Split(u.Path, "/") {
+					if len(seg) >= 6 {
+						out = strings.ReplaceAll(out, seg, "***")
+					}
+				}
+			}
+			if u.RawQuery != "" {
+				out = strings.ReplaceAll(out, u.RawQuery, "redacted")
+				for _, vals := range u.Query() {
+					for _, v := range vals {
+						if len(v) >= 4 {
+							out = strings.ReplaceAll(out, v, "***")
+						}
+					}
+				}
+			}
+		}
+	}
+	out = embeddedHTTPURLPattern.ReplaceAllStringFunc(out, func(match string) string {
+		trimmed := strings.TrimRight(match, ".,;:)]}")
+		suffix := match[len(trimmed):]
+		return redactSingleURL(trimmed) + suffix
+	})
+	return out
+}
+
+type proxyPoolOpRequest struct {
+	Action     string                `json:"action"`
+	Payload    string                `json:"payload,omitempty"`
+	URL        string                `json:"url,omitempty"`
+	SubID      string                `json:"sub_id,omitempty"`
+	NamePrefix string                `json:"name_prefix,omitempty"`
+	DialVia    *clientproxy.Profile  `json:"dial_via,omitempty"`
+	Profiles   []clientproxy.Profile `json:"profiles,omitempty"`
+	CheckExit  bool                  `json:"check_exit,omitempty"`
+	DnsServers []string              `json:"dns_servers,omitempty"`
+}
+
+func ProxyPoolOpStandalone(reqRaw []byte) map[string]any {
+	var req proxyPoolOpRequest
+	if len(reqRaw) > 0 {
+		if err := json.Unmarshal(reqRaw, &req); err != nil {
+			return map[string]any{
+				"ok":    false,
+				"error": fmt.Sprintf("invalid proxy pool op JSON: %v", err),
+			}
+		}
+	}
+	resolver := resolveStandaloneHostResolver(req.DnsServers)
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "parse_batch":
+		profiles, skipped, err := clientproxy.ParseBatchAndSubscriptionPayload([]byte(req.Payload), req.SubID, req.NamePrefix)
+		if err != nil {
+			return map[string]any{
+				"ok":      false,
+				"error":   err.Error(),
+				"skipped": skipped,
+			}
+		}
+		return map[string]any{
+			"ok":       true,
+			"profiles": profiles,
+			"skipped":  skipped,
+		}
+
+	case "fetch_subscription":
+		subURL := strings.TrimSpace(req.URL)
+		if subURL == "" {
+			return map[string]any{
+				"ok":    false,
+				"error": "订阅地址不能为空",
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
+		defer cancel()
+		body, err := clientproxy.FetchSubscriptionPayload(ctx, subURL, req.DialVia, clientproxy.ProbeOptions{
+			HostResolver: resolver,
+			Timeout:      20 * time.Second,
+		})
+		if err != nil {
+			return map[string]any{
+				"ok":    false,
+				"error": redactURLSecrets(subURL, err.Error()),
+			}
+		}
+		profiles, skipped, parseErr := clientproxy.ParseBatchAndSubscriptionPayload(body, req.SubID, req.NamePrefix)
+		if parseErr != nil {
+			return map[string]any{
+				"ok":      false,
+				"error":   redactURLSecrets(subURL, parseErr.Error()),
+				"skipped": skipped,
+			}
+		}
+		return map[string]any{
+			"ok":       true,
+			"profiles": profiles,
+			"skipped":  skipped,
+		}
+
+	case "batch_test":
+		results := make(map[string]clientproxy.TestResult, len(req.Profiles))
+		if len(req.Profiles) == 0 {
+			return map[string]any{"ok": true, "results": results}
+		}
+		// Hard overall batch budget so large unreachable pools cannot stall callers for minutes.
+		batchCtx, batchCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer batchCancel()
+		const maxWorkers = 5
+		sem := make(chan struct{}, maxWorkers)
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for i, prof := range req.Profiles {
+			idx := i
+			p := prof
+			key := strings.TrimSpace(p.ID)
+			if key == "" {
+				key = fmt.Sprintf("idx-%d", idx)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-batchCtx.Done():
+					mu.Lock()
+					results[key] = clientproxy.TestResult{OK: false, Error: "batch test time budget exceeded"}
+					mu.Unlock()
+					return
+				}
+				defer func() { <-sem }()
+				pCtx, pCancel := context.WithTimeout(batchCtx, 10*time.Second)
+				defer pCancel()
+				res := clientproxy.TestProfile(pCtx, p, clientproxy.ProbeOptions{
+					HostResolver: resolver,
+					Timeout:      10 * time.Second,
+					CheckExit:    req.CheckExit,
+				})
+				mu.Lock()
+				results[key] = res
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		return map[string]any{
+			"ok":      true,
+			"results": results,
+		}
+
+	default:
+		return map[string]any{
+			"ok":    false,
+			"error": "unsupported proxy pool action",
+		}
+	}
+}
+
+func TestProxyProfileStandalone(profile clientproxy.Profile, checkExit bool, dnsServers []string) clientproxy.TestResult {
+	resolver := resolveStandaloneHostResolver(dnsServers)
 	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
 	defer cancel()
 	return clientproxy.TestProfile(ctx, profile, clientproxy.ProbeOptions{
@@ -532,17 +967,7 @@ func TestProxyProfileStandalone(profile clientproxy.Profile, checkExit bool, dns
 }
 
 func DeliverNotificationStandalone(req clientnotify.DeliverRequest) clientnotify.DeliverResult {
-	globalDnsMu.RLock()
-	active := globalDnsBridge
-	globalDnsMu.RUnlock()
-
-	var resolver clientproxy.HostResolveFunc
-	if active != nil {
-		resolver = active.ResolveContext
-	} else if len(req.DnsServers) > 0 {
-		tmpBridge := NewDnsBridge(nil, req.DnsServers)
-		resolver = tmpBridge.ResolveContext
-	}
+	resolver := resolveStandaloneHostResolver(req.DnsServers)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return clientnotify.Deliver(ctx, req, clientnotify.DeliverOptions{

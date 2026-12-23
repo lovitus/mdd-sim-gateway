@@ -26,6 +26,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Shared line & route selector card + snapshot adapter + directory/capability binder
@@ -44,6 +45,12 @@ public final class LineRouteSelectorHelper {
 
     private JSONArray selectionSnapshot = new JSONArray();
     private final ArrayList<String> renderedLabels = new ArrayList<>();
+    private java.util.function.BooleanSupplier hasDraftSupplier;
+    private String lastCommittedLineId = "";
+    private String lastCommittedCardId = "";
+    private String lastCommittedLocalToken = "";
+    private boolean selectionInvalidated = false;
+    private boolean updatingAdapter = false;
 
     public LineRouteSelectorHelper(Context c, LinearLayout host, AppBridge bridge, boolean smsMode,
                                    int searchBtnSizeDp, Runnable onLinePicked, Runnable onSelectionChanged) {
@@ -71,8 +78,27 @@ public final class LineRouteSelectorHelper {
                 openDirectory();
                 return;
             }
-            bridge.openLinePickerSheet(selectionSnapshot, lineChoice.getSelectedItemPosition(), smsMode, idx -> {
-                lineChoice.setSelection(idx);
+            // Capture the exact snapshot presented to the user so a background refresh while the
+            // sheet is open cannot cause a stale position index to select a replacement line.
+            final JSONArray presentedSnap = selectionSnapshot;
+            bridge.openLinePickerSheet(presentedSnap, lineChoice.getSelectedItemPosition(), smsMode, idx -> {
+                JSONObject chosen = presentedSnap.optJSONObject(idx);
+                if (chosen == null || chosen.optBoolean("line_changed_placeholder", false)) {
+                    return;
+                }
+                int liveIdx = findExactLineIndex(selectionSnapshot,
+                    chosen.optString("id"),
+                    chosen.optString("card_id"),
+                    chosen.optBoolean("is_local") ? chosen.optString("local_session_token") : "");
+                if (liveIdx < 0) {
+                    selectionInvalidated = true;
+                    bridge.showError(c.getString(R.string.guide_line_changed_reselect));
+                    updateCapability(c);
+                    return;
+                }
+                selectionInvalidated = false;
+                recordCommittedLine(selectionSnapshot.optJSONObject(liveIdx));
+                lineChoice.setSelection(liveIdx);
                 if (this.onLinePicked != null) this.onLinePicked.run();
                 if (this.onSelectionChanged != null) this.onSelectionChanged.run();
             });
@@ -115,6 +141,13 @@ public final class LineRouteSelectorHelper {
 
         lineChoice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (!updatingAdapter) {
+                    JSONObject cur = selectionSnapshot.optJSONObject(pos);
+                    if (cur != null && !cur.optBoolean("line_changed_placeholder", false)) {
+                        selectionInvalidated = false;
+                        recordCommittedLine(cur);
+                    }
+                }
                 if (LineRouteSelectorHelper.this.onSelectionChanged != null) LineRouteSelectorHelper.this.onSelectionChanged.run();
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {
@@ -129,10 +162,82 @@ public final class LineRouteSelectorHelper {
         });
     }
 
+    public void setHasDraftSupplier(java.util.function.BooleanSupplier supplier) {
+        this.hasDraftSupplier = supplier;
+    }
+
+    public boolean isSelectionInvalidated() {
+        JSONObject row = selectedLine();
+        return selectionInvalidated || (row != null && row.optBoolean("line_changed_placeholder", false));
+    }
+
+    private boolean hasActiveDraft() {
+        if (hasDraftSupplier != null) {
+            try {
+                if (hasDraftSupplier.getAsBoolean()) return true;
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (bridge == null) return false;
+        String dn = bridge.getDraftNumber();
+        String dm = bridge.getDraftMessage();
+        return (dn != null && !dn.trim().isEmpty()) || (smsMode && dm != null && !dm.trim().isEmpty());
+    }
+
+    private void recordCommittedLine(JSONObject row) {
+        if (row == null || row.optBoolean("line_changed_placeholder", false)) return;
+        lastCommittedLineId = row.optString("id");
+        lastCommittedCardId = row.optString("card_id");
+        lastCommittedLocalToken = row.optBoolean("is_local") ? row.optString("local_session_token") : "";
+        if (bridge != null && !lastCommittedLineId.isEmpty()) {
+            bridge.setSelectedLine(lastCommittedLineId, lastCommittedCardId, lastCommittedLocalToken);
+        }
+    }
+
+    /**
+     * Pure identity-matching predicate for restored or refreshed line selections.
+     * When {@code requireStrictLocalToken} is true (an active draft is bound to a local line),
+     * a restored draft lacking a token or holding a stale session token MUST NOT match a
+     * reinserted or replacement SIM session.
+     */
+    public static boolean matchesPriorLine(JSONObject row, String priorId, String priorCard,
+                                           String priorLocalToken, boolean requireStrictLocalToken) {
+        if (row == null || priorId == null || priorId.isEmpty()) return false;
+        if (!priorId.equals(row.optString("id")) || !priorCard.equals(row.optString("card_id"))) {
+            return false;
+        }
+        if (row.optBoolean("is_local")) {
+            String rowTok = row.optString("local_session_token");
+            if (requireStrictLocalToken) {
+                return priorLocalToken != null && !priorLocalToken.isEmpty() && priorLocalToken.equals(rowTok);
+            }
+            if (priorLocalToken != null && !priorLocalToken.isEmpty() && !priorLocalToken.equals(rowTok)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int findExactLineIndex(JSONArray arr, String id, String card, String localToken) {
+        if (arr == null || id == null || id.isEmpty()) return -1;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject l = arr.optJSONObject(i);
+            if (l == null || l.optBoolean("line_changed_placeholder", false)) continue;
+            if (!id.equals(l.optString("id")) || !card.equals(l.optString("card_id"))) continue;
+            if (l.optBoolean("is_local") && localToken != null && !localToken.isEmpty()
+                    && !localToken.equals(l.optString("local_session_token"))) {
+                continue;
+            }
+            return i;
+        }
+        return -1;
+    }
+
     private void openDirectory() {
         bridge.openAllLinesDirectoryDialog(smsMode, chosen -> {
             captureDraft();
-            bridge.setSelectedLine(chosen.optString("id"), chosen.optString("card_id"));
+            selectionInvalidated = false;
+            recordCommittedLine(chosen);
             bridge.renderCurrent();
         });
     }
@@ -140,8 +245,8 @@ public final class LineRouteSelectorHelper {
     public void captureDraft() {
         bridge.setSelectedRoute(routeChoice.getCheckedButtonId() == R.id.route_cellular ? 1 : 0);
         JSONObject row = selectedLine();
-        if (row != null) {
-            bridge.setSelectedLine(row.optString("id"), row.optString("card_id"));
+        if (row != null && !row.optBoolean("line_changed_placeholder", false)) {
+            recordCommittedLine(row);
         }
     }
 
@@ -163,11 +268,43 @@ public final class LineRouteSelectorHelper {
         return null;
     }
 
+    /**
+     * Returns the attached LOCAL_OWNED reader backing the active local VoWiFi runtime when present,
+     * falling back to the first attached LOCAL_OWNED reader.
+     */
+    public static UsbReaderArbiter.ReaderSnapshot activeLocalReader(AppBridge bridge) {
+        if (bridge == null || bridge.arbiter() == null) return null;
+        LocalVowifiController lv = bridge.localVowifi();
+        LocalVowifiController.State st = lv == null ? null : lv.state();
+        if (st != null && !st.readerKey.isEmpty()) {
+            UsbReaderArbiter.ReaderSnapshot active = bridge.arbiter().snapshot(st.readerKey);
+            if (active != null && active.attached && active.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                return active;
+            }
+        }
+        return firstLocalReader(bridge);
+    }
+
     public void updateSelection(Context c) {
         if (c == null || bridge == null) return;
         JSONObject prior = selectedLine();
-        String id = prior == null ? bridge.getSelectedLineId() : prior.optString("id");
-        String card = prior == null ? bridge.getSelectedCardId() : prior.optString("card_id");
+        boolean priorPlaceholder = prior != null && prior.optBoolean("line_changed_placeholder", false);
+        String id;
+        String card;
+        String priorLocalToken;
+        if (prior != null && !priorPlaceholder) {
+            id = prior.optString("id");
+            card = prior.optString("card_id");
+            priorLocalToken = prior.optBoolean("is_local") ? prior.optString("local_session_token") : "";
+        } else if (selectionInvalidated && !lastCommittedLineId.isEmpty()) {
+            id = lastCommittedLineId;
+            card = lastCommittedCardId;
+            priorLocalToken = lastCommittedLocalToken;
+        } else {
+            id = bridge.getSelectedLineId();
+            card = bridge.getSelectedCardId();
+            priorLocalToken = bridge.getSelectedLocalToken();
+        }
 
         JSONArray remote = bridge.linesArray();
         ArrayList<JSONObject> readyRows = new ArrayList<>();
@@ -211,49 +348,70 @@ public final class LineRouteSelectorHelper {
             }
         }
 
-        UsbReaderArbiter.ReaderSnapshot localReader = firstLocalReader(bridge);
         LocalVowifiController lv = bridge.localVowifi();
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
-        if (localReader != null && lvState != null) {
-            try {
-                String localId = "local:" + localReader.readerKey;
-                String localCard = lvState.simIdentity.iccid.isEmpty() ? localReader.readerKey : lvState.simIdentity.iccid;
-                boolean localReady = lvState.imsRegistered && (smsMode ? lvState.messagingAvailable : lvState.voiceAvailable);
-                JSONObject ops = new JSONObject()
-                    .put("vowifi_sms", new JSONObject().put("ready", lvState.imsRegistered && lvState.messagingAvailable))
-                    .put("cellular_sms", new JSONObject().put("ready", false));
-                if (!smsMode) {
-                    ops.put("vowifi_call", new JSONObject().put("ready", lvState.imsRegistered && lvState.voiceAvailable))
-                        .put("cellular_call", new JSONObject().put("ready", false));
+        if (bridge.arbiter() != null && lv != null && lvState != null) {
+            List<UsbReaderArbiter.ReaderSnapshot> localReaders = new ArrayList<>();
+            for (UsbReaderArbiter.ReaderSnapshot s : bridge.arbiter().snapshots()) {
+                if (s.attached && s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                    localReaders.add(s);
                 }
-                JSONObject localLine = new JSONObject()
-                    .put("id", localId)
-                    .put("card_id", localCard)
-                    .put("name", c.getString(smsMode ? R.string.local_vowifi_sms_label : R.string.local_vowifi_label))
-                    .put("number", lvState.simIdentity.msisdn)
-                    .put("enabled", true)
-                    .put("is_local", true)
-                    .put("operations", ops);
-                String localLbl = UiLabels.line(c, localLine) + "\n"
-                    + c.getString(lvState.imsRegistered ? R.string.route_ready : R.string.route_offline);
-                if (localReady) {
-                    readyRows.add(0, localLine);
-                    readyLabels.add(0, localLbl);
-                } else {
-                    otherRows.add(0, localLine);
-                    otherLabels.add(0, localLbl);
+            }
+            // Project each attached LOCAL_OWNED reader cleanly: ONLY the reader actually owned by
+            // the active runtime carries lvState readiness & sessionToken; other attached readers
+            // remain separate standby rows using their own observed SIM identity.
+            for (UsbReaderArbiter.ReaderSnapshot lr : localReaders) {
+                try {
+                    boolean ownsRuntime = !lvState.readerKey.isEmpty() && lr.readerKey.equals(lvState.readerKey);
+                    LocalVowifiController.SimIdentity rowSim = ownsRuntime
+                        ? lvState.simIdentity : lv.simForReader(lr.readerKey);
+                    String localId = "local:" + lr.readerKey;
+                    String localCard = (rowSim != null && !rowSim.iccid.isEmpty()) ? rowSim.iccid : lr.readerKey;
+                    String localNumber = rowSim != null ? rowSim.msisdn : "";
+                    boolean rowImsReg = ownsRuntime && lvState.imsRegistered;
+                    boolean rowVoiceReady = rowImsReg && lvState.voiceAvailable;
+                    boolean rowSmsReady = rowImsReg && lvState.messagingAvailable;
+                    boolean localReady = smsMode ? rowSmsReady : rowVoiceReady;
+                    JSONObject ops = new JSONObject()
+                        .put("vowifi_sms", new JSONObject().put("ready", rowSmsReady))
+                        .put("cellular_sms", new JSONObject().put("ready", false));
+                    if (!smsMode) {
+                        ops.put("vowifi_call", new JSONObject().put("ready", rowVoiceReady))
+                            .put("cellular_call", new JSONObject().put("ready", false));
+                    }
+                    String baseName = c.getString(smsMode ? R.string.local_vowifi_sms_label : R.string.local_vowifi_label);
+                    String rowName = localReaders.size() > 1 ? (baseName + " · " + lr.label) : baseName;
+                    JSONObject localLine = new JSONObject()
+                        .put("id", localId)
+                        .put("card_id", localCard)
+                        .put("local_session_token", ownsRuntime ? lvState.sessionToken() : "")
+                        .put("name", rowName)
+                        .put("number", localNumber)
+                        .put("enabled", true)
+                        .put("is_local", true)
+                        .put("operations", ops);
+                    String localLbl = UiLabels.line(c, localLine) + "\n"
+                        + c.getString(rowImsReg ? R.string.route_ready : R.string.route_offline);
+                    if (localReady) {
+                        readyRows.add(0, localLine);
+                        readyLabels.add(0, localLbl);
+                    } else {
+                        otherRows.add(0, localLine);
+                        otherLabels.add(0, localLbl);
+                    }
+                } catch (JSONException ignored) {
                 }
-            } catch (JSONException ignored) {
             }
         }
 
+        boolean activeDraft = hasActiveDraft();
+        boolean strictLocalToken = activeDraft && id != null && id.startsWith("local:");
         JSONArray next = new JSONArray();
-        ArrayList<String> labels = new ArrayList<>(readyLabels.size() + otherLabels.size());
+        ArrayList<String> labels = new ArrayList<>(readyLabels.size() + otherLabels.size() + 1);
         int selected = -1;
         for (int i = 0; i < readyRows.size(); i++) {
             JSONObject l = readyRows.get(i);
-            if (l.optBoolean("is_local") ? l.optString("id").equals(id)
-                : (l.optString("id").equals(id) && l.optString("card_id").equals(card))) {
+            if (matchesPriorLine(l, id, card, priorLocalToken, strictLocalToken)) {
                 selected = next.length();
             }
             next.put(l);
@@ -261,44 +419,83 @@ public final class LineRouteSelectorHelper {
         }
         for (int i = 0; i < otherRows.size(); i++) {
             JSONObject l = otherRows.get(i);
-            if (l.optBoolean("is_local") ? l.optString("id").equals(id)
-                : (l.optString("id").equals(id) && l.optString("card_id").equals(card))) {
+            if (matchesPriorLine(l, id, card, priorLocalToken, strictLocalToken)) {
                 selected = next.length();
             }
             next.put(l);
             labels.add(otherLabels.get(i));
         }
 
+        // If the user already has a draft bound to an explicit line/card/local_session_token and
+        // that identity disappeared (e.g., SIM A swapped to SIM B or reinserted after view recreation),
+        // NEVER silently adopt row 0. Insert a disabled placeholder at index 0 requiring explicit reselection.
+        boolean draftNeedsReselect = selected < 0 && !id.isEmpty() && activeDraft && next.length() > 0;
+        if (draftNeedsReselect) {
+            selectionInvalidated = true;
+            JSONArray shifted = new JSONArray();
+            try {
+                shifted.put(new JSONObject()
+                    .put("id", "__reselect__")
+                    .put("card_id", "")
+                    .put("name", c.getString(R.string.guide_line_changed_reselect))
+                    .put("enabled", false)
+                    .put("line_changed_placeholder", true));
+            } catch (JSONException ignored) {
+            }
+            for (int i = 0; i < next.length(); i++) {
+                shifted.put(next.opt(i));
+            }
+            next = shifted;
+            labels.add(0, c.getString(R.string.guide_line_changed_reselect));
+            selected = 0;
+        } else if (selected >= 0) {
+            selectionInvalidated = false;
+            recordCommittedLine(next.optJSONObject(selected));
+        } else if (next.length() > 0) {
+            selectionInvalidated = false;
+            recordCommittedLine(next.optJSONObject(0));
+        }
+
         if (labels.isEmpty()) labels.add(c.getString(R.string.no_lines));
         selectionSnapshot = next;
-        if (!renderedLabels.equals(labels) || lineChoice.getAdapter() == null) {
-            renderedLabels.clear();
-            renderedLabels.addAll(labels);
-            lineChoice.setAdapter(new ArrayAdapter<String>(c, android.R.layout.simple_spinner_item, android.R.id.text1, new ArrayList<>(labels)) {
-                private View row(int pos, boolean chevron) {
-                    JSONObject l = next.optJSONObject(pos);
-                    if (l == null) {
-                        TextView empty = ThemeTokens.text(c, c.getString(R.string.no_lines), 14f);
-                        empty.setPadding(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 10));
-                        return empty;
+        final JSONArray adapterSnapshot = next;
+        updatingAdapter = true;
+        try {
+            if (!renderedLabels.equals(labels) || lineChoice.getAdapter() == null) {
+                renderedLabels.clear();
+                renderedLabels.addAll(labels);
+                lineChoice.setAdapter(new ArrayAdapter<String>(c, android.R.layout.simple_spinner_item, android.R.id.text1, new ArrayList<>(labels)) {
+                    private View row(int pos, boolean chevron) {
+                        JSONObject l = adapterSnapshot.optJSONObject(pos);
+                        if (l == null || l.optBoolean("line_changed_placeholder", false)) {
+                            TextView empty = ThemeTokens.text(c,
+                                l != null ? l.optString("name", c.getString(R.string.guide_line_changed_reselect))
+                                    : c.getString(R.string.no_lines),
+                                13.5f);
+                            empty.setTextColor(l != null ? ThemeTokens.warning(c) : ThemeTokens.textSecondary(c));
+                            empty.setPadding(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 10));
+                            return empty;
+                        }
+                        LineStatusView view = new LineStatusView(c);
+                        view.bind(l, online || l.optBoolean("is_local"), smsMode);
+                        view.setSelectorChrome(chevron);
+                        return view;
                     }
-                    LineStatusView view = new LineStatusView(c);
-                    view.bind(l, online || l.optBoolean("is_local"), smsMode);
-                    view.setSelectorChrome(chevron);
-                    return view;
-                }
 
-                @NonNull @Override public View getView(int position, View convertView, @NonNull ViewGroup parent) {
-                    return row(position, true);
-                }
+                    @NonNull @Override public View getView(int position, View convertView, @NonNull ViewGroup parent) {
+                        return row(position, true);
+                    }
 
-                @Override public View getDropDownView(int position, View convertView, @NonNull ViewGroup parent) {
-                    return row(position, false);
-                }
-            });
+                    @Override public View getDropDownView(int position, View convertView, @NonNull ViewGroup parent) {
+                        return row(position, false);
+                    }
+                });
+            }
+            int pos = Math.max(0, selected);
+            if (lineChoice.getSelectedItemPosition() != pos) lineChoice.setSelection(pos);
+        } finally {
+            updatingAdapter = false;
         }
-        int pos = Math.max(0, selected);
-        if (lineChoice.getSelectedItemPosition() != pos) lineChoice.setSelection(pos);
         updateDirectoryStatus(c);
         updateCapability(c);
     }
@@ -330,6 +527,15 @@ public final class LineRouteSelectorHelper {
         int actionId = smsMode ? R.id.message_send : R.id.call_dial;
         View actionBtn = bridge.primaryBar() == null ? null : bridge.primaryBar().findViewById(actionId);
 
+        if (isSelectionInvalidated()) {
+            capabilityView.setText(R.string.guide_line_changed_reselect);
+            capabilityView.setTextColor(ThemeTokens.warning(c));
+            if (actionBtn != null) {
+                actionBtn.setEnabled(false);
+            }
+            return;
+        }
+
         boolean isLocal = line != null && line.optBoolean("is_local");
         View cellularBtn = routeChoice.findViewById(R.id.route_cellular);
         if (cellularBtn != null) {
@@ -341,7 +547,10 @@ public final class LineRouteSelectorHelper {
             }
             LocalVowifiController lv = bridge.localVowifi();
             LocalVowifiController.State lvState = lv == null ? null : lv.state();
-            boolean ready = lvState != null && lvState.imsRegistered
+            String selectedLineId = line.optString("id");
+            boolean matchesActiveRuntime = lvState != null && !lvState.readerKey.isEmpty()
+                && selectedLineId.equals("local:" + lvState.readerKey);
+            boolean ready = matchesActiveRuntime && lvState.imsRegistered
                 && (smsMode ? lvState.messagingAvailable : lvState.voiceAvailable);
             capabilityView.setText(ready
                 ? (smsMode ? R.string.transport_sms_ready : R.string.transport_call_ready)

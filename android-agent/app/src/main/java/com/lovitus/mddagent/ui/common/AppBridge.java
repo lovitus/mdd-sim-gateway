@@ -34,6 +34,7 @@ public interface AppBridge {
 
     AgentService service();
     ExecutorService ioExecutor();
+    default ExecutorService proxyExecutor() { return ioExecutor(); }
 
     boolean isStorageLoaded();
     boolean isResettingStorage();
@@ -111,7 +112,11 @@ public interface AppBridge {
     void setDraftMessage(String value);
     String getSelectedLineId();
     String getSelectedCardId();
+    default String getSelectedLocalToken() { return ""; }
     void setSelectedLine(String lineId, String cardId);
+    default void setSelectedLine(String lineId, String cardId, String localToken) {
+        setSelectedLine(lineId, cardId);
+    }
     int getSelectedRoute();
     void setSelectedRoute(int route);
     boolean isComposingMessage();

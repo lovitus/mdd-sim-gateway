@@ -424,6 +424,16 @@ func mdd_proxy_test(handle C.int64_t, reqJSON *C.char) *C.char {
 	return jsonOK(TestProxyProfileStandalone(req.Profile, req.CheckExit, req.DnsServers))
 }
 
+//export mdd_proxy_pool_op
+func mdd_proxy_pool_op(reqJSON *C.char) *C.char {
+	defer func() { _ = recover() }()
+	var raw []byte
+	if reqJSON != nil {
+		raw = []byte(C.GoString(reqJSON))
+	}
+	return jsonOK(ProxyPoolOpStandalone(raw))
+}
+
 //export mdd_notify_deliver
 func mdd_notify_deliver(reqJSON *C.char) *C.char {
 	defer func() { _ = recover() }()
@@ -454,11 +464,7 @@ func mdd_vowifi_register(handle C.int64_t, cfgJSON *C.char) *C.char {
 				}
 			}
 		}
-		status, err := rt.VoWiFiRegister(cfg)
-		if err != nil {
-			return jsonErr(err)
-		}
-		return jsonOK(map[string]any{"ok": true, "status": status})
+		return jsonOK(rt.VoWiFiRegisterResponse(cfg))
 	})
 }
 
@@ -513,10 +519,7 @@ func mdd_vowifi_reject(handle C.int64_t, callID *C.char) *C.char {
 //export mdd_vowifi_hangup
 func mdd_vowifi_hangup(handle C.int64_t, callID *C.char) *C.char {
 	return withAcquiredRuntime(int64(handle), func(rt *Runtime) *C.char {
-		if err := rt.VoWiFiHangup(C.GoString(callID)); err != nil {
-			return jsonErr(err)
-		}
-		return jsonOK(map[string]any{"ok": true})
+		return jsonOK(rt.VoWiFiHangupResponse(C.GoString(callID)))
 	})
 }
 
@@ -533,10 +536,7 @@ func mdd_vowifi_send_dtmf(handle C.int64_t, callID *C.char, signal *C.char, dura
 //export mdd_vowifi_send_sms
 func mdd_vowifi_send_sms(handle C.int64_t, messageID *C.char, recipient *C.char, body *C.char) *C.char {
 	return withAcquiredRuntime(int64(handle), func(rt *Runtime) *C.char {
-		if err := rt.VoWiFiSendSMS(C.GoString(messageID), C.GoString(recipient), C.GoString(body)); err != nil {
-			return jsonErr(err)
-		}
-		return jsonOK(map[string]any{"ok": true})
+		return jsonOK(rt.VoWiFiSendSMSResponse(C.GoString(messageID), C.GoString(recipient), C.GoString(body)))
 	})
 }
 

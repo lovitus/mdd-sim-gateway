@@ -642,6 +642,34 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeProxyTest(JNIEnv *env
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeProxyPoolOp(JNIEnv *env, jclass clazz, jbyteArray reqUtf8) {
+    (void)clazz;
+    if (reqUtf8 == NULL) {
+        return take_go_string(env, mdd_proxy_pool_op("{}"));
+    }
+    jsize len = (*env)->GetArrayLength(env, reqUtf8);
+    if (len < 0) {
+        return take_go_string(env, mdd_proxy_pool_op("{}"));
+    }
+    char *buf = (char *)malloc((size_t)len + 1);
+    if (buf == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        (*env)->GetByteArrayRegion(env, reqUtf8, 0, len, (jbyte *)buf);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            free(buf);
+            return NULL;
+        }
+    }
+    buf[len] = '\0';
+    char *res = mdd_proxy_pool_op(buf);
+    free(buf);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeNotifyDeliver(JNIEnv *env, jclass clazz, jbyteArray reqUtf8) {
     (void)clazz;
     if (reqUtf8 == NULL) {

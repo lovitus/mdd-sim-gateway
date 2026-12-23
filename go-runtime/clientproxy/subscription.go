@@ -297,14 +297,33 @@ func looksLikeShareURILine(line string) bool {
 	return false
 }
 
-// FetchSubscriptionPayload downloads a subscription URL (http/https) with a
-// bounded timeout and 8 MiB payload limit. If dialVia is non-nil, the request
-// is routed through an isolated local Bridge for that proxy profile.
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// FetchSubscriptionPayload downloads a subscription URL with a bounded timeout
+// and 8 MiB payload limit. Credential-bearing or non-loopback HTTP feeds are
+// rejected (HTTPS required), and HTTPS-to-HTTP redirect downgrades are refused.
+// If dialVia is non-nil, the request is routed through an isolated local Bridge
+// for that proxy profile.
 func FetchSubscriptionPayload(ctx context.Context, subURL string, dialVia *Profile, opts ProbeOptions) ([]byte, error) {
 	subURL = strings.TrimSpace(subURL)
 	u, err := url.Parse(subURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
-		return nil, errors.New("订阅地址必须是有效的 http:// 或 https:// URL")
+		return nil, errors.New("订阅地址必须是有效的 https:// URL")
+	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		hasCredOrToken := u.User != nil || u.RawQuery != "" || (u.Path != "" && u.Path != "/")
+		if hasCredOrToken {
+			return nil, errors.New("含凭据或路径令牌的订阅必须使用 https://（已拒绝明文 http://）")
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -336,21 +355,48 @@ func FetchSubscriptionPayload(ctx context.Context, subURL string, dialVia *Profi
 		transport.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
 			return dialLoopbackSOCKS5Connect(dCtx, proxyURL, addr)
 		}
+	} else if opts.HostResolver != nil {
+		// Wire the request-owned HostResolver into direct subscription dials so
+		// Android standalone fetches resolve hostnames without relying on process-global DNS.
+		dialer := &net.Dialer{
+			Timeout:   minDuration(timeout, 10*time.Second),
+			KeepAlive: 30 * time.Second,
+		}
+		transport.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			host, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil || net.ParseIP(host) != nil {
+				return dialer.DialContext(dCtx, network, addr)
+			}
+			ips, resErr := opts.HostResolver(dCtx, "ip", host)
+			if resErr != nil || len(ips) == 0 {
+				if resErr == nil {
+					resErr = fmt.Errorf("resolve %s: no addresses", host)
+				}
+				return nil, resErr
+			}
+			var lastErr error
+			for _, ip := range ips {
+				if !ip.IsValid() {
+					continue
+				}
+				conn, dErr := dialer.DialContext(dCtx, network, net.JoinHostPort(ip.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("dial %s: no usable resolved address", addr)
+		}
 	}
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return errors.New("unsupported redirect scheme")
-			}
-			return nil
-		},
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: validateSubscriptionRedirect,
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, subURL, nil)
 	if err != nil {
@@ -373,6 +419,28 @@ func FetchSubscriptionPayload(ctx context.Context, subURL string, dialVia *Profi
 		return nil, errors.New("订阅响应体超过 8 MiB 上限")
 	}
 	return body, nil
+}
+
+func validateSubscriptionRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("too many redirects")
+	}
+	if req == nil || req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return errors.New("unsupported redirect scheme")
+	}
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return errors.New("refusing HTTPS-to-HTTP redirect downgrade")
+	}
+	if strings.EqualFold(req.URL.Scheme, "http") && !isLoopbackHost(req.URL.Hostname()) {
+		if req.URL.User != nil || req.URL.RawQuery != "" || (req.URL.Path != "" && req.URL.Path != "/") {
+			return errors.New("refusing cleartext HTTP redirect for credential-bearing subscription")
+		}
+	}
+	// Never disclose original tokenized subscription URLs or credentials across redirects.
+	req.Header.Del("Referer")
+	req.Header.Del("Authorization")
+	req.Header.Del("Cookie")
+	return nil
 }
 
 func profileMatchKey(p Profile) string {

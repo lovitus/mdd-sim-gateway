@@ -25,6 +25,8 @@ import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentHomeBinding;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
+import com.lovitus.mddagent.ui.common.CardLifecycleGuide;
+import com.lovitus.mddagent.ui.common.CardLifecycleGuideView;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
 import com.lovitus.mddagent.ui.common.ReaderModeSwitcher;
 import com.lovitus.mddagent.ui.common.SimChipView;
@@ -35,7 +37,9 @@ import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Unified Home dashboard supporting both Online Unified Mode and Offline Local Mode. */
 public final class HomeFragment extends Fragment {
@@ -60,6 +64,18 @@ public final class HomeFragment extends Fragment {
     private boolean updatingAvailability;
     private long homeEventsRevision = -1;
     private String builtStateKey = "";
+    private String usbOwnerStructureSig = "";
+    private final Map<String, UsbOwnerRowHolder> usbOwnerHolders = new LinkedHashMap<>();
+
+    private static final class UsbOwnerRowHolder {
+        final StatusBadgeView ownerBadge;
+        final CardLifecycleGuideView compactGuide;
+
+        UsbOwnerRowHolder(StatusBadgeView ownerBadge, CardLifecycleGuideView compactGuide) {
+            this.ownerBadge = ownerBadge;
+            this.compactGuide = compactGuide;
+        }
+    }
 
     @Override
     public void onAttach(@NonNull Context context) {
@@ -98,6 +114,8 @@ public final class HomeFragment extends Fragment {
         quickSimRows = null;
         homeReaderToggleBtn = null;
         modeBadge = null;
+        usbOwnerStructureSig = "";
+        usbOwnerHolders.clear();
     }
 
     public void refreshState() {
@@ -140,6 +158,8 @@ public final class HomeFragment extends Fragment {
         homeReaderToggleBtn = null;
         modeBadge = null;
         homeEventsRevision = -1;
+        usbOwnerStructureSig = "";
+        usbOwnerHolders.clear();
 
         builtStateKey = computeStructureKey();
 
@@ -616,6 +636,32 @@ public final class HomeFragment extends Fragment {
 
     private void renderUsbOwnerRows(Context c, List<UsbReaderArbiter.ReaderSnapshot> snaps) {
         if (usbOwnerRows == null) return;
+        StringBuilder sig = new StringBuilder();
+        for (UsbReaderArbiter.ReaderSnapshot snap : snaps) {
+            if (!snap.attached) continue;
+            sig.append(snap.readerKey).append(':')
+                .append(snap.hasPermission).append(':')
+                .append(snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED ? "L"
+                    : snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED ? "R" : "O")
+                .append(';');
+        }
+        String nextSig = sig.toString();
+        boolean zh = CardLifecycleGuideView.isZh(c);
+        if (nextSig.equals(usbOwnerStructureSig)) {
+            for (UsbReaderArbiter.ReaderSnapshot snap : snaps) {
+                if (!snap.attached) continue;
+                UsbOwnerRowHolder holder = usbOwnerHolders.get(snap.readerKey);
+                if (holder == null) continue;
+                bindOwnerBadge(holder.ownerBadge, snap);
+                CardLifecycleGuide.Input in = CardLifecycleGuideView.buildInput(
+                    bridge, snap.readerKey, snap.label, snap, snap.hasPermission);
+                holder.compactGuide.bind(CardLifecycleGuide.deriveForReader(in, zh), null);
+            }
+            return;
+        }
+
+        usbOwnerStructureSig = nextSig;
+        usbOwnerHolders.clear();
         usbOwnerRows.removeAllViews();
         for (UsbReaderArbiter.ReaderSnapshot snap : snaps) {
             if (!snap.attached) continue;
@@ -640,23 +686,15 @@ public final class HomeFragment extends Fragment {
 
             LinearLayout bottom = ThemeTokens.horizontalRow(c, 8, 0);
             StatusBadgeView ownerBadge = new StatusBadgeView(c);
-            boolean needsPerm = !snap.hasPermission;
-            boolean isLocal = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED;
-            boolean isRemote = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
-            ownerBadge.setBadge(
-                getString(needsPerm ? R.string.usb_grant_permission
-                    : isLocal ? R.string.usb_owner_local
-                    : isRemote ? R.string.usb_owner_remote
-                    : snap.state == UsbReaderArbiter.ReaderState.SWITCHING ? R.string.usb_owner_switching
-                    : snap.state == UsbReaderArbiter.ReaderState.ERROR_RECOVERY ? R.string.usb_owner_error
-                    : R.string.usb_owner_acquiring),
-                isLocal ? StatusBadgeView.Tone.INFO : isRemote ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.WARNING
-            );
+            bindOwnerBadge(ownerBadge, snap);
             bottom.addView(ownerBadge);
 
             View spacer = new View(c);
             bottom.addView(spacer, new LinearLayout.LayoutParams(0, 0, 1f));
 
+            boolean needsPerm = !snap.hasPermission;
+            boolean isLocal = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED;
+            boolean isRemote = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
             if (needsPerm) {
                 android.hardware.usb.UsbDevice targetDev = null;
                 for (android.hardware.usb.UsbDevice d : bridge.attachedCcidDevices()) {
@@ -689,8 +727,36 @@ public final class HomeFragment extends Fragment {
                 bottom.addView(toggle, tlp);
             }
             row.addView(bottom);
+
+            CardLifecycleGuideView compactGuide = new CardLifecycleGuideView(c, true);
+            CardLifecycleGuide.Input in = CardLifecycleGuideView.buildInput(
+                bridge, snap.readerKey, snap.label, snap, snap.hasPermission);
+            compactGuide.bind(CardLifecycleGuide.deriveForReader(in, zh), null);
+            compactGuide.setClickable(true);
+            compactGuide.setFocusable(true);
+            compactGuide.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_READERS));
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(-1, -2);
+            glp.topMargin = ThemeTokens.dp(c, 6);
+            row.addView(compactGuide, glp);
+
+            usbOwnerHolders.put(snap.readerKey, new UsbOwnerRowHolder(ownerBadge, compactGuide));
             usbOwnerRows.addView(row);
         }
+    }
+
+    private void bindOwnerBadge(StatusBadgeView ownerBadge, UsbReaderArbiter.ReaderSnapshot snap) {
+        boolean needsPerm = !snap.hasPermission;
+        boolean isLocal = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED;
+        boolean isRemote = !needsPerm && snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED;
+        ownerBadge.setBadge(
+            getString(needsPerm ? R.string.usb_grant_permission
+                : isLocal ? R.string.usb_owner_local
+                : isRemote ? R.string.usb_owner_remote
+                : snap.state == UsbReaderArbiter.ReaderState.SWITCHING ? R.string.usb_owner_switching
+                : snap.state == UsbReaderArbiter.ReaderState.ERROR_RECOVERY ? R.string.usb_owner_error
+                : R.string.usb_owner_acquiring),
+            isLocal ? StatusBadgeView.Tone.INFO : isRemote ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.WARNING
+        );
     }
 
     private void renderQuickSims(Context c, JSONArray lines, LocalVowifiController.State lvState) {

@@ -171,6 +171,11 @@ public class UiJourneyDualModeUsbTest {
                     // Capture Readers Dual-Mode Light & Dark
                     screenshots.captureBothThemes(scene, "06_readers_dual_mode", "readers", R.id.reader_items, readersReady);
 
+                    // Verify Guided Card Lifecycle & inline Local VoWiFi Quick Config are visible in LOCAL_OWNED
+                    await(scene, a ->
+                        containsText(a, context.getString(R.string.guide_quick_config_title))
+                            && containsText(a, context.getString(R.string.guide_save_and_start_vowifi)));
+
                     // Busy guard during active EUICC_WRITE barrier rejects switch
                     AtomicReference<Exception> busyErr = new AtomicReference<>();
                     CountDownLatch switchAttempted = new CountDownLatch(1);
@@ -196,7 +201,9 @@ public class UiJourneyDualModeUsbTest {
                     assertTrue(toRemoteDone.await(5, TimeUnit.SECONDS));
                     assertNotNull(remoteSnap.get());
                     assertEquals(UsbReaderArbiter.ReaderState.REMOTE_SHARED, remoteSnap.get().state);
-                    await(scene, a -> containsText(a, context.getString(R.string.usb_owner_remote)));
+                    await(scene, a -> containsText(a, context.getString(R.string.usb_owner_remote))
+                        && containsText(a, "Core")
+                        && !containsText(a, context.getString(R.string.guide_quick_config_title)));
 
                     // Clean switch REMOTE_SHARED -> LOCAL_OWNED
                     CountDownLatch toLocalDone = new CountDownLatch(1);
@@ -216,6 +223,46 @@ public class UiJourneyDualModeUsbTest {
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync();
                 store.clear();
             }
+        }
+    }
+
+    @Test
+    public void localDraftSessionTokenSurvivesActivityRecreationAndRejectsReinsertedSim() throws Exception {
+        JSONObject reinsertedSameCard = Json.obj(
+            "id", "local:" + READER_KEY,
+            "card_id", "8944110000000002420",
+            "is_local", true,
+            "local_session_token", READER_KEY + "|8944110000000002420|1|2"
+        );
+        // Active local draft with OLD token (insGen=1) MUST NOT match reinserted same SIM (insGen=2)
+        assertFalse(com.lovitus.mddagent.ui.common.LineRouteSelectorHelper.matchesPriorLine(
+            reinsertedSameCard, "local:" + READER_KEY, "8944110000000002420",
+            READER_KEY + "|8944110000000002420|1|1", true));
+        // Restored local draft lacking any token MUST ALSO require explicit reselection
+        assertFalse(com.lovitus.mddagent.ui.common.LineRouteSelectorHelper.matchesPriorLine(
+            reinsertedSameCard, "local:" + READER_KEY, "8944110000000002420", "", true));
+        // Exact matching tuple matches cleanly
+        assertTrue(com.lovitus.mddagent.ui.common.LineRouteSelectorHelper.matchesPriorLine(
+            reinsertedSameCard, "local:" + READER_KEY, "8944110000000002420",
+            READER_KEY + "|8944110000000002420|1|2", true));
+
+        // Verify MainActivity preserves selectedLocalToken across Activity recreation (onSaveInstanceState)
+        try (ActivityScenario<MainActivity> scene = ActivityScenario.launch(MainActivity.class)) {
+            final String token = READER_KEY + "|8944110000000002420|1|1";
+            scene.onActivity(a -> {
+                a.setDraftNumber("+447700900123");
+                a.setDraftMessage("draft bound to session 1");
+                a.setSelectedLine("local:" + READER_KEY, "8944110000000002420", token);
+            });
+            scene.recreate();
+            AtomicReference<String> restoredTok = new AtomicReference<>("");
+            AtomicReference<String> restoredBody = new AtomicReference<>("");
+            scene.onActivity(a -> {
+                restoredTok.set(a.getSelectedLocalToken());
+                restoredBody.set(a.getDraftMessage());
+            });
+            assertEquals(token, restoredTok.get());
+            assertEquals("draft bound to session 1", restoredBody.get());
         }
     }
 

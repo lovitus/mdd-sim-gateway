@@ -47,6 +47,7 @@ public final class EncryptedJsonStore {
     private JSONObject cached;
     private String lastEncoded;
     private boolean unreadable;
+    private String unreadableDetail = "";
 
     public EncryptedJsonStore(Backend backend, String label) {
         this.backend = backend;
@@ -66,6 +67,20 @@ public final class EncryptedJsonStore {
     public JSONObject snapshot() {
         synchronized (lock) {
             return ensureLoadedLocked();
+        }
+    }
+
+    public boolean isHealthy() {
+        synchronized (lock) {
+            ensureLoadedLocked();
+            return !unreadable;
+        }
+    }
+
+    public String healthError() {
+        synchronized (lock) {
+            ensureLoadedLocked();
+            return unreadable ? unreadableDetail : "";
         }
     }
 
@@ -90,10 +105,13 @@ public final class EncryptedJsonStore {
             cached = loaded == null ? new JSONObject() : loaded;
             lastEncoded = cached.toString();
             unreadable = false;
+            unreadableDetail = "";
         } catch (IOException | RuntimeException e) {
             cached = new JSONObject();
             lastEncoded = "";
             unreadable = true;
+            String msg = e.getMessage();
+            unreadableDetail = (msg == null || msg.trim().isEmpty()) ? e.getClass().getSimpleName() : msg.trim();
         }
         return cached;
     }

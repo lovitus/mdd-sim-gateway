@@ -35,6 +35,7 @@ import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.LineRouteSelectorHelper;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
+import com.lovitus.mddagent.usb.UsbReaderArbiter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -53,6 +54,7 @@ public final class MessagesFragment extends Fragment {
     private AppBridge bridge;
 
     private LineRouteSelectorHelper lineSelector;
+    private LinearLayout localUnreadyNoticeCard;
     private EditText numberInput;
     private EditText messageInput;
     private LinearLayout messageOperations;
@@ -102,6 +104,7 @@ public final class MessagesFragment extends Fragment {
         super.onDestroyView();
         binding = null;
         lineSelector = null;
+        localUnreadyNoticeCard = null;
         numberInput = null;
         messageInput = null;
         messageOperations = null;
@@ -146,6 +149,7 @@ public final class MessagesFragment extends Fragment {
             primaryBar.setVisibility(View.GONE);
         }
         lineSelector = null;
+        localUnreadyNoticeCard = null;
         numberInput = null;
         messageInput = null;
         messageOperations = null;
@@ -287,7 +291,30 @@ public final class MessagesFragment extends Fragment {
         if (bridge.service() != null) bridge.refreshLineNumbers(true);
         lineSelector = new LineRouteSelectorHelper(c, content, bridge, true, 48,
             () -> bridge.clearPinnedReply(),
-            () -> { if (lineSelector != null && getContext() != null) lineSelector.updateCapability(getContext()); });
+            () -> {
+                if (lineSelector != null && getContext() != null) {
+                    lineSelector.updateCapability(getContext());
+                    updateLocalUnreadyNotice();
+                }
+            });
+
+        // Local VoWiFi unready guide notice (shown when attached local reader isn't registered for SMS)
+        localUnreadyNoticeCard = ThemeTokens.card(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 12, 12, 10);
+        TextView unreadyTitle = ThemeTokens.text(c, getString(R.string.guide_msg_local_unready_title), 13.5f);
+        unreadyTitle.setTypeface(null, Typeface.BOLD);
+        unreadyTitle.setTextColor(ThemeTokens.warning(c));
+        localUnreadyNoticeCard.addView(unreadyTitle);
+        TextView unreadyBody = ThemeTokens.text(c, getString(R.string.guide_msg_local_unready_body), 12f);
+        unreadyBody.setTextColor(ThemeTokens.textSecondary(c));
+        unreadyBody.setSingleLine(false);
+        localUnreadyNoticeCard.addView(unreadyBody);
+        MaterialButton openReadersCta = ThemeTokens.outlinedButton(c, getString(R.string.guide_msg_open_readers_cta));
+        openReadersCta.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_READERS));
+        LinearLayout.LayoutParams ctaLp = new LinearLayout.LayoutParams(-1, -2);
+        ctaLp.topMargin = ThemeTokens.dp(c, 6);
+        localUnreadyNoticeCard.addView(openReadersCta, ctaLp);
+        localUnreadyNoticeCard.setVisibility(View.GONE);
+        content.addView(localUnreadyNoticeCard);
 
         // Compose Card
         LinearLayout composeCard = ThemeTokens.surfaceCard(c);
@@ -299,6 +326,11 @@ public final class MessagesFragment extends Fragment {
         messageInput.setMaxLines(6);
         messageInput.setGravity(Gravity.TOP | Gravity.START);
         content.addView(composeCard);
+        if (lineSelector != null) {
+            lineSelector.setHasDraftSupplier(() ->
+                (numberInput != null && !numberInput.getText().toString().trim().isEmpty())
+                    || (messageInput != null && !messageInput.getText().toString().trim().isEmpty()));
+        }
 
         LinearLayout smsTools = ThemeTokens.horizontalRow(c, 0, 10);
         MaterialButton convBtn = ThemeTokens.outlinedButton(c, getString(R.string.all_conversations));
@@ -333,6 +365,10 @@ public final class MessagesFragment extends Fragment {
     private void onSendClicked() {
         if (bridge == null || lineSelector == null || getContext() == null) return;
         Context c = getContext();
+        if (lineSelector.isSelectionInvalidated()) {
+            bridge.showError(getString(R.string.guide_line_changed_reselect));
+            return;
+        }
         JSONObject line = lineSelector.selectedLine();
         if (line == null || !line.optBoolean("enabled")) {
             bridge.showError(getString(R.string.line_unavailable));
@@ -344,24 +380,14 @@ public final class MessagesFragment extends Fragment {
         if (line.optBoolean("is_local")) {
             LocalVowifiController lv = bridge.localVowifi();
             if (lv == null) return;
+            final String lineId = line.optString("id");
+            final String expectedReaderKey = lineId.startsWith("local:") ? lineId.substring("local:".length()) : "";
+            final String rawCardId = line.optString("card_id").trim();
+            final String expectedCardId = rawCardId.equals(expectedReaderKey) ? "" : rawCardId;
+            final String expectedSessionToken = line.optString("local_session_token").trim();
             bridge.showConfirm(getString(R.string.sms_confirm) + "\n\n" + UiLabels.line(c, line) + "\n" + target,
-                () -> bridge.ioExecutor().execute(() -> {
-                    try {
-                        lv.sendSms(target, body);
-                        android.app.Activity act = getActivity();
-                        if (act != null) {
-                            act.runOnUiThread(() -> {
-                                if (!isAdded()) return;
-                                if (messageInput != null) messageInput.setText("");
-                                bridge.setDraftMessage("");
-                                refreshState();
-                            });
-                        }
-                    } catch (Exception e) {
-                        android.app.Activity act = getActivity();
-                        if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
-                    }
-                }));
+                () -> dispatchLocalSms(lv, expectedReaderKey, expectedCardId, expectedSessionToken,
+                    target, body, new java.util.LinkedHashSet<>()));
             return;
         }
 
@@ -377,6 +403,63 @@ public final class MessagesFragment extends Fragment {
             });
     }
 
+    private void dispatchLocalSms(LocalVowifiController lv,
+                                  String expectedReaderKey,
+                                  String expectedCardId,
+                                  String expectedSessionToken,
+                                  String target,
+                                  String body,
+                                  java.util.Set<String> acknowledgedUncertainIds) {
+        bridge.ioExecutor().execute(() -> {
+            try {
+                lv.sendSmsForCard(expectedReaderKey, expectedCardId, expectedSessionToken,
+                    target, body, acknowledgedUncertainIds);
+                android.app.Activity act = getActivity();
+                if (act != null) {
+                    act.runOnUiThread(() -> {
+                        if (!isAdded()) return;
+                        if (messageInput != null) messageInput.setText("");
+                        bridge.setDraftMessage("");
+                        refreshState();
+                    });
+                }
+            } catch (LocalVowifiController.UncertainSmsException uncertain) {
+                android.app.Activity act = getActivity();
+                if (act != null) {
+                    act.runOnUiThread(() -> {
+                        if (!isAdded()) return;
+                        java.util.Set<String> nextAck = new java.util.LinkedHashSet<>(acknowledgedUncertainIds);
+                        nextAck.addAll(uncertain.priorMessageIds);
+                        String idSummary = String.join(", ", uncertain.priorMessageIds);
+                        bridge.showConfirm(
+                            getString(R.string.guide_sms_uncertain_resend_confirm, uncertain.recipient, idSummary),
+                            () -> dispatchLocalSms(lv, expectedReaderKey, expectedCardId, expectedSessionToken,
+                                target, body, nextAck));
+                    });
+                }
+            } catch (Exception e) {
+                android.app.Activity act = getActivity();
+                if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
+            }
+        });
+    }
+
+    private void confirmReconcileUncertainSms(LocalVowifiController lv, LocalVowifiController.LocalSmsRecord record) {
+        if (bridge == null || lv == null || record == null) return;
+        bridge.showConfirm(
+            getString(R.string.guide_sms_reconcile_confirm, record.messageId, record.peer),
+            () -> bridge.ioExecutor().execute(() -> {
+                try {
+                    lv.reconcileUncertainSms(record.messageId);
+                    android.app.Activity act = getActivity();
+                    if (act != null) act.runOnUiThread(() -> { if (isAdded()) refreshState(); });
+                } catch (Exception ex) {
+                    android.app.Activity act = getActivity();
+                    if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(ex.getMessage()); });
+                }
+            }));
+    }
+
     private void bindDynamicValues() {
         if (bridge == null || getContext() == null) return;
         Context c = getContext();
@@ -389,7 +472,21 @@ public final class MessagesFragment extends Fragment {
             return;
         }
         if (lineSelector != null) lineSelector.updateSelection(c);
+        updateLocalUnreadyNotice();
         updateRecentMessages();
+    }
+
+    private void updateLocalUnreadyNotice() {
+        if (localUnreadyNoticeCard == null || bridge == null) return;
+        UsbReaderArbiter.ReaderSnapshot localReader = LineRouteSelectorHelper.activeLocalReader(bridge);
+        LocalVowifiController lv = bridge.localVowifi();
+        LocalVowifiController.State lvState = lv == null ? null : lv.state();
+        JSONObject sel = lineSelector == null ? null : lineSelector.selectedLine();
+        boolean localSelected = sel == null || sel.optBoolean("is_local");
+        boolean matchesActive = lvState != null && !lvState.readerKey.isEmpty()
+            && (sel == null || sel.optString("id").equals("local:" + lvState.readerKey));
+        boolean localReady = matchesActive && lvState.imsRegistered && lvState.messagingAvailable;
+        localUnreadyNoticeCard.setVisibility(localReader != null && localSelected && !localReady ? View.VISIBLE : View.GONE);
     }
 
     private void bindRemoteMessageOperations(Context c, LinearLayout container, boolean composingMode) {
@@ -692,6 +789,12 @@ public final class MessagesFragment extends Fragment {
                 + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(r.observedAtMs)), 11f);
             meta.setTextColor(ThemeTokens.textSecondary(c));
             bubble.addView(meta);
+            if ("uncertain".equals(r.state) && bridge != null && bridge.localVowifi() != null) {
+                LocalVowifiController lvCtrl = bridge.localVowifi();
+                MaterialButton recBtn = ThemeTokens.outlinedButton(c, getString(R.string.guide_sms_reconcile_btn));
+                recBtn.setOnClickListener(v -> confirmReconcileUncertainSms(lvCtrl, r));
+                bubble.addView(recBtn);
+            }
             wrap.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
             box.addView(wrap);
         }
@@ -722,10 +825,16 @@ public final class MessagesFragment extends Fragment {
             for (int i = 0; i < Math.min(5, localCount); i++) {
                 LocalVowifiController.LocalSmsRecord r = lvState.smsMessages.get(i);
                 LinearLayout row = ThemeTokens.card(c, ThemeTokens.bgElevated(c), ThemeTokens.strokeCard(c), 12, 10, 8);
-                TextView hdr = ThemeTokens.text(c, getString(R.string.local_vowifi_sms_label) + " · " + r.peer, 12.5f);
+                TextView hdr = ThemeTokens.text(c, getString(R.string.local_vowifi_sms_label) + " · " + r.peer
+                    + ("uncertain".equals(r.state) ? " · ?" : ""), 12.5f);
                 hdr.setTypeface(null, Typeface.BOLD);
                 row.addView(hdr);
                 row.addView(ThemeTokens.text(c, r.body, 14f));
+                if ("uncertain".equals(r.state) && lv != null) {
+                    MaterialButton recBtn = ThemeTokens.outlinedButton(c, getString(R.string.guide_sms_reconcile_btn));
+                    recBtn.setOnClickListener(v -> confirmReconcileUncertainSms(lv, r));
+                    row.addView(recBtn);
+                }
                 messageList.addView(row);
             }
         }

@@ -39,6 +39,8 @@ import com.lovitus.mddagent.local.LocalAudioBridge;
 import com.lovitus.mddagent.local.LocalProxyPoolStore;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
+import com.lovitus.mddagent.ui.common.CardLifecycleGuide;
+import com.lovitus.mddagent.ui.common.CardLifecycleGuideView;
 import com.lovitus.mddagent.ui.common.DtmfKeypadDialog;
 import com.lovitus.mddagent.ui.common.LineRouteSelectorHelper;
 import com.lovitus.mddagent.ui.common.StatusBadgeView;
@@ -74,10 +76,13 @@ public final class CallsFragment extends Fragment {
     private LinearLayout recentCallsBox;
     private TextView recentCallsStatus;
     private LinearLayout localControlCard;
+    private StatusBadgeView localStageBadge;
     private StatusBadgeView localEgressBadge;
     private TextView localStatusText;
+    private TextView localFailureHint;
     private MaterialButton localRegButton;
     private MaterialButton localStopButton;
+    private MaterialButton localGuideChip;
 
     private String builtModeKey = "";
     private boolean recentCallsLoaded;
@@ -143,10 +148,13 @@ public final class CallsFragment extends Fragment {
         recentCallsBox = null;
         recentCallsStatus = null;
         localControlCard = null;
+        localStageBadge = null;
         localEgressBadge = null;
         localStatusText = null;
+        localFailureHint = null;
         localRegButton = null;
         localStopButton = null;
+        localGuideChip = null;
     }
 
     public void captureDraft() {
@@ -197,10 +205,13 @@ public final class CallsFragment extends Fragment {
         recentCallsBox = null;
         recentCallsStatus = null;
         localControlCard = null;
+        localStageBadge = null;
         localEgressBadge = null;
         localStatusText = null;
+        localFailureHint = null;
         localRegButton = null;
         localStopButton = null;
+        localGuideChip = null;
         recentCallsLoaded = false;
 
         builtModeKey = computeModeKey();
@@ -303,14 +314,18 @@ public final class CallsFragment extends Fragment {
             hangupBtn.setBackgroundTintList(ColorStateList.valueOf(ThemeTokens.hangupBg(c)));
             hangupBtn.setTextColor(0xFFFFFFFF);
             hangupBtn.setStrokeWidth(0);
-            hangupBtn.setOnClickListener(v -> bridge.ioExecutor().execute(() -> {
-                try {
-                    lv.hangup();
-                } catch (Exception e) {
-                    android.app.Activity act = getActivity();
-                    if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
-                }
-            }));
+            hangupBtn.setOnClickListener(v -> {
+                Thread t = new Thread(() -> {
+                    try {
+                        lv.hangup();
+                    } catch (Exception e) {
+                        android.app.Activity act = getActivity();
+                        if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
+                    }
+                }, "mdd-local-hangup");
+                t.setDaemon(true);
+                t.start();
+            });
             primaryBar.addView(hangupBtn);
             primaryBar.setVisibility(View.VISIBLE);
         }
@@ -392,20 +407,41 @@ public final class CallsFragment extends Fragment {
         // Line & Route selector card
         lineSelector = new LineRouteSelectorHelper(c, content, bridge, false, 40, null,
             () -> { if (lineSelector != null && getContext() != null) lineSelector.updateCapability(getContext()); });
+        lineSelector.setHasDraftSupplier(() -> numberInput != null && !numberInput.getText().toString().trim().isEmpty());
 
         // Local VoWiFi quick registration card (shown when a LOCAL_OWNED USB reader is attached)
         localControlCard = ThemeTokens.slateCard(c);
         localControlCard.setVisibility(View.GONE);
         LinearLayout localHdr = ThemeTokens.horizontalRow(c, 0, 4);
         localHdr.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_label), new LinearLayout.LayoutParams(0, -2, 1f));
+        localGuideChip = ThemeTokens.chip(c, 0, getString(R.string.guide_reader_guide_chip),
+            ThemeTokens.tonalTealText(c), ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c),
+            () -> bridge.openTab(AppBridge.TAB_READERS));
+        localHdr.addView(localGuideChip);
+        localControlCard.addView(localHdr);
+
+        LinearLayout localBadgeRow = ThemeTokens.horizontalRow(c, 0, 4);
+        localStageBadge = new StatusBadgeView(c);
+        localBadgeRow.addView(localStageBadge);
         localEgressBadge = new StatusBadgeView(c);
         localEgressBadge.setClickable(true);
         localEgressBadge.setFocusable(true);
         localEgressBadge.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_SETTINGS));
-        localHdr.addView(localEgressBadge);
-        localControlCard.addView(localHdr);
+        LinearLayout.LayoutParams eblp = new LinearLayout.LayoutParams(-2, -2);
+        eblp.setMarginStart(ThemeTokens.dp(c, 6));
+        localBadgeRow.addView(localEgressBadge, eblp);
+        localControlCard.addView(localBadgeRow);
+
         localStatusText = ThemeTokens.text(c, "", 13f);
         localControlCard.addView(localStatusText);
+
+        localFailureHint = ThemeTokens.text(c, "", 12f);
+        localFailureHint.setSingleLine(false);
+        localFailureHint.setVisibility(View.GONE);
+        LinearLayout.LayoutParams fhlp = new LinearLayout.LayoutParams(-1, -2);
+        fhlp.topMargin = ThemeTokens.dp(c, 2);
+        localControlCard.addView(localFailureHint, fhlp);
+
         LinearLayout localBtnRow = ThemeTokens.horizontalRow(c, 8, 0);
         localRegButton = ThemeTokens.tonalButton(c, getString(R.string.local_vowifi_register), 0);
         ThemeTokens.addWeighted(localBtnRow, localRegButton, 0);
@@ -567,6 +603,10 @@ public final class CallsFragment extends Fragment {
     private void onDialClicked() {
         if (bridge == null || lineSelector == null || getContext() == null) return;
         Context c = getContext();
+        if (lineSelector.isSelectionInvalidated()) {
+            bridge.showError(getString(R.string.guide_line_changed_reselect));
+            return;
+        }
         String target = numberInput == null ? "" : numberInput.getText().toString();
         JSONObject line = lineSelector.selectedLine();
         if (line == null || !line.optBoolean("enabled")) {
@@ -581,10 +621,15 @@ public final class CallsFragment extends Fragment {
             }
             LocalVowifiController lv = bridge.localVowifi();
             if (lv == null) return;
+            final String lineId = line.optString("id");
+            final String expectedReaderKey = lineId.startsWith("local:") ? lineId.substring("local:".length()) : "";
+            final String rawCardId = line.optString("card_id").trim();
+            final String expectedCardId = rawCardId.equals(expectedReaderKey) ? "" : rawCardId;
+            final String expectedSessionToken = line.optString("local_session_token").trim();
             bridge.showConfirm(getString(R.string.call_confirm) + "\n\n" + UiLabels.line(c, line) + "\n" + target,
                 () -> bridge.ioExecutor().execute(() -> {
                     try {
-                        lv.dial(target);
+                        lv.dialForCard(expectedReaderKey, expectedCardId, expectedSessionToken, target);
                     } catch (Exception e) {
                         android.app.Activity act = getActivity();
                         if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
@@ -661,19 +706,48 @@ public final class CallsFragment extends Fragment {
 
     private void updateLocalControlCard(Context c, LocalVowifiController lv, LocalVowifiController.State lvState) {
         if (localControlCard == null || bridge.arbiter() == null) return;
-        UsbReaderArbiter.ReaderSnapshot localReader = LineRouteSelectorHelper.firstLocalReader(bridge);
+        UsbReaderArbiter.ReaderSnapshot localReader = LineRouteSelectorHelper.activeLocalReader(bridge);
         if (localReader == null || lv == null || lvState == null) {
             localControlCard.setVisibility(View.GONE);
             return;
         }
         localControlCard.setVisibility(View.VISIBLE);
+        CardLifecycleGuide.GuideModel guide = CardLifecycleGuide.deriveForReader(
+            CardLifecycleGuideView.buildInput(bridge, localReader.readerKey, localReader.label, localReader, true),
+            CardLifecycleGuideView.isZh(c));
+        if (localStageBadge != null) {
+            StatusBadgeView.Tone tone;
+            switch (guide.tone) {
+                case OK: tone = StatusBadgeView.Tone.OK; break;
+                case WARN: tone = StatusBadgeView.Tone.WARNING; break;
+                case ERR: tone = StatusBadgeView.Tone.ERROR; break;
+                case BUSY:
+                case INFO: tone = StatusBadgeView.Tone.INFO; break;
+                default: tone = StatusBadgeView.Tone.NEUTRAL; break;
+            }
+            localStageBadge.setBadge(guide.pillLabel, tone);
+        }
+        if (localFailureHint != null) {
+            if (guide.diagnosis != null) {
+                String hint = guide.diagnosis.layerLabel + ": "
+                    + (!guide.diagnosis.suggestion.isEmpty() ? guide.diagnosis.suggestion : guide.diagnosis.detail);
+                localFailureHint.setText(hint);
+                localFailureHint.setTextColor(guide.diagnosis.tone == CardLifecycleGuide.Tone.ERR
+                    ? ThemeTokens.error(c) : ThemeTokens.warning(c));
+                localFailureHint.setVisibility(View.VISIBLE);
+            } else {
+                localFailureHint.setVisibility(View.GONE);
+            }
+        }
         if (localEgressBadge != null) {
             String proxyTag = "";
             if (!lvState.activeProxyName.isEmpty()) {
                 proxyTag = getString(R.string.local_proxy_active_tag, lvState.activeProxyName);
             } else if (lv.proxyPool() != null) {
                 try {
-                    LocalProxyPoolStore.ResolvedRoute r = lv.proxyPool().resolveForCard(lvState.simIdentity.iccid, "");
+                    LocalVowifiController.SimIdentity obsSim = lv.simForReader(localReader.readerKey);
+                    String cardId = !obsSim.iccid.isEmpty() ? obsSim.iccid : lvState.simIdentity.iccid;
+                    LocalProxyPoolStore.ResolvedRoute r = lv.proxyPool().resolveForCard(cardId, "");
                     proxyTag = r.isDirect()
                         ? getString(R.string.local_proxy_direct_tag)
                         : getString(R.string.local_proxy_active_tag, r.profile.name);
@@ -684,12 +758,20 @@ public final class CallsFragment extends Fragment {
             localEgressBadge.setBadge(proxyTag.isEmpty() ? getString(R.string.local_proxy_direct_tag) : proxyTag,
                 proxyTag.contains(":") ? StatusBadgeView.Tone.INFO : StatusBadgeView.Tone.NEUTRAL);
         }
+        Runnable stopLocalSafe = () -> bridge.ioExecutor().execute(() -> {
+            try {
+                lv.unregisterChecked();
+            } catch (Exception ex) {
+                android.app.Activity act = getActivity();
+                if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(ex.getMessage()); });
+            }
+        });
         if (lvState.imsRegistered) {
             localStatusText.setText(getString(R.string.local_vowifi_registered, lvState.localIp));
             localStatusText.setTextColor(ThemeTokens.ok(c));
             localRegButton.setText(R.string.local_vowifi_unregister);
             localRegButton.setEnabled(true);
-            localRegButton.setOnClickListener(v -> bridge.ioExecutor().execute(lv::unregister));
+            localRegButton.setOnClickListener(v -> stopLocalSafe.run());
             if (localStopButton != null) localStopButton.setVisibility(View.GONE);
         } else if (lvState.registrationState == LocalVowifiController.RegistrationState.REGISTERING) {
             String regText = lvState.reconnectAttempt > 0
@@ -701,7 +783,7 @@ public final class CallsFragment extends Fragment {
             localRegButton.setEnabled(false);
             if (localStopButton != null) {
                 localStopButton.setVisibility(View.VISIBLE);
-                localStopButton.setOnClickListener(v -> bridge.ioExecutor().execute(lv::unregister));
+                localStopButton.setOnClickListener(v -> stopLocalSafe.run());
             }
         } else if (lvState.reconnecting && lvState.nextRetryAtMs > 0) {
             long remainSec = Math.max(1L, (lvState.nextRetryAtMs - System.currentTimeMillis() + 999L) / 1000L);
@@ -714,8 +796,15 @@ public final class CallsFragment extends Fragment {
             localRegButton.setOnClickListener(v -> lv.retryNow());
             if (localStopButton != null) {
                 localStopButton.setVisibility(View.VISIBLE);
-                localStopButton.setOnClickListener(v -> bridge.ioExecutor().execute(lv::unregister));
+                localStopButton.setOnClickListener(v -> stopLocalSafe.run());
             }
+        } else if (lvState.policyStorageUnrecoverable) {
+            localStatusText.setText(R.string.guide_policy_storage_unrecoverable_msg);
+            localStatusText.setTextColor(ThemeTokens.error(c));
+            localRegButton.setText(R.string.guide_policy_storage_unrecoverable_btn);
+            localRegButton.setEnabled(false);
+            localRegButton.setOnClickListener(null);
+            if (localStopButton != null) localStopButton.setVisibility(View.GONE);
         } else {
             localStatusText.setText(lvState.failureDetail.isEmpty()
                 ? getString(R.string.local_vowifi_stopped)
@@ -723,18 +812,51 @@ public final class CallsFragment extends Fragment {
             localStatusText.setTextColor(lvState.failureDetail.isEmpty() ? ThemeTokens.textSecondary(c) : ThemeTokens.error(c));
             localRegButton.setText(R.string.local_vowifi_register);
             localRegButton.setEnabled(true);
-            localRegButton.setOnClickListener(v -> bridge.ioExecutor().execute(() -> {
-                try {
-                    lv.register(localReader.readerKey, null);
-                } catch (Exception e) {
-                    LocalVowifiController.State cur = lv.state();
-                    if (cur != null && cur.reconnecting && cur.nextRetryAtMs > 0) {
+            final String targetKey = localReader.readerKey;
+            LocalVowifiController.SimIdentity obsTarget = lv.simForReader(targetKey);
+            final String resolvedCard = (obsTarget != null && !obsTarget.iccid.isEmpty())
+                ? obsTarget.iccid
+                : (targetKey.equals(lvState.readerKey) && lvState.simIdentity != null ? lvState.simIdentity.iccid : "");
+            final boolean needsRecovery = lvState.isPermanentFailureFor(resolvedCard, targetKey)
+                || lvState.isCarrierPolicyUnknownFor(resolvedCard, targetKey);
+            localRegButton.setOnClickListener(v -> {
+                if (needsRecovery) {
+                    LocalVowifiController.SimIdentity obs = lv.simForReader(targetKey);
+                    String cardId = (obs != null && !obs.iccid.isEmpty()) ? obs.iccid : resolvedCard;
+                    String cleanCard = cardId == null ? "" : cardId.trim();
+                    if (cleanCard.isEmpty()) {
+                        bridge.showError(getString(R.string.guide_waiting_iccid_for_binding));
                         return;
                     }
-                    android.app.Activity act = getActivity();
-                    if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
+                    bridge.showConfirm(
+                        getString(R.string.guide_permanent_recover_confirm, UiLabels.middleIccid(cleanCard)),
+                        () -> bridge.ioExecutor().execute(() -> {
+                            try {
+                                lv.acknowledgePermanentFailureAndRegister(targetKey, cleanCard);
+                            } catch (Exception e) {
+                                LocalVowifiController.State cur = lv.state();
+                                if (cur != null && cur.reconnecting && !cur.permanentFailure && cur.nextRetryAtMs > 0) {
+                                    return;
+                                }
+                                android.app.Activity act = getActivity();
+                                if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
+                            }
+                        }));
+                    return;
                 }
-            }));
+                bridge.ioExecutor().execute(() -> {
+                    try {
+                        lv.register(targetKey, null);
+                    } catch (Exception e) {
+                        LocalVowifiController.State cur = lv.state();
+                        if (cur != null && cur.reconnecting && !cur.permanentFailure && cur.nextRetryAtMs > 0) {
+                            return;
+                        }
+                        android.app.Activity act = getActivity();
+                        if (act != null) act.runOnUiThread(() -> { if (isAdded()) bridge.showError(e.getMessage()); });
+                    }
+                });
+            });
             if (localStopButton != null) localStopButton.setVisibility(View.GONE);
         }
     }

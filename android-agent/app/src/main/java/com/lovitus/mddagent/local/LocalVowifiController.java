@@ -15,9 +15,18 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -25,6 +34,9 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import java.util.zip.CRC32;
 
 /**
  * Offline local VoWiFi & SIP SMS controller over a LOCAL_OWNED USB CCID reader
@@ -38,6 +50,9 @@ public final class LocalVowifiController {
     public static final long HEALTH_POLL_INTERVAL_MS = 25_000L;
     public static final long STABLE_WINDOW_MS = 60_000L;
     public static final long NETWORK_CHANGE_DEBOUNCE_MS = 1_000L;
+    /** Shared symmetric byte limit enforced on BOTH reading and writing local-vowifi-session-v1.json and .policy-dirty. */
+    public static final int MAX_SESSION_FILE_BYTES = 256 * 1024;
+    private static final int MAX_COMMITTED_GUARD_TXS = 32;
 
     public interface ReconnectScheduler {
         interface Cancellable {
@@ -89,6 +104,89 @@ public final class LocalVowifiController {
         REGISTERING,
         REGISTERED,
         FAILED
+    }
+
+    public enum ApplyResult {
+        APPLIED,
+        SAVED_ONLY,
+        DEFERRED_BUSY,
+        DEFERRED_HOLDOFF,
+        PERMANENT_BLOCKED,
+        SUPERSEDED,
+        NO_MATCHING_LOCAL_READER
+    }
+
+    public static final class SupersededAttemptException extends IOException {
+        public SupersededAttemptException(String message) {
+            super(message);
+        }
+    }
+
+    public static final class UncertainSmsException extends IllegalStateException {
+        public final String priorMessageId;
+        public final List<String> priorMessageIds;
+        public final String recipient;
+
+        public UncertainSmsException(String priorMessageId, String recipient, String message) {
+            this(priorMessageId == null || priorMessageId.isEmpty()
+                ? Collections.emptyList() : Collections.singletonList(priorMessageId), recipient, message);
+        }
+
+        public UncertainSmsException(List<String> priorMessageIds, String recipient, String message) {
+            super(message);
+            List<String> copy = priorMessageIds == null ? Collections.emptyList() : new ArrayList<>(priorMessageIds);
+            this.priorMessageIds = Collections.unmodifiableList(copy);
+            this.priorMessageId = copy.isEmpty() ? "" : copy.get(0);
+            this.recipient = recipient == null ? "" : recipient;
+        }
+    }
+
+    public static final class CarrierHoldoffException extends IOException {
+        public final long remainingMs;
+
+        public CarrierHoldoffException(long remainingMs, String message) {
+            super(message);
+            this.remainingMs = Math.max(0L, remainingMs);
+        }
+    }
+
+    private static final class PermanentFailureRecord {
+        final String code;
+        final String detail;
+        final int sipCode;
+
+        PermanentFailureRecord(String code, String detail, int sipCode) {
+            this.code = code == null ? "" : code;
+            this.detail = detail == null ? "" : detail;
+            this.sipCode = sipCode;
+        }
+    }
+
+    private static final class ObservedSimEntry {
+        final SimIdentity sim;
+        final long ownershipGeneration;
+        final long insertionGeneration;
+        final long observedAtMs;
+
+        ObservedSimEntry(SimIdentity sim, long ownershipGeneration, long insertionGeneration, long observedAtMs) {
+            this.sim = sim;
+            this.ownershipGeneration = ownershipGeneration;
+            this.insertionGeneration = insertionGeneration;
+            this.observedAtMs = observedAtMs;
+        }
+    }
+
+    private static final class ReaderBusyState {
+        static final ReaderBusyState IDLE = new ReaderBusyState("", false, false);
+        final String readerKey;
+        final boolean busy;
+        final boolean endingUnknown;
+
+        ReaderBusyState(String readerKey, boolean busy, boolean endingUnknown) {
+            this.readerKey = readerKey == null ? "" : readerKey;
+            this.busy = busy;
+            this.endingUnknown = endingUnknown;
+        }
     }
 
     public static final class Overrides {
@@ -214,21 +312,36 @@ public final class LocalVowifiController {
         public final String efGid1;
         public final String efGid2;
         public final String carrierProfile;
+        public final String impi;
+        public final String impu;
+        public final String imsDomain;
+        public final String pani;
+        public final String accessType;
 
         public SimIdentity(String iccid, String imsi, String mcc, String mnc,
                            String msisdn, String epdgFqdn, boolean pinRequired, String errorCode) {
-            this(iccid, imsi, mcc, mnc, msisdn, epdgFqdn, pinRequired, errorCode, "", "", "", "");
+            this(iccid, imsi, mcc, mnc, msisdn, "", epdgFqdn, pinRequired, errorCode,
+                "", "", "", "", "", "", "", "", "");
         }
 
         public SimIdentity(String iccid, String imsi, String mcc, String mnc,
                            String msisdn, String epdgFqdn, boolean pinRequired, String errorCode,
                            String efSpn, String efGid1, String efGid2, String carrierProfile) {
-            this(iccid, imsi, mcc, mnc, msisdn, "", epdgFqdn, pinRequired, errorCode, efSpn, efGid1, efGid2, carrierProfile);
+            this(iccid, imsi, mcc, mnc, msisdn, "", epdgFqdn, pinRequired, errorCode,
+                efSpn, efGid1, efGid2, carrierProfile, "", "", "", "", "");
         }
 
         public SimIdentity(String iccid, String imsi, String mcc, String mnc,
                            String msisdn, String smsc, String epdgFqdn, boolean pinRequired, String errorCode,
                            String efSpn, String efGid1, String efGid2, String carrierProfile) {
+            this(iccid, imsi, mcc, mnc, msisdn, smsc, epdgFqdn, pinRequired, errorCode,
+                efSpn, efGid1, efGid2, carrierProfile, "", "", "", "", "");
+        }
+
+        public SimIdentity(String iccid, String imsi, String mcc, String mnc,
+                           String msisdn, String smsc, String epdgFqdn, boolean pinRequired, String errorCode,
+                           String efSpn, String efGid1, String efGid2, String carrierProfile,
+                           String impi, String impu, String imsDomain, String pani, String accessType) {
             this.iccid = iccid == null ? "" : iccid;
             this.imsi = imsi == null ? "" : imsi;
             this.mcc = mcc == null ? "" : mcc;
@@ -242,10 +355,22 @@ public final class LocalVowifiController {
             this.efGid1 = efGid1 == null ? "" : efGid1;
             this.efGid2 = efGid2 == null ? "" : efGid2;
             this.carrierProfile = carrierProfile == null ? "" : carrierProfile;
+            this.impi = impi == null ? "" : impi;
+            this.impu = impu == null ? "" : impu;
+            this.imsDomain = imsDomain == null ? "" : imsDomain;
+            this.pani = pani == null ? "" : pani;
+            this.accessType = accessType == null ? "" : accessType;
         }
 
         static SimIdentity fromJson(JSONObject obj) {
             if (obj == null) return new SimIdentity("", "", "", "", "", "", false, "");
+            String firstImpu = "";
+            JSONArray impuArr = obj.optJSONArray("impu");
+            if (impuArr != null && impuArr.length() > 0) {
+                firstImpu = impuArr.optString(0, "");
+            } else {
+                firstImpu = obj.optString("impu", "");
+            }
             return new SimIdentity(
                 obj.optString("iccid"),
                 obj.optString("imsi"),
@@ -259,7 +384,12 @@ public final class LocalVowifiController {
                 obj.optString("ef_spn"),
                 obj.optString("ef_gid1"),
                 obj.optString("ef_gid2"),
-                obj.optString("carrier_profile")
+                obj.optString("carrier_profile"),
+                obj.optString("impi"),
+                firstImpu,
+                obj.optString("ims_domain"),
+                obj.optString("pani"),
+                obj.optString("access_type")
             );
         }
     }
@@ -355,14 +485,162 @@ public final class LocalVowifiController {
         public final boolean reconnecting;
         public final int reconnectAttempt;
         public final long nextRetryAtMs;
+        public final String registrationStage;
+        public final String stageDetail;
+        public final String pdnFamily;
+        public final int sipStatusCode;
+        public final boolean permanentFailure;
+        public final boolean endingUnknown;
+        public final String uncertainCallId;
+        public final boolean staleCardSwapBlocked;
+        public final boolean overridesHealthy;
+        public final boolean manuallyStopped;
+        public final long carrierHoldoffUntilMs;
+        public final String sessionIccid;
+        public final String activeProxyId;
+        public final long sessionOwnershipGen;
+        public final long sessionInsertionGen;
+        public final String sessionIncarnation;
+        public final boolean carrierPolicyUnknown;
+        public final boolean globalPolicyUnknown;
+        public final boolean policyStorageUnrecoverable;
+        public final Set<String> pendingPolicyCardKeys;
+        public final Set<String> activeAttemptGuardCardKeys;
+        public final Set<String> permanentFailureCardKeys;
 
-        State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
-              String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
-              boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
-              ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
-              LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
-              List<LocalSmsRecord> smsMessages, String activeProxyName,
-              boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs) {
+        public State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
+                     String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
+                     boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
+                     ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
+                     LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
+                     List<LocalSmsRecord> smsMessages, String activeProxyName,
+                     boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs,
+                     String registrationStage, String stageDetail, String pdnFamily, int sipStatusCode,
+                     boolean permanentFailure, boolean endingUnknown, String uncertainCallId,
+                     boolean staleCardSwapBlocked, boolean overridesHealthy, boolean manuallyStopped,
+                     long carrierHoldoffUntilMs, String sessionIccid, String activeProxyId) {
+            this(readerKey, registrationState, statusCode, failedLayer, failureDetail, tunnelReady, imsRegistered,
+                voiceAvailable, messagingAvailable, localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
+                audioMuted, audioRoute, callHistory, smsMessages, activeProxyName, desiredRegistered, reconnecting,
+                reconnectAttempt, nextRetryAtMs, registrationStage, stageDetail, pdnFamily, sipStatusCode,
+                permanentFailure, endingUnknown, uncertainCallId, staleCardSwapBlocked, overridesHealthy,
+                manuallyStopped, carrierHoldoffUntilMs, sessionIccid, activeProxyId, 0L, 0L, "", false,
+                false, false, Collections.emptySet(), Collections.emptySet(), Collections.emptySet());
+        }
+
+        public State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
+                     String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
+                     boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
+                     ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
+                     LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
+                     List<LocalSmsRecord> smsMessages, String activeProxyName,
+                     boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs,
+                     String registrationStage, String stageDetail, String pdnFamily, int sipStatusCode,
+                     boolean permanentFailure, boolean endingUnknown, String uncertainCallId,
+                     boolean staleCardSwapBlocked, boolean overridesHealthy, boolean manuallyStopped,
+                     long carrierHoldoffUntilMs, String sessionIccid, String activeProxyId,
+                     long sessionOwnershipGen, long sessionInsertionGen) {
+            this(readerKey, registrationState, statusCode, failedLayer, failureDetail, tunnelReady, imsRegistered,
+                voiceAvailable, messagingAvailable, localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
+                audioMuted, audioRoute, callHistory, smsMessages, activeProxyName, desiredRegistered, reconnecting,
+                reconnectAttempt, nextRetryAtMs, registrationStage, stageDetail, pdnFamily, sipStatusCode,
+                permanentFailure, endingUnknown, uncertainCallId, staleCardSwapBlocked, overridesHealthy,
+                manuallyStopped, carrierHoldoffUntilMs, sessionIccid, activeProxyId,
+                sessionOwnershipGen, sessionInsertionGen, "", false,
+                false, false, Collections.emptySet(), Collections.emptySet(), Collections.emptySet());
+        }
+
+        public State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
+                     String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
+                     boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
+                     ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
+                     LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
+                     List<LocalSmsRecord> smsMessages, String activeProxyName,
+                     boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs,
+                     String registrationStage, String stageDetail, String pdnFamily, int sipStatusCode,
+                     boolean permanentFailure, boolean endingUnknown, String uncertainCallId,
+                     boolean staleCardSwapBlocked, boolean overridesHealthy, boolean manuallyStopped,
+                     long carrierHoldoffUntilMs, String sessionIccid, String activeProxyId,
+                     long sessionOwnershipGen, long sessionInsertionGen,
+                     String sessionIncarnation, boolean carrierPolicyUnknown) {
+            this(readerKey, registrationState, statusCode, failedLayer, failureDetail, tunnelReady, imsRegistered,
+                voiceAvailable, messagingAvailable, localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
+                audioMuted, audioRoute, callHistory, smsMessages, activeProxyName, desiredRegistered, reconnecting,
+                reconnectAttempt, nextRetryAtMs, registrationStage, stageDetail, pdnFamily, sipStatusCode,
+                permanentFailure, endingUnknown, uncertainCallId, staleCardSwapBlocked, overridesHealthy,
+                manuallyStopped, carrierHoldoffUntilMs, sessionIccid, activeProxyId,
+                sessionOwnershipGen, sessionInsertionGen, sessionIncarnation, carrierPolicyUnknown,
+                carrierPolicyUnknown, false, Collections.emptySet(), Collections.emptySet(), Collections.emptySet());
+        }
+
+        public State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
+                     String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
+                     boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
+                     ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
+                     LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
+                     List<LocalSmsRecord> smsMessages, String activeProxyName,
+                     boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs,
+                     String registrationStage, String stageDetail, String pdnFamily, int sipStatusCode,
+                     boolean permanentFailure, boolean endingUnknown, String uncertainCallId,
+                     boolean staleCardSwapBlocked, boolean overridesHealthy, boolean manuallyStopped,
+                     long carrierHoldoffUntilMs, String sessionIccid, String activeProxyId,
+                     long sessionOwnershipGen, long sessionInsertionGen,
+                     String sessionIncarnation, boolean carrierPolicyUnknown,
+                     boolean globalPolicyUnknown, Set<String> pendingPolicyCardKeys,
+                     Set<String> permanentFailureCardKeys) {
+            this(readerKey, registrationState, statusCode, failedLayer, failureDetail, tunnelReady, imsRegistered,
+                voiceAvailable, messagingAvailable, localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
+                audioMuted, audioRoute, callHistory, smsMessages, activeProxyName, desiredRegistered, reconnecting,
+                reconnectAttempt, nextRetryAtMs, registrationStage, stageDetail, pdnFamily, sipStatusCode,
+                permanentFailure, endingUnknown, uncertainCallId, staleCardSwapBlocked, overridesHealthy,
+                manuallyStopped, carrierHoldoffUntilMs, sessionIccid, activeProxyId,
+                sessionOwnershipGen, sessionInsertionGen, sessionIncarnation, carrierPolicyUnknown,
+                globalPolicyUnknown, false, pendingPolicyCardKeys, Collections.emptySet(), permanentFailureCardKeys);
+        }
+
+        public State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
+                     String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
+                     boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
+                     ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
+                     LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
+                     List<LocalSmsRecord> smsMessages, String activeProxyName,
+                     boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs,
+                     String registrationStage, String stageDetail, String pdnFamily, int sipStatusCode,
+                     boolean permanentFailure, boolean endingUnknown, String uncertainCallId,
+                     boolean staleCardSwapBlocked, boolean overridesHealthy, boolean manuallyStopped,
+                     long carrierHoldoffUntilMs, String sessionIccid, String activeProxyId,
+                     long sessionOwnershipGen, long sessionInsertionGen,
+                     String sessionIncarnation, boolean carrierPolicyUnknown,
+                     boolean globalPolicyUnknown, Set<String> pendingPolicyCardKeys,
+                     Set<String> activeAttemptGuardCardKeys,
+                     Set<String> permanentFailureCardKeys) {
+            this(readerKey, registrationState, statusCode, failedLayer, failureDetail, tunnelReady, imsRegistered,
+                voiceAvailable, messagingAvailable, localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
+                audioMuted, audioRoute, callHistory, smsMessages, activeProxyName, desiredRegistered, reconnecting,
+                reconnectAttempt, nextRetryAtMs, registrationStage, stageDetail, pdnFamily, sipStatusCode,
+                permanentFailure, endingUnknown, uncertainCallId, staleCardSwapBlocked, overridesHealthy,
+                manuallyStopped, carrierHoldoffUntilMs, sessionIccid, activeProxyId,
+                sessionOwnershipGen, sessionInsertionGen, sessionIncarnation, carrierPolicyUnknown,
+                globalPolicyUnknown, false, pendingPolicyCardKeys, activeAttemptGuardCardKeys, permanentFailureCardKeys);
+        }
+
+        public State(String readerKey, RegistrationState registrationState, String statusCode, String failedLayer,
+                     String failureDetail, boolean tunnelReady, boolean imsRegistered, boolean voiceAvailable,
+                     boolean messagingAvailable, String localIp, String epdgAddress, SimIdentity simIdentity,
+                     ActiveCall activeCall, IncomingCall pendingIncoming, boolean audioMuted,
+                     LocalAudioBridge.AudioRoute audioRoute, List<LocalCallRecord> callHistory,
+                     List<LocalSmsRecord> smsMessages, String activeProxyName,
+                     boolean desiredRegistered, boolean reconnecting, int reconnectAttempt, long nextRetryAtMs,
+                     String registrationStage, String stageDetail, String pdnFamily, int sipStatusCode,
+                     boolean permanentFailure, boolean endingUnknown, String uncertainCallId,
+                     boolean staleCardSwapBlocked, boolean overridesHealthy, boolean manuallyStopped,
+                     long carrierHoldoffUntilMs, String sessionIccid, String activeProxyId,
+                     long sessionOwnershipGen, long sessionInsertionGen,
+                     String sessionIncarnation, boolean carrierPolicyUnknown,
+                     boolean globalPolicyUnknown, boolean policyStorageUnrecoverable,
+                     Set<String> pendingPolicyCardKeys,
+                     Set<String> activeAttemptGuardCardKeys,
+                     Set<String> permanentFailureCardKeys) {
             this.readerKey = readerKey;
             this.registrationState = registrationState;
             this.statusCode = statusCode;
@@ -386,6 +664,77 @@ public final class LocalVowifiController {
             this.reconnecting = reconnecting;
             this.reconnectAttempt = reconnectAttempt;
             this.nextRetryAtMs = nextRetryAtMs;
+            this.registrationStage = registrationStage == null ? "stopped" : registrationStage;
+            this.stageDetail = stageDetail == null ? "" : stageDetail;
+            this.pdnFamily = pdnFamily == null ? "" : pdnFamily;
+            this.sipStatusCode = sipStatusCode;
+            this.permanentFailure = permanentFailure;
+            this.endingUnknown = endingUnknown;
+            this.uncertainCallId = uncertainCallId == null ? "" : uncertainCallId;
+            this.staleCardSwapBlocked = staleCardSwapBlocked;
+            this.overridesHealthy = overridesHealthy;
+            this.manuallyStopped = manuallyStopped;
+            this.carrierHoldoffUntilMs = carrierHoldoffUntilMs;
+            this.sessionIccid = sessionIccid == null ? "" : sessionIccid;
+            this.activeProxyId = activeProxyId == null ? LocalProxyPoolStore.MODE_DIRECT : activeProxyId;
+            this.sessionOwnershipGen = sessionOwnershipGen;
+            this.sessionInsertionGen = sessionInsertionGen;
+            this.sessionIncarnation = sessionIncarnation == null ? "" : sessionIncarnation;
+            this.carrierPolicyUnknown = carrierPolicyUnknown;
+            this.globalPolicyUnknown = globalPolicyUnknown;
+            this.policyStorageUnrecoverable = policyStorageUnrecoverable;
+            this.pendingPolicyCardKeys = pendingPolicyCardKeys == null
+                ? Collections.emptySet()
+                : Collections.unmodifiableSet(new LinkedHashSet<>(pendingPolicyCardKeys));
+            this.activeAttemptGuardCardKeys = activeAttemptGuardCardKeys == null
+                ? Collections.emptySet()
+                : Collections.unmodifiableSet(new LinkedHashSet<>(activeAttemptGuardCardKeys));
+            this.permanentFailureCardKeys = permanentFailureCardKeys == null
+                ? Collections.emptySet()
+                : Collections.unmodifiableSet(new LinkedHashSet<>(permanentFailureCardKeys));
+        }
+
+        public boolean isCarrierPolicyUnknownFor(String iccid, String readerKey) {
+            if (globalPolicyUnknown) return true;
+            String cleanIccid = iccid == null ? "" : iccid.trim();
+            if (!cleanIccid.isEmpty()) {
+                return pendingPolicyCardKeys.contains(cardPolicyKey(cleanIccid, readerKey));
+            }
+            String cleanKey = readerKey == null ? "" : readerKey.trim();
+            if (!cleanKey.isEmpty() && pendingPolicyCardKeys.contains("reader:" + cleanKey)) {
+                return true;
+            }
+            return false;
+        }
+
+        public boolean isInFlightGuardActiveFor(String iccid, String readerKey) {
+            String cleanIccid = iccid == null ? "" : iccid.trim();
+            if (!cleanIccid.isEmpty()) {
+                return activeAttemptGuardCardKeys.contains(cardPolicyKey(cleanIccid, readerKey));
+            }
+            String cleanKey = readerKey == null ? "" : readerKey.trim();
+            if (!cleanKey.isEmpty() && activeAttemptGuardCardKeys.contains("reader:" + cleanKey)) {
+                return true;
+            }
+            return false;
+        }
+
+        public boolean isPermanentFailureFor(String iccid, String readerKey) {
+            String cleanIccid = iccid == null ? "" : iccid.trim();
+            if (!cleanIccid.isEmpty()) {
+                return permanentFailureCardKeys.contains(cardPolicyKey(cleanIccid, readerKey));
+            }
+            String cleanKey = readerKey == null ? "" : readerKey.trim();
+            if (!cleanKey.isEmpty() && permanentFailureCardKeys.contains("reader:" + cleanKey)) {
+                return true;
+            }
+            return permanentFailure && (cleanKey.isEmpty() || cleanKey.equals(this.readerKey));
+        }
+
+        public String sessionToken() {
+            if (!imsRegistered || readerKey == null || readerKey.isEmpty() || sessionIncarnation.isEmpty()) return "";
+            String card = !sessionIccid.isEmpty() ? sessionIccid : (simIdentity == null ? "" : simIdentity.iccid);
+            return readerKey + "|" + card + "|" + sessionOwnershipGen + "|" + sessionInsertionGen + "|" + sessionIncarnation;
         }
     }
 
@@ -404,11 +753,24 @@ public final class LocalVowifiController {
 
     private final List<LocalCallRecord> callHistory = new ArrayList<>();
     private final List<LocalSmsRecord> smsMessages = new ArrayList<>();
+    private final Map<String, ObservedSimEntry> observedByReader = new LinkedHashMap<>();
+    private final Map<String, Long> carrierHoldoffUntilByCard = new LinkedHashMap<>();
+    private final Map<String, PermanentFailureRecord> permanentFailuresByCard = new LinkedHashMap<>();
+    private final AtomicReference<ReaderBusyState> busySnapshot = new AtomicReference<>(ReaderBusyState.IDLE);
+
+    private static final String PROCESS_INCARNATION = UUID.randomUUID().toString().substring(0, 8);
 
     private String readerKey = "";
+    private String sessionReaderKey = "";
+    private long sessionOwnershipGen;
+    private long sessionInsertionGen;
+    private String sessionIncarnation = "";
+    private String sessionIccid = "";
     private long runtimeHandle;
     private LocalAudioBridge audioBridge;
     private RegistrationState regState = RegistrationState.STOPPED;
+    private String registrationStage = "stopped";
+    private String stageDetail = "";
     private String statusCode = "stopped";
     private String failedLayer = "";
     private String failureDetail = "";
@@ -417,13 +779,39 @@ public final class LocalVowifiController {
     private boolean voiceAvailable;
     private boolean messagingAvailable;
     private String localIp = "";
+    private String pdnFamily = "";
     private String epdgAddress = "";
     private String activeProxyName = "";
+    private String activeProxyId = LocalProxyPoolStore.MODE_DIRECT;
+    private int sipStatusCode;
+    private boolean permanentFailure;
+    private boolean endingUnknown;
+    private String uncertainCallId = "";
+    private boolean staleCardSwapBlocked;
     private SimIdentity simIdentity = new SimIdentity("", "", "", "", "", "", false, "");
     private ActiveCall activeCall;
     private IncomingCall pendingIncoming;
 
     private Overrides overrides = Overrides.defaults();
+    private boolean overridesHealthy = true;
+    private boolean sessionFileHealthy = true;
+    private boolean carrierPolicyPersistFailed = false;
+    private boolean globalPolicyUnknown = false;
+    private boolean dirtyMarkerNeedsFlush = false;
+    private boolean unrecoverableDirtyPolicy = false;
+    private final Set<String> pendingPolicyCards = new LinkedHashSet<>();
+    private final Map<String, Long> pendingPolicyAttemptByCard = new LinkedHashMap<>();
+    private final Map<String, String> activeCarrierSessions = new LinkedHashMap<>();
+    private final LinkedHashSet<String> committedGuardTxs = new LinkedHashSet<>();
+    private final Predicate<File> fileDeleter;
+    public volatile Runnable beforeTerminalReduceHook;
+    public volatile java.util.function.Consumer<String> onSessionWrittenHook;
+    private long pendingInFlightAttemptId;
+    private long pendingInFlightHoldoffMs;
+    private boolean pendingInFlightPermanent;
+    private String pendingInFlightPermCode = "";
+    private String pendingInFlightPermDetail = "";
+    private int pendingInFlightSipCode;
     private String lastOverridesEncoded = "";
     private final File overridesFile;
     private final File sessionFile;
@@ -433,14 +821,26 @@ public final class LocalVowifiController {
     private final ReconnectScheduler scheduler;
     private volatile java.util.function.BooleanSupplier externalCallBusyCheck;
     private boolean callOperationInFlight;
+    private int smsInFlightCount;
+    private boolean lifecycleTransitionInFlight;
+    private long registerInFlightAttemptId;
     private String locallyCanceledDialId = "";
 
     private boolean desiredRegistered;
     private String desiredReaderKey = "";
+    private String desiredCardId = "";
+    private long desiredOwnershipGen;
+    private long desiredInsertionGen;
+    private volatile String volatileDesiredReaderKey = "";
+    private String manualStopReaderKey = "";
+    private String manualStopCardId = "";
     private int reconnectAttempt;
     private long nextRetryAtMs;
+    private long activeCarrierHoldoffUntilMs;
     private long registeredSinceMs;
     private long opGeneration;
+    private long attemptSeq;
+    private long activeAttemptId;
     private boolean shuttingDown;
     private ReconnectScheduler.Cancellable retryTimer;
     private ReconnectScheduler.Cancellable healthTimer;
@@ -476,15 +876,41 @@ public final class LocalVowifiController {
                                  LocalHistoryStore customHistoryStore,
                                  LocalProxyPoolStore customProxyPoolStore,
                                  ReconnectScheduler customScheduler) {
+        this(context, arbiter, bridge, hardwareAudioEnabled, customHistoryStore, customProxyPoolStore, customScheduler, null);
+    }
+
+    public LocalVowifiController(Context context,
+                                 UsbReaderArbiter arbiter,
+                                 UsbReaderArbiter.CoreBridgeClient bridge,
+                                 boolean hardwareAudioEnabled,
+                                 LocalHistoryStore customHistoryStore,
+                                 LocalProxyPoolStore customProxyPoolStore,
+                                 ReconnectScheduler customScheduler,
+                                 File customSessionFile) {
+        this(context, arbiter, bridge, hardwareAudioEnabled, customHistoryStore, customProxyPoolStore,
+            customScheduler, customSessionFile, null);
+    }
+
+    public LocalVowifiController(Context context,
+                                 UsbReaderArbiter arbiter,
+                                 UsbReaderArbiter.CoreBridgeClient bridge,
+                                 boolean hardwareAudioEnabled,
+                                 LocalHistoryStore customHistoryStore,
+                                 LocalProxyPoolStore customProxyPoolStore,
+                                 ReconnectScheduler customScheduler,
+                                 File customSessionFile,
+                                 Predicate<File> customFileDeleter) {
         this.appContext = context == null ? null : context.getApplicationContext();
         this.arbiter = arbiter;
         this.bridge = bridge;
         this.hardwareAudioEnabled = hardwareAudioEnabled;
+        this.fileDeleter = customFileDeleter != null ? customFileDeleter : File::delete;
         this.overridesFile = this.appContext == null ? null
             : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-overrides-v1.json");
-        // Persist desired registration across OS service restarts only in real hardware runtime.
-        this.sessionFile = (this.appContext == null || !hardwareAudioEnabled) ? null
-            : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-session-v1.json");
+        // Persist desired registration, manual-stop, carrier holdoffs & permanent failures across restarts.
+        this.sessionFile = customSessionFile != null ? customSessionFile
+            : ((this.appContext == null || !hardwareAudioEnabled) ? null
+                : new File(this.appContext.getNoBackupFilesDir(), "local-vowifi-session-v1.json"));
         this.historyStore = customHistoryStore != null ? customHistoryStore
             : (this.appContext == null ? LocalHistoryStore.inMemory() : new LocalHistoryStore(this.appContext));
         this.proxyPoolStore = customProxyPoolStore != null ? customProxyPoolStore
@@ -517,6 +943,16 @@ public final class LocalVowifiController {
         return parseJson(raw, "Proxy probe failed");
     }
 
+    public JSONObject proxyPoolOp(JSONObject request) throws Exception {
+        if (bridge == null) throw new IOException("Native core bridge unavailable");
+        JSONObject req = request == null ? new JSONObject() : new JSONObject(request.toString());
+        if (appContext != null && !req.has("dns_servers")) {
+            req.put("dns_servers", new JSONArray(MddCoreBridge.activeDnsServersJson(appContext)));
+        }
+        String raw = bridge.proxyPoolOp(req.toString());
+        return parseJson(raw, "Proxy pool operation failed");
+    }
+
     public void addListener(Listener listener) {
         if (listener != null) listeners.addIfAbsent(listener);
     }
@@ -531,45 +967,558 @@ public final class LocalVowifiController {
         }
     }
 
-    public void saveOverrides(Overrides next) {
-        if (next == null) return;
+    public boolean isOverridesHealthy() {
         synchronized (stateLock) {
+            return overridesHealthy;
+        }
+    }
+
+    private static void writeAtomicUtf8(File target, String content) throws IOException {
+        if (target.isDirectory()) {
+            throw new IOException("Atomic write target is a directory: " + target.getPath());
+        }
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File staged = new File(target.getPath() + ".new");
+        try (FileOutputStream fos = new FileOutputStream(staged)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.getFD().sync();
+        }
+        try {
+            Files.move(staged.toPath(), target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException fallback) {
             try {
-                String encoded = next.toJson().toString();
-                this.overrides = next;
-                if (overridesFile == null || encoded.equals(lastOverridesEncoded)) {
-                    return; // Zero idle disk writes
-                }
-                File parent = overridesFile.getParentFile();
-                if (parent != null && !parent.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
-                }
-                try (FileOutputStream fos = new FileOutputStream(overridesFile)) {
-                    fos.write(encoded.getBytes(StandardCharsets.UTF_8));
-                    fos.getFD().sync();
-                }
-                lastOverridesEncoded = encoded;
-            } catch (Exception ignored) {
+                Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException moveErr) {
+                //noinspection ResultOfMethodCallIgnored
+                staged.delete();
+                throw new IOException("Atomic file replace failed: " + moveErr.getMessage(), moveErr);
             }
+        } catch (IOException moveErr) {
+            //noinspection ResultOfMethodCallIgnored
+            staged.delete();
+            throw new IOException("Atomic rename failed: " + moveErr.getMessage(), moveErr);
+        }
+    }
+
+    private File policyDirtyFile() {
+        if (sessionFile == null) return null;
+        return new File(sessionFile.getParentFile(), sessionFile.getName() + ".policy-dirty");
+    }
+
+    private File policyIncompleteFile() {
+        if (sessionFile == null) return null;
+        return new File(sessionFile.getParentFile(), sessionFile.getName() + ".policy-incomplete");
+    }
+
+    private boolean deleteFile(File f) {
+        if (f == null || !f.exists()) return true;
+        return fileDeleter.test(f);
+    }
+
+    private static String newGuardTokenId() {
+        return UUID.randomUUID().toString().replace("-", "").toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isValidTokenId(String token) {
+        if (token == null || token.length() != 32) return false;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    private void recordCommittedGuardTxLocked(String txId) {
+        if (!isValidTokenId(txId)) return;
+        committedGuardTxs.remove(txId);
+        committedGuardTxs.add(txId);
+        while (committedGuardTxs.size() > MAX_COMMITTED_GUARD_TXS) {
+            Iterator<String> it = committedGuardTxs.iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+    }
+
+    private static void addBoundedToken(Set<String> set, String token) {
+        if (!isValidTokenId(token)) return;
+        set.remove(token);
+        set.add(token);
+        while (set.size() > MAX_COMMITTED_GUARD_TXS) {
+            Iterator<String> it = set.iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+    }
+
+    private boolean writeIncompletePolicyGuardLocked(String reason, String ck, String txId) {
+        File guard = policyIncompleteFile();
+        if (guard == null || !isValidPolicyCardKey(ck) || !isValidTokenId(txId)) return false;
+        String safeReason = (reason == null || reason.trim().isEmpty())
+            ? "policy"
+            : reason.trim().replace(':', '_').replace('|', '_').replace('\n', '_').replace('\r', '_');
+        String body = "incomplete:" + safeReason + ":" + ck + "|tx=" + txId;
+        String payload = body + "|crc32=" + dirtyRecordCrc32Hex(body) + "\n";
+        try (FileOutputStream fos = new FileOutputStream(guard, false)) {
+            fos.write(payload.getBytes(StandardCharsets.UTF_8));
+            fos.getFD().sync();
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private boolean deleteIncompletePolicyGuardLocked() {
+        return deleteFile(policyIncompleteFile());
+    }
+
+    private static final class IncompleteGuardParseResult {
+        String cardKey = "";
+        String txId = "";
+        boolean corrupt;
+    }
+
+    private static IncompleteGuardParseResult readIncompletePolicyGuard(File guard) {
+        IncompleteGuardParseResult res = new IncompleteGuardParseResult();
+        if (guard == null || !guard.exists()) return res;
+        try (FileInputStream in = new FileInputStream(guard);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[512];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (out.size() + n > MAX_SESSION_FILE_BYTES) {
+                    res.corrupt = true;
+                    return res;
+                }
+                out.write(buf, 0, n);
+            }
+            String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            if (text.isEmpty() || !text.endsWith("\n")) {
+                res.corrupt = true;
+                return res;
+            }
+            String[] lines = text.split("\n", -1);
+            if (lines.length != 2 || !lines[1].isEmpty()) {
+                res.corrupt = true;
+                return res;
+            }
+            String line = lines[0].trim();
+            int crcIdx = line.lastIndexOf("|crc32=");
+            if (crcIdx <= 0) {
+                res.corrupt = true;
+                return res;
+            }
+            String body = line.substring(0, crcIdx);
+            String expectedCrc = line.substring(crcIdx + "|crc32=".length()).trim().toLowerCase(Locale.ROOT);
+            if (expectedCrc.length() != 8 || !dirtyRecordCrc32Hex(body).equals(expectedCrc)) {
+                res.corrupt = true;
+                return res;
+            }
+            if (!body.startsWith("incomplete:")) {
+                res.corrupt = true;
+                return res;
+            }
+            String rest = body.substring("incomplete:".length());
+            int sep = rest.indexOf(':');
+            if (sep <= 0 || sep + 1 >= rest.length()) {
+                res.corrupt = true;
+                return res;
+            }
+            String payload = rest.substring(sep + 1);
+            String[] parts = payload.split("\\|", -1);
+            if (parts.length != 2) {
+                res.corrupt = true;
+                return res;
+            }
+            String ck = parts[0];
+            String txTok = parts[1];
+            if (!isValidPolicyCardKey(ck) || !txTok.startsWith("tx=")) {
+                res.corrupt = true;
+                return res;
+            }
+            String tx = txTok.substring("tx=".length());
+            if (!isValidTokenId(tx)) {
+                res.corrupt = true;
+                return res;
+            }
+            res.cardKey = ck;
+            res.txId = tx;
+            return res;
+        } catch (Exception unreadable) {
+            res.corrupt = true;
+            return res;
+        }
+    }
+
+    private static final class DirtyMarkerParseResult {
+        final Set<String> cardKeys = new LinkedHashSet<>();
+        final Map<String, Long> holdoffUntilByCard = new LinkedHashMap<>();
+        final Set<String> committedTxIds = new LinkedHashSet<>();
+        final Map<String, Set<String>> committedTxIdsByCard = new LinkedHashMap<>();
+        final Map<String, Set<String>> committedSessionTxsByCard = new LinkedHashMap<>();
+        boolean hasUnidentified;
+    }
+
+    private static boolean isValidPolicyCardKey(String ck) {
+        if (ck == null || !ck.equals(ck.trim())) return false;
+        if (ck.indexOf('\n') >= 0 || ck.indexOf('\r') >= 0 || ck.indexOf('|') >= 0) return false;
+        if (ck.startsWith("card:")) {
+            String id = ck.substring("card:".length());
+            return !id.isEmpty() && id.equals(id.trim());
+        }
+        if (ck.startsWith("reader:")) {
+            String id = ck.substring("reader:".length());
+            return !id.isEmpty() && id.equals(id.trim());
+        }
+        return false;
+    }
+
+    private static String dirtyRecordCrc32Hex(String body) {
+        CRC32 crc = new CRC32();
+        crc.update(body.getBytes(StandardCharsets.UTF_8));
+        return String.format(Locale.ROOT, "%08x", crc.getValue());
+    }
+
+    private boolean appendDirtyPolicyMarkerLocked(String reason, String ck, String txId, String sessionTx) {
+        Long holdoffUntil = carrierHoldoffUntilByCard.get(ck);
+        return appendDirtyPolicyMarkerLocked(reason, ck, holdoffUntil == null ? 0L : holdoffUntil.longValue(), txId, sessionTx);
+    }
+
+    private boolean appendDirtyPolicyMarkerLocked(String reason, String ck, long holdoffUntilMs,
+                                                  String txId, String sessionTx) {
+        File dirty = policyDirtyFile();
+        if (dirty == null || !isValidPolicyCardKey(ck)) return false;
+        String safeReason = (reason == null || reason.trim().isEmpty())
+            ? "policy"
+            : reason.trim().replace(':', '_').replace('|', '_').replace('\n', '_').replace('\r', '_');
+        StringBuilder body = new StringBuilder();
+        body.append("dirty:").append(safeReason).append(':').append(ck);
+        if (holdoffUntilMs > 0L) {
+            body.append("|until=").append(holdoffUntilMs);
+        }
+        if (isValidTokenId(txId)) {
+            body.append("|tx=").append(txId);
+        }
+        if (isValidTokenId(sessionTx)) {
+            body.append("|stx=").append(sessionTx);
+        }
+        String record = body.toString() + "|crc32=" + dirtyRecordCrc32Hex(body.toString()) + "\n";
+        byte[] recordBytes = record.getBytes(StandardCharsets.UTF_8);
+        if (recordBytes.length > MAX_SESSION_FILE_BYTES) {
+            return false;
+        }
+        if (dirty.exists() && dirty.length() + recordBytes.length > MAX_SESSION_FILE_BYTES) {
+            return compactDirtyPolicyMarkerLocked(dirty, safeReason, ck, holdoffUntilMs, txId, sessionTx);
+        }
+        try (FileOutputStream fos = new FileOutputStream(dirty, true)) {
+            fos.write(recordBytes);
+            fos.getFD().sync();
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private boolean compactDirtyPolicyMarkerLocked(File dirty, String newReason, String newCk,
+                                                   long newHoldoffUntilMs, String newTxId, String newSessionTx) {
+        DirtyMarkerParseResult existing = readDirtyPolicyMarker(dirty);
+        if (existing.hasUnidentified) {
+            // Never overwrite an already-corrupted dirty marker; fail closed so caller preserves bytes.
+            return false;
+        }
+        long now = scheduler.nowMs();
+        // Compact ONLY pending/dirty cards (existing dirty marker entries, pendingPolicyCards, and newCk).
+        // Never sweep unrelated clean cards already persisted in session.json into .policy-dirty!
+        Set<String> dirtyCards = new LinkedHashSet<>(existing.cardKeys);
+        dirtyCards.addAll(pendingPolicyCards);
+        dirtyCards.add(newCk);
+        Map<String, Long> mergedDeadlines = new LinkedHashMap<>();
+        for (Map.Entry<String, Long> e : existing.holdoffUntilByCard.entrySet()) {
+            if (dirtyCards.contains(e.getKey()) && e.getValue() != null && e.getValue().longValue() > now) {
+                mergedDeadlines.put(e.getKey(), e.getValue());
+            }
+        }
+        for (String cardKey : dirtyCards) {
+            Long memDl = carrierHoldoffUntilByCard.get(cardKey);
+            if (memDl != null && memDl.longValue() > now) {
+                Long prev = mergedDeadlines.get(cardKey);
+                if (prev == null || memDl.longValue() > prev.longValue()) {
+                    mergedDeadlines.put(cardKey, memDl);
+                }
+            }
+        }
+        if (newHoldoffUntilMs > now) {
+            Long prev = mergedDeadlines.get(newCk);
+            if (prev == null || newHoldoffUntilMs > prev.longValue()) {
+                mergedDeadlines.put(newCk, newHoldoffUntilMs);
+            }
+        }
+        StringBuilder compacted = new StringBuilder();
+        for (String cardKey : dirtyCards) {
+            if (!isValidPolicyCardKey(cardKey)) return false;
+            String recReason = cardKey.equals(newCk) ? newReason : "compacted";
+            StringBuilder lineBody = new StringBuilder();
+            lineBody.append("dirty:").append(recReason).append(':').append(cardKey);
+            Long dl = mergedDeadlines.get(cardKey);
+            if (dl != null && dl.longValue() > now) {
+                lineBody.append("|until=").append(dl.longValue());
+            }
+            Set<String> cardTxs = new LinkedHashSet<>();
+            Set<String> prevTxs = existing.committedTxIdsByCard.get(cardKey);
+            if (prevTxs != null) {
+                for (String t : prevTxs) addBoundedToken(cardTxs, t);
+            }
+            if (cardKey.equals(newCk)) {
+                addBoundedToken(cardTxs, newTxId);
+            }
+            for (String t : cardTxs) {
+                lineBody.append("|tx=").append(t);
+            }
+            Set<String> cardStxs = new LinkedHashSet<>();
+            Set<String> prevStxs = existing.committedSessionTxsByCard.get(cardKey);
+            if (prevStxs != null) {
+                for (String s : prevStxs) addBoundedToken(cardStxs, s);
+            }
+            if (cardKey.equals(newCk)) {
+                addBoundedToken(cardStxs, newSessionTx);
+            }
+            for (String s : cardStxs) {
+                lineBody.append("|stx=").append(s);
+            }
+            compacted.append(lineBody).append("|crc32=").append(dirtyRecordCrc32Hex(lineBody.toString())).append('\n');
+        }
+        String text = compacted.toString();
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_SESSION_FILE_BYTES) {
+            return false;
+        }
+        try {
+            writeAtomicUtf8(dirty, text);
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static DirtyMarkerParseResult readDirtyPolicyMarker(File dirty) {
+        DirtyMarkerParseResult res = new DirtyMarkerParseResult();
+        if (dirty == null || !dirty.exists()) return res;
+        try (FileInputStream in = new FileInputStream(dirty);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[512];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (out.size() + n > MAX_SESSION_FILE_BYTES) {
+                    res.hasUnidentified = true;
+                    return res;
+                }
+                out.write(buf, 0, n);
+            }
+            String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            if (text.isEmpty() || !text.endsWith("\n")) {
+                // Partial/truncated write without terminating newline: NEVER trust truncated tail!
+                res.hasUnidentified = true;
+            }
+            String[] rawLines = text.split("\n", -1);
+            // Only parse lines strictly terminated by '\n' (elements 0 .. rawLines.length - 2).
+            int completeCount = rawLines.length - 1;
+            int nonEmptyLines = 0;
+            for (int li = 0; li < completeCount; li++) {
+                String line = rawLines[li].trim();
+                if (line.isEmpty()) continue;
+                nonEmptyLines++;
+                int crcIdx = line.lastIndexOf("|crc32=");
+                if (crcIdx <= 0) {
+                    res.hasUnidentified = true;
+                    continue;
+                }
+                String body = line.substring(0, crcIdx);
+                String expectedCrc = line.substring(crcIdx + "|crc32=".length()).trim().toLowerCase(Locale.ROOT);
+                if (expectedCrc.length() != 8 || !dirtyRecordCrc32Hex(body).equals(expectedCrc)) {
+                    res.hasUnidentified = true;
+                    continue;
+                }
+                if (!body.startsWith("dirty:")) {
+                    res.hasUnidentified = true;
+                    continue;
+                }
+                String rest = body.substring("dirty:".length());
+                int sep = rest.indexOf(':');
+                if (sep <= 0 || sep + 1 >= rest.length()) {
+                    res.hasUnidentified = true;
+                    continue;
+                }
+                String payload = rest.substring(sep + 1);
+                String[] parts = payload.split("\\|", -1);
+                String ck = parts[0];
+                if (!isValidPolicyCardKey(ck)) {
+                    res.hasUnidentified = true;
+                    continue;
+                }
+                boolean metaValid = true;
+                long parsedUntil = 0L;
+                Set<String> lineTxs = new LinkedHashSet<>();
+                Set<String> lineStxs = new LinkedHashSet<>();
+                for (int i = 1; i < parts.length; i++) {
+                    String tok = parts[i];
+                    if (tok.startsWith("until=")) {
+                        try {
+                            String rawNum = tok.substring("until=".length());
+                            if (!rawNum.equals(rawNum.trim())) {
+                                metaValid = false;
+                                break;
+                            }
+                            long v = Long.parseLong(rawNum);
+                            if (v <= 0L) {
+                                metaValid = false;
+                                break;
+                            }
+                            if (v > parsedUntil) parsedUntil = v;
+                        } catch (NumberFormatException nfe) {
+                            metaValid = false;
+                            break;
+                        }
+                    } else if (tok.startsWith("tx=")) {
+                        String tx = tok.substring("tx=".length());
+                        if (!isValidTokenId(tx)) {
+                            metaValid = false;
+                            break;
+                        }
+                        lineTxs.add(tx);
+                    } else if (tok.startsWith("stx=")) {
+                        String stx = tok.substring("stx=".length());
+                        if (!isValidTokenId(stx)) {
+                            metaValid = false;
+                            break;
+                        }
+                        lineStxs.add(stx);
+                    } else {
+                        metaValid = false;
+                        break;
+                    }
+                }
+                if (!metaValid) {
+                    res.hasUnidentified = true;
+                    continue;
+                }
+                res.cardKeys.add(ck);
+                if (parsedUntil > 0L) {
+                    Long prev = res.holdoffUntilByCard.get(ck);
+                    if (prev == null || parsedUntil > prev) {
+                        res.holdoffUntilByCard.put(ck, parsedUntil);
+                    }
+                }
+                if (!lineTxs.isEmpty()) {
+                    res.committedTxIds.addAll(lineTxs);
+                    Set<String> cardTxs = res.committedTxIdsByCard.computeIfAbsent(ck, k -> new LinkedHashSet<>());
+                    cardTxs.addAll(lineTxs);
+                }
+                if (!lineStxs.isEmpty()) {
+                    Set<String> cardStxs = res.committedSessionTxsByCard.computeIfAbsent(ck, k -> new LinkedHashSet<>());
+                    cardStxs.addAll(lineStxs);
+                }
+            }
+            if (nonEmptyLines == 0) {
+                res.hasUnidentified = true;
+            }
+        } catch (Exception unreadable) {
+            res.hasUnidentified = true;
+        }
+        return res;
+    }
+
+    private void mergeDirtyHoldoffsLocked(DirtyMarkerParseResult dirtyParse) {
+        if (dirtyParse == null) return;
+        long now = scheduler.nowMs();
+        if (dirtyParse.hasUnidentified) {
+            unrecoverableDirtyPolicy = true;
+        }
+        for (Map.Entry<String, Long> e : dirtyParse.holdoffUntilByCard.entrySet()) {
+            long until = e.getValue() == null ? 0L : e.getValue().longValue();
+            if (until > now) {
+                Long prev = carrierHoldoffUntilByCard.get(e.getKey());
+                if (prev == null || until > prev) {
+                    carrierHoldoffUntilByCard.put(e.getKey(), until);
+                }
+            }
+        }
+    }
+
+    public boolean isSessionFileHealthy() {
+        synchronized (stateLock) {
+            return sessionFileHealthy && !carrierPolicyPersistFailed && !globalPolicyUnknown
+                && pendingPolicyCards.isEmpty() && !dirtyMarkerNeedsFlush;
+        }
+    }
+
+    private boolean isCardPolicyUnverifiedLocked(String iccid, String key) {
+        if (!sessionFileHealthy || carrierPolicyPersistFailed || globalPolicyUnknown) return true;
+        return pendingPolicyCards.contains(cardPolicyKey(iccid, key));
+    }
+
+    public void saveOverridesChecked(Overrides next) throws IOException {
+        if (next == null) return;
+        final String encoded;
+        try {
+            encoded = next.toJson().toString();
+        } catch (JSONException e) {
+            throw new IOException("Invalid VoWiFi overrides", e);
+        }
+        synchronized (stateLock) {
+            if (overridesFile != null && !encoded.equals(lastOverridesEncoded)) {
+                writeAtomicUtf8(overridesFile, encoded);
+                lastOverridesEncoded = encoded;
+            }
+            this.overrides = next;
+            this.overridesHealthy = true;
         }
         notifyListeners();
     }
 
+    public void saveOverrides(Overrides next) {
+        try {
+            saveOverridesChecked(next);
+        } catch (IOException ignored) {
+            // Do not publish unpersisted overrides into memory on disk write failure.
+        }
+    }
+
     private void loadOverrides() {
-        if (overridesFile == null || !overridesFile.exists()) return;
+        if (overridesFile == null || !overridesFile.exists()) {
+            synchronized (stateLock) {
+                overridesHealthy = true;
+            }
+            return;
+        }
         try (FileInputStream in = new FileInputStream(overridesFile);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[2048];
             int n;
             while ((n = in.read(buf)) != -1) {
-                if (out.size() + n > 64 * 1024) return;
+                if (out.size() + n > 64 * 1024) {
+                    throw new IOException("VoWiFi overrides file too large");
+                }
                 out.write(buf, 0, n);
             }
             String raw = new String(out.toByteArray(), StandardCharsets.UTF_8);
-            overrides = Overrides.fromJson(new JSONObject(raw));
-            lastOverridesEncoded = raw;
-        } catch (Exception ignored) {
+            Overrides parsed = Overrides.fromJson(new JSONObject(raw));
+            synchronized (stateLock) {
+                overrides = parsed;
+                lastOverridesEncoded = raw;
+                overridesHealthy = true;
+            }
+        } catch (Exception unreadable) {
+            synchronized (stateLock) {
+                overrides = Overrides.defaults();
+                lastOverridesEncoded = "";
+                overridesHealthy = false;
+            }
         }
     }
 
@@ -584,62 +1533,615 @@ public final class LocalVowifiController {
         }
     }
 
-    private void persistHistory(List<LocalCallRecord> callsSnap, List<LocalSmsRecord> smsSnap) {
-        if (callsSnap == null && smsSnap == null) return;
-        historyStore.saveHistory(callsSnap, smsSnap);
-    }
-
     public String resolveCarrierCompatJson(JSONObject config) {
         if (bridge == null) return "{\"ok\":false}";
         return bridge.vowifiResolveCarrierCompat(config == null ? "{}" : config.toString());
     }
 
     private void loadSessionIntent() {
-        if (sessionFile == null || !sessionFile.exists()) return;
+        File dirty = policyDirtyFile();
+        boolean dirtyExists = dirty != null && dirty.exists();
+        File incomplete = policyIncompleteFile();
+        boolean incompleteExists = incomplete != null && incomplete.exists();
+        DirtyMarkerParseResult dirtyParse = dirtyExists ? readDirtyPolicyMarker(dirty) : new DirtyMarkerParseResult();
+        IncompleteGuardParseResult incompleteParse = incompleteExists
+            ? readIncompletePolicyGuard(incomplete) : new IncompleteGuardParseResult();
+        if (sessionFile == null || !sessionFile.exists()) {
+            boolean incompleteMatched = incompleteExists && !incompleteParse.corrupt
+                && dirtyExists && !dirtyParse.hasUnidentified
+                && dirtyParse.committedTxIds.contains(incompleteParse.txId);
+            boolean incompleteUnmatched = incompleteExists && !incompleteMatched;
+            synchronized (stateLock) {
+                desiredRegistered = false;
+                desiredReaderKey = "";
+                desiredCardId = "";
+                volatileDesiredReaderKey = "";
+                pendingPolicyCards.clear();
+                pendingPolicyAttemptByCard.clear();
+                activeCarrierSessions.clear();
+                committedGuardTxs.clear();
+                if (incompleteMatched) {
+                    recordCommittedGuardTxLocked(incompleteParse.txId);
+                    deleteFile(incomplete);
+                }
+                unrecoverableDirtyPolicy = incompleteUnmatched;
+                if (dirtyExists || incompleteUnmatched) {
+                    if (dirtyExists) {
+                        pendingPolicyCards.addAll(dirtyParse.cardKeys);
+                        mergeDirtyHoldoffsLocked(dirtyParse);
+                        if (!dirtyParse.hasUnidentified) {
+                            for (String tx : dirtyParse.committedTxIds) {
+                                recordCommittedGuardTxLocked(tx);
+                            }
+                        }
+                        dirtyMarkerNeedsFlush = true;
+                    } else {
+                        dirtyMarkerNeedsFlush = false;
+                    }
+                    if (incompleteUnmatched || dirtyParse.hasUnidentified) {
+                        unrecoverableDirtyPolicy = true;
+                        sessionFileHealthy = false;
+                        carrierPolicyPersistFailed = true;
+                        globalPolicyUnknown = true;
+                    } else {
+                        sessionFileHealthy = true;
+                        carrierPolicyPersistFailed = false;
+                        globalPolicyUnknown = false;
+                    }
+                    statusCode = "carrier_policy_persist_failed";
+                    failureDetail = "Prior carrier holdoff/rejection policy write failed; explicit recovery with verified ICCID required";
+                } else {
+                    dirtyMarkerNeedsFlush = false;
+                    sessionFileHealthy = true;
+                    carrierPolicyPersistFailed = false;
+                    globalPolicyUnknown = false;
+                }
+            }
+            return;
+        }
         try (FileInputStream in = new FileInputStream(sessionFile);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[512];
+            byte[] buf = new byte[2048];
             int n;
             while ((n = in.read(buf)) != -1) {
-                if (out.size() + n > 8 * 1024) return;
+                if (out.size() + n > MAX_SESSION_FILE_BYTES) throw new IOException("Session file too large");
                 out.write(buf, 0, n);
             }
             String raw = new String(out.toByteArray(), StandardCharsets.UTF_8);
             JSONObject obj = new JSONObject(raw);
-            synchronized (stateLock) {
-                desiredRegistered = obj.optBoolean("desired_registered", false);
-                desiredReaderKey = obj.optString("reader_key", "").trim();
-                lastSessionEncoded = raw;
+            // Strictly validate ALL present policy & intent fields BEFORE publishing any state:
+            // wrong JSON types or invalid deadlines must route to unrecoverablePolicyStorage (never silently default!).
+            long now = scheduler.nowMs();
+            String parsedManualStopReader = readOptionalStringStrict(obj, "manual_stop_reader_key");
+            String parsedManualStopCard = readOptionalStringStrict(obj, "manual_stop_iccid");
+            Map<String, Long> parsedHoldoffs = new LinkedHashMap<>();
+            if (obj.has("carrier_holdoffs")) {
+                Object rawHold = obj.get("carrier_holdoffs");
+                if (!(rawHold instanceof JSONObject)) {
+                    throw new IOException("Malformed carrier_holdoffs field: expected JSON object");
+                }
+                JSONObject holdObj = (JSONObject) rawHold;
+                Iterator<String> it = holdObj.keys();
+                while (it.hasNext()) {
+                    String ck = it.next();
+                    if (!isValidPolicyCardKey(ck)) {
+                        throw new IOException("Malformed carrier_holdoffs key: " + ck);
+                    }
+                    long until = readPositiveLongStrict(holdObj.get(ck), "carrier_holdoffs[" + ck + "]");
+                    if (until > now) {
+                        parsedHoldoffs.put(ck, until);
+                    }
+                }
             }
-        } catch (Exception ignored) {
+            Map<String, PermanentFailureRecord> parsedPerms = new LinkedHashMap<>();
+            if (obj.has("permanent_failures")) {
+                Object rawPerm = obj.get("permanent_failures");
+                if (!(rawPerm instanceof JSONObject)) {
+                    throw new IOException("Malformed permanent_failures field: expected JSON object");
+                }
+                JSONObject permObj = (JSONObject) rawPerm;
+                Iterator<String> it = permObj.keys();
+                while (it.hasNext()) {
+                    String ck = it.next();
+                    if (!isValidPolicyCardKey(ck)) {
+                        throw new IOException("Malformed permanent_failures key: " + ck);
+                    }
+                    Object recVal = permObj.get(ck);
+                    if (!(recVal instanceof JSONObject)) {
+                        throw new IOException("Malformed permanent_failures entry for " + ck);
+                    }
+                    JSONObject rec = (JSONObject) recVal;
+                    String pCode = readOptionalStringStrict(rec, "code");
+                    String pDetail = readOptionalStringStrict(rec, "detail");
+                    int pSip = readOptionalNonNegativeIntStrict(rec, "sip_code");
+                    parsedPerms.put(ck, new PermanentFailureRecord(pCode, pDetail, pSip));
+                }
+            }
+            Set<String> parsedPending = new LinkedHashSet<>();
+            boolean parsedGlobalUnknown = false;
+            if (obj.has("pending_policy_cards")) {
+                Object rawPending = obj.get("pending_policy_cards");
+                if (!(rawPending instanceof JSONArray)) {
+                    throw new IOException("Malformed pending_policy_cards field: expected JSON array");
+                }
+                JSONArray pendingArr = (JSONArray) rawPending;
+                for (int i = 0; i < pendingArr.length(); i++) {
+                    Object elem = pendingArr.get(i);
+                    if (!(elem instanceof String)) {
+                        throw new IOException("Malformed pending_policy_cards element at index " + i);
+                    }
+                    String ck = (String) elem;
+                    if (!isValidPolicyCardKey(ck)) {
+                        throw new IOException("Malformed pending_policy_cards key: " + ck);
+                    }
+                    parsedPending.add(ck);
+                }
+            }
+            Map<String, String> parsedActiveSessions = new LinkedHashMap<>();
+            if (obj.has("active_carrier_sessions")) {
+                Object rawActive = obj.get("active_carrier_sessions");
+                if (!(rawActive instanceof JSONObject)) {
+                    throw new IOException("Malformed active_carrier_sessions field: expected JSON object");
+                }
+                JSONObject activeObj = (JSONObject) rawActive;
+                Iterator<String> it = activeObj.keys();
+                while (it.hasNext()) {
+                    String ck = it.next();
+                    if (!isValidPolicyCardKey(ck)) {
+                        throw new IOException("Malformed active_carrier_sessions key: " + ck);
+                    }
+                    Object tokVal = activeObj.get(ck);
+                    if (!(tokVal instanceof String) || !isValidTokenId((String) tokVal)) {
+                        throw new IOException("Malformed active_carrier_sessions token for " + ck);
+                    }
+                    parsedActiveSessions.put(ck, (String) tokVal);
+                }
+            }
+            LinkedHashSet<String> parsedCommittedTxs = new LinkedHashSet<>();
+            if (obj.has("committed_guard_txs")) {
+                Object rawTxs = obj.get("committed_guard_txs");
+                if (!(rawTxs instanceof JSONArray)) {
+                    throw new IOException("Malformed committed_guard_txs field: expected JSON array");
+                }
+                JSONArray txArr = (JSONArray) rawTxs;
+                for (int i = 0; i < txArr.length(); i++) {
+                    Object elem = txArr.get(i);
+                    if (!(elem instanceof String) || !isValidTokenId((String) elem)) {
+                        throw new IOException("Malformed committed_guard_txs element at index " + i);
+                    }
+                    parsedCommittedTxs.add((String) elem);
+                }
+            }
+            boolean legacyWal = readOptionalBooleanStrict(obj, "policy_reconcile_pending");
+            String legacyIccid = readOptionalStringStrict(obj, "policy_reconcile_iccid");
+            if (legacyWal) {
+                if (!legacyIccid.isEmpty()) {
+                    parsedPending.add(cardPolicyKey(legacyIccid, ""));
+                } else {
+                    parsedGlobalUnknown = true;
+                }
+            }
+            boolean loadedDesired = readOptionalBooleanStrict(obj, "desired_registered");
+            String loadedKey = readOptionalStringStrict(obj, "reader_key");
+            String loadedCard = readOptionalStringStrict(obj, "desired_card_id");
+
+            boolean incompleteMatched = incompleteExists && !incompleteParse.corrupt
+                && ((dirtyExists && !dirtyParse.hasUnidentified && dirtyParse.committedTxIds.contains(incompleteParse.txId))
+                    || parsedCommittedTxs.contains(incompleteParse.txId));
+            boolean incompleteUnmatched = incompleteExists && !incompleteMatched;
+
+            boolean hasUnreconciledActiveSession = false;
+            for (Map.Entry<String, String> e : parsedActiveSessions.entrySet()) {
+                String ck = e.getKey();
+                String stx = e.getValue();
+                Set<String> committedStxs = (dirtyExists && !dirtyParse.hasUnidentified)
+                    ? dirtyParse.committedSessionTxsByCard.get(ck)
+                    : null;
+                if (committedStxs == null || !committedStxs.contains(stx)) {
+                    hasUnreconciledActiveSession = true;
+                    break;
+                }
+            }
+
+            synchronized (stateLock) {
+                // Always publish validated policy maps even when dirty/WAL-pending so known holdoffs
+                // and permanent rejections are NEVER discarded on restart.
+                manualStopReaderKey = parsedManualStopReader;
+                manualStopCardId = parsedManualStopCard;
+                carrierHoldoffUntilByCard.clear();
+                carrierHoldoffUntilByCard.putAll(parsedHoldoffs);
+                permanentFailuresByCard.clear();
+                permanentFailuresByCard.putAll(parsedPerms);
+                pendingPolicyCards.clear();
+                pendingPolicyAttemptByCard.clear();
+                pendingPolicyCards.addAll(parsedPending);
+                activeCarrierSessions.clear();
+                committedGuardTxs.clear();
+                for (String tx : parsedCommittedTxs) {
+                    recordCommittedGuardTxLocked(tx);
+                }
+                globalPolicyUnknown = parsedGlobalUnknown;
+                unrecoverableDirtyPolicy = incompleteUnmatched || hasUnreconciledActiveSession;
+                if (dirtyExists) {
+                    pendingPolicyCards.addAll(dirtyParse.cardKeys);
+                    mergeDirtyHoldoffsLocked(dirtyParse);
+                    if (!dirtyParse.hasUnidentified) {
+                        for (String tx : dirtyParse.committedTxIds) {
+                            recordCommittedGuardTxLocked(tx);
+                        }
+                    }
+                    dirtyMarkerNeedsFlush = true;
+                    if (dirtyParse.hasUnidentified) {
+                        globalPolicyUnknown = true;
+                    }
+                } else {
+                    dirtyMarkerNeedsFlush = false;
+                }
+                if (incompleteMatched) {
+                    recordCommittedGuardTxLocked(incompleteParse.txId);
+                    deleteFile(incomplete);
+                }
+                if (incompleteUnmatched || hasUnreconciledActiveSession) {
+                    globalPolicyUnknown = true;
+                    unrecoverableDirtyPolicy = true;
+                    if (hasUnreconciledActiveSession) {
+                        activeCarrierSessions.putAll(parsedActiveSessions);
+                    }
+                }
+                if (globalPolicyUnknown) {
+                    desiredRegistered = false;
+                    desiredReaderKey = "";
+                    desiredCardId = "";
+                    volatileDesiredReaderKey = "";
+                    sessionFileHealthy = false;
+                    carrierPolicyPersistFailed = true;
+                    statusCode = "carrier_policy_persist_failed";
+                    failureDetail = "Prior carrier registration/policy write did not finalize; explicit recovery with verified ICCID required";
+                } else {
+                    sessionFileHealthy = true;
+                    carrierPolicyPersistFailed = false;
+                    lastSessionEncoded = dirtyExists ? "" : raw;
+                    // Preserve saved registration intent for a healthy card even if another card
+                    // has a pending policy record; gate per-card admission at attach/register time.
+                    boolean savedIntentBlockedByPending = !pendingPolicyCards.isEmpty()
+                        && (loadedCard.isEmpty() || pendingPolicyCards.contains(cardPolicyKey(loadedCard, loadedKey)));
+                    if (loadedDesired && !savedIntentBlockedByPending) {
+                        desiredRegistered = true;
+                        desiredReaderKey = loadedKey;
+                        desiredCardId = loadedCard;
+                        volatileDesiredReaderKey = desiredReaderKey;
+                    } else {
+                        desiredRegistered = false;
+                        desiredReaderKey = "";
+                        desiredCardId = "";
+                        volatileDesiredReaderKey = "";
+                    }
+                    if (!pendingPolicyCards.isEmpty() && !desiredRegistered) {
+                        statusCode = "carrier_policy_persist_failed";
+                        failureDetail = "Prior carrier registration/policy write did not finalize for a SIM; explicit recovery with verified ICCID required";
+                    }
+                }
+            }
+        } catch (Exception unreadable) {
+            synchronized (stateLock) {
+                desiredRegistered = false;
+                desiredReaderKey = "";
+                desiredCardId = "";
+                volatileDesiredReaderKey = "";
+                pendingPolicyAttemptByCard.clear();
+                if (dirtyExists) {
+                    pendingPolicyCards.addAll(dirtyParse.cardKeys);
+                    mergeDirtyHoldoffsLocked(dirtyParse);
+                }
+                dirtyMarkerNeedsFlush = dirtyExists;
+                unrecoverableDirtyPolicy = true;
+                sessionFileHealthy = false;
+                carrierPolicyPersistFailed = true;
+                globalPolicyUnknown = true;
+                statusCode = "carrier_policy_persist_failed";
+                failureDetail = "Local VoWiFi session policy file unreadable; restore intact policy journal before registering";
+            }
         }
     }
 
-    private void saveSessionIntentLocked() {
+    private static String readOptionalStringStrict(JSONObject obj, String key) throws IOException, JSONException {
+        if (!obj.has(key) || obj.isNull(key)) return "";
+        Object val = obj.get(key);
+        if (!(val instanceof String)) {
+            throw new IOException("Malformed string field " + key);
+        }
+        return ((String) val).trim();
+    }
+
+    private static boolean readOptionalBooleanStrict(JSONObject obj, String key) throws IOException, JSONException {
+        if (!obj.has(key) || obj.isNull(key)) return false;
+        Object val = obj.get(key);
+        if (!(val instanceof Boolean)) {
+            throw new IOException("Malformed boolean field " + key);
+        }
+        return ((Boolean) val).booleanValue();
+    }
+
+    private static int readOptionalNonNegativeIntStrict(JSONObject obj, String key) throws IOException, JSONException {
+        if (!obj.has(key) || obj.isNull(key)) return 0;
+        Object val = obj.get(key);
+        if (val instanceof Integer || val instanceof Long) {
+            long n = ((Number) val).longValue();
+            if (n < 0L || n > Integer.MAX_VALUE) {
+                throw new IOException("Out-of-range integer field " + key);
+            }
+            return (int) n;
+        }
+        throw new IOException("Malformed integer field " + key);
+    }
+
+    private static long readPositiveLongStrict(Object val, String label) throws IOException {
+        if (val instanceof Integer || val instanceof Long) {
+            long n = ((Number) val).longValue();
+            if (n > 0L) return n;
+        }
+        throw new IOException("Malformed positive long value for " + label);
+    }
+
+    private void saveSessionIntentLockedChecked() throws IOException {
+        saveSessionIntentLockedChecked(false);
+    }
+
+    private void saveSessionIntentLockedChecked(boolean allowClearGlobalUnknown) throws IOException {
+        volatileDesiredReaderKey = desiredReaderKey == null ? "" : desiredReaderKey;
         if (sessionFile == null) return;
+        if (unrecoverableDirtyPolicy) {
+            throw new IOException("Corrupt carrier policy dirty marker: Retry-After deadline cannot be recovered; refusing to overwrite or clear dirty marker");
+        }
+        if ((globalPolicyUnknown || !sessionFileHealthy) && !allowClearGlobalUnknown) {
+            throw new IOException("Carrier policy state is unverified; explicit recovery with verified ICCID required before writing session");
+        }
+        final String encoded;
         try {
             JSONObject obj = new JSONObject();
             obj.put("desired_registered", desiredRegistered);
             obj.put("reader_key", desiredReaderKey == null ? "" : desiredReaderKey);
-            String encoded = obj.toString();
-            if (encoded.equals(lastSessionEncoded)) return;
-            File parent = sessionFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                parent.mkdirs();
+            obj.put("desired_card_id", desiredCardId == null ? "" : desiredCardId);
+            obj.put("manual_stop_reader_key", manualStopReaderKey == null ? "" : manualStopReaderKey);
+            obj.put("manual_stop_iccid", manualStopCardId == null ? "" : manualStopCardId);
+            JSONArray pendingArr = new JSONArray();
+            for (String ck : pendingPolicyCards) {
+                if (ck != null && !ck.isEmpty()) pendingArr.put(ck);
             }
-            try (FileOutputStream fos = new FileOutputStream(sessionFile)) {
-                fos.write(encoded.getBytes(StandardCharsets.UTF_8));
-                fos.getFD().sync();
+            obj.put("pending_policy_cards", pendingArr);
+            JSONObject activeSessObj = new JSONObject();
+            for (Map.Entry<String, String> e : activeCarrierSessions.entrySet()) {
+                if (isValidPolicyCardKey(e.getKey()) && isValidTokenId(e.getValue())) {
+                    activeSessObj.put(e.getKey(), e.getValue());
+                }
             }
-            lastSessionEncoded = encoded;
-        } catch (Exception ignored) {
+            obj.put("active_carrier_sessions", activeSessObj);
+            JSONArray txArr = new JSONArray();
+            for (String tx : committedGuardTxs) {
+                if (isValidTokenId(tx)) txArr.put(tx);
+            }
+            obj.put("committed_guard_txs", txArr);
+            JSONObject holdObj = new JSONObject();
+            long now = scheduler.nowMs();
+            for (Map.Entry<String, Long> e : carrierHoldoffUntilByCard.entrySet()) {
+                if (e.getValue() != null && e.getValue() > now) {
+                    holdObj.put(e.getKey(), e.getValue().longValue());
+                }
+            }
+            obj.put("carrier_holdoffs", holdObj);
+            JSONObject permObj = new JSONObject();
+            for (Map.Entry<String, PermanentFailureRecord> e : permanentFailuresByCard.entrySet()) {
+                PermanentFailureRecord rec = e.getValue();
+                if (rec == null) continue;
+                JSONObject r = new JSONObject();
+                r.put("code", rec.code);
+                r.put("detail", rec.detail);
+                r.put("sip_code", rec.sipCode);
+                permObj.put(e.getKey(), r);
+            }
+            obj.put("permanent_failures", permObj);
+            encoded = obj.toString();
+        } catch (JSONException jsonErr) {
+            throw new IOException("Failed to serialize local VoWiFi session state", jsonErr);
         }
+        if (encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SESSION_FILE_BYTES) {
+            throw new IOException("Local VoWiFi session policy exceeds maximum size (" + MAX_SESSION_FILE_BYTES + " bytes)");
+        }
+        File dirty = policyDirtyFile();
+        File incomplete = policyIncompleteFile();
+        boolean dirtyPresent = dirtyMarkerNeedsFlush || (dirty != null && dirty.exists());
+        if (encoded.equals(lastSessionEncoded) && sessionFileHealthy && !carrierPolicyPersistFailed
+                && !globalPolicyUnknown && !dirtyPresent) {
+            if (incomplete != null && incomplete.exists()) {
+                IncompleteGuardParseResult gp = readIncompletePolicyGuard(incomplete);
+                if (!gp.corrupt && committedGuardTxs.contains(gp.txId)) {
+                    deleteFile(incomplete);
+                }
+            }
+            return;
+        }
+        writeAtomicUtf8(sessionFile, encoded);
+        java.util.function.Consumer<String> writtenHook = onSessionWrittenHook;
+        if (writtenHook != null) {
+            writtenHook.accept(encoded);
+        }
+        if (dirty != null && dirty.exists() && (!globalPolicyUnknown || allowClearGlobalUnknown)) {
+            // Safe to remove .policy-dirty only AFTER writeAtomicUtf8 durably persisted all merged pending_policy_cards!
+            deleteFile(dirty);
+        }
+        if (incomplete != null && incomplete.exists()) {
+            IncompleteGuardParseResult gp = readIncompletePolicyGuard(incomplete);
+            if (!gp.corrupt && committedGuardTxs.contains(gp.txId)) {
+                deleteFile(incomplete);
+            }
+        }
+        dirtyMarkerNeedsFlush = dirty != null && dirty.exists();
+        lastSessionEncoded = encoded;
+        sessionFileHealthy = true;
+        carrierPolicyPersistFailed = false;
+        if (allowClearGlobalUnknown) {
+            globalPolicyUnknown = false;
+        }
+    }
+
+    private void commitCarrierOutcomeLocked(String iccid, String key, long holdoffMs,
+                                            boolean permanent, String code, String detail, int sipCode,
+                                            boolean clearDesiredIntent, long ownerAttemptId) {
+        String ck = cardPolicyKey(iccid, key);
+        if (holdoffMs > 0L) {
+            long until = scheduler.nowMs() + holdoffMs;
+            Long existing = carrierHoldoffUntilByCard.get(ck);
+            if (existing == null || until > existing) {
+                carrierHoldoffUntilByCard.put(ck, until);
+            }
+            if (until > activeCarrierHoldoffUntilMs) {
+                activeCarrierHoldoffUntilMs = until;
+            }
+        }
+        if (permanent) {
+            permanentFailuresByCard.put(ck, new PermanentFailureRecord(code, detail, sipCode));
+            permanentFailure = true;
+        } else {
+            permanentFailure = permanentFailureForLocked(iccid, key) != null;
+        }
+        if (clearDesiredIntent) {
+            cancelRetryTimerLocked();
+            desiredRegistered = false;
+            nextRetryAtMs = 0L;
+            reconnectAttempt = 0;
+        }
+        boolean hasCarrierPolicy = holdoffMs > 0L || permanent;
+        boolean canFinalizeWal = ownerAttemptId > 0L
+            && Long.valueOf(ownerAttemptId).equals(pendingPolicyAttemptByCard.get(ck));
+        if (canFinalizeWal) {
+            pendingPolicyAttemptByCard.remove(ck);
+            pendingPolicyCards.remove(ck);
+        }
+        String prevActiveSessionTx = activeCarrierSessions.remove(ck);
+        if (hasCarrierPolicy || canFinalizeWal || prevActiveSessionTx != null) {
+            String reason = (permanent && holdoffMs > 0L) ? "holdoff_and_permanent"
+                : (permanent ? "permanent_rejection" : (holdoffMs > 0L ? "holdoff" : "finalize"));
+            try {
+                saveSessionIntentLockedChecked(false);
+            } catch (IOException persistErr) {
+                pendingPolicyCards.add(ck);
+                pendingPolicyAttemptByCard.remove(ck);
+                // Persist an incomplete-policy guard with a shared txId BEFORE relying on .policy-dirty
+                // append/compaction, and clear it ONLY after the new deadline & active session tx are durably persisted!
+                String txId = newGuardTokenId();
+                writeIncompletePolicyGuardLocked(reason, ck, txId);
+                boolean dirtyRecorded = appendDirtyPolicyMarkerLocked(reason, ck, txId, prevActiveSessionTx);
+                if (dirtyRecorded) {
+                    recordCommittedGuardTxLocked(txId);
+                    deleteIncompletePolicyGuardLocked();
+                    dirtyMarkerNeedsFlush = true;
+                } else {
+                    if (prevActiveSessionTx != null) {
+                        activeCarrierSessions.put(ck, prevActiveSessionTx);
+                    }
+                    carrierPolicyPersistFailed = true;
+                    globalPolicyUnknown = true;
+                    unrecoverableDirtyPolicy = true;
+                    sessionFileHealthy = false;
+                }
+                desiredRegistered = false;
+                cancelRetryTimerLocked();
+                nextRetryAtMs = 0L;
+                reconnectAttempt = 0;
+                statusCode = "carrier_policy_persist_failed";
+                failureDetail = "Failed to persist carrier " + reason + " policy ("
+                    + (persistErr.getMessage() == null ? "IO error" : persistErr.getMessage())
+                    + "); automatic admission paused until storage recovers";
+            }
+        } else if (clearDesiredIntent) {
+            saveSessionIntentLocked();
+        }
+    }
+
+    private void finalizeAttemptWalLocked(String ck, long ownerAttemptId, boolean retainActiveSession) {
+        if (ck == null || ck.isEmpty() || ownerAttemptId <= 0L) return;
+        if (!Long.valueOf(ownerAttemptId).equals(pendingPolicyAttemptByCard.get(ck))) {
+            return;
+        }
+        pendingPolicyAttemptByCard.remove(ck);
+        if (!pendingPolicyCards.remove(ck)) {
+            return;
+        }
+        String prevActiveSessionTx = retainActiveSession ? null : activeCarrierSessions.remove(ck);
+        try {
+            saveSessionIntentLockedChecked(false);
+        } catch (IOException persistErr) {
+            pendingPolicyCards.add(ck);
+            String txId = newGuardTokenId();
+            writeIncompletePolicyGuardLocked("finalize", ck, txId);
+            boolean dirtyRecorded = appendDirtyPolicyMarkerLocked("finalize", ck, txId, prevActiveSessionTx);
+            if (dirtyRecorded) {
+                recordCommittedGuardTxLocked(txId);
+                deleteIncompletePolicyGuardLocked();
+                dirtyMarkerNeedsFlush = true;
+            } else {
+                if (prevActiveSessionTx != null) {
+                    activeCarrierSessions.put(ck, prevActiveSessionTx);
+                }
+                carrierPolicyPersistFailed = true;
+                globalPolicyUnknown = true;
+                unrecoverableDirtyPolicy = true;
+                sessionFileHealthy = false;
+            }
+        }
+    }
+
+    private void saveSessionIntentLocked() {
+        try {
+            saveSessionIntentLockedChecked();
+        } catch (IOException ignored) {
+            // Best-effort background persistence; explicit Stop uses saveSessionIntentLockedChecked().
+        }
+    }
+
+    private boolean isManuallyStoppedLocked(String key, String iccid) {
+        if (manualStopReaderKey == null || manualStopReaderKey.isEmpty()) return false;
+        if (key == null || !key.equals(manualStopReaderKey)) return false;
+        if (manualStopCardId == null || manualStopCardId.isEmpty()) return true;
+        return iccid == null || iccid.isEmpty() || manualStopCardId.equals(iccid);
+    }
+
+    private void clearManualStopLocked() {
+        if (!manualStopReaderKey.isEmpty() || !manualStopCardId.isEmpty()) {
+            manualStopReaderKey = "";
+            manualStopCardId = "";
+            saveSessionIntentLocked();
+        }
+    }
+
+    private boolean hasBusyPaidOpLocked() {
+        return activeCall != null || pendingIncoming != null || callOperationInFlight
+            || smsInFlightCount > 0 || endingUnknown;
+    }
+
+    private void refreshBusySnapshotLocked() {
+        String key = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+        busySnapshot.set(new ReaderBusyState(key, hasBusyPaidOpLocked(), endingUnknown));
     }
 
     public boolean isDesiredRegistered() {
         synchronized (stateLock) {
             return desiredRegistered && !shuttingDown;
+        }
+    }
+
+    public SimIdentity simForReader(String key) {
+        synchronized (stateLock) {
+            if (key != null && !key.isEmpty()) {
+                ObservedSimEntry obs = observedByReader.get(key);
+                if (obs != null && obs.sim != null) {
+                    return obs.sim;
+                }
+                if (key.equals(readerKey) || key.equals(sessionReaderKey)) {
+                    return simIdentity;
+                }
+            }
+            return new SimIdentity("", "", "", "", "", "", false, "");
         }
     }
 
@@ -651,13 +2153,42 @@ public final class LocalVowifiController {
             boolean reconnecting = desiredRegistered && !shuttingDown
                 && regState != RegistrationState.REGISTERED;
             String effectiveKey = !readerKey.isEmpty() ? readerKey : desiredReaderKey;
+            boolean manuallyStopped = isManuallyStoppedLocked(effectiveKey, simIdentity.iccid);
+            String activeCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+            boolean globalUnknown = !sessionFileHealthy || carrierPolicyPersistFailed || globalPolicyUnknown;
+            // Expose live in-flight attempt WAL guards separately from unresolved entries requiring recovery,
+            // so a healthy REGISTERING attempt shows live progress + Stop rather than Carrier Policy Unverified!
+            Set<String> unresolvedPending = new LinkedHashSet<>();
+            Set<String> liveAttemptGuards = new LinkedHashSet<>();
+            for (String ck : pendingPolicyCards) {
+                Long ownerAttempt = pendingPolicyAttemptByCard.get(ck);
+                boolean isLiveAttempt = ownerAttempt != null
+                    && registerInFlightAttemptId > 0L
+                    && activeAttemptId == registerInFlightAttemptId
+                    && ownerAttempt.longValue() == registerInFlightAttemptId;
+                if (isLiveAttempt) {
+                    liveAttemptGuards.add(ck);
+                } else {
+                    unresolvedPending.add(ck);
+                }
+            }
+            boolean policyUnknownForState = globalUnknown
+                || (!activeCard.isEmpty() && unresolvedPending.contains(cardPolicyKey(activeCard, effectiveKey)))
+                || (activeCard.isEmpty() && !unresolvedPending.isEmpty());
             return new State(
                 effectiveKey, regState, statusCode, failedLayer, failureDetail,
                 tunnelReady, imsRegistered, voiceAvailable, messagingAvailable,
                 localIp, epdgAddress, simIdentity, activeCall, pendingIncoming,
                 muted, route, new ArrayList<>(callHistory), new ArrayList<>(smsMessages),
                 activeProxyName, desiredRegistered && !shuttingDown, reconnecting,
-                reconnectAttempt, nextRetryAtMs
+                reconnectAttempt, nextRetryAtMs, registrationStage, stageDetail,
+                pdnFamily, sipStatusCode, permanentFailure, endingUnknown,
+                uncertainCallId, staleCardSwapBlocked, overridesHealthy,
+                manuallyStopped, activeCarrierHoldoffUntilMs, sessionIccid, activeProxyId,
+                sessionOwnershipGen, sessionInsertionGen, sessionIncarnation,
+                policyUnknownForState, globalUnknown, unrecoverableDirtyPolicy,
+                unresolvedPending, liveAttemptGuards,
+                permanentFailuresByCard.keySet()
             );
         }
     }
@@ -672,15 +2203,23 @@ public final class LocalVowifiController {
     }
 
     public boolean hasActiveCall() {
-        synchronized (stateLock) {
-            return activeCall != null || pendingIncoming != null || callOperationInFlight;
-        }
+        return busySnapshot.get().busy;
     }
 
+    /**
+     * Lock-free reader call/SMS/ending-unknown busy check safe to invoke from
+     * UsbReaderArbiter while holding a reader entry lock (zero stateLock inversion).
+     */
     public boolean isCallActiveForReader(String key) {
-        synchronized (stateLock) {
-            return key != null && key.equals(readerKey) && (activeCall != null || callOperationInFlight);
-        }
+        if (key == null || key.isEmpty()) return false;
+        ReaderBusyState snap = busySnapshot.get();
+        return snap.busy && key.equals(snap.readerKey);
+    }
+
+    private boolean isReaderLocallyEligible(String key) {
+        if (arbiter == null || key == null || key.isEmpty()) return true;
+        UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(key);
+        return snap == null || (snap.attached && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED);
     }
 
     public void updateDnsServers() {
@@ -693,36 +2232,174 @@ public final class LocalVowifiController {
         }
     }
 
-    public SimIdentity readSimIdentity(String key) throws Exception {
-        long handle = ensureRuntime(key);
-        String raw = bridge.simReadIdentity(handle);
+    /**
+     * Pure side-effect-free SIM EF identity read using a short-lived fenced READ_INFO handle.
+     * Does NOT mutate runtimeHandle, simIdentity, manualStop state, or trigger teardown.
+     */
+    private SimIdentity readSimIdentitySideEffectFree(String key, long owGen, long insGen) throws Exception {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("USB reader key required");
+        }
+        if (bridge == null) {
+            throw new IOException("Native core bridge unavailable");
+        }
+        MddCoreBridge.ApduCallbacks apdu = cmd -> {
+            if (arbiter == null) throw new IOException("USB arbiter unavailable");
+            return arbiter.transmitLocalApduFenced(
+                key, owGen, insGen, "sim-observe", UsbReaderArbiter.ApduClass.READ_INFO, cmd);
+        };
+        long obsHandle = bridge.initRuntime(apdu, null, null, null, "[]");
+        if (obsHandle <= 0) {
+            throw new IOException("Unable to initialize SIM observation runtime");
+        }
+        final String raw;
+        try {
+            raw = bridge.simReadIdentity(obsHandle);
+        } finally {
+            try {
+                bridge.destroyRuntime(obsHandle);
+            } catch (RuntimeException ignored) {
+            }
+        }
         if (raw == null || raw.isEmpty()) throw new IOException("Empty SIM identity response");
         JSONObject obj = new JSONObject(raw);
         if (obj.has("ok") && !obj.optBoolean("ok", true)) {
             throw new IOException(obj.optString("error", "Failed to read local SIM identity"));
         }
-        SimIdentity parsed = SimIdentity.fromJson(obj);
+        if (arbiter != null && owGen > 0L) {
+            UsbReaderArbiter.ReaderSnapshot snapAfter = arbiter.snapshot(key);
+            if (snapAfter == null || !snapAfter.attached
+                    || snapAfter.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED
+                    || snapAfter.ownershipGeneration != owGen
+                    || (insGen > 0L && snapAfter.insertionGeneration != insGen)) {
+                throw new IOException("Reader or SIM card changed during identity readback");
+            }
+        }
+        return SimIdentity.fromJson(obj);
+    }
+
+    /**
+     * Non-destructive per-reader SIM EF readback using a short-lived fenced READ_INFO
+     * handle. Reading Reader B never tears down or relabels Reader A's active VoWiFi
+     * session; detecting a SIM swap on the active reader marks stale_runtime_blocked if
+     * a paid call/SMS is active, or tears down the idle stale session cleanly.
+     */
+    public SimIdentity observeSimIdentity(String key) throws Exception {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("USB reader key required");
+        }
+        if (bridge == null) {
+            throw new IOException("Native core bridge unavailable");
+        }
+        UsbReaderArbiter.ReaderSnapshot snapBefore = arbiter == null ? null : arbiter.snapshot(key);
+        if (snapBefore != null) {
+            if (!snapBefore.attached || snapBefore.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                throw new IOException("Reader is not in LOCAL_OWNED mode");
+            }
+            if (snapBefore.hasActiveOrQueuedBarrier()) {
+                throw new UsbReaderArbiter.BusyException("esim_write_in_progress",
+                    "Cannot read SIM identity while eSIM write barrier is active or queued");
+            }
+        }
+        final long owGen = snapBefore != null ? snapBefore.ownershipGeneration : 0L;
+        final long insGen = snapBefore != null ? snapBefore.insertionGeneration : 0L;
+        SimIdentity parsed = readSimIdentitySideEffectFree(key, owGen, insGen);
+        long staleHandleToTeardown = 0L;
         synchronized (stateLock) {
-            simIdentity = parsed;
+            observedByReader.put(key, new ObservedSimEntry(parsed, owGen, insGen, scheduler.nowMs()));
+            if (!parsed.iccid.isEmpty() && key.equals(manualStopReaderKey)
+                    && !manualStopCardId.isEmpty() && !parsed.iccid.equals(manualStopCardId)) {
+                clearManualStopLocked();
+            }
+            if (runtimeHandle <= 0L) {
+                if (readerKey.isEmpty() || key.equals(readerKey)) {
+                    simIdentity = parsed;
+                    staleCardSwapBlocked = false;
+                }
+            } else if (key.equals(sessionReaderKey)) {
+                boolean iccidChanged = !parsed.iccid.isEmpty() && !sessionIccid.isEmpty()
+                    && !parsed.iccid.equals(sessionIccid);
+                boolean insChanged = insGen > 0L && sessionInsertionGen > 0L && insGen != sessionInsertionGen;
+                if (iccidChanged || insChanged) {
+                    if (hasBusyPaidOpLocked() || lifecycleTransitionInFlight) {
+                        staleCardSwapBlocked = true;
+                        failedLayer = "call_lease";
+                        statusCode = "stale_runtime_blocked";
+                        failureDetail = "SIM changed while previous call or SMS session is active/unconfirmed; end call before switching SIM";
+                    } else {
+                        staleHandleToTeardown = runtimeHandle;
+                        simIdentity = parsed;
+                        staleCardSwapBlocked = false;
+                    }
+                } else {
+                    simIdentity = parsed;
+                }
+            }
+            // If runtimeHandle > 0 for another reader A, never modify A's runtimeHandle or simIdentity!
+            refreshBusySnapshotLocked();
+        }
+        if (staleHandleToTeardown > 0L) {
+            try {
+                teardownExactHandle(staleHandleToTeardown, false, false, false, false, true);
+            } catch (Exception ignored) {
+            }
         }
         notifyListeners();
         return parsed;
     }
 
+    public SimIdentity readSimIdentity(String key) throws Exception {
+        return observeSimIdentity(key);
+    }
+
+    public static String cardPolicyKey(String iccid, String readerKey) {
+        String cleanIccid = iccid == null ? "" : iccid.trim();
+        if (!cleanIccid.isEmpty()) return "card:" + cleanIccid;
+        return "reader:" + (readerKey == null ? "" : readerKey.trim());
+    }
+
+    private long remainingCarrierHoldoffLocked(String iccid, String key) {
+        String ck = cardPolicyKey(iccid, key);
+        Long until = carrierHoldoffUntilByCard.get(ck);
+        if (until == null) return 0L;
+        long rem = until - scheduler.nowMs();
+        if (rem <= 0L) {
+            carrierHoldoffUntilByCard.remove(ck);
+            return 0L;
+        }
+        return rem;
+    }
+
+    private PermanentFailureRecord permanentFailureForLocked(String iccid, String key) {
+        return permanentFailuresByCard.get(cardPolicyKey(iccid, key));
+    }
+
     public void onNetworkChanged() {
         updateDnsServers();
+        boolean readerEligible = isReaderLocallyEligible(volatileDesiredReaderKey);
         boolean triggerRetry = false;
         synchronized (stateLock) {
-            if (!shuttingDown && desiredRegistered && !desiredReaderKey.isEmpty()
-                    && activeCall == null && pendingIncoming == null && !callOperationInFlight
+            String curCard = !desiredCardId.isEmpty() ? desiredCardId : (!sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid);
+            boolean permBlocked = permanentFailure || permanentFailureForLocked(curCard, desiredReaderKey) != null;
+            if (!shuttingDown && !isCardPolicyUnverifiedLocked(curCard, desiredReaderKey)
+                    && desiredRegistered && !desiredReaderKey.isEmpty()
+                    && readerEligible && !permBlocked
+                    && !hasBusyPaidOpLocked() && !lifecycleTransitionInFlight
                     && regState == RegistrationState.FAILED) {
                 cancelRetryTimerLocked();
                 reconnectAttempt = 0;
-                long delay = NETWORK_CHANGE_DEBOUNCE_MS;
-                nextRetryAtMs = scheduler.nowMs() + delay;
+                long now = scheduler.nowMs();
+                long cardHoldoff = remainingCarrierHoldoffLocked(curCard, desiredReaderKey);
+                long activeHoldoff = Math.max(cardHoldoff, Math.max(0L, activeCarrierHoldoffUntilMs - now));
+                long delay = Math.max(NETWORK_CHANGE_DEBOUNCE_MS, activeHoldoff);
+                nextRetryAtMs = now + delay;
                 final long expectedGen = opGeneration;
                 final String targetKey = desiredReaderKey;
-                retryTimer = scheduler.schedule(delay, () -> runScheduledRetry(targetKey, expectedGen));
+                final String targetCard = desiredCardId;
+                final long targetOw = desiredOwnershipGen;
+                final long targetIns = desiredInsertionGen;
+                retryTimer = scheduler.schedule(delay, () ->
+                    runScheduledRetry(targetKey, expectedGen, targetCard, targetOw, targetIns));
                 triggerRetry = true;
             }
         }
@@ -734,18 +2411,35 @@ public final class LocalVowifiController {
     public void onLocalReaderAvailable(String key) {
         if (key == null || key.isEmpty()) return;
         try {
-            SimIdentity sim = readSimIdentity(key);
+            UsbReaderArbiter.ReaderSnapshot liveSnap = arbiter == null ? null : arbiter.snapshot(key);
+            long liveOwGen = liveSnap != null ? liveSnap.ownershipGeneration : 0L;
+            long liveInsGen = liveSnap != null ? liveSnap.insertionGeneration : 0L;
+            SimIdentity sim = observeSimIdentity(key);
+            boolean poolHealthy = proxyPoolStore.isHealthy();
             boolean shouldStart = false;
             synchronized (stateLock) {
-                if (shuttingDown) return;
-                if (sim.pinRequired) {
+                if (shuttingDown || !overridesHealthy || !poolHealthy) return;
+                if (isCardPolicyUnverifiedLocked(sim.iccid, key)) return;
+                if (sim.pinRequired || staleCardSwapBlocked
+                        || permanentFailureForLocked(sim.iccid, key) != null) {
                     return;
                 }
-                if (overrides.autoRegisterOnLocal
-                        || (desiredRegistered && (desiredReaderKey.isEmpty() || key.equals(desiredReaderKey)))) {
-                    if (regState != RegistrationState.REGISTERED && regState != RegistrationState.REGISTERING) {
+                if (isManuallyStoppedLocked(key, sim.iccid)) {
+                    return;
+                }
+                // Restoring persisted desiredRegistered (with autoRegisterOnLocal == false) MUST verify
+                // the persisted desired_card_id matches the attached SIM so SIM B never inherits SIM A's deferred Apply!
+                boolean savedIntentMatches = desiredRegistered
+                    && (desiredReaderKey.isEmpty() || key.equals(desiredReaderKey))
+                    && (desiredCardId.isEmpty() || desiredCardId.equals(sim.iccid));
+                if (overrides.autoRegisterOnLocal || savedIntentMatches) {
+                    if (regState != RegistrationState.REGISTERED && regState != RegistrationState.REGISTERING
+                            && !hasBusyPaidOpLocked() && !lifecycleTransitionInFlight) {
                         desiredRegistered = true;
                         desiredReaderKey = key;
+                        desiredCardId = sim.iccid;
+                        desiredOwnershipGen = liveOwGen;
+                        desiredInsertionGen = liveInsGen;
                         reconnectAttempt = 0;
                         saveSessionIntentLocked();
                         shouldStart = true;
@@ -754,9 +2448,9 @@ public final class LocalVowifiController {
             }
             if (shouldStart) {
                 try {
-                    attemptRegister(key, null, false);
+                    attemptRegister(key, null, false, false, sim.iccid, liveOwGen, liveInsGen);
                 } catch (Exception ignored) {
-                    // Exponential-backoff retry is already armed by attemptRegister when retryable.
+                    // Exponential-backoff / holdoff retry is already armed by attemptRegister when retryable.
                 }
             }
         } catch (Exception ignored) {
@@ -766,66 +2460,379 @@ public final class LocalVowifiController {
     public void retryNow() {
         final String targetKey;
         final long expectedGen;
+        final String targetCard;
+        final long targetOw;
+        final long targetIns;
         synchronized (stateLock) {
-            if (shuttingDown) return;
+            if (shuttingDown || !sessionFileHealthy || carrierPolicyPersistFailed || globalPolicyUnknown) return;
             targetKey = !desiredReaderKey.isEmpty() ? desiredReaderKey : readerKey;
-            if (targetKey == null || targetKey.isEmpty() || regState == RegistrationState.REGISTERING) {
+            if (targetKey == null || targetKey.isEmpty() || regState == RegistrationState.REGISTERING
+                    || hasBusyPaidOpLocked() || lifecycleTransitionInFlight) {
                 return;
             }
+            String cardId = !desiredCardId.isEmpty() ? desiredCardId
+                : (!sessionIccid.isEmpty() ? sessionIccid : simForReader(targetKey).iccid);
+            if (isCardPolicyUnverifiedLocked(cardId, targetKey)) {
+                return;
+            }
+            if (permanentFailure || permanentFailureForLocked(cardId, targetKey) != null) {
+                return; // Permanent carrier rejection requires explicit acknowledgePermanentFailureAndRegister().
+            }
+            long remHoldoff = remainingCarrierHoldoffLocked(cardId, targetKey);
             cancelRetryTimerLocked();
+            clearManualStopLocked();
+            staleCardSwapBlocked = false;
             desiredRegistered = true;
             desiredReaderKey = targetKey;
             reconnectAttempt = 0;
-            nextRetryAtMs = 0L;
             opGeneration++;
             expectedGen = opGeneration;
+            targetCard = desiredCardId;
+            targetOw = desiredOwnershipGen;
+            targetIns = desiredInsertionGen;
+            if (remHoldoff > 0L) {
+                long now = scheduler.nowMs();
+                activeCarrierHoldoffUntilMs = now + remHoldoff;
+                nextRetryAtMs = activeCarrierHoldoffUntilMs;
+                retryTimer = scheduler.schedule(remHoldoff, () ->
+                    runScheduledRetry(targetKey, expectedGen, targetCard, targetOw, targetIns));
+                saveSessionIntentLocked();
+                notifyListeners();
+                return;
+            }
+            nextRetryAtMs = 0L;
             saveSessionIntentLocked();
         }
         notifyListeners();
-        scheduler.schedule(0L, () -> runScheduledRetry(targetKey, expectedGen));
+        scheduler.schedule(0L, () -> runScheduledRetry(targetKey, expectedGen, targetCard, targetOw, targetIns));
+    }
+
+    /**
+     * Explicit user recovery action after a permanent carrier rejection (e.g. SIP 403/404/604)
+     * once the user has inspected and corrected SIM/proxy/carrier settings. Still honors any
+     * active carrier Retry-After deadline.
+     */
+    /**
+     * Explicit user recovery action after a permanent carrier rejection (e.g. SIP 403/404/604)
+     * or carrier-policy persistence failure once the user has inspected and corrected SIM/proxy/carrier
+     * settings. Requires a non-empty verified SIM ICCID and still honors any active carrier Retry-After deadline.
+     */
+    public State acknowledgePermanentFailureAndRegister(String key, String expectedCardId) throws Exception {
+        String cleanCard = expectedCardId == null ? "" : expectedCardId.trim();
+        if (cleanCard.isEmpty()) {
+            throw new IllegalArgumentException("Verified SIM ICCID is required to acknowledge permanent carrier rejection");
+        }
+        return attemptRegister(key, null, true, true, cleanCard, 0L, 0L);
+    }
+
+    /**
+     * Immediately applies updated local proxy pool / IMEI / carrier override
+     * configuration to the matching attached LOCAL_OWNED reader without interrupting
+     * an active call, ringing call, in-flight SMS, unconfirmed call termination,
+     * active/queued eSIM write barrier, pending mode switch, permanent carrier rejection,
+     * or active carrier Retry-After holdoff.
+     */
+    public ApplyResult applyConfigAndReconnect(String targetReaderKey, String targetCardId,
+                                               boolean startIfStopped) throws Exception {
+        proxyPoolStore.requireHealthy();
+        synchronized (stateLock) {
+            if (!overridesHealthy) {
+                throw new IOException("VoWiFi overrides storage is unreadable");
+            }
+            if (unrecoverableDirtyPolicy) {
+                throw new IOException("Corrupt carrier policy dirty marker: Retry-After deadline cannot be recovered; refusing registration");
+            }
+            if (!sessionFileHealthy || carrierPolicyPersistFailed || globalPolicyUnknown) {
+                throw new IOException("Carrier policy persistence requires explicit recovery before applying VoWiFi start/reconnect");
+            }
+        }
+        String wantReader = targetReaderKey == null ? "" : targetReaderKey.trim();
+        String wantCard = targetCardId == null ? "" : targetCardId.trim();
+
+        UsbReaderArbiter.ReaderSnapshot matchedSnap = null;
+        SimIdentity matchedSim = null;
+        if (arbiter != null) {
+            if (!wantReader.isEmpty()) {
+                UsbReaderArbiter.ReaderSnapshot s = arbiter.snapshot(wantReader);
+                if (s != null && s.attached && s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                    matchedSnap = s;
+                    matchedSim = simForReader(s.readerKey);
+                }
+            } else {
+                List<UsbReaderArbiter.ReaderSnapshot> all = arbiter.snapshots();
+                String currentActiveReader;
+                synchronized (stateLock) {
+                    currentActiveReader = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+                }
+                for (UsbReaderArbiter.ReaderSnapshot s : all) {
+                    if (!s.attached || s.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) continue;
+                    SimIdentity sim = simForReader(s.readerKey);
+                    if (!wantCard.isEmpty()) {
+                        if (wantCard.equals(sim.iccid)) {
+                            matchedSnap = s;
+                            matchedSim = sim;
+                            break;
+                        }
+                    } else if (s.readerKey.equals(currentActiveReader)) {
+                        matchedSnap = s;
+                        matchedSim = sim;
+                        break;
+                    } else if (matchedSnap == null) {
+                        matchedSnap = s;
+                        matchedSim = sim;
+                    }
+                }
+                if (matchedSnap == null && !wantCard.isEmpty()) {
+                    for (UsbReaderArbiter.ReaderSnapshot s : all) {
+                        if (!s.attached || s.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) continue;
+                        if (s.hasActiveOrQueuedBarrier() || s.transitionPending) continue;
+                        try {
+                            SimIdentity observed = observeSimIdentity(s.readerKey);
+                            if (wantCard.equals(observed.iccid)) {
+                                matchedSnap = arbiter.snapshot(s.readerKey);
+                                matchedSim = observed;
+                                break;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }
+        } else {
+            String fallbackKey;
+            synchronized (stateLock) {
+                fallbackKey = !wantReader.isEmpty() ? wantReader : (!readerKey.isEmpty() ? readerKey : desiredReaderKey);
+                matchedSim = simIdentity;
+            }
+            if (fallbackKey == null || fallbackKey.isEmpty()) {
+                return ApplyResult.NO_MATCHING_LOCAL_READER;
+            }
+        }
+
+        if (arbiter != null && matchedSnap == null) {
+            return ApplyResult.NO_MATCHING_LOCAL_READER;
+        }
+        String matchedKey = matchedSnap != null ? matchedSnap.readerKey
+            : (!wantReader.isEmpty() ? wantReader : readerKey);
+        if (matchedSnap != null && (matchedSnap.hasActiveOrQueuedBarrier() || matchedSnap.transitionPending)) {
+            return ApplyResult.DEFERRED_BUSY;
+        }
+
+        // Verify LIVE reader state, insertion generation, and ICCID BEFORE reserving teardown
+        // so a card swap to SIM B before the apply worker ran never tears down A and registers B.
+        long verifiedOwGen = matchedSnap != null ? matchedSnap.ownershipGeneration : 0L;
+        long verifiedInsGen = matchedSnap != null ? matchedSnap.insertionGeneration : 0L;
+        if (arbiter != null) {
+            UsbReaderArbiter.ReaderSnapshot liveBefore = arbiter.snapshot(matchedKey);
+            if (liveBefore == null || !liveBefore.attached || liveBefore.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                return ApplyResult.NO_MATCHING_LOCAL_READER;
+            }
+            if (liveBefore.hasActiveOrQueuedBarrier() || liveBefore.transitionPending) {
+                return ApplyResult.DEFERRED_BUSY;
+            }
+            verifiedOwGen = liveBefore.ownershipGeneration;
+            verifiedInsGen = liveBefore.insertionGeneration;
+            ObservedSimEntry cachedObs;
+            synchronized (stateLock) {
+                cachedObs = observedByReader.get(matchedKey);
+            }
+            boolean obsFresh = cachedObs != null && cachedObs.sim != null && !cachedObs.sim.iccid.isEmpty()
+                && (verifiedOwGen == 0L || cachedObs.ownershipGeneration == verifiedOwGen)
+                && (verifiedInsGen == 0L || cachedObs.insertionGeneration == verifiedInsGen);
+            if (obsFresh) {
+                matchedSim = cachedObs.sim;
+            } else {
+                // Use strictly side-effect-free identity readback during Apply validation so a
+                // mismatched card swap NEVER tears down an existing runtime before rejection!
+                matchedSim = readSimIdentitySideEffectFree(matchedKey, verifiedOwGen, verifiedInsGen);
+                UsbReaderArbiter.ReaderSnapshot liveAfter = arbiter.snapshot(matchedKey);
+                if (liveAfter == null || !liveAfter.attached || liveAfter.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED
+                        || liveAfter.ownershipGeneration != verifiedOwGen || liveAfter.insertionGeneration != verifiedInsGen) {
+                    return ApplyResult.NO_MATCHING_LOCAL_READER;
+                }
+            }
+            if (!wantCard.isEmpty() && (matchedSim == null || !wantCard.equals(matchedSim.iccid))) {
+                return ApplyResult.NO_MATCHING_LOCAL_READER;
+            }
+        }
+
+        boolean shouldActivate;
+        long activeHandleToTeardown = 0L;
+        String currentIccid = matchedSim != null ? matchedSim.iccid : "";
+        final String retryExpectedCard = !wantCard.isEmpty() ? wantCard : currentIccid;
+        final long retryExpectedOwGen = verifiedOwGen;
+        final long retryExpectedInsGen = verifiedInsGen;
+        boolean permBlocked;
+        long holdoffRem;
+
+        synchronized (stateLock) {
+            if (hasBusyPaidOpLocked() || lifecycleTransitionInFlight) {
+                return ApplyResult.DEFERRED_BUSY;
+            }
+            if (!wantCard.isEmpty() && !currentIccid.isEmpty() && !wantCard.equals(currentIccid)) {
+                return ApplyResult.NO_MATCHING_LOCAL_READER;
+            }
+            String currentKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+            boolean sameReader = matchedKey.equals(currentKey);
+            boolean wasActive = sameReader && (regState == RegistrationState.REGISTERED
+                || regState == RegistrationState.REGISTERING || desiredRegistered);
+            boolean manuallyStopped = isManuallyStoppedLocked(matchedKey, currentIccid);
+            shouldActivate = wasActive || startIfStopped || (overrides.autoRegisterOnLocal && !manuallyStopped);
+            if (!shouldActivate) {
+                return ApplyResult.SAVED_ONLY;
+            }
+            if (isCardPolicyUnverifiedLocked(currentIccid, matchedKey)) {
+                throw new IOException("Carrier policy for this SIM is unverified; use explicit recovery with verified ICCID");
+            }
+            // Ordinary Save & Apply NEVER clears a permanent carrier rejection latch;
+            // user must invoke explicit acknowledgePermanentFailureAndRegister().
+            permBlocked = permanentFailureForLocked(currentIccid, matchedKey) != null;
+            if (permBlocked) {
+                return ApplyResult.PERMANENT_BLOCKED;
+            }
+            holdoffRem = remainingCarrierHoldoffLocked(currentIccid, matchedKey);
+            if (holdoffRem > 0L) {
+                cancelRetryTimerLocked();
+                desiredRegistered = true;
+                desiredReaderKey = matchedKey;
+                desiredCardId = retryExpectedCard;
+                desiredOwnershipGen = retryExpectedOwGen;
+                desiredInsertionGen = retryExpectedInsGen;
+                activeCarrierHoldoffUntilMs = scheduler.nowMs() + holdoffRem;
+                nextRetryAtMs = activeCarrierHoldoffUntilMs;
+                opGeneration++;
+                final long expectedGen = opGeneration;
+                retryTimer = scheduler.schedule(holdoffRem, () ->
+                    runScheduledRetry(matchedKey, expectedGen, retryExpectedCard, retryExpectedOwGen, retryExpectedInsGen));
+                saveSessionIntentLocked();
+                notifyListeners();
+                return ApplyResult.DEFERRED_HOLDOFF;
+            }
+            // Reserve lifecycle transition atomically before any teardown/register so paid calls/SMS cannot enter.
+            lifecycleTransitionInFlight = true;
+            if (wasActive && runtimeHandle > 0L) {
+                activeHandleToTeardown = runtimeHandle;
+            }
+            clearManualStopLocked();
+            staleCardSwapBlocked = false;
+        }
+
+        try {
+            // Re-check live arbiter barrier & generations right before teardown under our reservation.
+            if (arbiter != null) {
+                UsbReaderArbiter.ReaderSnapshot live = arbiter.snapshot(matchedKey);
+                if (live == null || !live.attached || live.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                    return ApplyResult.NO_MATCHING_LOCAL_READER;
+                }
+                if (live.hasActiveOrQueuedBarrier() || live.transitionPending) {
+                    return ApplyResult.DEFERRED_BUSY;
+                }
+                if ((verifiedOwGen > 0L && live.ownershipGeneration != verifiedOwGen)
+                        || (verifiedInsGen > 0L && live.insertionGeneration != verifiedInsGen)) {
+                    return ApplyResult.NO_MATCHING_LOCAL_READER;
+                }
+            }
+            if (activeHandleToTeardown > 0L) {
+                teardownExactHandle(activeHandleToTeardown, false, false, false, false, true);
+            }
+            attemptRegister(matchedKey, null, true, false,
+                !wantCard.isEmpty() ? wantCard : currentIccid, verifiedOwGen, verifiedInsGen);
+            return ApplyResult.APPLIED;
+        } catch (CarrierHoldoffException holdoffEx) {
+            return ApplyResult.DEFERRED_HOLDOFF;
+        } catch (SupersededAttemptException supersededEx) {
+            return ApplyResult.SUPERSEDED;
+        } finally {
+            synchronized (stateLock) {
+                lifecycleTransitionInFlight = false;
+                refreshBusySnapshotLocked();
+            }
+        }
     }
 
     public State register(String key, Overrides customOverrides) throws Exception {
-        return attemptRegister(key, customOverrides, true);
+        return attemptRegister(key, customOverrides, true, false, "", 0L, 0L);
     }
 
-    private State attemptRegister(String key, Overrides customOverrides, boolean manual) throws Exception {
+    private State attemptRegister(String key, Overrides customOverrides, boolean manual, boolean allowClearPermanent) throws Exception {
+        return attemptRegister(key, customOverrides, manual, allowClearPermanent, "", 0L, 0L);
+    }
+
+    private State attemptRegister(String key, Overrides customOverrides, boolean manual, boolean allowClearPermanent,
+                                  String expectedCardId, long expectedOwGen, long expectedInsGen) throws Exception {
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("USB reader key required");
         }
+        String cleanExpectedCard = expectedCardId == null ? "" : expectedCardId.trim();
         if (customOverrides != null) {
-            saveOverrides(customOverrides);
+            saveOverridesChecked(customOverrides);
         }
         final long gen;
         synchronized (stateLock) {
             if (shuttingDown) {
                 throw new IllegalStateException("Local VoWiFi controller shut down");
             }
+            if (!overridesHealthy) {
+                failedLayer = "sim";
+                statusCode = "overrides_unreadable";
+                failureDetail = "Local VoWiFi overrides file is unreadable; refusing registration";
+                regState = RegistrationState.FAILED;
+                desiredRegistered = false;
+                saveSessionIntentLocked();
+                if (manual) throw new IOException(failureDetail);
+                return state();
+            }
+            if (unrecoverableDirtyPolicy) {
+                if (manual) {
+                    throw new IOException("Corrupt carrier policy dirty marker: Retry-After deadline cannot be recovered; refusing registration");
+                }
+                return state();
+            }
+            if (!sessionFileHealthy || carrierPolicyPersistFailed || globalPolicyUnknown) {
+                if (!allowClearPermanent) {
+                    if (manual) {
+                        throw new IOException("Carrier policy state is unverified after prior storage failure; use explicit recovery with verified ICCID");
+                    }
+                    return state();
+                }
+            }
+            if (hasBusyPaidOpLocked()) {
+                if (manual) {
+                    throw new IllegalStateException("Cannot start or restart VoWiFi while a local call or SMS is active/unconfirmed");
+                }
+                return state();
+            }
             if (manual) {
                 cancelRetryTimerLocked();
                 cancelHealthTimerLocked();
+                clearManualStopLocked();
+                staleCardSwapBlocked = false;
                 desiredRegistered = true;
                 desiredReaderKey = key;
+                desiredCardId = cleanExpectedCard;
+                desiredOwnershipGen = expectedOwGen;
+                desiredInsertionGen = expectedInsGen;
                 reconnectAttempt = 0;
                 nextRetryAtMs = 0L;
                 registeredSinceMs = 0L;
                 opGeneration++;
-                saveSessionIntentLocked();
+                if (sessionFileHealthy && !globalPolicyUnknown && !carrierPolicyPersistFailed) {
+                    saveSessionIntentLocked();
+                }
             } else {
                 if (!desiredRegistered || !key.equals(desiredReaderKey)) {
                     return state();
                 }
-                if (regState == RegistrationState.REGISTERING || activeCall != null
-                        || pendingIncoming != null || callOperationInFlight) {
+                if (regState == RegistrationState.REGISTERING) {
                     return state();
                 }
             }
             gen = opGeneration;
         }
 
-        if (!manual && arbiter != null) {
-            UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(key);
-            if (snap == null || !snap.attached || snap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+        UsbReaderArbiter.ReaderSnapshot readerSnap = arbiter != null ? arbiter.snapshot(key) : null;
+        if (arbiter != null) {
+            if (readerSnap == null || !readerSnap.attached || readerSnap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
                 synchronized (stateLock) {
                     if (gen == opGeneration) {
                         cancelRetryTimerLocked();
@@ -833,83 +2840,285 @@ public final class LocalVowifiController {
                     }
                 }
                 notifyListeners();
+                if (manual) throw new IOException("USB reader is not in LOCAL_OWNED mode");
                 return state();
             }
-            if (snap.barrierActive || snap.activeApduClass == UsbReaderArbiter.ApduClass.EUICC_WRITE) {
+            if ((expectedOwGen > 0L && readerSnap.ownershipGeneration != expectedOwGen)
+                    || (expectedInsGen > 0L && readerSnap.insertionGeneration != expectedInsGen)) {
                 synchronized (stateLock) {
-                    if (gen == opGeneration && desiredRegistered) {
-                        long deferMs = computeBackoffDelayMs(Math.max(1, reconnectAttempt), 0L);
-                        nextRetryAtMs = scheduler.nowMs() + deferMs;
-                        retryTimer = scheduler.schedule(deferMs, () -> runScheduledRetry(key, gen));
+                    if (gen == opGeneration) {
+                        cancelRetryTimerLocked();
+                        nextRetryAtMs = 0L;
                     }
                 }
                 notifyListeners();
+                if (manual) throw new IOException("USB reader or SIM card changed before registration started");
                 return state();
+            }
+            if (readerSnap.hasActiveOrQueuedBarrier() || readerSnap.transitionPending) {
+                if (!manual) {
+                    synchronized (stateLock) {
+                        if (gen == opGeneration && desiredRegistered) {
+                            long deferMs = computeBackoffDelayMs(Math.max(1, reconnectAttempt), 0L);
+                            nextRetryAtMs = scheduler.nowMs() + deferMs;
+                            retryTimer = scheduler.schedule(deferMs, () ->
+                                runScheduledRetry(key, gen, cleanExpectedCard, expectedOwGen, expectedInsGen));
+                        }
+                    }
+                    notifyListeners();
+                    return state();
+                }
+                throw new UsbReaderArbiter.BusyException(
+                    readerSnap.transitionPending ? "switch_in_progress" : "esim_write_in_progress",
+                    readerSnap.transitionPending
+                        ? "Reader mode switch or reset is currently in progress"
+                        : "Reader is currently locked by an eSIM write operation");
             }
         }
 
-        long handle;
-        try {
-            handle = ensureRuntime(key);
-        } catch (Exception runtimeErr) {
-            handleAttemptFailure(key, gen, "tunnel", "runtime_init_failed",
-                runtimeErr.getMessage() == null ? "Failed to open USB reader runtime" : runtimeErr.getMessage(), 0L);
-            if (manual) throw runtimeErr;
-            return state();
-        }
-        updateDnsServers();
+        final long owGen = readerSnap != null ? readerSnap.ownershipGeneration : 0L;
+        final long insGen = readerSnap != null ? readerSnap.insertionGeneration : 0L;
 
         synchronized (stateLock) {
-            if (gen != opGeneration || !desiredRegistered) {
+            if (shuttingDown || gen != opGeneration || !desiredRegistered) {
+                if (manual) throw new SupersededAttemptException("Registration attempt superseded before SIM check");
                 return state();
             }
             cancelRetryTimerLocked();
             nextRetryAtMs = 0L;
             regState = RegistrationState.REGISTERING;
+            registrationStage = "sim_check";
+            stageDetail = "";
             statusCode = reconnectAttempt > 0 ? "reconnecting" : "registering";
             if (manual) {
                 failedLayer = "";
                 failureDetail = "";
+                sipStatusCode = 0;
             }
         }
         notifyListeners();
 
-        Overrides ov;
+        // Pre-read fresh SIM EF identity BEFORE initializing active VoWiFi runtime; abort on error
+        // so stale SIM identities from an earlier card can never be carried forward.
         SimIdentity sim;
+        ObservedSimEntry cachedObs;
         synchronized (stateLock) {
-            ov = overrides;
-            sim = simIdentity;
+            cachedObs = observedByReader.get(key);
         }
-        if (sim.iccid.isEmpty()) {
+        boolean obsFresh = cachedObs != null && cachedObs.sim != null && !cachedObs.sim.iccid.isEmpty()
+            && (owGen == 0L || cachedObs.ownershipGeneration == owGen)
+            && (insGen == 0L || cachedObs.insertionGeneration == insGen);
+        if (obsFresh) {
+            sim = cachedObs.sim;
+        } else {
             try {
-                sim = readSimIdentity(key);
-            } catch (Exception ignored) {
-                // Fall back to Go-side EF readback during VoWiFiRegister if pre-read fails.
+                sim = observeSimIdentity(key);
+            } catch (Exception simErr) {
+                String msg = simErr.getMessage() == null ? "Failed to read local SIM identity" : simErr.getMessage();
+                handleAttemptFailure(key, gen, 0L, "sim", "sim_read_failed", msg, 0L, false, 0, "");
+                if (manual) throw simErr;
+                return state();
             }
+        }
+        if (!cleanExpectedCard.isEmpty() && !cleanExpectedCard.equals(sim.iccid)) {
+            IOException swapErr = new IOException("SIM card changed (" + sim.iccid + " != expected " + cleanExpectedCard + "); aborting registration");
+            handleAttemptFailure(key, gen, 0L, "sim", "sim_identity_mismatch", swapErr.getMessage(), 0L, false, 0, sim.iccid);
+            if (manual) throw swapErr;
+            return state();
         }
         if (sim.pinRequired) {
             IOException pinErr = new IOException("SIM PIN unlock required before local VoWiFi registration");
-            handleAttemptFailure(key, gen, "sim", "pin_required", pinErr.getMessage(), 0L);
+            handleAttemptFailure(key, gen, 0L, "sim", "pin_required", pinErr.getMessage(), 0L, false, 0, sim.iccid);
             if (manual) throw pinErr;
             return state();
         }
+
+        // Unified carrier admission gate for EVERY trigger (manual, auto-start, retry, apply):
+        // check carrier Retry-After deadline FIRST (even during explicit permanent-failure recovery),
+        // then verify permanent/unverified authorization WITHOUT clearing the old durable guard yet!
+        // The old guard is atomically replaced by the new attempt's WAL guard in a SINGLE durable write
+        // immediately before REGISTER dispatch so neither a failed save nor a mid-setup restart can drop it.
+        final boolean deferredRecoveryCommit;
+        synchronized (stateLock) {
+            if (shuttingDown || gen != opGeneration || !desiredRegistered) {
+                if (manual) throw new SupersededAttemptException("Registration attempt superseded before carrier gate");
+                return state();
+            }
+            long pendingHoldoffRem = remainingCarrierHoldoffLocked(sim.iccid, key);
+            if (pendingHoldoffRem > 0L) {
+                long now = scheduler.nowMs();
+                activeCarrierHoldoffUntilMs = now + pendingHoldoffRem;
+                nextRetryAtMs = activeCarrierHoldoffUntilMs;
+                regState = RegistrationState.FAILED;
+                registrationStage = "stopped";
+                statusCode = "carrier_retry_after";
+                failedLayer = "ims_sip";
+                long sec = Math.max(1L, (pendingHoldoffRem + 999L) / 1000L);
+                failureDetail = "Carrier Retry-After holdoff active (" + sec + "s remaining)";
+                PermanentFailureRecord permRecHold = permanentFailureForLocked(sim.iccid, key);
+                boolean cardUnverifiedHold = isCardPolicyUnverifiedLocked(sim.iccid, key);
+                if (permRecHold == null && !cardUnverifiedHold) {
+                    final String holdCard = !cleanExpectedCard.isEmpty() ? cleanExpectedCard : sim.iccid;
+                    desiredCardId = holdCard;
+                    desiredOwnershipGen = owGen;
+                    desiredInsertionGen = insGen;
+                    retryTimer = scheduler.schedule(pendingHoldoffRem, () ->
+                        runScheduledRetry(key, gen, holdCard, owGen, insGen));
+                    saveSessionIntentLocked();
+                } else {
+                    desiredRegistered = false;
+                }
+                notifyListeners();
+                if (manual) {
+                    throw new CarrierHoldoffException(pendingHoldoffRem, failureDetail);
+                }
+                return state();
+            }
+            PermanentFailureRecord permRec = permanentFailureForLocked(sim.iccid, key);
+            boolean cardUnverified = isCardPolicyUnverifiedLocked(sim.iccid, key);
+            if (permRec != null || cardUnverified) {
+                if (allowClearPermanent && !cleanExpectedCard.isEmpty() && cleanExpectedCard.equals(sim.iccid)) {
+                    // Defer clearing old guard until the single atomic pre-dispatch WAL commit below.
+                    deferredRecoveryCommit = true;
+                } else {
+                    if (permRec != null) {
+                        permanentFailure = true;
+                        statusCode = permRec.code.isEmpty() ? "permanent_rejection" : permRec.code;
+                        failureDetail = permRec.detail.isEmpty() ? "Carrier permanently rejected registration" : permRec.detail;
+                        sipStatusCode = permRec.sipCode;
+                    } else {
+                        statusCode = "carrier_policy_persist_failed";
+                        failureDetail = "Prior carrier registration/policy for this SIM is unverified; use explicit card-verified recovery";
+                    }
+                    regState = RegistrationState.FAILED;
+                    registrationStage = "stopped";
+                    failedLayer = "ims_sip";
+                    desiredRegistered = false;
+                    nextRetryAtMs = 0L;
+                    if (sessionFileHealthy && !globalPolicyUnknown && !carrierPolicyPersistFailed) {
+                        saveSessionIntentLocked();
+                    }
+                    notifyListeners();
+                    if (manual) {
+                        throw new IOException(failureDetail);
+                    }
+                    return state();
+                }
+            } else {
+                deferredRecoveryCommit = false;
+            }
+        }
+
         LocalProxyPoolStore.ResolvedRoute localRoute;
         try {
             localRoute = proxyPoolStore.resolveForCard(sim.iccid, "");
+        } catch (LocalProxyPoolStore.PoolUnreadableException unreadableErr) {
+            handleAttemptFailure(key, gen, 0L, "proxy", "proxy_pool_unreadable",
+                unreadableErr.getMessage(), 0L, false, 0, sim.iccid);
+            if (manual) throw unreadableErr;
+            return state();
         } catch (Exception routeErr) {
-            handleAttemptFailure(key, gen, "proxy", "proxy_binding_invalid",
-                routeErr.getMessage() == null ? "Invalid local proxy binding" : routeErr.getMessage(), 0L);
+            handleAttemptFailure(key, gen, 0L, "proxy", "proxy_binding_invalid",
+                routeErr.getMessage() == null ? "Invalid local proxy binding" : routeErr.getMessage(),
+                0L, false, 0, sim.iccid);
             if (manual) throw routeErr;
             return state();
         }
+
+        Overrides ov;
         synchronized (stateLock) {
-            if (gen == opGeneration) {
-                activeProxyName = localRoute.isDirect() ? "" : localRoute.profile.name;
+            if (shuttingDown || gen != opGeneration || !desiredRegistered) {
+                if (manual) throw new SupersededAttemptException("Registration attempt superseded before runtime init");
+                return state();
             }
+            ov = overrides;
+            activeProxyId = localRoute.proxyId;
+            activeProxyName = localRoute.isDirect() ? "" : localRoute.profile.name;
+            simIdentity = sim;
         }
         notifyListeners();
 
+        long handle;
+        try {
+            handle = ensureRuntime(key, gen, owGen, insGen, sim.iccid);
+        } catch (SupersededAttemptException superseded) {
+            if (manual) throw superseded;
+            return state();
+        } catch (Exception runtimeErr) {
+            handleAttemptFailure(key, gen, 0L, "tunnel", "runtime_init_failed",
+                runtimeErr.getMessage() == null ? "Failed to open USB reader runtime" : runtimeErr.getMessage(),
+                0L, false, 0, sim.iccid);
+            if (manual) throw runtimeErr;
+            return state();
+        }
+        updateDnsServers();
+
+        final long attemptId;
+        final String walCardKey = cardPolicyKey(sim.iccid, key);
+        IOException walPersistFailure = null;
+        synchronized (stateLock) {
+            if (shuttingDown || gen != opGeneration || !desiredRegistered || runtimeHandle != handle) {
+                if (manual) throw new SupersededAttemptException("Registration attempt superseded before VoWiFiRegister");
+                return state();
+            }
+            attemptId = ++attemptSeq;
+            // Single atomic pre-dispatch commit: transition directly from any prior permanent/pending guard
+            // into THIS attempt's WAL guard + active carrier session lease with lossless rollback on IOException!
+            PermanentFailureRecord prevPerm = permanentFailuresByCard.get(walCardKey);
+            boolean prevPermFlag = permanentFailure;
+            boolean alreadyPending = pendingPolicyCards.contains(walCardKey);
+            Long prevAttemptOwner = pendingPolicyAttemptByCard.get(walCardKey);
+            String prevActiveSessionTx = activeCarrierSessions.get(walCardKey);
+            if (deferredRecoveryCommit) {
+                permanentFailuresByCard.remove(walCardKey);
+                permanentFailure = false;
+            }
+            pendingPolicyCards.add(walCardKey);
+            pendingPolicyAttemptByCard.put(walCardKey, attemptId);
+            activeCarrierSessions.put(walCardKey, newGuardTokenId());
+            if (sessionFile != null) {
+                try {
+                    saveSessionIntentLockedChecked(deferredRecoveryCommit);
+                } catch (IOException walErr) {
+                    // Roll back EVERY in-memory policy mutation so failed recovery never drops prior guards!
+                    if (deferredRecoveryCommit) {
+                        if (prevPerm != null) permanentFailuresByCard.put(walCardKey, prevPerm);
+                        permanentFailure = prevPermFlag;
+                    }
+                    if (!alreadyPending) pendingPolicyCards.remove(walCardKey);
+                    if (prevAttemptOwner == null) pendingPolicyAttemptByCard.remove(walCardKey);
+                    else pendingPolicyAttemptByCard.put(walCardKey, prevAttemptOwner);
+                    if (prevActiveSessionTx == null) activeCarrierSessions.remove(walCardKey);
+                    else activeCarrierSessions.put(walCardKey, prevActiveSessionTx);
+                    desiredRegistered = false;
+                    regState = RegistrationState.FAILED;
+                    registrationStage = "stopped";
+                    statusCode = "carrier_policy_persist_failed";
+                    failureDetail = "Storage unavailable for carrier policy journal before registration: " + walErr.getMessage();
+                    walPersistFailure = walErr;
+                }
+            }
+            if (walPersistFailure == null) {
+                activeAttemptId = attemptId;
+                registerInFlightAttemptId = attemptId;
+                pendingInFlightAttemptId = 0L;
+                pendingInFlightHoldoffMs = 0L;
+                pendingInFlightPermanent = false;
+                pendingInFlightPermCode = "";
+                pendingInFlightPermDetail = "";
+                pendingInFlightSipCode = 0;
+                registrationStage = "epdg_connecting";
+                stageDetail = "";
+            }
+        }
+        notifyListeners();
+        if (walPersistFailure != null) {
+            if (manual) throw walPersistFailure;
+            return state();
+        }
+
         JSONObject cfg = new JSONObject();
+        cfg.put("attempt_id", attemptId);
         cfg.put("line_id", "local:" + key);
         cfg.put("device_id", "android-local");
         cfg.put("codec", ov.codec);
@@ -928,7 +3137,15 @@ public final class LocalVowifiController {
         if (!sim.efSpn.isEmpty()) cfg.put("ef_spn", sim.efSpn);
         if (!sim.efGid1.isEmpty()) cfg.put("ef_gid1", sim.efGid1);
         if (!sim.efGid2.isEmpty()) cfg.put("ef_gid2", sim.efGid2);
-        if (!ov.epdgAddress.isEmpty()) cfg.put("epdg_address", ov.epdgAddress);
+        if (!sim.impi.isEmpty()) cfg.put("impi", sim.impi);
+        if (!sim.impu.isEmpty()) cfg.put("impu", sim.impu);
+        if (!sim.imsDomain.isEmpty()) cfg.put("ims_domain", sim.imsDomain);
+        if (!sim.accessType.isEmpty()) cfg.put("access_type", sim.accessType);
+        if (!ov.epdgAddress.isEmpty()) {
+            cfg.put("epdg_address", ov.epdgAddress);
+        } else if (!sim.epdgFqdn.isEmpty()) {
+            cfg.put("epdg_address", sim.epdgFqdn);
+        }
         if (!ov.pcscf.isEmpty()) {
             JSONArray pcscfArr = new JSONArray();
             for (String p : ov.pcscf.split(",")) {
@@ -938,7 +3155,11 @@ public final class LocalVowifiController {
             cfg.put("pcscf", pcscfArr);
         }
         if (!ov.imsApn.isEmpty()) cfg.put("ims_apn", ov.imsApn);
-        if (!ov.pani.isEmpty()) cfg.put("access_network_info", ov.pani);
+        if (!ov.pani.isEmpty()) {
+            cfg.put("access_network_info", ov.pani);
+        } else if (!sim.pani.isEmpty()) {
+            cfg.put("access_network_info", sim.pani);
+        }
         if (!ov.idrMode.isEmpty()) cfg.put("idr_mode", ov.idrMode);
         if (!ov.pdnFamily.isEmpty() && !"auto".equals(ov.pdnFamily)) cfg.put("pdn_family", ov.pdnFamily);
         if (!ov.sipNetwork.isEmpty()) cfg.put("sip_network", ov.sipNetwork);
@@ -950,50 +3171,186 @@ public final class LocalVowifiController {
 
         final String raw;
         final JSONObject resp;
+        boolean terminalReduced = false;
         try {
-            raw = bridge.vowifiRegister(handle, cfg.toString());
-            resp = parseJson(raw, "Local VoWiFi registration failed");
-        } catch (Exception regEx) {
-            handleAttemptFailure(key, gen, "tunnel", "register_exception",
-                regEx.getMessage() == null ? "Local VoWiFi registration failed" : regEx.getMessage(), 0L);
-            if (manual) throw regEx;
-            return state();
-        }
-
-        synchronized (stateLock) {
-            if (gen != opGeneration || !desiredRegistered) {
+            try {
+                raw = bridge.vowifiRegister(handle, cfg.toString());
+                resp = parseJson(raw, "Local VoWiFi registration failed");
+            } catch (Exception regEx) {
+                terminalReduced = true;
+                boolean owned = handleAmbiguousRegisterReply(key, gen, attemptId, handle, sim.iccid,
+                    regEx.getMessage() == null ? "lost reply" : regEx.getMessage());
+                if (!owned && manual) {
+                    throw new SupersededAttemptException("Registration attempt superseded while in flight");
+                }
+                if (manual) throw regEx;
                 return state();
             }
-        }
 
-        if (!resp.optBoolean("ok", false)) {
-            String err = resp.optString("error", "Local VoWiFi registration failed");
+            Runnable hook = beforeTerminalReduceHook;
+            if (hook != null) hook.run();
+
+            // Single authoritative terminal reducer: clear registerInFlightAttemptId strictly inside
+            // the same stateLock transition that publishes terminal state and finalizes WAL!
             JSONObject stObj = resp.optJSONObject("status");
-            String errCode = stObj != null ? stObj.optString("code", "failed") : "failed";
-            String errLayer = stObj != null ? stObj.optString("failed_layer", "") : "";
-            long holdoffMs = parseRetryAfterHoldoffMs(stObj);
-            handleAttemptFailure(key, gen, errLayer, errCode, err, holdoffMs);
-            if (manual) {
-                throw new IOException(err);
+            long respAttemptId = resp.optLong("attempt_id", 0L);
+            if (stObj == null || (respAttemptId > 0L && respAttemptId != attemptId)) {
+                String err = resp.optString("error", "Incomplete or mismatched registration status");
+                terminalReduced = true;
+                boolean owned = handleAmbiguousRegisterReply(key, gen, attemptId, handle, sim.iccid, err);
+                if (!owned && manual) {
+                    throw new SupersededAttemptException("Registration attempt superseded while in flight");
+                }
+                if (manual) throw new IOException(err);
+                return state();
+            }
+
+            if (!resp.optBoolean("ok", false)) {
+                String err = resp.optString("error", "Local VoWiFi registration failed");
+                String errCode = stObj.optString("code", "failed");
+                String errLayer = stObj.optString("failed_layer", "");
+                boolean isPerm = stObj.optBoolean("permanent_failure", false);
+                int sipCode = resp.optInt("sip_code", 0);
+                if (sipCode <= 0) {
+                    JSONObject health = stObj.optJSONObject("health");
+                    if (health != null) sipCode = health.optInt("ims_status_code", 0);
+                }
+                long holdoffMs = parseRetryAfterHoldoffMs(stObj);
+                terminalReduced = true;
+                boolean applied = handleAttemptFailure(key, gen, attemptId, errLayer, errCode, err, holdoffMs, isPerm, sipCode, sim.iccid);
+                if (!applied && manual) {
+                    throw new SupersededAttemptException("Registration attempt superseded while in flight");
+                }
+                if (manual) {
+                    throw new IOException(err);
+                }
+                return state();
+            }
+            terminalReduced = true;
+            boolean applied = applyStatusJsonFor(stObj, handle, gen, attemptId, walCardKey);
+            if (!applied && manual) {
+                throw new SupersededAttemptException("Registration attempt superseded before status finalization");
             }
             return state();
+        } finally {
+            if (!terminalReduced) {
+                synchronized (stateLock) {
+                    if (registerInFlightAttemptId == attemptId) {
+                        registerInFlightAttemptId = 0L;
+                    }
+                }
+            }
         }
-        applyStatusJson(resp.optJSONObject("status"));
-        return state();
+    }
+
+    /**
+     * Handles lost, malformed, statusless, or attempt-mismatched registration replies after
+     * REGISTER dispatch. Checks attempt ownership BEFORE reading/clearing pendingInFlight*
+     * so a superseded attempt can NEVER consume a newer attempt's captured carrier policy.
+     */
+    private boolean handleAmbiguousRegisterReply(String key, long gen, long attemptId, long handle,
+                                                 String iccid, String errMsg) {
+        synchronized (stateLock) {
+            if (registerInFlightAttemptId == attemptId) {
+                registerInFlightAttemptId = 0L;
+            }
+            if (shuttingDown || gen != opGeneration || activeAttemptId != attemptId || runtimeHandle != handle) {
+                return false; // Superseded attempt: do NOT touch newer attempt's captured policy!
+            }
+            long capturedHoldoff = 0L;
+            boolean capturedPerm = false;
+            String capturedCode = "";
+            String capturedDetail = "";
+            int capturedSip = 0;
+            if (pendingInFlightAttemptId == attemptId) {
+                capturedHoldoff = pendingInFlightHoldoffMs;
+                capturedPerm = pendingInFlightPermanent;
+                capturedCode = pendingInFlightPermCode;
+                capturedDetail = pendingInFlightPermDetail;
+                capturedSip = pendingInFlightSipCode;
+                pendingInFlightAttemptId = 0L;
+                pendingInFlightHoldoffMs = 0L;
+                pendingInFlightPermanent = false;
+                pendingInFlightPermCode = "";
+                pendingInFlightPermDetail = "";
+                pendingInFlightSipCode = 0;
+            }
+            cancelRetryTimerLocked();
+            cancelHealthTimerLocked();
+            regState = RegistrationState.FAILED;
+            registrationStage = "stopped";
+            stageDetail = "";
+            imsRegistered = false;
+            tunnelReady = false;
+            voiceAvailable = false;
+            messagingAvailable = false;
+            desiredRegistered = false;
+            nextRetryAtMs = 0L;
+            reconnectAttempt = 0;
+            String ck = cardPolicyKey(iccid, key);
+            pendingPolicyCards.add(ck);
+            pendingPolicyAttemptByCard.remove(ck);
+            String prevActiveSessionTx = activeCarrierSessions.remove(ck);
+            if (capturedHoldoff > 0L) {
+                long until = scheduler.nowMs() + capturedHoldoff;
+                Long prev = carrierHoldoffUntilByCard.get(ck);
+                if (prev == null || until > prev) carrierHoldoffUntilByCard.put(ck, until);
+                if (until > activeCarrierHoldoffUntilMs) activeCarrierHoldoffUntilMs = until;
+            }
+            if (capturedPerm) {
+                permanentFailuresByCard.put(ck, new PermanentFailureRecord(capturedCode, capturedDetail, capturedSip));
+                permanentFailure = true;
+                if (capturedSip > 0) sipStatusCode = capturedSip;
+            }
+            failedLayer = capturedPerm ? "ims_sip" : "tunnel";
+            statusCode = capturedPerm && !capturedCode.isEmpty() ? capturedCode : "carrier_policy_persist_failed";
+            failureDetail = capturedPerm && !capturedDetail.isEmpty()
+                ? capturedDetail
+                : ("Ambiguous registration reply (" + errMsg + "); reconcile carrier policy for this SIM before retrying");
+            // Persist this card's pending_policy_cards entry + captured policy cleanly.
+            try {
+                saveSessionIntentLockedChecked(false);
+            } catch (IOException ignored) {
+                String txId = newGuardTokenId();
+                writeIncompletePolicyGuardLocked("ambiguous", ck, txId);
+                boolean dirtyRecorded = appendDirtyPolicyMarkerLocked("ambiguous", ck, txId, prevActiveSessionTx);
+                if (dirtyRecorded) {
+                    recordCommittedGuardTxLocked(txId);
+                    deleteIncompletePolicyGuardLocked();
+                    dirtyMarkerNeedsFlush = true;
+                } else {
+                    if (prevActiveSessionTx != null) {
+                        activeCarrierSessions.put(ck, prevActiveSessionTx);
+                    }
+                    carrierPolicyPersistFailed = true;
+                    globalPolicyUnknown = true;
+                    unrecoverableDirtyPolicy = true;
+                    sessionFileHealthy = false;
+                }
+            }
+        }
+        notifyListeners();
+        return true;
     }
 
     private void runScheduledRetry(String key, long expectedGen) {
+        runScheduledRetry(key, expectedGen, "", 0L, 0L);
+    }
+
+    private void runScheduledRetry(String key, long expectedGen, String expectedCardId,
+                                   long expectedOwGen, long expectedInsGen) {
         synchronized (stateLock) {
-            if (shuttingDown || !desiredRegistered || expectedGen != opGeneration || !key.equals(desiredReaderKey)) {
+            if (shuttingDown || isCardPolicyUnverifiedLocked(expectedCardId, key)
+                    || !desiredRegistered || expectedGen != opGeneration || !key.equals(desiredReaderKey)) {
                 return;
             }
             if (regState == RegistrationState.REGISTERED || regState == RegistrationState.REGISTERING
-                    || activeCall != null || pendingIncoming != null || callOperationInFlight) {
+                    || hasBusyPaidOpLocked() || lifecycleTransitionInFlight || permanentFailure) {
                 return;
             }
         }
         try {
-            attemptRegister(key, null, false);
+            attemptRegister(key, null, false, false, expectedCardId, expectedOwGen, expectedInsGen);
         } catch (Exception ignored) {
         }
     }
@@ -1003,60 +3360,76 @@ public final class LocalVowifiController {
         if (code == null) return false;
         switch (code) {
             case "proxy_binding_invalid":
+            case "proxy_pool_unreadable":
+            case "overrides_unreadable":
+            case "carrier_policy_persist_failed":
             case "pin_required":
             case "identity_invalid":
+            case "stale_runtime_blocked":
+            case "sim_identity_mismatch":
                 return true;
             default:
                 return false;
         }
     }
 
-    private void handleAttemptFailure(String key, long gen, String layer, String code, String detail, long holdoffMs) {
+    private boolean handleAttemptFailure(String key, long gen, long expectedAttemptId,
+                                         String layer, String code, String detail,
+                                         long holdoffMs, boolean permanent, int sipCode,
+                                         String cardIccid) {
+        boolean readerEligible = isReaderLocallyEligible(key);
         synchronized (stateLock) {
+            if (expectedAttemptId > 0L && registerInFlightAttemptId == expectedAttemptId) {
+                registerInFlightAttemptId = 0L;
+            }
             if (gen != opGeneration || shuttingDown) {
-                return;
+                return false;
+            }
+            if (expectedAttemptId > 0L && activeAttemptId != expectedAttemptId) {
+                return false;
             }
             cancelHealthTimerLocked();
             regState = RegistrationState.FAILED;
+            registrationStage = "stopped";
+            stageDetail = "";
             statusCode = (code == null || code.isEmpty()) ? "failed" : code;
             failedLayer = layer == null ? "" : layer;
             failureDetail = detail == null ? "" : detail;
+            if (sipCode > 0) {
+                sipStatusCode = sipCode;
+            }
             imsRegistered = false;
             tunnelReady = false;
             voiceAvailable = false;
             messagingAvailable = false;
             registeredSinceMs = 0L;
-            if ("proxy_binding_invalid".equals(statusCode)) {
+            if ("proxy_binding_invalid".equals(statusCode) || "proxy_pool_unreadable".equals(statusCode)) {
                 activeProxyName = "";
             }
-            if (isNonRetryableCode(statusCode, simIdentity)) {
-                cancelRetryTimerLocked();
-                desiredRegistered = false;
-                nextRetryAtMs = 0L;
-                reconnectAttempt = 0;
-                saveSessionIntentLocked();
-            } else if (desiredRegistered && key.equals(desiredReaderKey)) {
-                scheduleReconnectLocked(holdoffMs);
+            boolean nonRetryable = permanent || isNonRetryableCode(statusCode, simIdentity);
+            commitCarrierOutcomeLocked(cardIccid, key, holdoffMs, permanent, statusCode, failureDetail, sipCode,
+                nonRetryable, expectedAttemptId);
+            if (!nonRetryable && desiredRegistered && key.equals(desiredReaderKey)) {
+                long effectiveHoldoff = Math.max(holdoffMs, remainingCarrierHoldoffLocked(cardIccid, key));
+                scheduleReconnectLocked(effectiveHoldoff, readerEligible);
             }
         }
         notifyListeners();
+        return true;
     }
 
-    private void scheduleReconnectLocked(long holdoffMs) {
-        if (shuttingDown || !desiredRegistered || desiredReaderKey.isEmpty()) {
+    private void scheduleReconnectLocked(long holdoffMs, boolean readerEligible) {
+        if (shuttingDown || !desiredRegistered || desiredReaderKey.isEmpty() || permanentFailure) {
             return;
         }
-        if (activeCall != null || pendingIncoming != null || callOperationInFlight) {
+        if (hasBusyPaidOpLocked()) {
             nextRetryAtMs = 0L;
             return;
         }
-        if (arbiter != null) {
-            UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(desiredReaderKey);
-            if (snap != null && (!snap.attached || snap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED)) {
-                cancelRetryTimerLocked();
-                nextRetryAtMs = 0L;
-                return;
-            }
+        if (!readerEligible) {
+            cancelRetryTimerLocked();
+            nextRetryAtMs = 0L;
+            return;
         }
         cancelRetryTimerLocked();
         reconnectAttempt++;
@@ -1064,7 +3437,11 @@ public final class LocalVowifiController {
         nextRetryAtMs = scheduler.nowMs() + delayMs;
         final String targetKey = desiredReaderKey;
         final long expectedGen = opGeneration;
-        retryTimer = scheduler.schedule(delayMs, () -> runScheduledRetry(targetKey, expectedGen));
+        final String targetCard = desiredCardId;
+        final long targetOw = desiredOwnershipGen;
+        final long targetIns = desiredInsertionGen;
+        retryTimer = scheduler.schedule(delayMs, () ->
+            runScheduledRetry(targetKey, expectedGen, targetCard, targetOw, targetIns));
     }
 
     private void armHealthPollLocked() {
@@ -1108,37 +3485,78 @@ public final class LocalVowifiController {
 
     private long parseRetryAfterHoldoffMs(JSONObject statusObj) {
         if (statusObj == null) return 0L;
+        long directMs = Math.max(0L, statusObj.optLong("retry_after_ms", 0L));
+        long healthMs = 0L;
         JSONObject health = statusObj.optJSONObject("health");
-        if (health == null) return 0L;
-        String untilIso = health.optString("ims_retry_after_until", "").trim();
-        if (untilIso.isEmpty()) return 0L;
-        try {
-            long untilMs = java.time.Instant.parse(untilIso).toEpochMilli();
-            return Math.max(0L, untilMs - scheduler.nowMs());
-        } catch (Exception ignored) {
-            return 0L;
+        if (health != null) {
+            String untilIso = health.optString("ims_retry_after_until", "").trim();
+            if (!untilIso.isEmpty()) {
+                try {
+                    long untilMs = java.time.Instant.parse(untilIso).toEpochMilli();
+                    healthMs = Math.max(0L, untilMs - scheduler.nowMs());
+                } catch (Exception ignored) {
+                }
+            }
         }
+        return Math.max(directMs, healthMs);
     }
 
     public void unregisterForReader(String key) {
+        unregisterForReader(key, true);
+    }
+
+    public void unregisterForReader(String key, boolean forceEndCall) {
         boolean clearIntent = false;
+        boolean detached = false;
         if (arbiter != null && key != null && !key.isEmpty()) {
             UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(key);
-            if (snap != null && snap.ownerMode == UsbReaderArbiter.OwnerMode.REMOTE_SHARED) {
+            if (snap == null || !snap.attached) {
+                detached = true;
+            } else if (snap.ownerMode == UsbReaderArbiter.OwnerMode.REMOTE_SHARED) {
                 clearIntent = true;
             }
         }
+        boolean matchesActive;
         synchronized (stateLock) {
-            String current = !readerKey.isEmpty() ? readerKey : desiredReaderKey;
-            if (key != null && !key.isEmpty() && !key.equals(current)) {
-                return;
+            if (key != null && !key.isEmpty()) {
+                observedByReader.remove(key);
+                if (detached && key.equals(manualStopReaderKey)) {
+                    clearManualStopLocked();
+                }
             }
+            String current = !sessionReaderKey.isEmpty() ? sessionReaderKey
+                : (!readerKey.isEmpty() ? readerKey : desiredReaderKey);
+            matchesActive = key == null || key.isEmpty() || key.equals(current);
         }
-        teardownInternal(clearIntent, false);
+        if (!matchesActive) {
+            notifyListeners();
+            return;
+        }
+        try {
+            teardownExactHandle(0L, clearIntent, false, false, forceEndCall, true);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Explicit user Stop action: refuses if a local call or SMS is active/unconfirmed
+     * (Hangup and Reject remain independent), and persists Stop intent atomically BEFORE
+     * clearing state so a disk write failure is never masked as a successful Stop.
+     */
+    public void unregisterChecked() throws IOException {
+        teardownExactHandle(0L, true, false, true, false, true);
     }
 
     public void unregister() {
-        teardownInternal(true, false);
+        try {
+            teardownExactHandle(0L, true, false, true, false, true);
+        } catch (IOException persistErr) {
+            synchronized (stateLock) {
+                statusCode = "session_persist_failed";
+                failureDetail = persistErr.getMessage() == null ? "Failed to persist stop state" : persistErr.getMessage();
+            }
+            notifyListeners();
+        }
     }
 
     /**
@@ -1146,51 +3564,124 @@ public final class LocalVowifiController {
      * wiping persisted desired-registration session state on disk.
      */
     public void shutdown() {
-        teardownInternal(false, true);
+        try {
+            teardownExactHandle(0L, false, true, false, true, true);
+        } catch (IOException ignored) {
+        }
     }
 
-    private void teardownInternal(boolean clearDesiredIntent, boolean permanentShutdown) {
+    private void teardownExactHandle(long expectedHandle, boolean clearDesiredIntent,
+                                     boolean permanentShutdown, boolean recordManualStop,
+                                     boolean forceEndCall, boolean bumpOpGeneration) throws IOException {
         long oldHandle;
         LocalAudioBridge oldAudio;
-        List<LocalCallRecord> callsSnap = null;
-        List<LocalSmsRecord> smsSnap = null;
+        LocalCallRecord endedCallRecord = null;
+        final String oldSessionCk;
+        final String oldSessionTx;
         synchronized (stateLock) {
-            opGeneration++;
-            cancelRetryTimerLocked();
-            cancelHealthTimerLocked();
-            nextRetryAtMs = 0L;
-            registeredSinceMs = 0L;
+            if (expectedHandle > 0L && runtimeHandle != expectedHandle) {
+                return; // Runtime already replaced or torn down
+            }
+            if (!forceEndCall && !permanentShutdown && hasBusyPaidOpLocked()) {
+                throw new IllegalStateException("Cannot stop or replace local VoWiFi while a call or SMS is active/unconfirmed; hang up first");
+            }
+            // Snapshot old intent values so a failed atomic session write rolls back cleanly.
+            boolean prevDesired = desiredRegistered;
+            String prevDesiredReader = desiredReaderKey;
+            String prevDesiredCard = desiredCardId;
+            long prevDesiredOwGen = desiredOwnershipGen;
+            long prevDesiredInsGen = desiredInsertionGen;
+            String prevStopReader = manualStopReaderKey;
+            String prevStopCard = manualStopCardId;
+            int prevReconnectAttempt = reconnectAttempt;
+
+            if (recordManualStop) {
+                String stopKey = !sessionReaderKey.isEmpty() ? sessionReaderKey
+                    : (!readerKey.isEmpty() ? readerKey : desiredReaderKey);
+                String stopCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                if (stopKey != null && !stopKey.isEmpty()) {
+                    manualStopReaderKey = stopKey;
+                    manualStopCardId = stopCard == null ? "" : stopCard;
+                }
+            }
             if (clearDesiredIntent) {
                 desiredRegistered = false;
                 desiredReaderKey = "";
+                desiredCardId = "";
+                desiredOwnershipGen = 0L;
+                desiredInsertionGen = 0L;
                 reconnectAttempt = 0;
+            }
+            if (recordManualStop) {
+                try {
+                    saveSessionIntentLockedChecked();
+                } catch (IOException persistErr) {
+                    desiredRegistered = prevDesired;
+                    desiredReaderKey = prevDesiredReader;
+                    desiredCardId = prevDesiredCard;
+                    desiredOwnershipGen = prevDesiredOwGen;
+                    desiredInsertionGen = prevDesiredInsGen;
+                    volatileDesiredReaderKey = prevDesiredReader;
+                    manualStopReaderKey = prevStopReader;
+                    manualStopCardId = prevStopCard;
+                    reconnectAttempt = prevReconnectAttempt;
+                    throw persistErr;
+                }
+            } else if (clearDesiredIntent) {
                 saveSessionIntentLocked();
             }
+
+            if (bumpOpGeneration) {
+                opGeneration++;
+                cancelRetryTimerLocked();
+                nextRetryAtMs = 0L;
+            }
+            activeAttemptId = ++attemptSeq;
+            registerInFlightAttemptId = 0L;
+            cancelHealthTimerLocked();
+            registeredSinceMs = 0L;
             if (permanentShutdown) {
                 shuttingDown = true;
             }
             oldHandle = runtimeHandle;
+            oldSessionCk = (!sessionIccid.isEmpty() || !sessionReaderKey.isEmpty())
+                ? cardPolicyKey(sessionIccid, sessionReaderKey) : "";
+            oldSessionTx = oldSessionCk.isEmpty() ? null : activeCarrierSessions.get(oldSessionCk);
             runtimeHandle = 0;
+            sessionReaderKey = "";
+            sessionOwnershipGen = 0L;
+            sessionInsertionGen = 0L;
+            sessionIncarnation = "";
+            sessionIccid = "";
             oldAudio = audioBridge;
             audioBridge = null;
             if (activeCall != null) {
-                recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction, "ended", activeCall.startedAtMs);
-                callsSnap = new ArrayList<>(callHistory);
-                smsSnap = new ArrayList<>(smsMessages);
+                endedCallRecord = recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction, "ended", activeCall.startedAtMs);
             }
             activeCall = null;
             pendingIncoming = null;
-            regState = RegistrationState.STOPPED;
-            statusCode = "stopped";
+            endingUnknown = false;
+            uncertainCallId = "";
+            staleCardSwapBlocked = false;
+            if (bumpOpGeneration || !desiredRegistered) {
+                regState = RegistrationState.STOPPED;
+                registrationStage = "stopped";
+                stageDetail = "";
+                statusCode = "stopped";
+            }
             tunnelReady = false;
             imsRegistered = false;
             voiceAvailable = false;
             messagingAvailable = false;
             localIp = "";
+            pdnFamily = "";
             epdgAddress = "";
             activeProxyName = "";
             failedLayer = "";
             failureDetail = "";
+            sipStatusCode = 0;
+            permanentFailure = false;
+            refreshBusySnapshotLocked();
         }
         if (permanentShutdown) {
             scheduler.shutdown();
@@ -1204,29 +3695,108 @@ public final class LocalVowifiController {
             } catch (RuntimeException ignored) {
             }
             bridge.destroyRuntime(oldHandle);
+            if (!oldSessionCk.isEmpty() && oldSessionTx != null) {
+                synchronized (stateLock) {
+                    if (oldSessionTx.equals(activeCarrierSessions.get(oldSessionCk))
+                            && !pendingPolicyCards.contains(oldSessionCk)
+                            && !unrecoverableDirtyPolicy && !globalPolicyUnknown && sessionFileHealthy) {
+                        activeCarrierSessions.remove(oldSessionCk);
+                        try {
+                            saveSessionIntentLockedChecked(false);
+                        } catch (IOException clearErr) {
+                            activeCarrierSessions.put(oldSessionCk, oldSessionTx);
+                        }
+                    }
+                }
+            }
         }
-        persistHistory(callsSnap, smsSnap);
+        if (endedCallRecord != null) {
+            try {
+                historyStore.upsertCallChecked(endedCallRecord);
+            } catch (IOException ignored) {
+            }
+        }
         notifyListeners();
     }
 
     public State refreshStatus() {
         long handle;
+        long gen;
         synchronized (stateLock) {
             handle = runtimeHandle;
+            gen = opGeneration;
+            if (handle > 0L && sessionFile != null && !shuttingDown) {
+                String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+                String ck = cardPolicyKey(curCard, curKey);
+                if (isValidPolicyCardKey(ck) && !activeCarrierSessions.containsKey(ck)) {
+                    String stx = newGuardTokenId();
+                    activeCarrierSessions.put(ck, stx);
+                    try {
+                        saveSessionIntentLockedChecked(false);
+                    } catch (IOException guardErr) {
+                        activeCarrierSessions.remove(ck);
+                        return state();
+                    }
+                }
+            }
         }
         if (handle <= 0) return state();
         try {
             String raw = bridge.vowifiStatus(handle);
             if (raw != null && !raw.isEmpty()) {
-                applyStatusJson(new JSONObject(raw));
+                applyStatusJsonFor(new JSONObject(raw), handle, gen);
             }
         } catch (Exception ignored) {
         }
         return state();
     }
 
+    /**
+     * Validates live UsbReaderArbiter ownership and physical SIM insertion generations
+     * outside stateLock before admitting any paid call or SMS operation.
+     */
+    private void verifyLiveReaderSessionOrThrow(String activeReader, long expectedOwGen, long expectedInsGen, String action) {
+        if (arbiter == null || activeReader == null || activeReader.isEmpty()) return;
+        UsbReaderArbiter.ReaderSnapshot live = arbiter.snapshot(activeReader);
+        if (live == null || !live.attached || live.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+            throw new IllegalStateException("Local reader is no longer in LOCAL_OWNED mode; re-select line before " + action);
+        }
+        if (live.hasActiveOrQueuedBarrier()) {
+            throw new IllegalStateException("eSIM write barrier active on reader; wait before " + action);
+        }
+        if (live.transitionPending) {
+            throw new IllegalStateException("USB reader mode switch or reset is in progress; retry before " + action);
+        }
+        boolean owChanged = expectedOwGen > 0L && live.ownershipGeneration != expectedOwGen;
+        boolean insChanged = expectedInsGen > 0L && live.insertionGeneration != expectedInsGen;
+        if (owChanged || insChanged) {
+            synchronized (stateLock) {
+                if (activeReader.equals(sessionReaderKey) && (sessionOwnershipGen == expectedOwGen || sessionInsertionGen == expectedInsGen)) {
+                    staleCardSwapBlocked = true;
+                    failedLayer = "call_lease";
+                    statusCode = "stale_runtime_blocked";
+                    failureDetail = "SIM card or reader ownership changed; re-read SIM and re-register before " + action;
+                }
+            }
+            notifyListeners();
+            throw new IllegalStateException("SIM card or reader session changed; re-select line before " + action);
+        }
+    }
+
     public ActiveCall dial(String callee) throws Exception {
+        return dialForCard("", "", null, callee);
+    }
+
+    public ActiveCall dialForCard(String expectedReaderKey, String expectedCardId, String callee) throws Exception {
+        return dialForCard(expectedReaderKey, expectedCardId, null, callee);
+    }
+
+    public ActiveCall dialForCard(String expectedReaderKey, String expectedCardId,
+                                  String expectedSessionToken, String callee) throws Exception {
         String target = normalizeDialTarget(callee);
+        String wantReader = expectedReaderKey == null ? "" : expectedReaderKey.trim();
+        String wantCard = expectedCardId == null ? "" : expectedCardId.trim();
         long handle;
         String callId = UUID.randomUUID().toString();
         long dialStartedMs = System.currentTimeMillis();
@@ -1235,7 +3805,24 @@ public final class LocalVowifiController {
             if (isExternalCallBusy()) {
                 throw new IllegalStateException("Another call is currently active");
             }
+            // Pre-read active session generations & validate live arbiter BEFORE mutating admission flags.
+            final String activeReaderSnap;
+            final long expectedOwGen;
+            final long expectedInsGen;
             synchronized (stateLock) {
+                activeReaderSnap = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+                expectedOwGen = sessionOwnershipGen;
+                expectedInsGen = sessionInsertionGen;
+            }
+            verifyLiveReaderSessionOrThrow(activeReaderSnap, expectedOwGen, expectedInsGen, "dialing");
+
+            synchronized (stateLock) {
+                if (lifecycleTransitionInFlight) {
+                    throw new IllegalStateException("Local VoWiFi session is restarting; retry dial once ready");
+                }
+                if (staleCardSwapBlocked || endingUnknown) {
+                    throw new IllegalStateException("Previous SIM call termination is unconfirmed; reconcile or end call before dialing");
+                }
                 if (activeCall != null || pendingIncoming != null || callOperationInFlight) {
                     throw new IllegalStateException("Local VoWiFi call is already active or ringing");
                 }
@@ -1243,11 +3830,33 @@ public final class LocalVowifiController {
                 if (handle <= 0 || !imsRegistered) {
                     throw new IllegalStateException("Local VoWiFi is not registered");
                 }
+                String curReader = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+                if (!curReader.equals(activeReaderSnap) || sessionOwnershipGen != expectedOwGen || sessionInsertionGen != expectedInsGen) {
+                    throw new IllegalStateException("Local VoWiFi session changed; re-select line before dialing");
+                }
+                if (!wantReader.isEmpty() && !wantReader.equals(sessionReaderKey) && !wantReader.equals(readerKey)) {
+                    throw new IllegalStateException("Selected local reader changed; re-select line before dialing");
+                }
+                String activeIccid = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                if (!wantCard.isEmpty() && !wantCard.equals(activeIccid)) {
+                    throw new IllegalStateException("Selected SIM card changed; re-select line before dialing");
+                }
+                if (expectedSessionToken != null) {
+                    String currentToken = curReader + "|" + activeIccid + "|" + sessionOwnershipGen
+                        + "|" + sessionInsertionGen + "|" + sessionIncarnation;
+                    if (expectedSessionToken.trim().isEmpty() || sessionIncarnation.isEmpty()
+                            || !expectedSessionToken.trim().equals(currentToken)) {
+                        throw new IllegalStateException("Local SIM session token expired or mismatched; re-select line before dialing");
+                    }
+                }
                 locallyCanceledDialId = "";
                 callOperationInFlight = true;
                 activeCall = dialingCall;
+                refreshBusySnapshotLocked();
             }
             try {
+                // Re-verify live arbiter after setting busySnapshot so any concurrent switchMode observes our call.
+                verifyLiveReaderSessionOrThrow(activeReaderSnap, expectedOwGen, expectedInsGen, "dialing");
                 startAudioBridgeLocked(handle);
             } catch (Exception audioErr) {
                 synchronized (stateLock) {
@@ -1255,6 +3864,7 @@ public final class LocalVowifiController {
                         activeCall = null;
                     }
                     callOperationInFlight = false;
+                    refreshBusySnapshotLocked();
                 }
                 closeAudioBridge();
                 notifyListeners();
@@ -1292,6 +3902,7 @@ public final class LocalVowifiController {
                 } else {
                     resolvedCall = activeCall;
                 }
+                refreshBusySnapshotLocked();
             }
             if (!stillRegistered) {
                 try {
@@ -1313,8 +3924,7 @@ public final class LocalVowifiController {
                 : new ActiveCall(confirmedId, target, "out", "ACTIVE", dialStartedMs);
         } catch (Exception failure) {
             boolean wasLocallyCanceled;
-            List<LocalCallRecord> callsSnap = null;
-            List<LocalSmsRecord> smsSnap = null;
+            LocalCallRecord failedCallRec = null;
             synchronized (stateLock) {
                 wasLocallyCanceled = callId.equals(locallyCanceledDialId);
                 if (wasLocallyCanceled) {
@@ -1322,15 +3932,19 @@ public final class LocalVowifiController {
                 }
                 if (activeCall != null && activeCall.callId.equals(callId)) {
                     if (!wasLocallyCanceled) {
-                        recordCallHistoryLocked(callId, target, "out", "failed", dialStartedMs);
-                        callsSnap = new ArrayList<>(callHistory);
-                        smsSnap = new ArrayList<>(smsMessages);
+                        failedCallRec = recordCallHistoryLocked(callId, target, "out", "failed", dialStartedMs);
                     }
                     activeCall = null;
                 }
+                refreshBusySnapshotLocked();
             }
             closeAudioBridge();
-            persistHistory(callsSnap, smsSnap);
+            if (failedCallRec != null) {
+                try {
+                    historyStore.upsertCallChecked(failedCallRec);
+                } catch (IOException ignored) {
+                }
+            }
             notifyListeners();
             if (wasLocallyCanceled) {
                 return null;
@@ -1339,6 +3953,7 @@ public final class LocalVowifiController {
         } finally {
             synchronized (stateLock) {
                 callOperationInFlight = false;
+                refreshBusySnapshotLocked();
             }
         }
     }
@@ -1352,6 +3967,9 @@ public final class LocalVowifiController {
             String targetCallId;
             String peer;
             synchronized (stateLock) {
+                if (staleCardSwapBlocked || endingUnknown) {
+                    throw new IllegalStateException("Previous SIM call termination is unconfirmed");
+                }
                 if (activeCall != null || callOperationInFlight) {
                     throw new IllegalStateException("Local VoWiFi call is already active");
                 }
@@ -1365,6 +3983,7 @@ public final class LocalVowifiController {
                 peer = pendingIncoming != null && targetCallId.equals(pendingIncoming.callId)
                     ? pendingIncoming.caller : "";
                 callOperationInFlight = true;
+                refreshBusySnapshotLocked();
             }
 
             try {
@@ -1377,6 +3996,7 @@ public final class LocalVowifiController {
                         pendingIncoming = null;
                         activeCall = new ActiveCall(targetCallId, peer, "in", "ACTIVE", System.currentTimeMillis());
                     }
+                    refreshBusySnapshotLocked();
                 }
                 if (!stillValid) {
                     try {
@@ -1392,6 +4012,7 @@ public final class LocalVowifiController {
             } finally {
                 synchronized (stateLock) {
                     callOperationInFlight = false;
+                    refreshBusySnapshotLocked();
                 }
             }
         }
@@ -1411,17 +4032,20 @@ public final class LocalVowifiController {
             }
         }
         parseOkJson(bridge.vowifiReject(handle, targetCallId), "Failed to reject local call");
-        List<LocalCallRecord> callsSnap = null;
-        List<LocalSmsRecord> smsSnap = null;
+        LocalCallRecord rejectedRec = null;
         synchronized (stateLock) {
             if (pendingIncoming != null && targetCallId.equals(pendingIncoming.callId)) {
-                recordCallHistoryLocked(targetCallId, peer, "in", "rejected", System.currentTimeMillis());
+                rejectedRec = recordCallHistoryLocked(targetCallId, peer, "in", "rejected", System.currentTimeMillis());
                 pendingIncoming = null;
-                callsSnap = new ArrayList<>(callHistory);
-                smsSnap = new ArrayList<>(smsMessages);
+            }
+            refreshBusySnapshotLocked();
+        }
+        if (rejectedRec != null) {
+            try {
+                historyStore.upsertCallChecked(rejectedRec);
+            } catch (IOException ignored) {
             }
         }
-        persistHistory(callsSnap, smsSnap);
         notifyListeners();
     }
 
@@ -1429,30 +4053,70 @@ public final class LocalVowifiController {
         synchronized (callOpLock) {
             long handle;
             ActiveCall current;
+            String currentUncertain;
             synchronized (stateLock) {
                 handle = runtimeHandle;
                 current = activeCall;
+                currentUncertain = uncertainCallId;
                 if (current != null && "DIALING".equals(current.phase)) {
                     locallyCanceledDialId = current.callId;
                 }
             }
             closeAudioBridge();
-            if (handle > 0 && current != null) {
+            String callIdToEnd = current != null ? current.callId : currentUncertain;
+            if (handle > 0 && callIdToEnd != null && !callIdToEnd.isEmpty()) {
+                boolean unconfirmed = false;
+                String unconfirmedId = callIdToEnd;
+                IOException hangErr = null;
                 try {
-                    parseOkJson(bridge.vowifiHangup(handle, current.callId), "Failed to hang up local call");
-                } finally {
-                    List<LocalCallRecord> callsSnap = null;
-                    List<LocalSmsRecord> smsSnap = null;
-                    synchronized (stateLock) {
-                        if (activeCall != null && activeCall.callId.equals(current.callId)) {
-                            recordCallHistoryLocked(current.callId, current.peer, current.direction, "ended", current.startedAtMs);
+                    JSONObject resp = parseJson(bridge.vowifiHangup(handle, callIdToEnd), "Failed to hang up local call");
+                    JSONObject st = resp.optJSONObject("status");
+                    if (st != null && st.optBoolean("ending_unknown", false)) {
+                        unconfirmed = true;
+                        String cid = st.optString("uncertain_call_id", st.optString("ending_call_id", callIdToEnd));
+                        if (!cid.isEmpty()) unconfirmedId = cid;
+                    }
+                    if (resp.has("ok") && !resp.optBoolean("ok", true)) {
+                        String msg = resp.optString("error", "Failed to hang up local call");
+                        if (st == null && (msg.toLowerCase(java.util.Locale.ROOT).contains("unconfirmed")
+                                || msg.toLowerCase(java.util.Locale.ROOT).contains("ending_unknown"))) {
+                            unconfirmed = true;
+                        }
+                        hangErr = new IOException(msg);
+                    }
+                } catch (Exception ex) {
+                    unconfirmed = true;
+                    hangErr = ex instanceof IOException ? (IOException) ex : new IOException(ex.getMessage(), ex);
+                }
+
+                LocalCallRecord endedRec = null;
+                synchronized (stateLock) {
+                    if (unconfirmed) {
+                        endingUnknown = true;
+                        uncertainCallId = unconfirmedId;
+                        if (activeCall != null && activeCall.callId.equals(callIdToEnd)) {
+                            activeCall = new ActiveCall(activeCall.callId, activeCall.peer,
+                                activeCall.direction, "ENDING", activeCall.startedAtMs);
+                        }
+                    } else {
+                        endingUnknown = false;
+                        uncertainCallId = "";
+                        if (activeCall != null && activeCall.callId.equals(callIdToEnd)) {
+                            endedRec = recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction, "ended", activeCall.startedAtMs);
                             activeCall = null;
-                            callsSnap = new ArrayList<>(callHistory);
-                            smsSnap = new ArrayList<>(smsMessages);
                         }
                     }
-                    persistHistory(callsSnap, smsSnap);
-                    notifyListeners();
+                    refreshBusySnapshotLocked();
+                }
+                if (endedRec != null) {
+                    try {
+                        historyStore.upsertCallChecked(endedRec);
+                    } catch (IOException ignored) {
+                    }
+                }
+                notifyListeners();
+                if (hangErr != null) {
+                    throw hangErr;
                 }
             }
         }
@@ -1491,67 +4155,262 @@ public final class LocalVowifiController {
     }
 
     public LocalSmsRecord sendSms(String recipient, String body) throws Exception {
+        return sendSmsForCard("", "", null, recipient, body, "");
+    }
+
+    public LocalSmsRecord sendSmsForCard(String expectedReaderKey, String expectedCardId,
+                                         String recipient, String body) throws Exception {
+        return sendSmsForCard(expectedReaderKey, expectedCardId, null, recipient, body, "");
+    }
+
+    public LocalSmsRecord sendSmsForCard(String expectedReaderKey, String expectedCardId,
+                                         String expectedSessionToken,
+                                         String recipient, String body,
+                                         String acknowledgeUncertainId) throws Exception {
+        String ack = acknowledgeUncertainId == null ? "" : acknowledgeUncertainId.trim();
+        Set<String> ackSet = ack.isEmpty() ? Collections.emptySet() : Collections.singleton(ack);
+        return sendSmsForCard(expectedReaderKey, expectedCardId, expectedSessionToken, recipient, body, ackSet);
+    }
+
+    /**
+     * Operator reconciliation of an unresolved "uncertain" SMS intent after inspecting
+     * recipient/carrier delivery state. Preserves the original history record as
+     * "reconciled_uncertain" (never fabricating "delivered" or "failed") and releases
+     * it from blocking future sends or unresolved-intent capacity.
+     */
+    public boolean reconcileUncertainSms(String messageId) throws IOException {
+        String id = messageId == null ? "" : messageId.trim();
+        if (id.isEmpty()) return false;
+        boolean found = false;
+        synchronized (stateLock) {
+            for (int i = 0; i < smsMessages.size(); i++) {
+                LocalSmsRecord cur = smsMessages.get(i);
+                if (id.equals(cur.messageId) && "uncertain".equals(cur.state)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return false;
+        // Conditional durable transition: only update if the persisted record is STILL "uncertain",
+        // never downgrading an authoritative "delivered" callback that committed concurrently!
+        boolean updated = historyStore.updateSmsStateIfCurrentChecked(id, "uncertain", "reconciled_uncertain");
+        if (!updated) return false;
+        synchronized (stateLock) {
+            for (int i = 0; i < smsMessages.size(); i++) {
+                LocalSmsRecord cur = smsMessages.get(i);
+                if (id.equals(cur.messageId) && "uncertain".equals(cur.state)) {
+                    smsMessages.set(i, new LocalSmsRecord(cur.messageId, cur.kind, cur.peer, cur.body,
+                        "reconciled_uncertain", cur.cardId, cur.observedAtMs));
+                    break;
+                }
+            }
+        }
+        notifyListeners();
+        return true;
+    }
+
+    public LocalSmsRecord sendSmsForCard(String expectedReaderKey, String expectedCardId,
+                                         String expectedSessionToken,
+                                         String recipient, String body,
+                                         Set<String> acknowledgedUncertainIds) throws Exception {
         String target = normalizeDialTarget(recipient);
         if (body == null || body.trim().isEmpty() || body.length() > 4096) {
             throw new IllegalArgumentException("Message is empty or too large");
         }
+        String wantReader = expectedReaderKey == null ? "" : expectedReaderKey.trim();
+        String wantCard = expectedCardId == null ? "" : expectedCardId.trim();
+        Set<String> ackSet = acknowledgedUncertainIds == null ? Collections.emptySet() : acknowledgedUncertainIds;
+
+        final String activeReaderSnap;
+        final long expectedOwGen;
+        final long expectedInsGen;
+        synchronized (stateLock) {
+            activeReaderSnap = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+            expectedOwGen = sessionOwnershipGen;
+            expectedInsGen = sessionInsertionGen;
+        }
+        verifyLiveReaderSessionOrThrow(activeReaderSnap, expectedOwGen, expectedInsGen, "sending SMS");
+
         long handle;
         String cardId;
+        String messageId = UUID.randomUUID().toString();
+        long nowMs = System.currentTimeMillis();
+        LocalSmsRecord initial;
         synchronized (stateLock) {
+            if (lifecycleTransitionInFlight) {
+                throw new IllegalStateException("Local VoWiFi session is restarting; wait before sending SMS");
+            }
+            if (staleCardSwapBlocked) {
+                throw new IllegalStateException("SIM card changed; finish or reconcile session before sending SMS");
+            }
             handle = runtimeHandle;
-            cardId = simIdentity.iccid;
+            cardId = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
             if (handle <= 0 || !imsRegistered) {
                 throw new IllegalStateException("Local VoWiFi is not registered");
             }
-        }
-        String messageId = UUID.randomUUID().toString();
-        long nowMs = System.currentTimeMillis();
-        LocalSmsRecord initial = new LocalSmsRecord(
-            messageId, "submitted", target, body, "submitted", cardId, nowMs
-        );
-        synchronized (stateLock) {
+            String curReader = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
+            if (!curReader.equals(activeReaderSnap) || sessionOwnershipGen != expectedOwGen || sessionInsertionGen != expectedInsGen) {
+                throw new IllegalStateException("Local VoWiFi session changed; re-select line before sending SMS");
+            }
+            if (!wantReader.isEmpty() && !wantReader.equals(sessionReaderKey) && !wantReader.equals(readerKey)) {
+                throw new IllegalStateException("Selected local reader changed; re-select line before sending SMS");
+            }
+            if (!wantCard.isEmpty() && !wantCard.equals(cardId)) {
+                throw new IllegalStateException("Selected SIM card changed; re-select line before sending SMS");
+            }
+            if (expectedSessionToken != null) {
+                String currentToken = curReader + "|" + cardId + "|" + sessionOwnershipGen
+                    + "|" + sessionInsertionGen + "|" + sessionIncarnation;
+                if (expectedSessionToken.trim().isEmpty() || sessionIncarnation.isEmpty()
+                        || !expectedSessionToken.trim().equals(currentToken)) {
+                    throw new IllegalStateException("Local SIM session token expired or mismatched; re-select line before sending SMS");
+                }
+            }
+            // Require explicit confirmation covering the ENTIRE outstanding set of uncertain
+            // message IDs to this recipient on this SIM (eliminating loops on consecutive uncertain sends).
+            int unresolvedCount = 0;
+            List<String> outstandingIds = new ArrayList<>();
+            for (LocalSmsRecord existing : smsMessages) {
+                if ("uncertain".equals(existing.state)) {
+                    unresolvedCount++;
+                    if (target.equals(existing.peer) && (cardId.isEmpty() || cardId.equals(existing.cardId))) {
+                        outstandingIds.add(existing.messageId);
+                    }
+                }
+            }
+            if (!outstandingIds.isEmpty() && !ackSet.containsAll(outstandingIds)) {
+                throw new UncertainSmsException(
+                    outstandingIds, target,
+                    "Prior SMS to " + target + " (" + String.join(", ", outstandingIds)
+                        + ") may have been dispatched; confirm all outstanding IDs before resending"
+                );
+            }
+            if (unresolvedCount >= LocalHistoryStore.MAX_UNRESOLVED_SMS) {
+                throw new IOException("Too many unconfirmed local SMS intents (" + unresolvedCount
+                    + "); reconcile pending messages before sending more");
+            }
+            smsInFlightCount++;
+            initial = new LocalSmsRecord(messageId, "submitted", target, body, "uncertain", cardId, nowMs);
             smsMessages.add(0, initial);
-            if (smsMessages.size() > LocalHistoryStore.MAX_SMS) smsMessages.remove(smsMessages.size() - 1);
+            List<LocalSmsRecord> trimmed = LocalHistoryStore.trimSmsPreservingUncertain(smsMessages);
+            smsMessages.clear();
+            smsMessages.addAll(trimmed);
+            refreshBusySnapshotLocked();
         }
-        notifyListeners();
+
+        boolean dispatchedToNative = false;
         try {
-            parseOkJson(bridge.vowifiSendSms(handle, messageId, target, body), "Local VoWiFi SMS failed");
+            // Persist uncertain intent DURABLY inside try/finally BEFORE JNI dispatch so a storage
+            // failure rolls back admission cleanly without wedging smsInFlightCount, and concurrent
+            // callbacks cannot clobber this message_id entry.
+            try {
+                historyStore.upsertSmsChecked(initial);
+            } catch (IOException | RuntimeException persistErr) {
+                synchronized (stateLock) {
+                    for (int i = 0; i < smsMessages.size(); i++) {
+                        if (messageId.equals(smsMessages.get(i).messageId)) {
+                            smsMessages.remove(i);
+                            break;
+                        }
+                    }
+                }
+                notifyListeners();
+                if (persistErr instanceof IOException) throw (IOException) persistErr;
+                throw new IOException("Failed to journal SMS intent before dispatch: " + persistErr.getMessage(), persistErr);
+            }
+            notifyListeners();
+
+            // Re-verify live arbiter after busySnapshot & durable journaling before invoking JNI.
+            verifyLiveReaderSessionOrThrow(activeReaderSnap, expectedOwGen, expectedInsGen, "sending SMS");
+
+            dispatchedToNative = true;
+            JSONObject resp = parseJson(bridge.vowifiSendSms(handle, messageId, target, body), "Local VoWiFi SMS failed");
+            if (resp.has("ok") && !resp.optBoolean("ok", true)) {
+                JSONObject outcome = resp.optJSONObject("outcome");
+                boolean provenNotDispatched = outcome != null
+                    && !outcome.optBoolean("partial_failure", false)
+                    && !outcome.optBoolean("possibly_dispatched", false)
+                    && outcome.optInt("parts_submitted", 0) == 0;
+                String errMsg = resp.optString("error", "Local VoWiFi SMS failed");
+                String nextState = provenNotDispatched ? "failed" : "uncertain";
+                if (!provenNotDispatched) {
+                    int submitted = outcome == null ? 0 : outcome.optInt("parts_submitted", 0);
+                    int total = outcome == null ? 0 : outcome.optInt("parts_total", 0);
+                    errMsg = errMsg + " (uncertain/possibly dispatched " + submitted + "/" + total + ", id=" + messageId + ")";
+                }
+                synchronized (stateLock) {
+                    for (int i = 0; i < smsMessages.size(); i++) {
+                        LocalSmsRecord cur = smsMessages.get(i);
+                        if (cur.messageId.equals(messageId)) {
+                            smsMessages.set(i, new LocalSmsRecord(cur.messageId, cur.kind, cur.peer, cur.body,
+                                nextState, cur.cardId, cur.observedAtMs));
+                            break;
+                        }
+                    }
+                }
+                try {
+                    historyStore.updateSmsStateChecked(messageId, nextState);
+                } catch (IOException ignored) {
+                }
+                notifyListeners();
+                throw new IOException(errMsg);
+            }
+        } catch (IOException ioErr) {
+            throw ioErr;
         } catch (Exception sendErr) {
-            List<LocalCallRecord> callsSnap = null;
-            List<LocalSmsRecord> smsSnap = null;
+            // Pre-dispatch rejection removes the unsent entry; post-dispatch exception keeps uncertain.
+            boolean preDispatchRejected = !dispatchedToNative;
             synchronized (stateLock) {
                 for (int i = 0; i < smsMessages.size(); i++) {
                     LocalSmsRecord cur = smsMessages.get(i);
                     if (cur.messageId.equals(messageId)) {
-                        if ("failed".equals(cur.state)) {
-                            callsSnap = new ArrayList<>(callHistory);
-                            smsSnap = new ArrayList<>(smsMessages);
-                        } else {
+                        if (preDispatchRejected) {
                             smsMessages.remove(i);
+                        } else {
+                            smsMessages.set(i, new LocalSmsRecord(cur.messageId, cur.kind, cur.peer, cur.body,
+                                "uncertain", cur.cardId, cur.observedAtMs));
                         }
                         break;
                     }
                 }
             }
-            persistHistory(callsSnap, smsSnap);
+            try {
+                if (preDispatchRejected) {
+                    historyStore.removeSmsChecked(messageId);
+                } else {
+                    historyStore.updateSmsStateChecked(messageId, "uncertain");
+                }
+            } catch (IOException ignored) {
+            }
             notifyListeners();
             throw sendErr;
+        } finally {
+            synchronized (stateLock) {
+                if (smsInFlightCount > 0) smsInFlightCount--;
+                refreshBusySnapshotLocked();
+            }
         }
         LocalSmsRecord record = initial;
-        List<LocalCallRecord> callsSnap;
-        List<LocalSmsRecord> smsSnap;
         synchronized (stateLock) {
             for (int i = 0; i < smsMessages.size(); i++) {
                 LocalSmsRecord cur = smsMessages.get(i);
                 if (cur.messageId.equals(messageId)) {
+                    // Transition uncertain -> submitted (SIP 202 accepted, distinct from RP-ACK delivered).
+                    if ("uncertain".equals(cur.state)) {
+                        cur = new LocalSmsRecord(cur.messageId, cur.kind, cur.peer, cur.body,
+                            "submitted", cur.cardId, cur.observedAtMs);
+                        smsMessages.set(i, cur);
+                    }
                     record = cur;
                     break;
                 }
             }
-            callsSnap = new ArrayList<>(callHistory);
-            smsSnap = new ArrayList<>(smsMessages);
         }
-        persistHistory(callsSnap, smsSnap);
+        try {
+            historyStore.updateSmsStateChecked(messageId, record.state);
+        } catch (IOException ignored) {
+        }
         notifyListeners();
         return record;
     }
@@ -1568,24 +4427,55 @@ public final class LocalVowifiController {
         return v;
     }
 
-    private long ensureRuntime(String key) throws Exception {
+    private long ensureRuntime(String key, long expectedGen, long owGen, long insGen, String iccid) throws Exception {
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("USB reader key required");
         }
         synchronized (runtimeOpLock) {
             long existing;
             synchronized (stateLock) {
-                if (runtimeHandle > 0 && key.equals(readerKey)) {
+                if (shuttingDown || !desiredRegistered || opGeneration != expectedGen) {
+                    throw new SupersededAttemptException("Registration attempt superseded before runtime setup");
+                }
+                boolean sameGen = (owGen == 0L || sessionOwnershipGen == 0L || sessionOwnershipGen == owGen)
+                    && (insGen == 0L || sessionInsertionGen == 0L || sessionInsertionGen == insGen)
+                    && (iccid == null || iccid.isEmpty() || sessionIccid.isEmpty() || sessionIccid.equals(iccid));
+                if (runtimeHandle > 0 && key.equals(sessionReaderKey) && sameGen) {
+                    if (owGen > 0L) sessionOwnershipGen = owGen;
+                    if (insGen > 0L) sessionInsertionGen = insGen;
+                    if (iccid != null && !iccid.isEmpty()) sessionIccid = iccid;
                     return runtimeHandle;
                 }
                 existing = runtimeHandle;
             }
             if (existing > 0) {
-                teardownInternal(false, false);
+                // Replacing an older runtime for the caller's already-fenced expectedGen must NOT bump opGeneration.
+                teardownExactHandle(existing, false, false, false, false, false);
+            }
+            synchronized (stateLock) {
+                if (shuttingDown || !desiredRegistered || opGeneration != expectedGen) {
+                    throw new SupersededAttemptException("Registration attempt superseded during old runtime teardown");
+                }
             }
             final String boundReader = key;
-            MddCoreBridge.ApduCallbacks apdu = cmd ->
-                arbiter.transmitLocalApdu(boundReader, "local-vowifi", UsbReaderArbiter.ApduClass.VOWIFI_AUTH, cmd);
+            final long boundOwGen = owGen;
+            final long boundInsGen = insGen;
+            MddCoreBridge.ApduCallbacks apdu = cmd -> {
+                boolean stageAdvanced = false;
+                synchronized (stateLock) {
+                    if (boundReader.equals(sessionReaderKey) && regState == RegistrationState.REGISTERING
+                            && ("sim_check".equals(registrationStage) || "epdg_connecting".equals(registrationStage))) {
+                        registrationStage = "aka_auth";
+                        stageAdvanced = true;
+                    }
+                }
+                if (stageAdvanced) {
+                    notifyListeners();
+                }
+                if (arbiter == null) throw new IOException("USB arbiter unavailable");
+                return arbiter.transmitLocalApduFenced(
+                    boundReader, boundOwGen, boundInsGen, "local-vowifi", UsbReaderArbiter.ApduClass.VOWIFI_AUTH, cmd);
+            };
             MddCoreBridge.AudioCallbacks audioCb = new MddCoreBridge.AudioCallbacks() {
                 @Override
                 public void onAudioFormat(int sampleRate, int channels) {
@@ -1615,9 +4505,27 @@ public final class LocalVowifiController {
             if (handle <= 0) {
                 throw new IOException("Unable to initialize local VoWiFi native runtime");
             }
+            boolean superseded = false;
             synchronized (stateLock) {
-                readerKey = key;
-                runtimeHandle = handle;
+                if (shuttingDown || !desiredRegistered || opGeneration != expectedGen) {
+                    superseded = true;
+                } else {
+                    readerKey = key;
+                    sessionReaderKey = key;
+                    sessionOwnershipGen = owGen;
+                    sessionInsertionGen = insGen;
+                    sessionIncarnation = PROCESS_INCARNATION + "-" + UUID.randomUUID().toString().substring(0, 8);
+                    sessionIccid = iccid == null ? "" : iccid;
+                    runtimeHandle = handle;
+                    refreshBusySnapshotLocked();
+                }
+            }
+            if (superseded) {
+                try {
+                    bridge.destroyRuntime(handle);
+                } catch (RuntimeException ignored) {
+                }
+                throw new SupersededAttemptException("Registration attempt superseded during runtime initialization");
             }
             return handle;
         }
@@ -1667,26 +4575,55 @@ public final class LocalVowifiController {
         try {
             JSONObject ev = new JSONObject(eventJson);
             String kind = ev.optString("kind");
+            long evAttemptId = ev.optLong("attempt_id", 0L);
+            boolean readerEligible = isReaderLocallyEligible(volatileDesiredReaderKey);
             boolean audioToClose = false;
+            boolean scheduleCapabilityRefresh = false;
             long rejectHandle = 0;
             String rejectCallId = null;
-            boolean historyChanged = false;
-            List<LocalCallRecord> callsSnap = null;
-            List<LocalSmsRecord> smsSnap = null;
+            List<LocalCallRecord> callsToUpsert = null;
+            LocalSmsRecord smsToUpsert = null;
+            String smsDeliveryMsgId = null;
+            String smsDeliveryNextState = null;
             synchronized (stateLock) {
+                if (evAttemptId > 0L && activeAttemptId > 0L && evAttemptId != activeAttemptId) {
+                    return; // Stale event from superseded registration attempt
+                }
                 switch (kind) {
                     case "registration_state": {
                         String st = ev.optString("state");
-                        statusCode = ev.optString("code", st);
-                        localIp = ev.optString("local_ip", localIp);
+                        String code = ev.optString("code", st);
+                        statusCode = code;
+                        String ip = ev.optString("local_ip", "");
+                        if (!ip.isEmpty()) localIp = ip;
+                        String fam = ev.optString("pdn_family", "");
+                        if (!fam.isEmpty()) pdnFamily = fam;
+                        int evSip = ev.optInt("sip_code", 0);
+                        if (evSip > 0) sipStatusCode = evSip;
                         if ("registered".equalsIgnoreCase(st) || "ready".equalsIgnoreCase(st)) {
+                            if (registerInFlightAttemptId > 0L && (evAttemptId == 0L || evAttemptId == registerInFlightAttemptId)) {
+                                // Authoritative synchronous VoWiFiRegister response reduces terminal outcome once.
+                                registrationStage = "ready";
+                                tunnelReady = true;
+                                break;
+                            }
                             regState = RegistrationState.REGISTERED;
+                            registrationStage = "ready";
+                            stageDetail = "";
                             imsRegistered = true;
                             tunnelReady = true;
-                            voiceAvailable = true;
-                            messagingAvailable = true;
+                            if (ev.has("voice_available")) {
+                                voiceAvailable = ev.optBoolean("voice_available");
+                            }
+                            if (ev.has("messaging_available")) {
+                                messagingAvailable = ev.optBoolean("messaging_available");
+                            }
+                            if ((!ev.has("voice_available") || !ev.has("messaging_available")) && runtimeHandle > 0L) {
+                                scheduleCapabilityRefresh = true;
+                            }
                             failedLayer = "";
                             failureDetail = "";
+                            permanentFailure = false;
                             if (registeredSinceMs <= 0L) {
                                 registeredSinceMs = scheduler.nowMs();
                             }
@@ -1694,30 +4631,52 @@ public final class LocalVowifiController {
                             cancelRetryTimerLocked();
                             armHealthPollLocked();
                         } else if ("failed".equalsIgnoreCase(st) || "error".equalsIgnoreCase(st)) {
+                            if (registerInFlightAttemptId > 0L && (evAttemptId == 0L || evAttemptId == registerInFlightAttemptId)) {
+                                // Defer terminal reduction to attemptRegister()'s synchronous response,
+                                // while capturing any carrier Retry-After / permanent rejection policy
+                                // bound to this exact attemptId so a lost/statusless reply never drops it
+                                // and a superseded attempt can never consume it!
+                                pendingInFlightAttemptId = registerInFlightAttemptId;
+                                long evHold = Math.max(0L, ev.optLong("retry_after_ms", 0L));
+                                if (evHold > pendingInFlightHoldoffMs) pendingInFlightHoldoffMs = evHold;
+                                if (ev.optBoolean("permanent", false)) {
+                                    pendingInFlightPermanent = true;
+                                    pendingInFlightPermCode = code;
+                                    pendingInFlightPermDetail = ev.optString("detail", code);
+                                    if (evSip > 0) pendingInFlightSipCode = evSip;
+                                }
+                                break;
+                            }
                             cancelHealthTimerLocked();
                             if (registeredSinceMs > 0L && scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
                                 reconnectAttempt = 0;
                             }
                             registeredSinceMs = 0L;
                             regState = RegistrationState.FAILED;
+                            registrationStage = "stopped";
+                            stageDetail = "";
                             imsRegistered = false;
                             tunnelReady = false;
                             voiceAvailable = false;
                             messagingAvailable = false;
                             failureDetail = ev.optString("detail", statusCode);
-                            if (isNonRetryableCode(statusCode, simIdentity)) {
-                                desiredRegistered = false;
-                                nextRetryAtMs = 0L;
-                                reconnectAttempt = 0;
-                                saveSessionIntentLocked();
-                            } else if (desiredRegistered) {
-                                scheduleReconnectLocked(0L);
+                            boolean isPerm = ev.optBoolean("permanent", false);
+                            long holdoffMs = Math.max(0L, ev.optLong("retry_after_ms", 0L));
+                            String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                            String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
+                            boolean nonRetryable = isPerm || isNonRetryableCode(statusCode, simIdentity);
+                            commitCarrierOutcomeLocked(curCard, curKey, holdoffMs, isPerm, statusCode, failureDetail, evSip,
+                                nonRetryable, 0L);
+                            if (!nonRetryable && desiredRegistered) {
+                                long effHoldoff = Math.max(holdoffMs, remainingCarrierHoldoffLocked(curCard, curKey));
+                                scheduleReconnectLocked(effHoldoff, readerEligible);
                             }
                         } else if ("stopped".equalsIgnoreCase(st)) {
                             cancelHealthTimerLocked();
                             registeredSinceMs = 0L;
                             if (!desiredRegistered) {
                                 regState = RegistrationState.STOPPED;
+                                registrationStage = "stopped";
                             }
                             imsRegistered = false;
                             tunnelReady = false;
@@ -1725,6 +4684,18 @@ public final class LocalVowifiController {
                             messagingAvailable = false;
                         } else {
                             regState = RegistrationState.REGISTERING;
+                            stageDetail = ev.optString("detail", stageDetail);
+                            if ("opening_swu".equals(code)) {
+                                if ("stopped".equals(registrationStage) || "sim_check".equals(registrationStage)) {
+                                    registrationStage = "epdg_connecting";
+                                }
+                            } else if ("tunnel_up".equals(code)) {
+                                registrationStage = "tunnel_up";
+                                tunnelReady = true;
+                            } else if ("ims_registering".equals(code)) {
+                                registrationStage = "ims_registering";
+                                tunnelReady = true;
+                            }
                         }
                         break;
                     }
@@ -1732,11 +4703,12 @@ public final class LocalVowifiController {
                         String cid = ev.optString("call_id");
                         String caller = ev.optString("caller");
                         if (!cid.isEmpty()) {
-                            if (activeCall != null || callOperationInFlight || isExternalCallBusy()) {
+                            if (activeCall != null || callOperationInFlight || endingUnknown || isExternalCallBusy()) {
                                 rejectHandle = runtimeHandle;
                                 rejectCallId = cid;
                             } else {
                                 pendingIncoming = new IncomingCall(cid, caller, System.currentTimeMillis());
+                                refreshBusySnapshotLocked();
                             }
                         }
                         break;
@@ -1752,6 +4724,18 @@ public final class LocalVowifiController {
                             String peer = ev.optString("callee", ev.optString("caller"));
                             activeCall = new ActiveCall(cid, peer, "out", "ACTIVE", System.currentTimeMillis());
                         }
+                        refreshBusySnapshotLocked();
+                        break;
+                    }
+                    case "call_ending_unknown": {
+                        String cid = ev.optString("call_id");
+                        endingUnknown = true;
+                        if (!cid.isEmpty()) uncertainCallId = cid;
+                        if (activeCall != null && (cid.isEmpty() || cid.equals(activeCall.callId))) {
+                            activeCall = new ActiveCall(activeCall.callId, activeCall.peer,
+                                activeCall.direction, "ENDING", activeCall.startedAtMs);
+                        }
+                        refreshBusySnapshotLocked();
                         break;
                     }
                     case "call_ended": {
@@ -1763,22 +4747,32 @@ public final class LocalVowifiController {
                             } catch (Throwable ignored) {
                             }
                         }
+                        if (cid.isEmpty() || cid.equals(uncertainCallId)) {
+                            endingUnknown = false;
+                            uncertainCallId = "";
+                        }
                         if (pendingIncoming != null && (cid.isEmpty() || cid.equals(pendingIncoming.callId))) {
-                            recordCallHistoryLocked(pendingIncoming.callId, pendingIncoming.caller, "in",
+                            LocalCallRecord rec = recordCallHistoryLocked(pendingIncoming.callId, pendingIncoming.caller, "in",
                                 "rejected".equals(code) ? "rejected" : "missed", pendingIncoming.observedAtMs);
+                            if (callsToUpsert == null) callsToUpsert = new ArrayList<>(2);
+                            callsToUpsert.add(rec);
                             pendingIncoming = null;
-                            historyChanged = true;
                         }
                         if (activeCall != null && (cid.isEmpty() || cid.equals(activeCall.callId))) {
-                            recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction,
+                            LocalCallRecord rec = recordCallHistoryLocked(activeCall.callId, activeCall.peer, activeCall.direction,
                                 "failed".equals(code) ? "failed" : "ended", activeCall.startedAtMs);
+                            if (callsToUpsert == null) callsToUpsert = new ArrayList<>(2);
+                            callsToUpsert.add(rec);
                             activeCall = null;
                             audioToClose = true;
-                            historyChanged = true;
                         }
+                        refreshBusySnapshotLocked();
                         if (desiredRegistered && regState == RegistrationState.FAILED && nextRetryAtMs == 0L
-                                && activeCall == null && pendingIncoming == null) {
-                            scheduleReconnectLocked(0L);
+                                && !hasBusyPaidOpLocked() && !permanentFailure) {
+                            String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                            String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
+                            long effHoldoff = remainingCarrierHoldoffLocked(curCard, curKey);
+                            scheduleReconnectLocked(effHoldoff, readerEligible);
                         }
                         break;
                     }
@@ -1786,11 +4780,15 @@ public final class LocalVowifiController {
                         String msgId = ev.optString("message_id", UUID.randomUUID().toString());
                         String sender = ev.optString("sender");
                         String body = ev.optString("body");
-                        smsMessages.add(0, new LocalSmsRecord(
-                            msgId, "received", sender, body, "received", simIdentity.iccid, System.currentTimeMillis()
-                        ));
-                        if (smsMessages.size() > LocalHistoryStore.MAX_SMS) smsMessages.remove(smsMessages.size() - 1);
-                        historyChanged = true;
+                        String smsCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                        LocalSmsRecord rec = new LocalSmsRecord(
+                            msgId, "received", sender, body, "received", smsCard, System.currentTimeMillis()
+                        );
+                        smsMessages.add(0, rec);
+                        List<LocalSmsRecord> trimmedIn = LocalHistoryStore.trimSmsPreservingUncertain(smsMessages);
+                        smsMessages.clear();
+                        smsMessages.addAll(trimmedIn);
+                        smsToUpsert = rec;
                         break;
                     }
                     case "sms_delivery": {
@@ -1812,7 +4810,8 @@ public final class LocalVowifiController {
                                 if (!nextState.equals(r.state)) {
                                     smsMessages.set(i, new LocalSmsRecord(r.messageId, r.kind, r.peer, r.body,
                                         nextState, r.cardId, r.observedAtMs));
-                                    historyChanged = true;
+                                    smsDeliveryMsgId = r.messageId;
+                                    smsDeliveryNextState = nextState;
                                 }
                                 break;
                             }
@@ -1820,6 +4819,9 @@ public final class LocalVowifiController {
                         break;
                     }
                     case "error": {
+                        if (registerInFlightAttemptId > 0L && (evAttemptId == 0L || evAttemptId == registerInFlightAttemptId)) {
+                            break;
+                        }
                         String errCode = ev.optString("code", "tunnel_fault");
                         statusCode = errCode.isEmpty() ? "tunnel_fault" : errCode;
                         failedLayer = "tunnel";
@@ -1830,25 +4832,43 @@ public final class LocalVowifiController {
                         }
                         registeredSinceMs = 0L;
                         regState = RegistrationState.FAILED;
+                        registrationStage = "stopped";
+                        stageDetail = "";
                         imsRegistered = false;
                         tunnelReady = false;
                         voiceAvailable = false;
                         messagingAvailable = false;
-                        if (desiredRegistered) {
-                            scheduleReconnectLocked(0L);
+                        if (desiredRegistered && !permanentFailure) {
+                            String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                            String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
+                            long effHoldoff = remainingCarrierHoldoffLocked(curCard, curKey);
+                            scheduleReconnectLocked(effHoldoff, readerEligible);
                         }
                         break;
                     }
                     default:
                         break;
                 }
-                if (historyChanged) {
-                    callsSnap = new ArrayList<>(callHistory);
-                    smsSnap = new ArrayList<>(smsMessages);
+            }
+            if (callsToUpsert != null) {
+                for (LocalCallRecord rec : callsToUpsert) {
+                    try {
+                        historyStore.upsertCallChecked(rec);
+                    } catch (IOException ignored) {
+                    }
                 }
             }
-            if (historyChanged) {
-                persistHistory(callsSnap, smsSnap);
+            if (smsToUpsert != null) {
+                try {
+                    historyStore.upsertSmsChecked(smsToUpsert);
+                } catch (IOException ignored) {
+                }
+            }
+            if (smsDeliveryMsgId != null && smsDeliveryNextState != null) {
+                try {
+                    historyStore.updateSmsStateChecked(smsDeliveryMsgId, smsDeliveryNextState);
+                } catch (IOException ignored) {
+                }
             }
             if (rejectHandle > 0 && rejectCallId != null && !rejectCallId.isEmpty()) {
                 try {
@@ -1859,14 +4879,33 @@ public final class LocalVowifiController {
             if (audioToClose) {
                 closeAudioBridge();
             }
+            if (scheduleCapabilityRefresh) {
+                scheduler.schedule(0L, this::refreshStatus);
+            }
             notifyListeners();
         } catch (JSONException ignored) {
         }
     }
 
-    private void applyStatusJson(JSONObject st) {
-        if (st == null) return;
+    private boolean applyStatusJsonFor(JSONObject st, long expectedHandle, long expectedGen) {
+        return applyStatusJsonFor(st, expectedHandle, expectedGen, 0L, "");
+    }
+
+    private boolean applyStatusJsonFor(JSONObject st, long expectedHandle, long expectedGen,
+                                       long expectedAttemptId, String finalizeCardKey) {
+        if (st == null) return false;
+        boolean readerEligible = isReaderLocallyEligible(volatileDesiredReaderKey);
         synchronized (stateLock) {
+            if (expectedAttemptId > 0L && registerInFlightAttemptId == expectedAttemptId) {
+                registerInFlightAttemptId = 0L;
+            }
+            if (shuttingDown) return false;
+            if (expectedHandle > 0L && (runtimeHandle != expectedHandle || opGeneration != expectedGen)) {
+                return false; // Stale status poll or reply after teardown/replacement
+            }
+            if (expectedAttemptId > 0L && activeAttemptId != expectedAttemptId) {
+                return false; // Superseded registration attempt: never touch state or newer WAL guard!
+            }
             statusCode = st.optString("code", st.optString("state", statusCode));
             failedLayer = st.optString("failed_layer");
             failureDetail = st.optString("failure_detail");
@@ -1875,18 +4914,37 @@ public final class LocalVowifiController {
             voiceAvailable = st.optBoolean("voice_available");
             messagingAvailable = st.optBoolean("messaging_available");
             localIp = st.optString("local_ip");
+            String fam = st.optString("pdn_family", "");
+            if (!fam.isEmpty()) pdnFamily = fam;
             epdgAddress = st.optString("epdg_address");
+            boolean stEndingUnknown = st.optBoolean("ending_unknown", false);
+            String stUncertainId = st.optString("uncertain_call_id", st.optString("ending_call_id", ""));
+            if (stEndingUnknown) {
+                endingUnknown = true;
+                if (!stUncertainId.isEmpty()) uncertainCallId = stUncertainId;
+            } else if (endingUnknown && st.has("ending_unknown")) {
+                endingUnknown = false;
+                uncertainCallId = "";
+            }
             String stateStr = st.optString("state");
             JSONObject health = st.optJSONObject("health");
+            if (health != null && health.optInt("ims_status_code", 0) > 0) {
+                sipStatusCode = health.optInt("ims_status_code", 0);
+            }
+            boolean isPerm = st.optBoolean("permanent_failure", false);
             boolean dpdDead = health != null && health.optBoolean("dpd_dead", false);
             boolean imsRecovering = health != null && health.optBoolean("ims_recovering", false);
             boolean pcscfRebindNeeded = "peer_pcscf_changed".equals(statusCode);
             boolean degradedRunning = "running".equalsIgnoreCase(stateStr)
                 && (!tunnelReady || dpdDead || pcscfRebindNeeded || (!imsRegistered && !imsRecovering));
 
+            boolean finalizedByPolicySave = false;
             if (imsRegistered && tunnelReady && !dpdDead && !pcscfRebindNeeded
                     && !"failed".equalsIgnoreCase(stateStr)) {
                 regState = RegistrationState.REGISTERED;
+                registrationStage = "ready";
+                stageDetail = "";
+                permanentFailure = false;
                 if (registeredSinceMs <= 0L) {
                     registeredSinceMs = scheduler.nowMs();
                 } else if (scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
@@ -1902,9 +4960,12 @@ public final class LocalVowifiController {
                 }
                 registeredSinceMs = 0L;
                 regState = RegistrationState.FAILED;
+                registrationStage = "stopped";
+                stageDetail = "";
                 imsRegistered = false;
                 voiceAvailable = false;
                 messagingAvailable = false;
+                permanentFailure = isPerm;
                 if (failureDetail.isEmpty()) {
                     if (dpdDead) failureDetail = "SWu tunnel DPD liveness lost";
                     else if (pcscfRebindNeeded) failureDetail = "Carrier P-CSCF changed; re-establishing tunnel";
@@ -1912,30 +4973,50 @@ public final class LocalVowifiController {
                     else failureDetail = "IMS registration lost (" + statusCode + ")";
                 }
                 long holdoffMs = parseRetryAfterHoldoffMs(st);
-                if (desiredRegistered && nextRetryAtMs == 0L) {
-                    scheduleReconnectLocked(holdoffMs);
+                String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
+                boolean nonRetryable = isPerm || isNonRetryableCode(statusCode, simIdentity);
+                commitCarrierOutcomeLocked(curCard, curKey, holdoffMs, isPerm, statusCode, failureDetail, sipStatusCode,
+                    nonRetryable, expectedAttemptId);
+                finalizedByPolicySave = holdoffMs > 0L || isPerm || expectedAttemptId > 0L;
+                if (!nonRetryable && desiredRegistered && nextRetryAtMs == 0L) {
+                    long effHoldoff = Math.max(holdoffMs, remainingCarrierHoldoffLocked(curCard, curKey));
+                    scheduleReconnectLocked(effHoldoff, readerEligible);
                 }
             } else if ("stopped".equalsIgnoreCase(stateStr)) {
                 cancelHealthTimerLocked();
                 registeredSinceMs = 0L;
                 if (!desiredRegistered) {
                     regState = RegistrationState.STOPPED;
+                    registrationStage = "stopped";
                 }
             } else {
                 regState = RegistrationState.REGISTERING;
+                if (tunnelReady && !"ims_registering".equals(registrationStage)) {
+                    registrationStage = "tunnel_up";
+                }
+            }
+            if (!finalizedByPolicySave && expectedAttemptId > 0L && finalizeCardKey != null && !finalizeCardKey.isEmpty()) {
+                boolean retainActive = (regState == RegistrationState.REGISTERED || regState == RegistrationState.REGISTERING);
+                finalizeAttemptWalLocked(finalizeCardKey, expectedAttemptId, retainActive);
             }
             String pendingId = st.optString("pending_incoming_call_id");
-            if (!pendingId.isEmpty() && activeCall == null && !callOperationInFlight && !isExternalCallBusy()
+            if (!pendingId.isEmpty() && activeCall == null && !callOperationInFlight && !endingUnknown && !isExternalCallBusy()
                     && (pendingIncoming == null || !pendingId.equals(pendingIncoming.callId))) {
                 pendingIncoming = new IncomingCall(pendingId, st.optString("pending_caller"), System.currentTimeMillis());
             }
+            refreshBusySnapshotLocked();
         }
         notifyListeners();
+        return true;
     }
 
-    private void recordCallHistoryLocked(String callId, String peer, String direction, String status, long startedAtMs) {
-        callHistory.add(0, new LocalCallRecord(callId, peer, direction, status, simIdentity.iccid, startedAtMs));
+    private LocalCallRecord recordCallHistoryLocked(String callId, String peer, String direction, String status, long startedAtMs) {
+        String cardId = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+        LocalCallRecord rec = new LocalCallRecord(callId, peer, direction, status, cardId, startedAtMs);
+        callHistory.add(0, rec);
         if (callHistory.size() > LocalHistoryStore.MAX_CALLS) callHistory.remove(callHistory.size() - 1);
+        return rec;
     }
 
     private void notifyListeners() {
