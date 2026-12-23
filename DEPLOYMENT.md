@@ -196,7 +196,17 @@ server {
 
 ---
 
-## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 / 2026-12-22 定向升级回执）
+## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 至 2026-12-23 定向升级回执）
+
+- **Windows 桌面端分阶段 SIM/蜂窝就绪引导与本机 VoWiFi 自动启动/生效修复定向升级回执（2026-12-23，客户端增量批次）**：
+  - 源码：`2e783c96b6f663441e0f7ae6f5d3e09779029eb1`（tree `eba52883ec303ba6a4a72981dcd7db0460f82f2c`；Hosted CI `go-runtime.yml` 运行 `51251391593` 12/12 全绿，覆盖 Linux Core 全量 `-race` 测试与 Windows GUI/bridge/auto-start/apply/stale-runtime 全部 21 组回归验证；固定独立 Codex 评审第 10 轮终审返回 `APPROVE`、`0` 残余项）。本批仅升级 Windows AMD64 客户端与本机 VoWiFi helper，Linux amd64 网关服务端保持 `1bc137130351` 零改动零重启，公开 `Latest` 发布基线仍为 `v2.3.0`。
+  - 定向部署校验产物 SHA-256（工作流 `51251391593`，`version=2.3.0` / `build=785` / `source_tree=clean`）：
+    - `MDD-Agent-Windows-amd64.tar.gz`：`4650cd4ac53ed8d44acac045ef3a876e450fe16e947f0e2d562983359f84e898`
+    - `mdd-agent.exe`：`b4549182f7e60d40887af16e6c71d50ed0acad58ff407d5c5b64c9e30004096c`
+    - `MDD Agent.exe`：`be5acfb4f439a2f98cb6d39c1c6a3f6390439b05ea9c8bbe8aebb9a7c03a4b31`
+    - `mdd-local-vowifi-helper.exe`：`dedb71c55d680b319e0d865d3f930eca1ded9f2a3ba36de3afff6e629f5fd180`
+  - **Windows AMD64 主机升级、本机 VoWiFi 自动启动实网 IMS 注册与分阶段引导实机核验（2026-12-23）**：通过 `install-windows-agent.ps1` 预检并升级至 `2e783c96b6f663441e0f7ae6f5d3e09779029eb1`（保留回滚指针指向 `76652be14bbf7d36536a50205810a60b8934d983`，全部 6 份用户既有配置与 DPAPI 加密状态文件在升级前后及实机运行后经 SHA-256 逐一核对字节级零改动）；`MDDAgent` 服务正常运行，实机复验 `mdd-local-vowifi-helper.exe -selftest-codecs` 4/4（`AMR-WB`/`AMR`/`PCMA`/`PCMU`）与 `mdd-agent.exe capabilities` 6/6 全部通过。在交互会话（Session 1）完成全链路实机核验：① 托盘最小化冷启动（`gui -minimized`）在 `0` 个 `msedgewebview2.exe` 子进程、`0` 个 UI 回环监听端口状态下，自动拉起本机 `mdd-local-vowifi-helper.exe` 并读取用户既有已绑定的代理出口与 15 位自定义 IMEI，完成 ePDG IPsec 隧道建链与运营商 IMS 注册（`SIP 200 OK`、`VoWiFi 已就绪`，并自动收到未读入站短信角标提示）；② `1280×860` 截屏视觉核验 `概览`（`可用通话/短信线路 1/1` 与 `SIM / 硬件就绪引导` 5 阶段全绿管线）、`读卡器与本地模式`（`独占模式自动启动 VoWiFi` 开关、5 阶段 VoWiFi 管线、当前生效代理+IMEI 摘要及 `保存并重连应用`/`仅保存绑定`/`立即重连`/`停止 VoWiFi` 操作组）与 `本地代理池 & 订阅 -> ICCID 绑定`（`在位状态 / VoWiFi` 实时显示 `VoWiFi 已就绪`、在位读卡器名称及内联 `重连` 操作）；③ 点击 `释放界面内存（退回托盘）` 后，`MDD Agent.exe` 常驻 Session 1 托盘且 `msedgewebview2.exe` 与 UI 回环监听端口双双归零，同时本机 `mdd-local-vowifi-helper.exe` 继续后台运行保持 VoWiFi 在线；全部临时暂存目录与计划任务均已清理。
+  - **边界声明**：本增量核验全程 `0` 通付费通话、`0` 条付费短信、`0` 次 eSIM profile 写/删/重放操作、`0` 次 Linux Core 重启，未修改或覆盖任何用户既有代理/IMEI/覆盖配置；Windows 独立本机 VoWiFi 实网运营商 IMS 注册已于本次核验通过，实体蜂窝 Modem 4 阶段实网驻网（该 Windows 主机未插物理蜂窝模块，已由单元测试与前端契约测试覆盖）、付费主叫/短信媒体链路及非 Windows 远端 Agent 升级仍在台账边界中单独跟踪。
 
 - **Windows 桌面端纯 Win32 托盘 + 按需 WebView2 重构与完整本地代理池定向升级回执（2026-12-22，客户端增量批次）**：
   - 源码：`76652be14bbf7d36536a50205810a60b8934d983`（tree `33d23d66f9bda79a23d81716ecba9fd78864267c`；Hosted CI `go-runtime.yml` 运行 `51041403085` 12/12 全绿，并在 `windows-latest` 强制开启 `MDD_REQUIRE_WEBVIEW2_LIFECYCLE_TEST=1` 实跑 WebView2 打开/释放/重开与桥接/全流程测试；固定独立 Codex 评审第 6 轮终审返回 `APPROVE`、`0` 残余项）。本批仅升级 Windows AMD64 客户端与本机 VoWiFi helper，Linux amd64 网关服务端保持 `1bc137130351` 零改动零重启，公开 `Latest` 发布基线仍为 `v2.3.0`。
