@@ -33,9 +33,15 @@ type fakeHelperClient struct {
 	akaGot         mobilevowifi.AKAResult
 	akaErr         error
 	unregisterDone chan struct{}
+	onRegister     func(context.Context, func(mobilevowifi.Event)) error
 }
 
 func (f *fakeHelperClient) Register(ctx context.Context) error {
+	if f.onRegister != nil {
+		if err := f.onRegister(ctx, f.cfg.OnEvent); err != nil {
+			return err
+		}
+	}
 	if len(f.akaRand) == 16 && len(f.akaAutn) == 16 && f.cfg.SIMAuth != nil {
 		res, err := f.cfg.SIMAuth.AuthenticateAKA("USIM", f.akaRand, f.akaAutn)
 		f.mu.Lock()
@@ -394,6 +400,131 @@ func TestHelperIPCResolveCarrierCompatRPC(t *testing.T) {
 	badMCCResp := mustReadControl(t, outR)
 	if badMCCResp.Type != "rpc_result" || badMCCResp.ID != "compat-bad-mcc" || badMCCResp.OK || badMCCResp.Error == "" {
 		t.Fatalf("expected error for malformed MCC 23a, got %+v", badMCCResp)
+	}
+
+	_ = inW.Close()
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("server Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("helper did not exit after EOF")
+	}
+}
+
+func TestHelperIPCStreamsIntermediateTunnelUpAndIMSRegisteringWhileRegisterBlocked(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	releaseIMS := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseIMS) }) }
+	t.Cleanup(func() {
+		release()
+		_ = inW.Close()
+		_ = outR.Close()
+	})
+
+	srv := newHelperServer(inR, outW, func(cfg mobilevowifi.Config) (vowifiClient, error) {
+		return &fakeHelperClient{
+			cfg:            cfg,
+			unregisterDone: make(chan struct{}),
+			onRegister: func(ctx context.Context, emit func(mobilevowifi.Event)) error {
+				if emit != nil {
+					emit(mobilevowifi.Event{
+						Kind:      mobilevowifi.EventRegistrationState,
+						State:     "registering",
+						Code:      "tunnel_up",
+						Detail:    "SWu 隧道已建立",
+						LocalIP:   "2001:db8::9",
+						PDNFamily: "v6",
+					})
+					emit(mobilevowifi.Event{
+						Kind:      mobilevowifi.EventRegistrationState,
+						State:     "registering",
+						Code:      "ims_registering",
+						Detail:    "正在向运营商发起 IMS SIP REGISTER…",
+						LocalIP:   "2001:db8::9",
+						PDNFamily: "v6",
+					})
+				}
+				select {
+				case <-releaseIMS:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return nil
+			},
+		}, nil
+	})
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.Run()
+		_ = outW.Close()
+	}()
+
+	readBounded := func() ipcEnvelope {
+		t.Helper()
+		type res struct {
+			env ipcEnvelope
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			for {
+				ft, payload, err := readFrame(outR)
+				if err != nil {
+					ch <- res{err: err}
+					return
+				}
+				if ft != FrameTypeControl {
+					continue
+				}
+				var env ipcEnvelope
+				if err := json.Unmarshal(payload, &env); err != nil {
+					ch <- res{err: err}
+					return
+				}
+				ch <- res{env: env}
+				return
+			}
+		}()
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Fatalf("readFrame failed: %v", r.err)
+			}
+			return r.env
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for helper IPC control frame")
+			return ipcEnvelope{}
+		}
+	}
+
+	paramsRaw, _ := json.Marshal(registerParams{IMSI: "234300000000001", IMEI: "353918051234567"})
+	mustSendControl(t, inW, ipcEnvelope{Type: "rpc", ID: "reg-stage", Method: "register", Params: paramsRaw})
+
+	// Both intermediate registration_state events MUST arrive BEFORE register RPC returns.
+	ev1 := readBounded()
+	if ev1.Type != "event" || ev1.Event == nil || ev1.Event.Kind != mobilevowifi.EventRegistrationState || ev1.Event.Code != "tunnel_up" || ev1.Event.LocalIP != "2001:db8::9" || ev1.Event.PDNFamily != "v6" {
+		t.Fatalf("expected tunnel_up event while Register blocked, got %+v", ev1)
+	}
+	ev2 := readBounded()
+	if ev2.Type != "event" || ev2.Event == nil || ev2.Event.Kind != mobilevowifi.EventRegistrationState || ev2.Event.Code != "ims_registering" {
+		t.Fatalf("expected ims_registering event while Register blocked, got %+v", ev2)
+	}
+
+	release()
+	gotReg := false
+	for !gotReg {
+		env := readBounded()
+		if env.Type == "rpc_result" && env.ID == "reg-stage" {
+			if !env.OK {
+				t.Fatalf("register rpc failed: %+v", env)
+			}
+			gotReg = true
+		}
 	}
 
 	_ = inW.Close()

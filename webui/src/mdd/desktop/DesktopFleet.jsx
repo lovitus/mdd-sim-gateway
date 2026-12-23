@@ -1,6 +1,8 @@
 import React, { useState } from 'react'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { humanizeCoreBlockedSummary } from './cardLifecycle.js'
+import { LocalModemGuide } from './DesktopCardGuide.jsx'
 
 export default function DesktopFleet({ state, bridge, notify }) {
   const coreAuth = Boolean(state?.core?.authenticated)
@@ -117,33 +119,26 @@ export default function DesktopFleet({ state, bridge, notify }) {
           {dg.borrow_active && <span className="dt-pill warn">存在受控数据租借</span>}
         </div>
         {modems.length > 0 && (
-          <div className="dt-table-wrap">
-            <table className="dt-table">
-              <thead>
-                <tr>
-                  <th>本机调制解调器</th>
-                  <th>模式</th>
-                  <th>WFP 隔离</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {modems.map(m => (
-                  <tr key={m.equipment_id}>
-                    <td className="mono">{m.equipment_id}</td>
-                    <td>{m.raw_source_active ? 'USB/IP Raw 透传' : (m.mode || 'adapted')}</td>
-                    <td>{m.data_guard?.wfp_enforced ? 'WFP 已强制' : '未启用'}</td>
-                    <td style={{ textAlign: 'right' }}>
-                      {m.raw_source_active && (
-                        <button type="button" className="btn btn-danger-outline" style={{ padding: '4px 9px', fontSize: 12 }} onClick={() => releaseRawModem(m)}>
-                          释放 USB/IP 透传
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="dt-stack">
+            {modems.map(m => (
+              <LocalModemGuide
+                key={m.equipment_id}
+                modem={m}
+                busy={busy}
+                onReleaseRaw={releaseRawModem}
+                onReconcileWFP={async () => {
+                  setBusy(true)
+                  try {
+                    await bridge.request('/fleet/data-guard/reconcile', { body: {} })
+                    notify?.('已重新核验并加固本机 WFP 4G 隔离规则')
+                  } catch (err) {
+                    notify?.(err.message, 'error')
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+              />
+            ))}
           </div>
         )}
       </div>
@@ -192,7 +187,7 @@ export default function DesktopFleet({ state, bridge, notify }) {
                       <div className="dt-row" style={{ gap: 5 }}>
                         <span className={`dt-pill ${l.vowifi_ready ? 'ok' : ''}`}>VoWiFi {l.vowifi_ready ? '就绪' : '未就绪'}</span>
                         {l.cellular_call && <span className="dt-pill ok">4G 通话</span>}
-                        {l.blocked_summary && <span className="dt-pill warn">{l.blocked_summary}</span>}
+                        {l.blocked_summary && <span className="dt-pill warn">{humanizeCoreBlockedSummary(l.blocked_summary)}</span>}
                       </div>
                     </td>
                     <td style={{ textAlign: 'right' }}>

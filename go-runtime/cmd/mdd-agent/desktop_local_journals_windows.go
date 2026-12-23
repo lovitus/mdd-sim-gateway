@@ -195,15 +195,16 @@ func (s *dpapiLocalJournalsStore) Snapshot() ([]providermessages.Record, []callh
 		append([]callhistory.Record(nil), s.state.Calls...), nil
 }
 
-func (s *dpapiLocalJournalsStore) UpsertMessage(rec providermessages.Record) error {
-	if s == nil {
-		return errors.New("local comms journal store unavailable")
+func cloneJournalState(st localCommsJournalState) localCommsJournalState {
+	return localCommsJournalState{
+		SchemaVersion: st.SchemaVersion,
+		Messages:      append([]providermessages.Record(nil), st.Messages...),
+		Calls:         append([]callhistory.Record(nil), st.Calls...),
+		SMSIntents:    append([]localSMSIntent(nil), st.SMSIntents...),
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ensureLoadedLocked(); err != nil {
-		return err
-	}
+}
+
+func (s *dpapiLocalJournalsStore) applyMessageLocked(rec providermessages.Record) {
 	if rec.ObservedAt.IsZero() {
 		rec.ObservedAt = time.Now().UTC()
 	}
@@ -223,7 +224,68 @@ func (s *dpapiLocalJournalsStore) UpsertMessage(rec providermessages.Record) err
 	if len(s.state.Messages) > maxLocalJournalMessages {
 		s.state.Messages = s.state.Messages[:maxLocalJournalMessages]
 	}
-	return s.commitLocked()
+}
+
+func (s *dpapiLocalJournalsStore) applySMSIntentLocked(intent localSMSIntent) {
+	now := time.Now().UTC()
+	if intent.CreatedAt.IsZero() {
+		intent.CreatedAt = now
+	}
+	intent.UpdatedAt = now
+	replaced := false
+	for i := range s.state.SMSIntents {
+		if s.state.SMSIntents[i].OperationID == intent.OperationID {
+			if !s.state.SMSIntents[i].CreatedAt.IsZero() {
+				intent.CreatedAt = s.state.SMSIntents[i].CreatedAt
+			}
+			s.state.SMSIntents[i] = intent
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.state.SMSIntents = append(s.state.SMSIntents, intent)
+	}
+	// B3: Keep ALL unresolved (dispatched_uncertain) paid SMS intents outside
+	// terminal-history recency eviction so later sends can never push unresolved
+	// intents out of duplicate-confirmation protection!
+	unresolved := make([]localSMSIntent, 0)
+	terminal := make([]localSMSIntent, 0, len(s.state.SMSIntents))
+	for _, it := range s.state.SMSIntents {
+		if it.State == "dispatched_uncertain" {
+			unresolved = append(unresolved, it)
+		} else {
+			terminal = append(terminal, it)
+		}
+	}
+	sort.Slice(unresolved, func(i, j int) bool {
+		return unresolved[i].UpdatedAt.After(unresolved[j].UpdatedAt)
+	})
+	sort.Slice(terminal, func(i, j int) bool {
+		return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
+	})
+	if len(terminal) > maxLocalJournalMessages {
+		terminal = terminal[:maxLocalJournalMessages]
+	}
+	s.state.SMSIntents = append(unresolved, terminal...)
+}
+
+func (s *dpapiLocalJournalsStore) UpsertMessage(rec providermessages.Record) error {
+	if s == nil {
+		return errors.New("local comms journal store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return err
+	}
+	prev := cloneJournalState(s.state)
+	s.applyMessageLocked(rec)
+	if err := s.commitLocked(); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
 }
 
 func (s *dpapiLocalJournalsStore) UpdateMessageDelivery(messageID, state, detail string) error {
@@ -298,48 +360,35 @@ func (s *dpapiLocalJournalsStore) UpsertSMSIntent(intent localSMSIntent) error {
 	if err := s.ensureLoadedLocked(); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
-	if intent.CreatedAt.IsZero() {
-		intent.CreatedAt = now
+	prev := cloneJournalState(s.state)
+	s.applySMSIntentLocked(intent)
+	if err := s.commitLocked(); err != nil {
+		s.state = prev
+		return err
 	}
-	intent.UpdatedAt = now
-	replaced := false
-	for i := range s.state.SMSIntents {
-		if s.state.SMSIntents[i].OperationID == intent.OperationID {
-			if !s.state.SMSIntents[i].CreatedAt.IsZero() {
-				intent.CreatedAt = s.state.SMSIntents[i].CreatedAt
-			}
-			s.state.SMSIntents[i] = intent
-			replaced = true
-			break
-		}
+	return nil
+}
+
+// UpsertSMSIntentAndMessage atomically commits both the SMS intent transition
+// and its corresponding message record in a single DPAPI write, rolling back
+// in-memory state if persistence fails.
+func (s *dpapiLocalJournalsStore) UpsertSMSIntentAndMessage(intent localSMSIntent, rec providermessages.Record) error {
+	if s == nil {
+		return errors.New("local comms journal store unavailable")
 	}
-	if !replaced {
-		s.state.SMSIntents = append(s.state.SMSIntents, intent)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return err
 	}
-	// B3: Keep ALL unresolved (dispatched_uncertain) paid SMS intents outside
-	// terminal-history recency eviction so later sends can never push unresolved
-	// intents out of duplicate-confirmation protection!
-	unresolved := make([]localSMSIntent, 0)
-	terminal := make([]localSMSIntent, 0, len(s.state.SMSIntents))
-	for _, it := range s.state.SMSIntents {
-		if it.State == "dispatched_uncertain" {
-			unresolved = append(unresolved, it)
-		} else {
-			terminal = append(terminal, it)
-		}
+	prev := cloneJournalState(s.state)
+	s.applySMSIntentLocked(intent)
+	s.applyMessageLocked(rec)
+	if err := s.commitLocked(); err != nil {
+		s.state = prev
+		return err
 	}
-	sort.Slice(unresolved, func(i, j int) bool {
-		return unresolved[i].UpdatedAt.After(unresolved[j].UpdatedAt)
-	})
-	sort.Slice(terminal, func(i, j int) bool {
-		return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
-	})
-	if len(terminal) > maxLocalJournalMessages {
-		terminal = terminal[:maxLocalJournalMessages]
-	}
-	s.state.SMSIntents = append(unresolved, terminal...)
-	return s.commitLocked()
+	return nil
 }
 
 func (s *dpapiLocalJournalsStore) FindSMSIntentByComposeID(composeOpID string) (*localSMSIntent, error) {

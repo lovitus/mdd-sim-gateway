@@ -3,19 +3,26 @@
 package swuruntime
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/boa-z/vowifi-go/engine/swu/ikev2"
 	"github.com/boa-z/vowifi-go/runtimehost"
 	"github.com/boa-z/vowifi-go/runtimehost/identity"
+	"github.com/boa-z/vowifi-go/runtimehost/messaging"
 	"github.com/boa-z/vowifi-go/runtimehost/voicehost"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/imsinbound"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/provider"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/internal/usernet"
 )
 
 func TestPrepareIdentityEnforcesFullIMSIdentityAndAKAPreference(t *testing.T) {
@@ -130,5 +137,198 @@ func TestApplyCarrierSIPDefaultsAndParseCodec(t *testing.T) {
 	health := ComputeRuntimeHealth(nil, runtimehost.IMSRegistrationResult{Registered: true, StatusCode: 200, ExpiresAt: time.Now().Add(time.Hour)}, true)
 	if health.IMSRegistered {
 		t.Fatal("ComputeRuntimeHealth should clear IMSRegistered when rebindPending=true")
+	}
+}
+
+type testMemPacketPipe struct {
+	tx     chan []byte
+	rx     chan []byte
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newTestPacketPipePair() (*testMemPacketPipe, *testMemPacketPipe) {
+	aToB := make(chan []byte, 64)
+	bToA := make(chan []byte, 64)
+	return &testMemPacketPipe{tx: aToB, rx: bToA, closed: make(chan struct{})},
+		&testMemPacketPipe{tx: bToA, rx: aToB, closed: make(chan struct{})}
+}
+
+func (p *testMemPacketPipe) Send(ctx context.Context, pkt []byte) error {
+	cp := append([]byte(nil), pkt...)
+	select {
+	case p.tx <- cp:
+		return nil
+	case <-p.closed:
+		return errors.New("pipe closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *testMemPacketPipe) Receive(ctx context.Context) ([]byte, error) {
+	select {
+	case pkt := <-p.rx:
+		return pkt, nil
+	case <-p.closed:
+		return nil, errors.New("pipe closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (p *testMemPacketPipe) Close(context.Context) error {
+	p.once.Do(func() { close(p.closed) })
+	return nil
+}
+
+func TestEstablishIMSOverTunnelEmitsTunnelUpAndIMSRegisteringWhileSIPPaused(t *testing.T) {
+	uePipe, pcscfPipe := newTestPacketPipePair()
+	defer func() { _ = uePipe.Close(context.Background()) }()
+	defer func() { _ = pcscfPipe.Close(context.Background()) }()
+
+	pcscfStack, err := usernet.Open(context.Background(), pcscfPipe, usernet.Config{
+		Addresses: []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+		MTU:       1280,
+	})
+	if err != nil {
+		t.Fatalf("open pcscfStack: %v", err)
+	}
+	defer func() { _ = pcscfStack.Close(context.Background()) }()
+
+	ln, err := pcscfStack.Listen(context.Background(), "tcp6", "[2001:db8::1]:5060")
+	if err != nil {
+		t.Fatalf("pcscf listen: %v", err)
+	}
+	defer ln.Close()
+
+	sipResult := make(chan error, 1)
+	releaseSIP := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseSIP) }) })
+
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			sipResult <- fmt.Errorf("accept SIP connection: %w", aErr)
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+		n, rErr := conn.Read(buf)
+		if rErr != nil {
+			sipResult <- fmt.Errorf("read SIP REGISTER: %w", rErr)
+			return
+		}
+		if !bytes.Contains(buf[:n], []byte("REGISTER ")) {
+			sipResult <- fmt.Errorf("expected SIP REGISTER request, got %q", string(buf[:min(n, 80)]))
+			return
+		}
+		sipResult <- nil
+		<-releaseSIP
+	}()
+
+	prepared, err := PrepareIdentity(IdentityConfig{
+		DeviceID: "dev-stage",
+		Profile:  identity.Profile{IMSI: "234300000000001", MCC: "234", MNC: "30", IMEI: "358240056438096"},
+		PCSCF:    []string{"2001:db8::1"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareIdentity: %v", err)
+	}
+
+	type stageHit struct {
+		stage, ip, fam string
+	}
+	stageCh := make(chan stageHit, 8)
+	regCtx, regCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer regCancel()
+
+	doneCh := make(chan *SessionError, 1)
+	go func() {
+		_, sErr := establishIMSOverTunnel(
+			regCtx,
+			SessionConfig{
+				LineID:          "line-1",
+				DeviceID:        "dev-stage",
+				TraceID:         "trace-stage",
+				Prepared:        prepared,
+				Profile:         prepared.Profile,
+				EffectiveFamily: "v6",
+				SIPNetwork:      "tcp",
+				SIPServer:       "[2001:db8::1]:5060",
+				SIPTimeout:      8 * time.Second,
+				SIPExpires:      600,
+				CloseTimeout:    time.Second,
+				MTU:             1280,
+				CreateMessaging: func(imsi string) (*messaging.Service, *imsinbound.MessageTracker, *imsinbound.Handler, error) {
+					return messaging.NewService("dev-stage", imsi, nil, nil), nil, nil, nil
+				},
+				OnStage: func(stage, localIP, pdnFamily string) {
+					stageCh <- stageHit{stage: stage, ip: localIP, fam: pdnFamily}
+				},
+			},
+			uePipe,
+			nil,
+			provider.Info{
+				EPDGAddress:  "2001:db8::99",
+				LocalInnerIP: "2001:db8::2",
+				DNSServers:   []string{"2001:db8::53"},
+				PCSCFServers: []string{"2001:db8::1"},
+			},
+			netip.MustParseAddr("2001:db8::2"),
+			[]netip.Addr{netip.MustParseAddr("2001:db8::53")},
+			prepared,
+			nil,
+			nil,
+			"ims",
+		)
+		doneCh <- sErr
+	}()
+
+	readStage := func(want string) stageHit {
+		t.Helper()
+		select {
+		case hit := <-stageCh:
+			if hit.stage != want {
+				t.Fatalf("got stage %q, want %q", hit.stage, want)
+			}
+			return hit
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for stage %q while SIP REGISTER paused", want)
+			return stageHit{}
+		}
+	}
+
+	s1 := readStage("tunnel_up")
+	if s1.ip != "2001:db8::2" || s1.fam != "v6" {
+		t.Fatalf("unexpected tunnel_up metadata: %+v", s1)
+	}
+	s2 := readStage("ims_registering")
+	if s2.ip != "2001:db8::2" || s2.fam != "v6" {
+		t.Fatalf("unexpected ims_registering metadata: %+v", s2)
+	}
+	select {
+	case err := <-sipResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("real IMS registrar never sent REGISTER over userspace stack")
+	}
+	// Prove registration is still pending when both intermediate stages and REGISTER arrived.
+	select {
+	case sErr := <-doneCh:
+		t.Fatalf("establishIMSOverTunnel finished before paused SIP listener released: %v", sErr)
+	default:
+	}
+
+	regCancel()
+	releaseOnce.Do(func() { close(releaseSIP) })
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("establishIMSOverTunnel did not exit after cancellation")
 	}
 }

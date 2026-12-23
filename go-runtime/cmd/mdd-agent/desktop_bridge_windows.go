@@ -709,10 +709,12 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 
 	case "/readers/vowifi/overrides":
 		var req struct {
-			CardICCID    string                      `json:"card_iccid"`
-			Overrides    localVoWiFiCarrierOverrides `json:"overrides"`
-			AutoRegister *bool                       `json:"auto_register,omitempty"`
-			DeleteCard   bool                        `json:"delete_card,omitempty"`
+			CardICCID    string                           `json:"card_iccid"`
+			Overrides    localVoWiFiCarrierOverridesPatch `json:"overrides"`
+			AutoRegister *bool                            `json:"auto_register,omitempty"`
+			DeleteCard   bool                             `json:"delete_card,omitempty"`
+			ApplyReader  string                           `json:"apply_reader,omitempty"`
+			ApplyRunning bool                             `json:"apply_running,omitempty"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -722,14 +724,34 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		if req.DeleteCard {
 			err = b.core.vowifiOverrides.DeleteCardOverride(req.CardICCID)
 		} else {
-			err = b.core.vowifiOverrides.Save(req.CardICCID, req.Overrides, req.AutoRegister)
+			err = b.core.vowifiOverrides.Patch(req.CardICCID, req.Overrides, req.AutoRegister)
 		}
 		if err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "overrides_save_failed", err.Error())
 			return
 		}
+		applyWarning := ""
+		applied := false
+		if req.AutoRegister != nil && *req.AutoRegister {
+			b.core.MaybeAutoStartLocalReaders(true)
+		}
+		cardICCID := strings.TrimSpace(req.CardICCID)
+		applyReader := strings.TrimSpace(req.ApplyReader)
+		if cardICCID != "" && (req.ApplyRunning || applyReader != "") {
+			applied, applyWarning = b.core.ApplyLocalVoWiFiConfig(cardICCID, applyReader, false)
+		} else if cardICCID == "" && req.ApplyRunning {
+			count, warns := b.core.ApplyDefaultVoWiFiOverridesToRunning()
+			applied = count > 0
+			applyWarning = strings.Join(warns, "; ")
+		} else if applyReader != "" {
+			applied, applyWarning = b.core.ApplyLocalVoWiFiConfig(cardICCID, applyReader, false)
+		}
 		b.core.scheduleRender()
-		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
+		respObj := map[string]any{"ok": true, "applied": applied, "state": b.core.BuildSnapshot()}
+		if applyWarning != "" {
+			respObj["apply_warning"] = applyWarning
+		}
+		writeBridgeJSON(w, http.StatusOK, respObj)
 
 	// --- Local Proxy Pool (Profiles, Batch Import, Subscriptions, Batch Probe, ICCID Bindings) ---
 	case "/proxypool/profile":
@@ -903,10 +925,12 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		var req struct {
-			CardID        string `json:"card_id"`
-			IMEI          string `json:"imei"`
-			ProxyID       string `json:"proxy_id"`
-			ApplyReader   string `json:"apply_reader,omitempty"`
+			CardID         string `json:"card_id"`
+			IMEI           string `json:"imei"`
+			ProxyID        string `json:"proxy_id"`
+			ApplyReader    string `json:"apply_reader,omitempty"`
+			StartIfStopped bool   `json:"start_if_stopped,omitempty"`
+			SkipApply      bool   `json:"skip_apply,omitempty"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -916,12 +940,17 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "binding_save_failed", err.Error())
 			return
 		}
-		if strings.TrimSpace(req.ApplyReader) != "" {
-			// If a local VoWiFi session is currently active for this reader, reconnect so the new binding takes effect.
-			_ = b.core.ReconnectLocalVoWiFi(req.ApplyReader)
+		applyWarning := ""
+		applied := false
+		if !req.SkipApply {
+			applied, applyWarning = b.core.ApplyLocalVoWiFiConfig(req.CardID, req.ApplyReader, req.StartIfStopped)
 		}
 		b.core.scheduleRender()
-		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
+		respObj := map[string]any{"ok": true, "applied": applied, "state": b.core.BuildSnapshot()}
+		if applyWarning != "" {
+			respObj["apply_warning"] = applyWarning
+		}
+		writeBridgeJSON(w, http.StatusOK, respObj)
 
 	case "/proxypool/generate-imei":
 		imei, err := clientproxy.GenerateValidIMEI()

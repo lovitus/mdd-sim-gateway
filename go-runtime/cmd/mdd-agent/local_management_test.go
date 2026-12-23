@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/adminauth"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 )
 
@@ -291,4 +292,189 @@ func TestLocalManagementBuildVersionAndDiagnostics(t *testing.T) {
 	if !strings.Contains(body, "****1234") || !strings.Contains(body, "****9876") {
 		t.Fatalf("/v1/local/diagnostics missing suffix-masked entries: %s", body)
 	}
+}
+
+func TestLocalStatusExportsCellularReadinessWithoutSecrets(t *testing.T) {
+	settings := testConfig(t)
+	settings.configPath = filepath.Join(t.TempDir(), "agent.json")
+	settings.Agent.PINs = map[string]string{"8944300000000000123": "918273"}
+	if err := saveConfig(settings.configPath, settings); err != nil {
+		t.Fatal(err)
+	}
+	sig := uint32(72)
+
+	t.Run("operational readiness and healthy WFP guard", func(t *testing.T) {
+		handler := &localManagementHandler{
+			settings:       settings,
+			session:        strings.Repeat("f", 32),
+			slots:          make(chan struct{}, 4),
+			authorize:      func() error { return nil },
+			enableLocalOps: true,
+			ops: localManagementOps{
+				dataGuardStatus: func(context.Context) (localDataGuardStatus, error) {
+					return localDataGuardStatus{
+						WFPEnforced:      true,
+						QuarantineActive: true,
+						InterfaceLUID:    "0x0001000000000001",
+					}, nil
+				},
+				topology: func(context.Context) (agentlink.TopologySnapshot, error) {
+					return agentlink.TopologySnapshot{
+						ReaderCondition: agentlink.ReaderReady,
+						Readers:         []agentlink.ReaderFact{},
+						ModemCondition:  agentlink.ModemReady,
+						Modems: []agentlink.ModemFact{
+							{
+								AttachmentID: "mbn-1",
+								EquipmentID:  "359900012345678",
+								Condition:    string(agentlink.ModemReady),
+								Detail:       "",
+								Capabilities: agentlink.ModemCapabilities{
+									SMSReceive: true,
+									SMSSend:    true,
+								},
+								AT: agentlink.ModemATControlFact{
+									State:          "ready",
+									Port:           "COM3",
+									CallSignalling: true,
+									SMS:            false, // MBN capability only; AT SMS disabled -> SMSReady must be false
+								},
+								SIM: agentlink.ModemSIMFact{
+									State:             "ready",
+									SessionGeneration: "sim-gen-1",
+									ICCID:             "8944300000000000123",
+									PINState:          "not_required",
+									PINConfigured:     true,
+								},
+								Network: agentlink.ModemNetworkFact{
+									Registration:  "home",
+									OperatorID:    "23430",
+									OperatorName:  "EE",
+									SignalPercent: &sig,
+									SoftwareRadio: "on",
+									HardwareRadio: "on",
+									Data:          "disconnected",
+									APN:           "ims",
+									DataGuard:     "protected",
+								},
+							},
+						},
+					}, nil
+				},
+			},
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/local/status", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/local/status status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		raw := rec.Body.String()
+		for _, secret := range []string{"918273", settings.Agent.ServerToken, settings.Control.Token} {
+			if secret != "" && strings.Contains(raw, secret) {
+				t.Fatalf("/v1/local/status leaked secret %q", secret)
+			}
+		}
+		var resp localStatusResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode localStatusResponse: %v", err)
+		}
+		if len(resp.Modems) != 1 {
+			t.Fatalf("expected 1 modem, got %d", len(resp.Modems))
+		}
+		m := resp.Modems[0]
+		if m.Condition != "ready" || m.CardID != "8944300000000000123" || m.SIMState != "ready" || m.PINState != "not_required" {
+			t.Fatalf("unexpected SIM/condition fields: %+v", m)
+		}
+		if m.Registration != "home" || m.OperatorID != "23430" || m.OperatorName != "EE" {
+			t.Fatalf("unexpected registration fields: %+v", m)
+		}
+		if m.SignalPercent == nil || *m.SignalPercent != 72 {
+			t.Fatalf("expected SignalPercent=72, got %v", m.SignalPercent)
+		}
+		if m.SoftwareRadio != "on" || m.HardwareRadio != "on" || m.DataState != "disconnected" || m.APN != "ims" {
+			t.Fatalf("unexpected radio/data fields: %+v", m)
+		}
+		if !m.VoiceReady || m.SMSReady || !m.SMSCapable {
+			t.Fatalf("expected VoiceReady=true SMSReady=false SMSCapable=true when AT.SMS=false, got %+v", m)
+		}
+		if !m.DataGuard.WFPEnforced || !m.DataGuard.QuarantineActive || m.DataGuard.LastError != "" {
+			t.Fatalf("expected healthy WFP guard, got %+v", m.DataGuard)
+		}
+	})
+
+	t.Run("failed live guard read cannot be masked by cached protected topology", func(t *testing.T) {
+		handler := &localManagementHandler{
+			settings:       settings,
+			session:        strings.Repeat("f", 32),
+			slots:          make(chan struct{}, 4),
+			authorize:      func() error { return nil },
+			enableLocalOps: true,
+			ops: localManagementOps{
+				dataGuardStatus: func(context.Context) (localDataGuardStatus, error) {
+					return localDataGuardStatus{
+						WFPEnforced:      false,
+						QuarantineActive: false,
+						LastError:        "wfp_probe_failed",
+					}, errors.New("wfp_probe_failed")
+				},
+				topology: func(context.Context) (agentlink.TopologySnapshot, error) {
+					return agentlink.TopologySnapshot{
+						ReaderCondition: agentlink.ReaderReady,
+						Readers:         []agentlink.ReaderFact{},
+						ModemCondition:  agentlink.ModemReady,
+						Modems: []agentlink.ModemFact{
+							{
+								AttachmentID: "mbn-1",
+								EquipmentID:  "359900012345678",
+								Condition:    string(agentlink.ModemReady),
+								AT: agentlink.ModemATControlFact{
+									State:          "ready",
+									Port:           "COM3",
+									CallSignalling: true,
+									SMS:            true,
+								},
+								SIM: agentlink.ModemSIMFact{
+									State:             "ready",
+									SessionGeneration: "sim-gen-1",
+									ICCID:             "8944300000000000123",
+									PINState:          "not_required",
+								},
+								Network: agentlink.ModemNetworkFact{
+									Registration:  "home",
+									OperatorName:  "EE",
+									SignalPercent: &sig,
+									SoftwareRadio: "on",
+									HardwareRadio: "on",
+									Data:          "disconnected",
+									DataGuard:     "protected", // stale cached topology must not mask live guardErr
+								},
+							},
+						},
+					}, nil
+				},
+			},
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v1/local/status", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/local/status status=%d", rec.Code)
+		}
+		var resp localStatusResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Modems) != 1 {
+			t.Fatalf("expected 1 modem, got %d", len(resp.Modems))
+		}
+		m := resp.Modems[0]
+		if !m.SMSReady {
+			t.Fatalf("expected SMSReady=true when AT.State=ready && AT.SMS=true && SessionGeneration!=empty, got %+v", m)
+		}
+		if m.DataGuard.WFPEnforced || m.DataGuard.QuarantineActive || m.DataGuard.LastError == "" {
+			t.Fatalf("stale topology masked failed live WFP guard: %+v", m.DataGuard)
+		}
+	})
 }

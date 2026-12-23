@@ -1,17 +1,33 @@
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { LocalReaderGuide } from './DesktopCardGuide.jsx'
 
-function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, notify, onNavigateProxyPool }) {
+function LocalReaderCard({
+  reader,
+  proxyPool,
+  core,
+  lines,
+  proxyOptions,
+  presetDefaultIMEI,
+  bridge,
+  notify,
+  onNavigate,
+  onOpenLogin,
+  onNavigateProxyPool,
+  onRescan,
+}) {
   const isLocal = String(reader.sharing_mode || '').toLowerCase() === 'local'
   const cardID = reader.effective_card_id || ''
+  const isStopped = !reader.vowifi_state || reader.vowifi_state === 'stopped'
 
   const [proxyDraft, setProxyDraft] = useState(reader.bound_proxy_id || 'direct')
   const [imeiDraft, setImeiDraft] = useState(reader.bound_imei || reader.effective_imei || presetDefaultIMEI || '')
   const [pinDraft, setPinDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [dirtyCard, setDirtyCard] = useState('')
+  const pinInputRef = useRef(null)
 
   // Sync defaults cleanly when switching cards without clobbering active typing
   if (cardID && dirtyCard !== cardID) {
@@ -33,7 +49,7 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
     }
   }
 
-  async function saveInlineBinding(applyReconnect) {
+  async function saveInlineBinding(applyAction) {
     if (!cardID) {
       notify?.('未识别到 SIM ICCID，请先点击“读取 SIM 身份”', 'error')
       return
@@ -41,17 +57,70 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
     const cleanIMEI = imeiDraft.trim()
     setBusy(true)
     try {
-      await bridge.request('/proxypool/binding', {
+      const res = await bridge.request('/proxypool/binding', {
         body: {
           card_id: cardID,
           imei: cleanIMEI === presetDefaultIMEI ? '' : cleanIMEI,
           proxy_id: proxyDraft || 'direct',
-          apply_reader: applyReconnect && reader.vowifi_state && reader.vowifi_state !== 'stopped' ? reader.reader_name : '',
+          apply_reader: applyAction ? reader.reader_name : '',
+          start_if_stopped: Boolean(applyAction && isStopped),
+          skip_apply: !applyAction,
         },
       })
-      notify?.(applyReconnect ? '已保存 ICCID 代理出口与 15 位 IMEI 并触发应用' : '已保存 ICCID 代理出口与 15 位 IMEI')
+      if (res?.apply_warning) {
+        notify?.(`绑定已保存，但未能立即应用 VoWiFi：${res.apply_warning}`, 'error')
+      } else if (applyAction) {
+        notify?.(isStopped ? '已保存 ICCID 代理与 IMEI，正在启动本机 VoWiFi…' : '已保存 ICCID 代理与 IMEI，正在触发 VoWiFi 重连…')
+      } else {
+        notify?.('已保存 ICCID 代理出口与 15 位 IMEI')
+      }
     } catch (err) {
       notify?.(err.message || '保存绑定失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleGuideAction(actionId) {
+    if (!actionId) return
+    if (actionId === 'go_calls') {
+      onNavigate?.('calls')
+      return
+    }
+    if (actionId === 'open_proxypool') {
+      onNavigateProxyPool?.()
+      return
+    }
+    if (actionId === 'open_login') {
+      onOpenLogin?.()
+      return
+    }
+    if (actionId === 'unlock_pin') {
+      pinInputRef.current?.focus()
+      return
+    }
+    if (actionId === 'rescan') {
+      onRescan?.()
+      return
+    }
+    if (actionId === 'switch_local') {
+      await switchMode('local')
+      return
+    }
+    setBusy(true)
+    try {
+      if (actionId === 'start_vowifi') {
+        await bridge.request('/readers/vowifi/start', { body: { reader_name: reader.reader_name } })
+        notify?.(`正在为 ${reader.reader_name} 启动本机 VoWiFi…`)
+      } else if (actionId === 'reconnect_vowifi') {
+        await bridge.request('/readers/vowifi/reconnect', { body: { reader_name: reader.reader_name } })
+        notify?.('已触发本机 VoWiFi 立即重连')
+      } else if (actionId === 'read_sim') {
+        await bridge.request('/readers/sim-identity', { body: { reader_name: reader.reader_name } })
+        notify?.('已刷新本机 SIM 身份')
+      }
+    } catch (err) {
+      notify?.(err.message || '操作失败', 'error')
     } finally {
       setBusy(false)
     }
@@ -92,8 +161,8 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
               {reader.card_present ? '已插卡' : '未插卡'}
             </span>
             {isLocal && reader.vowifi_state && (
-              <span className={`dt-pill ${reader.vowifi_state === 'registered' ? 'ok' : reader.vowifi_state === 'permanent_failed' ? 'err' : 'warn'}`}>
-                本机 VoWiFi: {reader.vowifi_state}
+              <span className={`dt-pill ${reader.vowifi_state === 'registered' ? 'ok' : (reader.vowifi_state === 'permanent_failed' || reader.vowifi_code === 'stale_runtime_switching') ? 'err' : 'warn'}`}>
+                本机 VoWiFi: {reader.vowifi_code === 'stale_runtime_switching' ? '旧卡会话释放中/受阻' : reader.vowifi_state}
               </span>
             )}
           </div>
@@ -120,6 +189,15 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
           </button>
         </div>
       </div>
+
+      <LocalReaderGuide
+        reader={reader}
+        proxyPool={proxyPool}
+        core={core}
+        lines={lines}
+        busy={busy}
+        onAction={handleGuideAction}
+      />
 
       {isLocal && (
         <div className="dt-local-config-box">
@@ -154,6 +232,7 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
           {reader.observed_pin_state === 'pin_required' && (
             <div className="dt-row">
               <input
+                ref={pinInputRef}
                 type="password"
                 style={{ maxWidth: 200 }}
                 value={pinDraft}
@@ -211,16 +290,19 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
             </div>
             <div className="dt-row" style={{ gap: 6 }}>
               <button type="button" className="btn btn-primary" disabled={busy || !cardID} onClick={() => saveInlineBinding(true)}>
-                保存并应用
+                {isStopped ? '保存并启动 VoWiFi' : '保存并重连应用'}
               </button>
-              {(!reader.vowifi_state || reader.vowifi_state === 'stopped') ? (
+              <button type="button" className="btn btn-ghost" disabled={busy || !cardID} onClick={() => saveInlineBinding(false)}>
+                仅保存绑定
+              </button>
+              {isStopped ? (
                 <button
                   type="button"
                   className="btn btn-ghost"
                   disabled={busy || !reader.card_present}
-                  onClick={() => bridge.request('/readers/vowifi/start', { body: { reader_name: reader.reader_name } }).catch(e => notify?.(e.message, 'error'))}
+                  onClick={() => handleGuideAction('start_vowifi')}
                 >
-                  启动本机 VoWiFi
+                  直接启动 VoWiFi
                 </button>
               ) : (
                 <>
@@ -228,7 +310,7 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
                     type="button"
                     className="btn btn-ghost"
                     disabled={busy}
-                    onClick={() => bridge.request('/readers/vowifi/reconnect', { body: { reader_name: reader.reader_name } }).catch(e => notify?.(e.message, 'error'))}
+                    onClick={() => handleGuideAction('reconnect_vowifi')}
                   >
                     立即重连
                   </button>
@@ -236,7 +318,7 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
                     type="button"
                     className="btn btn-danger-outline"
                     disabled={busy}
-                    onClick={() => bridge.request('/readers/vowifi/stop', { body: { reader_name: reader.reader_name } }).catch(e => notify?.(e.message, 'error'))}
+                    onClick={() => bridge.request('/readers/vowifi/stop', { body: { reader_name: reader.reader_name } }).then(() => notify?.('已停止本机 VoWiFi')).catch(e => notify?.(e.message, 'error'))}
                   >
                     停止 VoWiFi
                   </button>
@@ -254,10 +336,12 @@ function LocalReaderCard({ reader, proxyOptions, presetDefaultIMEI, bridge, noti
   )
 }
 
-export default function DesktopReaders({ state, bridge, notify, onNavigateProxyPool }) {
+export default function DesktopReaders({ state, bridge, notify, onNavigate, onOpenLogin, onNavigateProxyPool }) {
   const hw = state?.local_hardware || {}
   const readers = hw.readers || []
   const pool = state?.proxy_pool?.config || {}
+  const core = state?.core || {}
+  const lines = state?.lines || []
   const presetDefaultIMEI = state?.proxy_pool?.preset_default_imei || '358240056438096'
   const overrides = hw.vowifi_overrides || {}
 
@@ -267,6 +351,27 @@ export default function DesktopReaders({ state, bridge, notify, onNavigateProxyP
   const [ovEPDG, setOvEPDG] = useState('')
   const [ovAPN, setOvAPN] = useState('')
   const [ovPDN, setOvPDN] = useState('')
+
+  function loadOverridesForCard(targetCard) {
+    const clean = String(targetCard || '').trim()
+    const src = clean
+      ? ((overrides.card_overrides && overrides.card_overrides[clean]) || {})
+      : (overrides.default_overrides || {})
+    setOvEPDG(src.epdg_address || '')
+    setOvAPN(src.ims_apn || '')
+    setOvPDN(src.pdn_family || '')
+  }
+
+  function toggleOverridesEditor() {
+    setOvOpen(prev => {
+      const next = !prev
+      if (next) {
+        setOvCardID('')
+        loadOverridesForCard('')
+      }
+      return next
+    })
+  }
 
   const proxyOptions = useMemo(
     () => [
@@ -302,27 +407,41 @@ export default function DesktopReaders({ state, bridge, notify, onNavigateProxyP
           auto_register: checked,
         },
       })
-      notify?.(checked ? '已开启本地独占卡自动启动 VoWiFi 注册' : '已关闭本地独占卡自动注册')
+      notify?.(checked ? '已开启自动启动，正在为当前在位的本地独占卡启动 VoWiFi…' : '已关闭本地独占卡自动注册')
     } catch (err) {
       notify?.(err.message, 'error')
     }
   }
 
-  async function saveOverrides(ev) {
-    ev.preventDefault()
+  async function saveOverrides(ev, applyRunning = true) {
+    ev?.preventDefault?.()
     try {
-      await bridge.request('/readers/vowifi/overrides', {
+      const targetCard = ovCardID.trim()
+      const matched = targetCard
+        ? readers.find(r => String(r.sharing_mode || '').toLowerCase() === 'local' && r.effective_card_id === targetCard && r.vowifi_state && r.vowifi_state !== 'stopped')
+        : null
+      const res = await bridge.request('/readers/vowifi/overrides', {
         body: {
-          card_iccid: ovCardID.trim(),
+          card_iccid: targetCard,
           overrides: {
-            epdg_fqdn: ovEPDG.trim(),
+            epdg_address: ovEPDG.trim(),
             ims_apn: ovAPN.trim(),
             pdn_family: ovPDN.trim(),
           },
+          apply_reader: applyRunning && matched ? matched.reader_name : '',
+          apply_running: Boolean(applyRunning),
         },
       })
       setOvOpen(false)
-      notify?.('已保存本机 VoWiFi 运营商覆盖参数')
+      if (res?.apply_warning) {
+        notify?.(`覆盖参数已保存，但未能立即全部应用：${res.apply_warning}`, 'error')
+      } else if (applyRunning && res?.applied) {
+        notify?.('已保存运营商覆盖参数并应用至运行中的本机 VoWiFi 读卡器')
+      } else if (applyRunning) {
+        notify?.('已保存运营商覆盖参数（当前无匹配运行中读卡器，将在下次启动时生效）')
+      } else {
+        notify?.('已仅保存运营商覆盖参数，将在下次启动或重连 VoWiFi 时生效')
+      }
     } catch (err) {
       notify?.(err.message, 'error')
     }
@@ -347,7 +466,7 @@ export default function DesktopReaders({ state, bridge, notify, onNavigateProxyP
               />
               独占模式自动启动 VoWiFi
             </label>
-            <button type="button" className="btn btn-ghost" onClick={() => setOvOpen(v => !v)}>
+            <button type="button" className="btn btn-ghost" onClick={toggleOverridesEditor}>
               运营商高级覆盖
             </button>
             <button type="button" className="btn btn-primary" disabled={rescanning} onClick={handleRescan}>
@@ -357,12 +476,21 @@ export default function DesktopReaders({ state, bridge, notify, onNavigateProxyP
         </div>
 
         {ovOpen && (
-          <form className="dt-local-config-box" style={{ marginTop: 12 }} onSubmit={saveOverrides}>
-            <strong style={{ fontSize: 13 }}>本地 VoWiFi 运营商参数覆盖（留空则使用默认自动探测）</strong>
+          <form className="dt-local-config-box" style={{ marginTop: 12 }} onSubmit={e => saveOverrides(e, true)}>
+            <strong style={{ fontSize: 13 }}>本地 VoWiFi 运营商参数覆盖（留空则使用默认自动探测；全局默认作用于所有未设单卡覆盖的读卡器）</strong>
             <div className="dt-form-row">
               <div>
-                <label>目标 ICCID（留空为全局默认）</label>
-                <input className="mono" value={ovCardID} onChange={e => setOvCardID(e.target.value)} placeholder="留空表示全局默认" />
+                <label>目标 ICCID（留空为全局默认；切换时自动载入已保存项，未展示的高级字段将自动保留）</label>
+                <input
+                  className="mono"
+                  value={ovCardID}
+                  onChange={e => {
+                    const nextCard = e.target.value
+                    setOvCardID(nextCard)
+                    loadOverridesForCard(nextCard)
+                  }}
+                  placeholder="留空表示全局默认"
+                />
               </div>
               <div>
                 <label>ePDG FQDN</label>
@@ -376,14 +504,15 @@ export default function DesktopReaders({ state, bridge, notify, onNavigateProxyP
                 <label>PDN 地址族</label>
                 <select value={ovPDN} onChange={e => setOvPDN(e.target.value)}>
                   <option value="">默认 (auto)</option>
-                  <option value="ipv4v6">IPv4 + IPv6</option>
-                  <option value="ipv4">仅 IPv4</option>
-                  <option value="ipv6">仅 IPv6</option>
+                  <option value="dual">IPv4 + IPv6 (dual)</option>
+                  <option value="v4">仅 IPv4 (v4)</option>
+                  <option value="v6">仅 IPv6 (v6)</option>
                 </select>
               </div>
             </div>
             <div className="dt-row">
-              <button type="submit" className="btn btn-primary">保存覆盖</button>
+              <button type="submit" className="btn btn-primary">保存并应用至运行中读卡器</button>
+              <button type="button" className="btn btn-ghost" onClick={() => saveOverrides(null, false)}>仅保存覆盖（下次重连生效）</button>
               <button type="button" className="btn btn-ghost" onClick={() => setOvOpen(false)}>收起</button>
             </div>
           </form>
@@ -403,11 +532,17 @@ export default function DesktopReaders({ state, bridge, notify, onNavigateProxyP
             <LocalReaderCard
               key={r.reader_name}
               reader={r}
+              proxyPool={pool}
+              core={core}
+              lines={lines}
               proxyOptions={proxyOptions}
               presetDefaultIMEI={presetDefaultIMEI}
               bridge={bridge}
               notify={notify}
+              onNavigate={onNavigate}
+              onOpenLogin={onOpenLogin}
               onNavigateProxyPool={onNavigateProxyPool}
+              onRescan={handleRescan}
             />
           ))}
         </div>

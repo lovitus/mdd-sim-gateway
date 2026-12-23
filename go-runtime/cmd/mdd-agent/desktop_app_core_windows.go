@@ -99,10 +99,11 @@ type desktopCoreAuthDTO struct {
 }
 
 type desktopAttentionDTO struct {
-	UnreadSMS    int            `json:"unread_sms"`
-	UnreadMissed int            `json:"unread_missed"`
-	PerThread    map[string]int `json:"per_thread,omitempty"`
-	HealthError  string         `json:"health_error,omitempty"`
+	UnreadSMS         int            `json:"unread_sms"`
+	UnreadMissed      int            `json:"unread_missed"`
+	PendingSetupCount int            `json:"pending_setup_count"`
+	PerThread         map[string]int `json:"per_thread,omitempty"`
+	HealthError       string         `json:"health_error,omitempty"`
 }
 
 type desktopLineDTO struct {
@@ -180,6 +181,11 @@ type desktopLocalReaderDTO struct {
 	BoundProxyID              string     `json:"bound_proxy_id,omitempty"`
 	EffectiveProxyLabel       string     `json:"effective_proxy_label,omitempty"`
 	VoWiFiState               string     `json:"vowifi_state,omitempty"`
+	VoWiFiStage               string     `json:"vowifi_stage,omitempty"`
+	VoWiFiErrorLayer          string     `json:"vowifi_error_layer,omitempty"`
+	VoWiFiTunnelIP            string     `json:"vowifi_tunnel_ip,omitempty"`
+	VoWiFiPDNFamily           string     `json:"vowifi_pdn_family,omitempty"`
+	VoWiFiSIPCode             int        `json:"vowifi_sip_code,omitempty"`
 	VoWiFiCode                string     `json:"vowifi_code,omitempty"`
 	VoWiFiDetail              string     `json:"vowifi_detail,omitempty"`
 	VoWiFiAttempt             int        `json:"vowifi_attempt,omitempty"`
@@ -419,6 +425,66 @@ type desktopSnapshotDTO struct {
 // Desktop Agent. It owns all business engines, DPAPI stores, Core WebSocket
 // sync, Local VoWiFi helpers, and hardware pipe operations with zero Fyne or
 // WebView2 process residency.
+type observedLocalSIM struct {
+	Identity            agentsim.LocalSIMIdentity
+	OwnershipGeneration uint64
+	SessionGeneration   string
+}
+
+func (o observedLocalSIM) matchesReader(r localReaderStatus) bool {
+	if o.OwnershipGeneration != r.OwnershipGeneration {
+		return false
+	}
+	rSess := strings.TrimSpace(r.SessionGeneration)
+	oSess := strings.TrimSpace(o.SessionGeneration)
+	if rSess != "" && oSess != "" && rSess != oSess {
+		return false
+	}
+	rCard := strings.TrimSpace(r.CardID)
+	oCard := strings.TrimSpace(o.Identity.ICCID)
+	if rCard != "" && oCard != "" && rCard != oCard {
+		return false
+	}
+	return true
+}
+
+func (o observedLocalSIM) matchesRuntime(vw localVoWiFiSessionState) bool {
+	if vw.OwnershipGen != 0 && o.OwnershipGeneration != vw.OwnershipGen {
+		return false
+	}
+	vwSess := strings.TrimSpace(vw.SessionGeneration)
+	oSess := strings.TrimSpace(o.SessionGeneration)
+	if vwSess != "" && oSess != "" && vwSess != oSess {
+		return false
+	}
+	vwCard := strings.TrimSpace(vw.ICCID)
+	oCard := strings.TrimSpace(o.Identity.ICCID)
+	if vwCard != "" && oCard != "" && vwCard != oCard {
+		return false
+	}
+	return true
+}
+
+func runtimeMatchesReader(vw localVoWiFiSessionState, r localReaderStatus) bool {
+	if strings.ToLower(strings.TrimSpace(r.SharingMode)) != "local" || !r.CardPresent {
+		return false
+	}
+	if vw.OwnershipGen != 0 && r.OwnershipGeneration != 0 && vw.OwnershipGen != r.OwnershipGeneration {
+		return false
+	}
+	vwSess := strings.TrimSpace(vw.SessionGeneration)
+	rSess := strings.TrimSpace(r.SessionGeneration)
+	if vwSess != "" && rSess != "" && vwSess != rSess {
+		return false
+	}
+	vwCard := strings.TrimSpace(vw.ICCID)
+	rCard := strings.TrimSpace(r.CardID)
+	if vwCard != "" && rCard != "" && vwCard != rCard {
+		return false
+	}
+	return true
+}
+
 type desktopAppCore struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -445,11 +511,28 @@ type desktopAppCore struct {
 	serviceState        *localManagementState
 	localOps            localOpsPipeClient
 	standaloneOps       *standaloneInProcessLocalOpsClient
-	localStatus         *localStatusResponse
-	localStatusErr      string
-	observedSIMByReader map[string]agentsim.LocalSIMIdentity
-	simReadInFlight     map[string]bool
-	autoRegCheckedOnce  bool
+	localStatus                *localStatusResponse
+	localStatusErr             string
+	localStatusSeq             uint64
+	localStatusPublishedSeq    uint64
+	readerStatusPublishedSeq   map[string]uint64
+	pendingReconcileByReader   map[string]localVoWiFiSessionState
+	reconcileLeaseWakeSeq      map[string]uint64
+	observedSIMByReader        map[string]observedLocalSIM
+	simReadInFlight            map[string]bool
+	autoStartedGen             map[string]string
+	autoStartInFlight          map[string]string
+	autoStartRetries           map[string]int
+	autoStartRetryKey          map[string]string
+	autoStartRetryUntil        map[string]time.Time
+	manualStoppedGen           map[string]string
+	lastAutoStartErr           map[string]string
+	autoStartRetryDelay        time.Duration
+	testBeforeAutoStartAdmit   func(readerName string)
+	testAfterAutoStartAdmit    func(readerName string)
+	testBeforeReconcileRuntime func(readerName string, target localVoWiFiSessionState)
+	testAfterReconcileRuntime  func(readerName string, target localVoWiFiSessionState)
+	testAfterReconcileStopErr  func(readerName string, err error)
 
 	// Bootstrap gate state
 	gateState         string
@@ -530,9 +613,20 @@ func newDesktopAppCore(parentCtx context.Context, settings config, requestedConf
 		gateState:              "connecting",
 		gateMessage:            "正在连接本机 Agent 服务…",
 		autoReleaseIdleMinutes: defaultAutoReleaseIdleMinutes,
-		lastActiveRoute:        "overview",
-		observedSIMByReader:     make(map[string]agentsim.LocalSIMIdentity),
+		lastActiveRoute:          "overview",
+		readerStatusPublishedSeq: make(map[string]uint64),
+		pendingReconcileByReader: make(map[string]localVoWiFiSessionState),
+		reconcileLeaseWakeSeq:    make(map[string]uint64),
+		observedSIMByReader:      make(map[string]observedLocalSIM),
 		simReadInFlight:         make(map[string]bool),
+		autoStartedGen:          make(map[string]string),
+		autoStartInFlight:       make(map[string]string),
+		autoStartRetries:        make(map[string]int),
+		autoStartRetryKey:       make(map[string]string),
+		autoStartRetryUntil:     make(map[string]time.Time),
+		manualStoppedGen:        make(map[string]string),
+		lastAutoStartErr:        make(map[string]string),
+		autoStartRetryDelay:     3 * time.Second,
 		activeDownloadBridges:   make(map[string]func()),
 		pendingDownloadReceipts: make(map[string]localESIMDownloadReceipt),
 		reconcilingDownloadOps:  make(map[string]bool),
@@ -1351,49 +1445,153 @@ func (c *desktopAppCore) RefreshLocalStatus(ctx context.Context) {
 	if ctx == nil {
 		ctx = c.baseCtx()
 	}
+	c.mu.Lock()
+	c.localStatusSeq++
+	reqSeq := c.localStatusSeq
+	c.mu.Unlock()
+
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	st, err := ops.LocalStatus(reqCtx)
 
 	var readersNeedingIdentity []localReaderStatus
-	var readersForAutoReg []localReaderStatus
+	var staleRuntimesToReconcile []localVoWiFiSessionState
+
+	var activeByReader map[string]localVoWiFiSessionState
+	if err == nil && c.localVoWiFi != nil {
+		states := c.localVoWiFi.SnapshotStates()
+		activeByReader = make(map[string]localVoWiFiSessionState, len(states))
+		for _, s := range states {
+			activeByReader[s.ReaderName] = s
+		}
+	}
 
 	c.mu.Lock()
+	if reqSeq < c.localStatusPublishedSeq {
+		// Discard out-of-order older full status response so it cannot overwrite a
+		// newer full refresh. Per-reader updates (verifyLiveLocalReader, SetReaderMode,
+		// StopLocalVoWiFi) only advance readerStatusPublishedSeq[readerName] and are
+		// merged per reader below so one reader's verification never drops another
+		// reader's swap detection.
+		c.mu.Unlock()
+		return
+	}
 	if err != nil {
 		c.localStatusErr = err.Error()
 	} else {
-		cp := st
-		c.localStatus = &cp
-		c.localStatusErr = ""
+		c.localStatusPublishedSeq = reqSeq
+		prevByReader := make(map[string]localReaderStatus)
+		if c.localStatus != nil {
+			for _, pr := range c.localStatus.Readers {
+				prevByReader[pr.ReaderName] = pr
+			}
+		}
+		if c.readerStatusPublishedSeq == nil {
+			c.readerStatusPublishedSeq = make(map[string]uint64)
+		}
+		clearReaderStateLocked := func(name, keepManualKey string) {
+			delete(c.observedSIMByReader, name)
+			delete(c.autoStartedGen, name)
+			delete(c.autoStartInFlight, name)
+			delete(c.autoStartRetries, name)
+			delete(c.autoStartRetryKey, name)
+			delete(c.autoStartRetryUntil, name)
+			delete(c.lastAutoStartErr, name)
+			if keepManualKey == "" || c.manualStoppedGen[name] != keepManualKey {
+				delete(c.manualStoppedGen, name)
+			}
+		}
+		mergedReaders := make([]localReaderStatus, 0, len(st.Readers))
+		seenInFull := make(map[string]bool, len(st.Readers))
 		presentLocal := make(map[string]bool)
 		for _, r := range st.Readers {
+			seenInFull[r.ReaderName] = true
+			if reqSeq < c.readerStatusPublishedSeq[r.ReaderName] {
+				// Preserve newer per-reader entry (e.g. from verifyLiveLocalReader,
+				// SetReaderMode, or StopLocalVoWiFi) without disturbing its state.
+				if prev, ok := prevByReader[r.ReaderName]; ok {
+					mergedReaders = append(mergedReaders, prev)
+					if strings.ToLower(strings.TrimSpace(prev.SharingMode)) == "local" {
+						presentLocal[prev.ReaderName] = true
+					}
+				}
+				continue
+			}
+			c.readerStatusPublishedSeq[r.ReaderName] = reqSeq
+			mergedReaders = append(mergedReaders, r)
 			mode := strings.ToLower(strings.TrimSpace(r.SharingMode))
 			if mode == "local" {
 				presentLocal[r.ReaderName] = true
+				curKey := localReaderSessionKey(r)
 				if r.CardPresent {
 					obs, hasObs := c.observedSIMByReader[r.ReaderName]
-					if (!hasObs || strings.TrimSpace(obs.ICCID) == "") && !c.simReadInFlight[r.ReaderName] {
+					if hasObs && !obs.matchesReader(r) {
+						// Same-slot SIM swap or ownership/session change: invalidate stale card state.
+						clearReaderStateLocked(r.ReaderName, curKey)
+						hasObs = false
+					}
+					if (!hasObs || strings.TrimSpace(obs.Identity.ICCID) == "") && !c.simReadInFlight[r.ReaderName] {
 						c.simReadInFlight[r.ReaderName] = true
 						readersNeedingIdentity = append(readersNeedingIdentity, r)
 					}
-					if !c.autoRegCheckedOnce {
-						readersForAutoReg = append(readersForAutoReg, r)
+					rCheck := r
+					if hasObs {
+						rCheck.CardID = firstNonEmpty(r.CardID, obs.Identity.ICCID)
+						rCheck.SessionGeneration = firstNonEmpty(r.SessionGeneration, obs.SessionGeneration)
+					}
+					if vw, hasVW := activeByReader[r.ReaderName]; hasVW && vw.State != "" && vw.State != "stopped" && !runtimeMatchesReader(vw, rCheck) {
+						staleRuntimesToReconcile = append(staleRuntimesToReconcile, vw)
+					}
+				} else {
+					clearReaderStateLocked(r.ReaderName, "")
+					if vw, hasVW := activeByReader[r.ReaderName]; hasVW && vw.State != "" && vw.State != "stopped" {
+						staleRuntimesToReconcile = append(staleRuntimesToReconcile, vw)
 					}
 				}
 			} else {
-				delete(c.observedSIMByReader, r.ReaderName)
+				clearReaderStateLocked(r.ReaderName, "")
+				if vw, hasVW := activeByReader[r.ReaderName]; hasVW && vw.State != "" && vw.State != "stopped" {
+					staleRuntimesToReconcile = append(staleRuntimesToReconcile, vw)
+				}
+			}
+		}
+		// Preserve any reader absent from this older full scan if it has a newer
+		// per-reader publication; otherwise clear its state and retire any stale runtime.
+		for name, prev := range prevByReader {
+			if seenInFull[name] {
+				continue
+			}
+			if reqSeq < c.readerStatusPublishedSeq[name] {
+				mergedReaders = append(mergedReaders, prev)
+				if strings.ToLower(strings.TrimSpace(prev.SharingMode)) == "local" {
+					presentLocal[name] = true
+				}
+				continue
+			}
+			c.readerStatusPublishedSeq[name] = reqSeq
+			clearReaderStateLocked(name, "")
+			if vw, hasVW := activeByReader[name]; hasVW && vw.State != "" && vw.State != "stopped" {
+				staleRuntimesToReconcile = append(staleRuntimesToReconcile, vw)
 			}
 		}
 		for name := range c.observedSIMByReader {
-			if !presentLocal[name] {
-				delete(c.observedSIMByReader, name)
+			if !presentLocal[name] && reqSeq >= c.readerStatusPublishedSeq[name] {
+				clearReaderStateLocked(name, "")
 			}
 		}
-		if !c.autoRegCheckedOnce {
-			c.autoRegCheckedOnce = true
-		}
+		cp := st
+		cp.Readers = mergedReaders
+		c.localStatus = &cp
+		c.localStatusErr = ""
 	}
 	c.mu.Unlock()
+
+	for _, vw := range staleRuntimesToReconcile {
+		target := vw
+		c.launchBG(func(context.Context) {
+			c.reconcileMismatchedRuntime(target)
+		})
+	}
 
 	for _, r := range readersNeedingIdentity {
 		reader := r
@@ -1408,18 +1606,682 @@ func (c *desktopAppCore) RefreshLocalStatus(ctx context.Context) {
 			_, _ = c.ReadLocalSIMIdentity(idCtx, reader.ReaderName)
 		})
 	}
-	if len(readersForAutoReg) > 0 && c.vowifiOverrides.Snapshot().AutoRegisterOnLocal {
-		for _, r := range readersForAutoReg {
-			reader := r
-			c.launchBG(func(context.Context) {
-				_ = c.localVoWiFi.StartReaderChecked(reader)
-			})
-		}
-	}
+	c.MaybeAutoStartLocalReaders(false)
 	if err == nil {
 		c.StartESIMDownloadRecovery()
 	}
 	c.scheduleRender()
+}
+
+// localReaderSessionKey uniquely identifies one owner attachment & card session
+// without depending on mutable ICCID discovery, so stopping VoWiFi while an
+// identity read is pending cannot be overridden once the ICCID is learned.
+func localReaderSessionKey(r localReaderStatus) string {
+	return fmt.Sprintf("%d:%s", r.OwnershipGeneration, strings.TrimSpace(r.SessionGeneration))
+}
+
+const maxAutoStartTransientRetries = 4
+
+// verifyLiveLocalReader fetches authoritative owner status and SIM identity for
+// readerName BEFORE teardown, retry wake, or start admission. Caller holds
+// readerOpMu(readerName) and MUST NOT hold c.mu.
+func (c *desktopAppCore) verifyLiveLocalReader(ctx context.Context, readerName string) (localReaderStatus, agentsim.LocalSIMIdentity, error) {
+	ops := c.getLocalOps()
+	if ops == nil {
+		return localReaderStatus{}, agentsim.LocalSIMIdentity{}, errors.New("本机硬件通道不可用")
+	}
+	// Capture a monotonic status sequence BEFORE owner I/O so a delayed live
+	// verification can never overwrite a newer RefreshLocalStatus snapshot or
+	// admit an operation on an obsolete SIM.
+	c.mu.Lock()
+	c.localStatusSeq++
+	reqSeq := c.localStatusSeq
+	c.mu.Unlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	st, err := ops.LocalStatus(reqCtx)
+	if err != nil {
+		return localReaderStatus{}, agentsim.LocalSIMIdentity{}, err
+	}
+	var liveReader localReaderStatus
+	found := false
+	for _, r := range st.Readers {
+		if r.ReaderName == readerName {
+			liveReader = r
+			found = true
+			break
+		}
+	}
+	if !found || strings.ToLower(strings.TrimSpace(liveReader.SharingMode)) != "local" || !liveReader.CardPresent {
+		return liveReader, agentsim.LocalSIMIdentity{}, errors.New("读卡器当前未处于在位本机独占模式")
+	}
+	id, err := ops.ReadSIMIdentity(reqCtx, localSIMIdentityRequest{
+		ReaderName:          readerName,
+		OwnershipGeneration: liveReader.OwnershipGeneration,
+	})
+	if err != nil {
+		return liveReader, agentsim.LocalSIMIdentity{}, err
+	}
+	if strings.TrimSpace(id.SessionGeneration) != "" && strings.TrimSpace(liveReader.SessionGeneration) != "" &&
+		strings.TrimSpace(id.SessionGeneration) != strings.TrimSpace(liveReader.SessionGeneration) {
+		return liveReader, id, errors.New("SIM 卡会话代次在实时核验期间发生变更")
+	}
+	if strings.TrimSpace(id.SessionGeneration) != "" {
+		liveReader.SessionGeneration = strings.TrimSpace(id.SessionGeneration)
+	}
+	if strings.TrimSpace(id.ICCID) != "" {
+		liveReader.CardID = strings.TrimSpace(id.ICCID)
+	}
+	liveSess := strings.TrimSpace(liveReader.SessionGeneration)
+	liveCard := strings.TrimSpace(liveReader.CardID)
+
+	c.mu.Lock()
+	if c.readerStatusPublishedSeq == nil {
+		c.readerStatusPublishedSeq = make(map[string]uint64)
+	}
+	var curReader localReaderStatus
+	hasCur := false
+	if c.localStatus != nil {
+		for _, cur := range c.localStatus.Readers {
+			if cur.ReaderName == readerName {
+				curReader = cur
+				hasCur = true
+				break
+			}
+		}
+	}
+	effectivePubSeq := c.readerStatusPublishedSeq[readerName]
+	if c.localStatusPublishedSeq > effectivePubSeq {
+		// A newer full scan is authoritative even for a newly attached reader
+		// that was unplugged before this delayed verification finished (absent
+		// from c.localStatus -> hasCur == false -> fails closed).
+		effectivePubSeq = c.localStatusPublishedSeq
+	}
+	if reqSeq < effectivePubSeq {
+		// A newer status snapshot for readerName arrived while this verification was
+		// in flight. Fail closed unless the newer snapshot provably reflects the exact
+		// same live local reader generation & card session, and NEVER overwrite c.localStatus.
+		curSess := strings.TrimSpace(curReader.SessionGeneration)
+		curCard := strings.TrimSpace(curReader.CardID)
+		sameLiveSession := hasCur &&
+			strings.ToLower(strings.TrimSpace(curReader.SharingMode)) == "local" &&
+			curReader.CardPresent &&
+			curReader.OwnershipGeneration == liveReader.OwnershipGeneration &&
+			curSess != "" && liveSess != "" && curSess == liveSess &&
+			(curCard == "" || liveCard == "" || curCard == liveCard)
+		if sameLiveSession {
+			if obs, ok := c.observedSIMByReader[readerName]; ok && obs.matchesReader(curReader) {
+				if obsCard := strings.TrimSpace(obs.Identity.ICCID); obsCard != "" && liveCard != "" && obsCard != liveCard {
+					sameLiveSession = false
+				}
+			}
+		}
+		if !sameLiveSession {
+			c.mu.Unlock()
+			return liveReader, id, errors.New("读卡器实时核验结果已过期，期间硬件或 SIM 状态已更新")
+		}
+		c.observedSIMByReader[readerName] = observedLocalSIM{
+			Identity:            id,
+			OwnershipGeneration: liveReader.OwnershipGeneration,
+			SessionGeneration:   liveSess,
+		}
+		c.mu.Unlock()
+		return liveReader, id, nil
+	}
+	if hasCur && curReader.OwnershipGeneration > liveReader.OwnershipGeneration {
+		c.mu.Unlock()
+		return liveReader, id, errors.New("读卡器实时核验结果代次落后于当前硬件状态")
+	}
+	// Advance ONLY this reader's publication sequence so a concurrent full
+	// RefreshLocalStatus carrying a swap on another reader is never discarded.
+	c.readerStatusPublishedSeq[readerName] = reqSeq
+	c.observedSIMByReader[readerName] = observedLocalSIM{
+		Identity:            id,
+		OwnershipGeneration: liveReader.OwnershipGeneration,
+		SessionGeneration:   liveSess,
+	}
+	if c.localStatus != nil {
+		updated := false
+		for i := range c.localStatus.Readers {
+			if c.localStatus.Readers[i].ReaderName == readerName {
+				c.localStatus.Readers[i] = liveReader
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			c.localStatus.Readers = append(c.localStatus.Readers, liveReader)
+		}
+	}
+	c.mu.Unlock()
+	return liveReader, id, nil
+}
+
+// verifyLiveLocalReaderForRuntime enforces the same pre-I/O per-reader
+// generation fence as StartLocalVoWiFi before admitting a paid local SMS send.
+// Caller holds readerOpMu(readerName) and MUST NOT hold c.mu.
+func (c *desktopAppCore) verifyLiveLocalReaderForRuntime(ctx context.Context, readerName, expectedICCID, expectedSessGen string, expectedOwnGen uint64) error {
+	liveReader, liveID, err := c.verifyLiveLocalReader(ctx, readerName)
+	if err != nil {
+		return fmt.Errorf("实时核验读卡器 SIM 状态失败，已拒绝发送短信：%w", err)
+	}
+	if liveID.PINRequired {
+		return errors.New("本机 SIM 卡当前需要 PIN 解锁，已拒绝发送短信")
+	}
+	liveCard := firstNonEmpty(liveID.ICCID, liveReader.CardID)
+	liveSess := firstNonEmpty(liveID.SessionGeneration, liveReader.SessionGeneration)
+	if liveCard == "" || liveCard != strings.TrimSpace(expectedICCID) {
+		return errors.New("本机读卡器当前 SIM 卡与所选 VoWiFi 线路不一致（旧卡会话），已拒绝发送短信")
+	}
+	if liveSess == "" || liveSess != strings.TrimSpace(expectedSessGen) {
+		return errors.New("本机读卡器 SIM 会话代次已变更（旧卡会话），已拒绝发送短信")
+	}
+	if liveReader.OwnershipGeneration != 0 && expectedOwnGen != 0 && liveReader.OwnershipGeneration != expectedOwnGen {
+		return errors.New("本机读卡器独占归属代次已变更（旧卡会话），已拒绝发送短信")
+	}
+	return nil
+}
+
+// withPublishedReaderGate atomically validates under c.mu that no newer
+// RefreshLocalStatus / mode switch has replaced, removed, or changed the live
+// SIM on readerName AND invokes fn (a nonblocking helper ctrlQueue enqueue)
+// before releasing c.mu.
+func (c *desktopAppCore) withPublishedReaderGate(readerName, expectedICCID, expectedSessGen string, expectedOwnGen uint64, fn func() (bool, error)) (bool, error) {
+	if c == nil {
+		return false, errors.New("桌面核心不可用")
+	}
+	name := strings.TrimSpace(readerName)
+	expectedICCID = strings.TrimSpace(expectedICCID)
+	expectedSessGen = strings.TrimSpace(expectedSessGen)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.localStatus == nil {
+		return false, errors.New("缺少当前读卡器状态快照，已拦截发送")
+	}
+	var cur localReaderStatus
+	found := false
+	for _, r := range c.localStatus.Readers {
+		if r.ReaderName == name {
+			cur = r
+			found = true
+			break
+		}
+	}
+	if !found || strings.ToLower(strings.TrimSpace(cur.SharingMode)) != "local" || !cur.CardPresent {
+		return false, errors.New("读卡器当前已不在在位本机独占模式，已拦截发送")
+	}
+	curSess := strings.TrimSpace(cur.SessionGeneration)
+	if curSess == "" || curSess != expectedSessGen {
+		return false, errors.New("读卡器 SIM 会话代次在提交期间已变更，已拦截发送")
+	}
+	if cur.OwnershipGeneration != 0 && expectedOwnGen != 0 && cur.OwnershipGeneration != expectedOwnGen {
+		return false, errors.New("读卡器独占归属代次在提交期间已变更，已拦截发送")
+	}
+	if curCard := strings.TrimSpace(cur.CardID); curCard != "" && expectedICCID != "" && curCard != expectedICCID {
+		return false, errors.New("读卡器当前 SIM ICCID 在提交期间已变更，已拦截发送")
+	}
+	if obs, ok := c.observedSIMByReader[name]; ok && obs.matchesReader(cur) {
+		if obsCard := strings.TrimSpace(obs.Identity.ICCID); obsCard != "" && expectedICCID != "" && obsCard != expectedICCID {
+			return false, errors.New("读卡器已观测 SIM ICCID 在提交期间已变更，已拦截发送")
+		}
+	}
+	if fn == nil {
+		return true, nil
+	}
+	return fn()
+}
+
+// onLocalCallLeaseCleared resumes any previously blocked stale-runtime cleanup
+// for readerName once an active/uncertain call lease has been confirmed ended.
+func (c *desktopAppCore) onLocalCallLeaseCleared(readerName string) {
+	if c == nil {
+		return
+	}
+	name := strings.TrimSpace(readerName)
+	if name == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.reconcileLeaseWakeSeq == nil {
+		c.reconcileLeaseWakeSeq = make(map[string]uint64)
+	}
+	c.reconcileLeaseWakeSeq[name]++
+	pending, ok := c.pendingReconcileByReader[name]
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	c.launchBG(func(context.Context) {
+		c.reconcileMismatchedRuntime(pending)
+	})
+}
+
+// reconcileMismatchedRuntime tears down the exact outdated VoWiFi runtime
+// instance staleVW if it is still installed and still mismatches the current
+// reader generation under readerOpMu, then triggers single-reader auto-start
+// for the current replacement SIM.
+func (c *desktopAppCore) reconcileMismatchedRuntime(staleVW localVoWiFiSessionState) {
+	if c == nil || c.localVoWiFi == nil {
+		return
+	}
+	name := strings.TrimSpace(staleVW.ReaderName)
+	if name == "" {
+		return
+	}
+	c.mu.Lock()
+	beforeHook := c.testBeforeReconcileRuntime
+	afterHook := c.testAfterReconcileRuntime
+	c.mu.Unlock()
+	if afterHook != nil {
+		defer afterHook(name, staleVW)
+	}
+	if beforeHook != nil {
+		beforeHook(name, staleVW)
+	}
+
+	clearPendingIfMatchesLocked := func() {
+		if pending, ok := c.pendingReconcileByReader[name]; ok && sameRuntimeInstance(pending, staleVW) {
+			delete(c.pendingReconcileByReader, name)
+		}
+	}
+
+	for {
+		opMu := c.localVoWiFi.readerOpMu(name)
+		opMu.Lock()
+		vw, hasVW := c.localVoWiFi.SessionStateForReader(name)
+		if !hasVW || vw.State == "" || vw.State == "stopped" || !sameRuntimeInstance(vw, staleVW) {
+			opMu.Unlock()
+			c.mu.Lock()
+			clearPendingIfMatchesLocked()
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Lock()
+		var curReader localReaderStatus
+		hasCurReader := false
+		if c.localStatus != nil {
+			for _, r := range c.localStatus.Readers {
+				if r.ReaderName == name {
+					curReader = r
+					if obs, ok := c.observedSIMByReader[name]; ok && obs.matchesReader(r) {
+						curReader.CardID = firstNonEmpty(r.CardID, obs.Identity.ICCID)
+						curReader.SessionGeneration = firstNonEmpty(r.SessionGeneration, obs.SessionGeneration)
+					}
+					hasCurReader = true
+					break
+				}
+			}
+		}
+		if hasCurReader && strings.ToLower(strings.TrimSpace(curReader.SharingMode)) == "local" && curReader.CardPresent && runtimeMatchesReader(vw, curReader) {
+			clearPendingIfMatchesLocked()
+			c.mu.Unlock()
+			opMu.Unlock()
+			return
+		}
+		// Publish exact-runtime cleanup claim and capture lease wakeup sequence
+		// BEFORE checking teardown eligibility so a concurrent call-lease clearance
+		// can never miss this pending cleanup.
+		if c.pendingReconcileByReader == nil {
+			c.pendingReconcileByReader = make(map[string]localVoWiFiSessionState)
+		}
+		c.pendingReconcileByReader[name] = staleVW
+		wakeBefore := c.reconcileLeaseWakeSeq[name]
+		stopErrHook := c.testAfterReconcileStopErr
+		c.mu.Unlock()
+
+		err := c.localVoWiFi.stopReaderLocked(name)
+		opMu.Unlock()
+		if err != nil {
+			if stopErrHook != nil {
+				stopErrHook(name, err)
+			}
+			c.mu.Lock()
+			wakeChanged := c.reconcileLeaseWakeSeq[name] != wakeBefore
+			if !wakeChanged {
+				c.lastAutoStartErr[name] = err.Error()
+			}
+			c.mu.Unlock()
+			if wakeChanged {
+				// Call lease cleared during refusal window; immediately retry under readerOpMu.
+				continue
+			}
+			c.scheduleRender()
+			return
+		}
+		var nextAutoKey string
+		c.mu.Lock()
+		clearPendingIfMatchesLocked()
+		delete(c.lastAutoStartErr, name)
+		// Give the replacement SIM a fresh auto-start budget now that the blocking
+		// stale runtime has been torn down (even if earlier retries expired while blocked).
+		delete(c.autoStartRetries, name)
+		delete(c.autoStartRetryKey, name)
+		delete(c.autoStartRetryUntil, name)
+		if c.localStatus != nil {
+			for _, r := range c.localStatus.Readers {
+				if r.ReaderName == name && strings.ToLower(strings.TrimSpace(r.SharingMode)) == "local" && r.CardPresent {
+					nextAutoKey = localReaderSessionKey(r)
+					break
+				}
+			}
+		}
+		c.mu.Unlock()
+		c.scheduleRender()
+		if nextAutoKey != "" {
+			c.maybeAutoStartSingleReader(name, nextAutoKey)
+		}
+		return
+	}
+}
+
+// MaybeAutoStartLocalReaders queues serialized auto-start admission for any
+// attached local-exclusive reader whose SIM is ready when AutoRegisterOnLocal
+// is enabled. Admission respects per-reader retry deadlines, revalidates live
+// card identity, auto-register toggle, and manual-stop intent under readerOpMu,
+// and schedules a per-reader bounded retry on transient refusals.
+func (c *desktopAppCore) MaybeAutoStartLocalReaders(clearManualStops bool) {
+	if c == nil || c.localVoWiFi == nil || c.vowifiOverrides == nil {
+		return
+	}
+	if !c.vowifiOverrides.Snapshot().AutoRegisterOnLocal {
+		return
+	}
+	activeStates := make(map[string]localVoWiFiSessionState)
+	for _, s := range c.localVoWiFi.SnapshotStates() {
+		activeStates[s.ReaderName] = s
+	}
+
+	type autoCandidate struct {
+		readerName string
+		key        string
+	}
+	var toStart []autoCandidate
+	now := time.Now()
+	c.mu.Lock()
+	if clearManualStops {
+		clear(c.manualStoppedGen)
+		clear(c.autoStartedGen)
+		clear(c.autoStartRetries)
+		clear(c.autoStartRetryKey)
+		clear(c.autoStartRetryUntil)
+		clear(c.lastAutoStartErr)
+	}
+	if c.localStatus != nil {
+		for _, r := range c.localStatus.Readers {
+			if strings.ToLower(strings.TrimSpace(r.SharingMode)) != "local" || !r.CardPresent {
+				continue
+			}
+			obs, hasObs := c.observedSIMByReader[r.ReaderName]
+			if hasObs && !obs.matchesReader(r) {
+				hasObs = false
+			}
+			rCheck := r
+			if hasObs {
+				rCheck.CardID = firstNonEmpty(r.CardID, obs.Identity.ICCID)
+				rCheck.SessionGeneration = firstNonEmpty(r.SessionGeneration, obs.SessionGeneration)
+			}
+			if vw, ok := activeStates[r.ReaderName]; ok && vw.State != "" && vw.State != "stopped" && runtimeMatchesReader(vw, rCheck) {
+				continue
+			}
+			if hasObs && obs.Identity.PINRequired {
+				continue
+			}
+			iccid := rCheck.CardID
+			if iccid == "" {
+				// Wait for ReadLocalSIMIdentity to populate ICCID so ICCID->proxy/IMEI binding applies.
+				continue
+			}
+			key := localReaderSessionKey(r)
+			if c.manualStoppedGen[r.ReaderName] == key || c.autoStartedGen[r.ReaderName] == key || c.autoStartInFlight[r.ReaderName] == key {
+				continue
+			}
+			if c.autoStartRetryKey[r.ReaderName] == key && now.Before(c.autoStartRetryUntil[r.ReaderName]) {
+				continue
+			}
+			c.autoStartInFlight[r.ReaderName] = key
+			toStart = append(toStart, autoCandidate{readerName: r.ReaderName, key: key})
+		}
+	}
+	c.mu.Unlock()
+
+	for _, cand := range toStart {
+		candidate := cand
+		c.launchBG(func(context.Context) {
+			c.tryAutoStartReader(candidate.readerName, candidate.key)
+		})
+	}
+}
+
+// maybeAutoStartSingleReader claims and admits auto-start for ONLY readerName
+// & expectedKey so one reader's backoff timer never retries another reader early.
+func (c *desktopAppCore) maybeAutoStartSingleReader(readerName, expectedKey string) {
+	if c == nil || c.localVoWiFi == nil || c.vowifiOverrides == nil {
+		return
+	}
+	if !c.vowifiOverrides.Snapshot().AutoRegisterOnLocal {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	var matched bool
+	if c.localStatus != nil {
+		for _, r := range c.localStatus.Readers {
+			if r.ReaderName == readerName && strings.ToLower(strings.TrimSpace(r.SharingMode)) == "local" && r.CardPresent {
+				key := localReaderSessionKey(r)
+				if key != expectedKey {
+					break
+				}
+				if c.manualStoppedGen[readerName] == key || c.autoStartedGen[readerName] == key || c.autoStartInFlight[readerName] == key {
+					break
+				}
+				if c.autoStartRetryKey[readerName] == key && now.Before(c.autoStartRetryUntil[readerName]) {
+					break
+				}
+				c.autoStartInFlight[readerName] = key
+				matched = true
+				break
+			}
+		}
+	}
+	c.mu.Unlock()
+	if matched {
+		c.launchBG(func(context.Context) {
+			c.tryAutoStartReader(readerName, expectedKey)
+		})
+	}
+}
+
+func (c *desktopAppCore) tryAutoStartReader(readerName, expectedKey string) {
+	if c == nil || c.localVoWiFi == nil || c.vowifiOverrides == nil {
+		return
+	}
+	c.mu.Lock()
+	beforeHook := c.testBeforeAutoStartAdmit
+	afterHook := c.testAfterAutoStartAdmit
+	c.mu.Unlock()
+	if afterHook != nil {
+		defer afterHook(readerName)
+	}
+	if beforeHook != nil {
+		beforeHook(readerName)
+	}
+
+	// Strict lock order: readerOpMu(readerName) -> c.mu (never reversed).
+	opMu := c.localVoWiFi.readerOpMu(readerName)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	clearInFlightLocked := func() {
+		if c.autoStartInFlight[readerName] == expectedKey {
+			delete(c.autoStartInFlight, readerName)
+		}
+	}
+
+	if !c.vowifiOverrides.Snapshot().AutoRegisterOnLocal {
+		c.mu.Lock()
+		clearInFlightLocked()
+		c.mu.Unlock()
+		return
+	}
+
+	var cachedReader localReaderStatus
+	eligible := false
+	c.mu.Lock()
+	if c.localStatus != nil {
+		for _, r := range c.localStatus.Readers {
+			if r.ReaderName == readerName && strings.ToLower(strings.TrimSpace(r.SharingMode)) == "local" && r.CardPresent {
+				key := localReaderSessionKey(r)
+				if key == expectedKey && c.manualStoppedGen[readerName] != key && c.autoStartedGen[readerName] != key {
+					cachedReader = r
+					eligible = true
+				}
+				break
+			}
+		}
+	}
+	if !eligible {
+		clearInFlightLocked()
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	if st, ok := c.localVoWiFi.SessionStateForReader(readerName); ok && st.State != "" && st.State != "stopped" && runtimeMatchesReader(st, cachedReader) {
+		c.mu.Lock()
+		clearInFlightLocked()
+		c.autoStartedGen[readerName] = expectedKey
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		c.mu.Unlock()
+		return
+	}
+
+	// Validate live SIM identity & card session generation BEFORE admitting start.
+	liveReader, liveID, liveErr := c.verifyLiveLocalReader(c.baseCtx(), readerName)
+	if liveErr != nil {
+		c.scheduleAutoStartRetryLockedOrRecord(readerName, expectedKey, clearInFlightLocked, liveErr.Error())
+		return
+	}
+	liveKey := localReaderSessionKey(liveReader)
+	liveCard := firstNonEmpty(liveID.ICCID, liveReader.CardID)
+	if liveID.PINRequired || liveCard == "" || strings.TrimSpace(liveReader.SessionGeneration) == "" {
+		c.mu.Lock()
+		clearInFlightLocked()
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Lock()
+	stoppedNow := c.manualStoppedGen[readerName] == expectedKey || c.manualStoppedGen[readerName] == liveKey
+	alreadyStarted := c.autoStartedGen[readerName] == liveKey
+	c.mu.Unlock()
+	if stoppedNow || alreadyStarted || !c.vowifiOverrides.Snapshot().AutoRegisterOnLocal {
+		c.mu.Lock()
+		clearInFlightLocked()
+		c.mu.Unlock()
+		return
+	}
+	if st, ok := c.localVoWiFi.SessionStateForReader(readerName); ok && st.State != "" && st.State != "stopped" && runtimeMatchesReader(st, liveReader) {
+		c.mu.Lock()
+		clearInFlightLocked()
+		c.autoStartedGen[readerName] = liveKey
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		c.mu.Unlock()
+		return
+	}
+
+	err := c.localVoWiFi.startReaderLocked(liveReader, liveCard)
+	if err == nil {
+		c.mu.Lock()
+		clearInFlightLocked()
+		c.autoStartedGen[readerName] = liveKey
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		c.mu.Unlock()
+		c.scheduleRender()
+		return
+	}
+	c.scheduleAutoStartRetryLockedOrRecord(readerName, liveKey, clearInFlightLocked, err.Error())
+}
+
+func (c *desktopAppCore) scheduleAutoStartRetryLockedOrRecord(readerName, sessionKey string, clearInFlightLocked func(), errMsg string) {
+	var retryDelay time.Duration
+	c.mu.Lock()
+	clearInFlightLocked()
+	c.lastAutoStartErr[readerName] = errMsg
+	if c.autoStartRetryKey[readerName] != sessionKey {
+		c.autoStartRetryKey[readerName] = sessionKey
+		c.autoStartRetries[readerName] = 0
+		delete(c.autoStartRetryUntil, readerName)
+	}
+	attempt := c.autoStartRetries[readerName]
+	if attempt < maxAutoStartTransientRetries && c.manualStoppedGen[readerName] != sessionKey {
+		c.autoStartRetries[readerName] = attempt + 1
+		base := c.autoStartRetryDelay
+		if base <= 0 {
+			base = 3 * time.Second
+		}
+		retryDelay = base << uint(attempt)
+		c.autoStartRetryUntil[readerName] = time.Now().Add(retryDelay)
+	}
+	c.mu.Unlock()
+	c.scheduleRender()
+	if retryDelay > 0 {
+		c.launchBG(func(bg context.Context) {
+			timer := time.NewTimer(retryDelay)
+			defer timer.Stop()
+			select {
+			case <-bg.Done():
+				return
+			case <-timer.C:
+				c.maybeAutoStartSingleReader(readerName, sessionKey)
+			}
+		})
+	}
+}
+
+// FindLocalReaderForCard returns the reader name and whether it currently has an
+// active/non-stopped local VoWiFi runtime for a present local-mode reader holding cardID.
+func (c *desktopAppCore) FindLocalReaderForCard(cardID string) (readerName string, active bool) {
+	cardID = strings.TrimSpace(cardID)
+	if cardID == "" {
+		return "", false
+	}
+	vwByReader := make(map[string]localVoWiFiSessionState)
+	if c.localVoWiFi != nil {
+		for _, s := range c.localVoWiFi.SnapshotStates() {
+			vwByReader[s.ReaderName] = s
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.localStatus == nil {
+		return "", false
+	}
+	for _, r := range c.localStatus.Readers {
+		if strings.ToLower(strings.TrimSpace(r.SharingMode)) != "local" || !r.CardPresent {
+			continue
+		}
+		obs, hasObs := c.observedSIMByReader[r.ReaderName]
+		obsICCID := ""
+		if hasObs && obs.matchesReader(r) {
+			obsICCID = obs.Identity.ICCID
+		}
+		vw := vwByReader[r.ReaderName]
+		effCard := firstNonEmpty(r.CardID, obsICCID, vw.ICCID)
+		if effCard == cardID {
+			isRunning := vw.State != "" && vw.State != "stopped"
+			return r.ReaderName, isRunning
+		}
+	}
+	return "", false
 }
 
 func (c *desktopAppCore) ReadLocalSIMIdentity(ctx context.Context, readerName string) (agentsim.LocalSIMIdentity, error) {
@@ -1432,11 +2294,13 @@ func (c *desktopAppCore) ReadLocalSIMIdentity(ctx context.Context, readerName st
 		return agentsim.LocalSIMIdentity{}, errors.New("reader_name is required")
 	}
 	var ownGen uint64
+	var sessGen string
 	c.mu.Lock()
 	if c.localStatus != nil {
 		for _, r := range c.localStatus.Readers {
 			if r.ReaderName == readerName {
 				ownGen = r.OwnershipGeneration
+				sessGen = strings.TrimSpace(r.SessionGeneration)
 				break
 			}
 		}
@@ -1450,9 +2314,58 @@ func (c *desktopAppCore) ReadLocalSIMIdentity(ctx context.Context, readerName st
 	if err != nil {
 		return agentsim.LocalSIMIdentity{}, err
 	}
+
+	accepted := false
+	var reconcileTarget *localReaderStatus
 	c.mu.Lock()
-	c.observedSIMByReader[readerName] = id
+	if c.localStatus == nil {
+		// Standalone/early read before first LocalStatus: accept with captured generation.
+		c.observedSIMByReader[readerName] = observedLocalSIM{
+			Identity:            id,
+			OwnershipGeneration: ownGen,
+			SessionGeneration:   firstNonEmpty(id.SessionGeneration, sessGen),
+		}
+		accepted = true
+	} else {
+		for _, r := range c.localStatus.Readers {
+			if r.ReaderName != readerName {
+				continue
+			}
+			curMode := strings.ToLower(strings.TrimSpace(r.SharingMode))
+			curSess := strings.TrimSpace(r.SessionGeneration)
+			idSess := strings.TrimSpace(id.SessionGeneration)
+			sameOwn := r.OwnershipGeneration == ownGen
+			sameSess := (curSess == "" || sessGen == "" || curSess == sessGen) &&
+				(curSess == "" || idSess == "" || curSess == idSess)
+			sameCard := strings.TrimSpace(r.CardID) == "" || strings.TrimSpace(id.ICCID) == "" ||
+				strings.TrimSpace(r.CardID) == strings.TrimSpace(id.ICCID)
+			if curMode == "local" && r.CardPresent && sameOwn && sameSess && sameCard {
+				c.observedSIMByReader[readerName] = observedLocalSIM{
+					Identity:            id,
+					OwnershipGeneration: r.OwnershipGeneration,
+					SessionGeneration:   firstNonEmpty(idSess, curSess, sessGen),
+				}
+				accepted = true
+				rSync := r
+				rSync.CardID = firstNonEmpty(r.CardID, id.ICCID)
+				rSync.SessionGeneration = firstNonEmpty(idSess, curSess, sessGen)
+				reconcileTarget = &rSync
+			}
+			break
+		}
+	}
 	c.mu.Unlock()
+	if reconcileTarget != nil && c.localVoWiFi != nil {
+		if st, ok := c.localVoWiFi.SessionStateForReader(readerName); ok && st.State != "" && st.State != "stopped" && !runtimeMatchesReader(st, *reconcileTarget) {
+			staleVW := st
+			c.launchBG(func(context.Context) {
+				c.reconcileMismatchedRuntime(staleVW)
+			})
+		}
+	}
+	if accepted && !id.PINRequired && strings.TrimSpace(id.ICCID) != "" {
+		c.MaybeAutoStartLocalReaders(false)
+	}
 	c.scheduleRender()
 	return id, nil
 }
@@ -1467,27 +2380,69 @@ func (c *desktopAppCore) SetReaderMode(ctx context.Context, readerName, mode str
 	if readerName == "" || (mode != "shared" && mode != "local") {
 		return readerModeSwitchResponse{}, errors.New("reader_name 与 mode (shared/local) 必填")
 	}
-	if mode == "shared" && c.localVoWiFi != nil {
-		if err := c.localVoWiFi.StopReaderChecked(readerName); err != nil {
-			return readerModeSwitchResponse{}, err
+
+	// Hold per-reader lock across stop, owner handoff, and publication of the
+	// new mode so a queued auto-start cannot race the handoff and cause reader_busy.
+	var resp readerModeSwitchResponse
+	var err error
+	func() {
+		if c.localVoWiFi != nil {
+			opMu := c.localVoWiFi.readerOpMu(readerName)
+			opMu.Lock()
+			defer opMu.Unlock()
+			if mode == "shared" {
+				if stopErr := c.localVoWiFi.stopReaderLocked(readerName); stopErr != nil {
+					err = stopErr
+					return
+				}
+			}
 		}
-	}
-	resp, err := ops.SetReaderMode(ctx, readerModeSwitchRequest{
-		ReaderName: readerName,
-		Mode:       mode,
-	})
+		resp, err = ops.SetReaderMode(ctx, readerModeSwitchRequest{
+			ReaderName: readerName,
+			Mode:       mode,
+		})
+		if err != nil {
+			return
+		}
+		c.mu.Lock()
+		c.localStatusSeq++
+		if c.readerStatusPublishedSeq == nil {
+			c.readerStatusPublishedSeq = make(map[string]uint64)
+		}
+		c.readerStatusPublishedSeq[readerName] = c.localStatusSeq
+		delete(c.pendingReconcileByReader, readerName)
+		delete(c.observedSIMByReader, readerName)
+		delete(c.manualStoppedGen, readerName)
+		delete(c.autoStartedGen, readerName)
+		delete(c.autoStartInFlight, readerName)
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		if c.localStatus != nil && len(resp.Readers) > 0 {
+			for _, nr := range resp.Readers {
+				if nr.ReaderName != readerName {
+					continue
+				}
+				replaced := false
+				for i := range c.localStatus.Readers {
+					if c.localStatus.Readers[i].ReaderName == readerName {
+						c.localStatus.Readers[i] = nr
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					c.localStatus.Readers = append(c.localStatus.Readers, nr)
+				}
+				break
+			}
+		}
+		c.mu.Unlock()
+	}()
 	if err != nil {
 		return resp, err
 	}
-
-	c.mu.Lock()
-	if mode == "shared" {
-		delete(c.observedSIMByReader, readerName)
-	}
-	if c.localStatus != nil && len(resp.Readers) > 0 {
-		c.localStatus.Readers = append([]localReaderStatus(nil), resp.Readers...)
-	}
-	c.mu.Unlock()
 
 	// Immediately read live SIM identity after switching to Local Exclusive mode
 	// so ICCID, MSISDN, and inline Proxy/IMEI bindings appear right away!
@@ -1521,18 +2476,24 @@ func (c *desktopAppCore) VerifyLocalSIMPIN(ctx context.Context, readerName, pin 
 	readerName = strings.TrimSpace(readerName)
 	var ownGen uint64
 	var cardID string
+	var matchedReader localReaderStatus
+	foundReader := false
 	c.mu.Lock()
 	if c.localStatus != nil {
 		for _, r := range c.localStatus.Readers {
 			if r.ReaderName == readerName {
 				ownGen = r.OwnershipGeneration
 				cardID = r.CardID
+				matchedReader = r
+				foundReader = true
 				break
 			}
 		}
 	}
-	if obs, ok := c.observedSIMByReader[readerName]; ok && strings.TrimSpace(obs.ICCID) != "" {
-		cardID = obs.ICCID
+	if cardID == "" && foundReader {
+		if obs, ok := c.observedSIMByReader[readerName]; ok && obs.matchesReader(matchedReader) && strings.TrimSpace(obs.Identity.ICCID) != "" {
+			cardID = obs.Identity.ICCID
+		}
 	}
 	c.mu.Unlock()
 	resp, err := ops.VerifySIMPIN(ctx, localSIMPINVerifyRequest{
@@ -1551,29 +2512,84 @@ func (c *desktopAppCore) VerifyLocalSIMPIN(ctx context.Context, readerName, pin 
 
 func (c *desktopAppCore) StartLocalVoWiFi(readerName string) error {
 	readerName = strings.TrimSpace(readerName)
-	var target localReaderStatus
-	found := false
-	c.mu.Lock()
-	if c.localStatus != nil {
-		for _, r := range c.localStatus.Readers {
-			if r.ReaderName == readerName {
-				target = r
-				found = true
-				break
-			}
-		}
+	if readerName == "" {
+		return errors.New("未指定有效的本机读卡器")
 	}
-	c.mu.Unlock()
-	if !found {
-		target = localReaderStatus{ReaderName: readerName, SharingMode: "local", CardPresent: true}
+	opMu := c.localVoWiFi.readerOpMu(readerName)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	liveReader, liveID, liveErr := c.verifyLiveLocalReader(c.baseCtx(), readerName)
+	if liveErr != nil {
+		return fmt.Errorf("实时核验读卡器 SIM 状态失败，未变更当前 VoWiFi 会话：%w", liveErr)
 	}
-	err := c.localVoWiFi.StartReaderChecked(target)
+	if liveID.PINRequired {
+		return errors.New("SIM 卡需要 PIN 解锁后才能启动本机 VoWiFi")
+	}
+	effCard := firstNonEmpty(liveID.ICCID, liveReader.CardID)
+	sessGen := firstNonEmpty(liveID.SessionGeneration, liveReader.SessionGeneration)
+	if effCard == "" || sessGen == "" {
+		return errors.New("未读取到有效的 SIM ICCID 或会话代次，请先重新读取 SIM 身份")
+	}
+	liveReader.CardID = effCard
+	liveReader.SessionGeneration = sessGen
+	autoKey := localReaderSessionKey(liveReader)
+
+	err := c.localVoWiFi.startReaderLocked(liveReader, effCard)
+	if err == nil {
+		c.mu.Lock()
+		delete(c.manualStoppedGen, readerName)
+		delete(c.autoStartInFlight, readerName)
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		c.autoStartedGen[readerName] = autoKey
+		c.mu.Unlock()
+	}
 	c.scheduleRender()
 	return err
 }
 
 func (c *desktopAppCore) StopLocalVoWiFi(readerName string) error {
-	err := c.localVoWiFi.StopReaderChecked(strings.TrimSpace(readerName))
+	readerName = strings.TrimSpace(readerName)
+	if readerName == "" {
+		return nil
+	}
+	opMu := c.localVoWiFi.readerOpMu(readerName)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	c.mu.Lock()
+	var target localReaderStatus
+	if c.localStatus != nil {
+		for _, r := range c.localStatus.Readers {
+			if r.ReaderName == readerName {
+				target = r
+				break
+			}
+		}
+	}
+	stopKey := localReaderSessionKey(target)
+	c.mu.Unlock()
+
+	err := c.localVoWiFi.stopReaderLocked(readerName)
+	if err == nil {
+		c.mu.Lock()
+		c.localStatusSeq++
+		if c.readerStatusPublishedSeq == nil {
+			c.readerStatusPublishedSeq = make(map[string]uint64)
+		}
+		c.readerStatusPublishedSeq[readerName] = c.localStatusSeq
+		delete(c.pendingReconcileByReader, readerName)
+		c.manualStoppedGen[readerName] = stopKey
+		delete(c.autoStartInFlight, readerName)
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		c.mu.Unlock()
+	}
 	c.scheduleRender()
 	return err
 }
@@ -1585,6 +2601,187 @@ func (c *desktopAppCore) ReconnectLocalVoWiFi(readerName string) error {
 		return nil
 	}
 	return c.StartLocalVoWiFi(readerName)
+}
+
+// ApplyLocalVoWiFiConfig applies newly persisted proxy/IMEI or carrier override
+// settings to a matching local reader WITHOUT deleting or bypassing active
+// carrier Retry-After deadlines, permanent carrier rejections, or call-lease
+// guards. Live SIM ICCID, ownership generation, and session generation are
+// verified against the owner BEFORE any teardown or retry wake.
+func (c *desktopAppCore) ApplyLocalVoWiFiConfig(expectedCardID, targetReader string, startIfStopped bool) (applied bool, warning string) {
+	if c == nil || c.localVoWiFi == nil {
+		return false, ""
+	}
+	expectedCardID = strings.TrimSpace(expectedCardID)
+	readerName := strings.TrimSpace(targetReader)
+	if readerName == "" && expectedCardID != "" {
+		matched, _ := c.FindLocalReaderForCard(expectedCardID)
+		readerName = matched
+	}
+	if readerName == "" {
+		return false, ""
+	}
+
+	opMu := c.localVoWiFi.readerOpMu(readerName)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	rtState, hasRT := c.localVoWiFi.SessionStateForReader(readerName)
+
+	// Verify live owner status & SIM identity BEFORE tearing down an existing
+	// runtime or waking a retry loop (prevents acting on stale cached ICCID).
+	liveReader, liveID, liveErr := c.verifyLiveLocalReader(c.baseCtx(), readerName)
+	if liveErr != nil {
+		return false, fmt.Sprintf("无法实时核验读卡器当前 SIM 卡状态，已仅保存配置：%v", liveErr)
+	}
+	if liveID.PINRequired {
+		return false, "配置已保存；请先解锁 SIM PIN 后再启动 VoWiFi"
+	}
+	effCard := firstNonEmpty(liveID.ICCID, liveReader.CardID)
+	sessGen := firstNonEmpty(liveID.SessionGeneration, liveReader.SessionGeneration)
+	if effCard == "" || sessGen == "" {
+		return false, "未读取到有效的 SIM ICCID 或会话代次，已仅保存配置"
+	}
+	if expectedCardID != "" && effCard != expectedCardID {
+		return false, "读卡器当前 SIM 卡与保存目标 ICCID 不一致，已仅保存配置未切换运行状态"
+	}
+
+	// Stopped / no active runtime (or stale mismatched runtime from another SIM):
+	// strictly honor startIfStopped for BOTH explicit apply_reader and auto-matched lookups.
+	if !hasRT || rtState.State == "" || rtState.State == "stopped" || !runtimeMatchesReader(rtState, liveReader) {
+		if !startIfStopped {
+			return false, ""
+		}
+		if h, active := c.localVoWiFi.ActiveCarrierHoldoff(effCard, sessGen); active {
+			if h.Permanent {
+				return false, "配置已保存；该卡处于运营商永久拒绝保护状态"
+			}
+			remSec := int((time.Until(h.Until) + time.Second - 1) / time.Second)
+			if remSec < 1 {
+				remSec = 1
+			}
+			return false, fmt.Sprintf("配置已保存；当前遵循运营商 Retry-After 退避窗口，将在 %ds 后允许重试", remSec)
+		}
+		if err := c.localVoWiFi.startReaderLocked(liveReader, effCard); err != nil {
+			return false, err.Error()
+		}
+		autoKey := localReaderSessionKey(liveReader)
+		c.mu.Lock()
+		delete(c.manualStoppedGen, readerName)
+		delete(c.autoStartInFlight, readerName)
+		delete(c.autoStartRetries, readerName)
+		delete(c.autoStartRetryKey, readerName)
+		delete(c.autoStartRetryUntil, readerName)
+		delete(c.lastAutoStartErr, readerName)
+		c.autoStartedGen[readerName] = autoKey
+		c.mu.Unlock()
+		c.scheduleRender()
+		return true, ""
+	}
+
+	switch rtState.State {
+	case "retrying":
+		woken, _, reason := c.localVoWiFi.WakeLocalBackoffPreservingHoldoff(readerName)
+		if woken {
+			c.scheduleRender()
+			return true, ""
+		}
+		return false, reason
+
+	case "permanent_failed":
+		if h, active := c.localVoWiFi.ActiveCarrierHoldoff(effCard, sessGen); active && h.Permanent {
+			return false, "配置已保存；该卡处于运营商永久拒绝保护状态"
+		}
+		if !startIfStopped && rtState.Code != "proxy_pool_unreadable" {
+			return false, "配置已保存；该卡当前处于停机保护状态"
+		}
+		if err := c.localVoWiFi.startReaderLocked(liveReader, effCard); err != nil {
+			return false, err.Error()
+		}
+		c.scheduleRender()
+		return true, ""
+
+	case "pin_required":
+		return false, "配置已保存；请先解锁 SIM PIN 后再启动 VoWiFi"
+
+	default:
+		// "registered" or "starting": restart helper so new proxy/IMEI/override takes effect,
+		// preserving any carrier holdoff and enforcing active-call teardown guards.
+		if h, active := c.localVoWiFi.ActiveCarrierHoldoff(effCard, sessGen); active {
+			if h.Permanent {
+				return false, "配置已保存；该卡处于运营商永久拒绝保护状态"
+			}
+			remSec := int((time.Until(h.Until) + time.Second - 1) / time.Second)
+			if remSec < 1 {
+				remSec = 1
+			}
+			return false, fmt.Sprintf("配置已保存；当前遵循运营商 Retry-After 退避窗口，将在 %ds 后自动按新配置重试", remSec)
+		}
+		if err := c.localVoWiFi.startReaderLocked(liveReader, effCard); err != nil {
+			return false, err.Error()
+		}
+		c.scheduleRender()
+		return true, ""
+	}
+}
+
+// ApplyDefaultVoWiFiOverridesToRunning applies updated global default carrier
+// overrides to all currently running local readers that do not have a per-card
+// override, honoring call-lease and carrier holdoff guards.
+func (c *desktopAppCore) ApplyDefaultVoWiFiOverridesToRunning() (appliedCount int, warnings []string) {
+	if c == nil || c.localVoWiFi == nil || c.vowifiOverrides == nil {
+		return 0, nil
+	}
+	ovSnap := c.vowifiOverrides.Snapshot()
+	activeStates := c.localVoWiFi.SnapshotStates()
+	activeByReader := make(map[string]localVoWiFiSessionState, len(activeStates))
+	for _, s := range activeStates {
+		if s.State != "" && s.State != "stopped" {
+			activeByReader[s.ReaderName] = s
+		}
+	}
+
+	type targetPair struct {
+		readerName string
+		cardID     string
+	}
+	var targets []targetPair
+	c.mu.Lock()
+	if c.localStatus != nil {
+		for _, r := range c.localStatus.Readers {
+			if strings.ToLower(strings.TrimSpace(r.SharingMode)) != "local" || !r.CardPresent {
+				continue
+			}
+			st, running := activeByReader[r.ReaderName]
+			if !running {
+				continue
+			}
+			obs, hasObs := c.observedSIMByReader[r.ReaderName]
+			obsICCID := ""
+			if hasObs && obs.matchesReader(r) {
+				obsICCID = obs.Identity.ICCID
+			}
+			effCard := firstNonEmpty(r.CardID, obsICCID, st.ICCID)
+			if effCard != "" {
+				if _, hasPerCard := ovSnap.CardOverrides[effCard]; hasPerCard {
+					continue
+				}
+			}
+			targets = append(targets, targetPair{readerName: r.ReaderName, cardID: effCard})
+		}
+	}
+	c.mu.Unlock()
+
+	for _, t := range targets {
+		applied, warn := c.ApplyLocalVoWiFiConfig(t.cardID, t.readerName, false)
+		if applied {
+			appliedCount++
+		}
+		if warn != "" {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", t.readerName, warn))
+		}
+	}
+	return appliedCount, warnings
 }
 
 // --- Audio endpoints & 500ms self-test ---
@@ -2704,7 +3901,7 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 		localStCopy = &cp
 	}
 	localStErr := c.localStatusErr
-	obsSIMs := make(map[string]agentsim.LocalSIMIdentity, len(c.observedSIMByReader))
+	obsSIMs := make(map[string]observedLocalSIM, len(c.observedSIMByReader))
 	for k, v := range c.observedSIMByReader {
 		obsSIMs[k] = v
 	}
@@ -2738,6 +3935,10 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 	uiBusy := c.uiBusy
 	runtimeVer := c.runtimeVersion
 	lastCallStatus := c.lastCallStatus
+	lastAutoErrs := make(map[string]string, len(c.lastAutoStartErr))
+	for k, v := range c.lastAutoStartErr {
+		lastAutoErrs[k] = v
+	}
 	c.mu.Unlock()
 
 	if c.comms != nil {
@@ -2771,22 +3972,31 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 		dg = localStCopy.DataGuard
 		for _, r := range localStCopy.Readers {
 			dto := desktopLocalReaderDTO{localReaderStatus: r}
-			if obs, ok := obsSIMs[r.ReaderName]; ok {
-				dto.ObservedICCID = obs.ICCID
-				dto.ObservedIMSI = obs.IMSI
-				dto.ObservedMSISDN = obs.MSISDN
-				dto.ObservedSPN = obs.SPN
-				if obs.PINRequired {
+			rCheck := r
+			if obs, ok := obsSIMs[r.ReaderName]; ok && obs.matchesReader(r) {
+				dto.ObservedICCID = obs.Identity.ICCID
+				dto.ObservedIMSI = obs.Identity.IMSI
+				dto.ObservedMSISDN = obs.Identity.MSISDN
+				dto.ObservedSPN = obs.Identity.SPN
+				rCheck.CardID = firstNonEmpty(r.CardID, obs.Identity.ICCID)
+				rCheck.SessionGeneration = firstNonEmpty(r.SessionGeneration, obs.SessionGeneration)
+				if obs.Identity.PINRequired {
 					dto.ObservedPINState = "pin_required"
-				} else if obs.ErrorCode != "" {
-					dto.ObservedPINState = obs.ErrorCode
+				} else if obs.Identity.ErrorCode != "" {
+					dto.ObservedPINState = obs.Identity.ErrorCode
 				} else {
 					dto.ObservedPINState = "ready"
 				}
 			}
 			vw, hasVW := localVoWiFiByReader[r.ReaderName]
-			if hasVW {
+			vwMatches := hasVW && runtimeMatchesReader(vw, rCheck)
+			if vwMatches {
 				dto.VoWiFiState = vw.State
+				dto.VoWiFiStage = vw.Stage
+				dto.VoWiFiErrorLayer = vw.ErrorLayer
+				dto.VoWiFiTunnelIP = vw.TunnelIP
+				dto.VoWiFiPDNFamily = vw.PDNFamily
+				dto.VoWiFiSIPCode = vw.SIPCode
 				dto.VoWiFiCode = vw.Code
 				dto.VoWiFiDetail = vw.Detail
 				dto.VoWiFiAttempt = vw.Attempt
@@ -2800,8 +4010,29 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 				dto.PendingLeaseConfirmInstID = vw.PendingLeaseConfirmInstID
 				dto.PendingLeaseConfirmCallID = vw.PendingLeaseConfirmCallID
 				dto.PendingLeaseConfirmErr = vw.PendingLeaseConfirmErr
+			} else if hasVW && vw.State != "" && vw.State != "stopped" {
+				dto.VoWiFiState = "stopped"
+				dto.VoWiFiCode = "stale_runtime_switching"
+				if autoErr := lastAutoErrs[r.ReaderName]; autoErr != "" {
+					dto.VoWiFiDetail = "旧 SIM 会话尚未释放：" + autoErr
+					lowerErr := strings.ToLower(autoErr)
+					if strings.Contains(autoErr, "通话") || strings.Contains(autoErr, "租约") || strings.Contains(lowerErr, "lease") || strings.Contains(lowerErr, "call") {
+						dto.VoWiFiErrorLayer = "call_lease"
+					} else {
+						dto.VoWiFiErrorLayer = "system"
+					}
+				} else {
+					dto.VoWiFiDetail = "正在清理上一张 SIM 卡的旧 VoWiFi 会话…"
+				}
+			} else if autoErr := lastAutoErrs[r.ReaderName]; autoErr != "" {
+				dto.VoWiFiCode = "autostart_refused"
+				dto.VoWiFiDetail = autoErr
 			}
-			effCard := firstNonEmpty(r.CardID, dto.ObservedICCID, vw.ICCID)
+			vwCard := ""
+			if vwMatches {
+				vwCard = vw.ICCID
+			}
+			effCard := firstNonEmpty(r.CardID, dto.ObservedICCID, vwCard)
 			dto.EffectiveCardID = effCard
 			if effCard != "" {
 				if binding, ok := poolCfg.CardBindings[effCard]; ok {
@@ -2851,28 +4082,48 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			CellularSMS:    l.CellularSMS,
 		})
 	}
+	liveReaderByName := make(map[string]localReaderStatus)
+	if localStCopy != nil {
+		for _, r := range localStCopy.Readers {
+			rCheck := r
+			if obs, ok := obsSIMs[r.ReaderName]; ok && obs.matchesReader(r) {
+				rCheck.CardID = firstNonEmpty(r.CardID, obs.Identity.ICCID)
+				rCheck.SessionGeneration = firstNonEmpty(r.SessionGeneration, obs.SessionGeneration)
+			}
+			liveReaderByName[r.ReaderName] = rCheck
+		}
+	}
 	for _, vw := range localVoWiFiStates {
 		effCard := vw.ICCID
 		if effCard == "" {
-			if obs, ok := obsSIMs[vw.ReaderName]; ok {
-				effCard = obs.ICCID
+			if obs, ok := obsSIMs[vw.ReaderName]; ok && obs.matchesRuntime(vw) {
+				effCard = obs.Identity.ICCID
 			}
 		}
 		msisdn := vw.MSISDN
 		if msisdn == "" {
-			if obs, ok := obsSIMs[vw.ReaderName]; ok {
-				msisdn = obs.MSISDN
+			if obs, ok := obsSIMs[vw.ReaderName]; ok && obs.matchesRuntime(vw) {
+				msisdn = obs.Identity.MSISDN
 			}
 		}
-		ready := vw.State == "registered"
+		matchesLive := true
+		if localStCopy != nil {
+			liveR, exists := liveReaderByName[vw.ReaderName]
+			matchesLive = exists && runtimeMatchesReader(vw, liveR)
+		}
+		ready := vw.State == "registered" && matchesLive
+		lineName := "[本机] " + vw.ReaderName
+		if !matchesLive {
+			lineName = "[本机·旧卡会话] " + vw.ReaderName
+		}
 		lines = append(lines, desktopLineDTO{
 			Source:            "local",
 			ReaderName:        vw.ReaderName,
 			LineID:            vw.LineID,
-			Name:              "[本机] " + vw.ReaderName,
+			Name:              lineName,
 			CardID:            effCard,
 			MSISDN:            msisdn,
-			Enabled:           true,
+			Enabled:           matchesLive,
 			VoWiFiReady:       ready,
 			VoWiFiSMS:         ready,
 			LocalState:        vw.State,
@@ -3011,6 +4262,29 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 		lastRefPtr = &t
 	}
 
+	pendingSetup := 0
+	for _, r := range enrichedReaders {
+		mode := strings.ToLower(strings.TrimSpace(r.SharingMode))
+		if mode == "local" {
+			if r.CardPresent && r.VoWiFiState != "registered" {
+				pendingSetup++
+			}
+		} else if r.CardPresent && connState != "connected" && !commsSnap.Authenticated {
+			pendingSetup++
+		}
+	}
+	for _, m := range modems {
+		if m.RawSourceActive {
+			continue
+		}
+		reg := strings.ToLower(strings.TrimSpace(m.Registration))
+		simSt := strings.ToLower(strings.TrimSpace(m.SIMState))
+		pinSt := strings.ToLower(strings.TrimSpace(m.PINState))
+		if simSt == "locked" || pinSt == "pin_required" || pinSt == "puk_required" || pinSt == "other_lock" || (simSt == "ready" && reg != "home" && reg != "roaming" && reg != "registered") {
+			pendingSetup++
+		}
+	}
+
 	return desktopSnapshotDTO{
 		Revision:    c.revision.Load(),
 		GeneratedAt: time.Now().UTC(),
@@ -3054,10 +4328,11 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			LastRefreshErr:  commsSnap.LastRefreshErr,
 		},
 		Attention: desktopAttentionDTO{
-			UnreadSMS:    unreadSMS,
-			UnreadMissed: unreadMissed,
-			PerThread:    perThread,
-			HealthError:  attHealth,
+			UnreadSMS:         unreadSMS,
+			UnreadMissed:      unreadMissed,
+			PendingSetupCount: pendingSetup,
+			PerThread:         perThread,
+			HealthError:       attHealth,
 		},
 		Lines:         lines,
 		IncomingCalls: incoming,

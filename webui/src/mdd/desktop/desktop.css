@@ -103,6 +103,10 @@
   line-height: 1.4;
 }
 
+.dt-nav-badge.warn {
+  background: #d97706;
+}
+
 .dt-sidebar-foot {
   margin-top: auto;
   border-top: 1px solid var(--border);
@@ -687,6 +691,302 @@
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* --- Guided Card Lifecycle (VoWiFi 5-stage & Cellular 4-stage) --- */
+.dt-guide {
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 13px 14px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dt-guide.compact {
+  padding: 11px 13px;
+  gap: 8px;
+}
+
+.dt-guide.tone-ok {
+  border-color: #16a34a55;
+  background: linear-gradient(135deg, #22c55e0e 0%, var(--bg) 55%);
+}
+
+.dt-guide.tone-warn {
+  border-color: #f59e0b66;
+  background: linear-gradient(135deg, #f59e0b10 0%, var(--bg) 55%);
+}
+
+.dt-guide.tone-err {
+  border-color: #ef444466;
+  background: linear-gradient(135deg, #ef444410 0%, var(--bg) 55%);
+}
+
+.dt-guide.tone-busy {
+  border-color: #2563eb66;
+  background: linear-gradient(135deg, #2563eb10 0%, var(--bg) 55%);
+}
+
+.dt-guide-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.dt-guide-title-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dt-guide-headline {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.dt-guide-subline {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
+.dt-guide-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.dt-guide-countdown {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #b45309;
+  background: #f59e0b1f;
+  border: 1px solid #f59e0b55;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.dt-guide-steps {
+  display: grid;
+  gap: 8px;
+}
+
+.dt-guide-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dt-guide-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  transition: background 0.2s ease;
+}
+
+.dt-guide-step.st-done .dt-guide-bar {
+  background: #16a34a;
+}
+
+.dt-guide-step.st-active .dt-guide-bar {
+  background: var(--primary);
+  animation: dt-guide-pulse 1.5s ease-in-out infinite;
+}
+
+.dt-guide-step.st-warn .dt-guide-bar {
+  background: #d97706;
+}
+
+.dt-guide-step.st-err .dt-guide-bar {
+  background: #dc2626;
+}
+
+@keyframes dt-guide-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.dt-guide-step-label {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dt-guide-step-cap {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dt-guide-step.st-done .dt-guide-step-cap {
+  color: #15803d;
+}
+
+.dt-guide-step.st-active .dt-guide-step-cap {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.dt-guide-step.st-warn .dt-guide-step-cap {
+  color: #b45309;
+}
+
+.dt-guide-step.st-err .dt-guide-step-cap {
+  color: #dc2626;
+}
+
+.dt-guide-diag {
+  border-radius: 9px;
+  padding: 8px 11px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--border);
+}
+
+.dt-guide-diag.tone-warn {
+  background: #f59e0b14;
+  border-color: #f59e0b4d;
+  color: var(--text-soft);
+}
+
+.dt-guide-diag.tone-err {
+  background: #ef444414;
+  border-color: #ef44444d;
+  color: var(--text-soft);
+}
+
+.dt-guide-diag-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dt-guide-layer-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.dt-guide-diag-detail {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.dt-guide-diag-tip {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+/* --- Cellular 5-Bar Signal Meter --- */
+.dt-signal-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dt-signal-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 13px;
+}
+
+.dt-signal-bar {
+  width: 3px;
+  border-radius: 1.5px;
+  background: var(--border-strong);
+}
+
+.dt-signal-bar.lv-1 { height: 4px; }
+.dt-signal-bar.lv-2 { height: 6px; }
+.dt-signal-bar.lv-3 { height: 8px; }
+.dt-signal-bar.lv-4 { height: 10px; }
+.dt-signal-bar.lv-5 { height: 13px; }
+
+.dt-signal-bar.lit {
+  background: #16a34a;
+}
+
+.dt-signal-pct {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-soft);
+}
+
+.dt-linked-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+}
+
+:root[data-theme="dark"] .dt-pill.ok,
+:root[data-theme="dark"] .dt-guide-step.st-done .dt-guide-step-cap {
+  color: #4ade80;
+}
+
+:root[data-theme="dark"] .dt-pill.warn,
+:root[data-theme="dark"] .dt-guide-countdown,
+:root[data-theme="dark"] .dt-guide-step.st-warn .dt-guide-step-cap {
+  color: #fbbf24;
+}
+
+:root[data-theme="dark"] .dt-pill.err,
+:root[data-theme="dark"] .dt-guide-step.st-err .dt-guide-step-cap {
+  color: #f87171;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-pill.ok,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-guide-step.st-done .dt-guide-step-cap {
+    color: #4ade80;
+  }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-pill.warn,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-guide-countdown,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-guide-step.st-warn .dt-guide-step-cap {
+    color: #fbbf24;
+  }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-pill.err,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .dt-guide-step.st-err .dt-guide-step-cap {
+    color: #f87171;
+  }
+}
+
+@media (max-width: 1020px) {
+  .dt-guide-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
 }
 
 @media (max-width: 1020px) {

@@ -797,6 +797,21 @@ func (p *parityRealHandlerLocalOps) postJSON(path string, reqBody any, out any) 
 	return rr.Code, rr.Body.String(), nil
 }
 
+func (p *parityRealHandlerLocalOps) LocalStatus(_ context.Context) (localStatusResponse, error) {
+	readers := p.handler.enrichReaders([]localReaderStatus{{
+		ReaderName:  "Reader B",
+		ATRPresent:  true,
+		CardPresent: true,
+	}})
+	return localStatusResponse{
+		Version:          localManagementVersion,
+		AgentState:       "running",
+		ConnectionState:  "connected",
+		Readers:          readers,
+		PipeCapabilities: localPipeCapabilities{ConnectionAuthority: true, HardwareControl: true},
+	}, nil
+}
+
 func (p *parityRealHandlerLocalOps) UpdateCallLease(_ context.Context, req localCallLeaseRequest) (localCallLease, bool, error) {
 	if strings.EqualFold(strings.TrimSpace(req.Action), "acquire") && p.acquireHook != nil {
 		p.acquireHook(req)

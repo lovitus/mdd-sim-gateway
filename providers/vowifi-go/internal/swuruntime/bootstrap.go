@@ -55,6 +55,7 @@ type SessionConfig struct {
 	CreateMessaging           func(imsi string) (*messaging.Service, *imsinbound.MessageTracker, *imsinbound.Handler, error)
 	RequireInboundFlow        bool
 	SetupInbound              func(*SessionResult)
+	OnStage                   func(stage, localIP, pdnFamily string)
 	EnrichRegisterError       func(err error, pcscf []string, stats upstreamswu.PacketTunnelStats) error
 }
 
@@ -218,12 +219,40 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 		_ = CloseBounded(cfg.CloseTimeout, packetSession.Close)
 		return fail("tunnel", "inner_dns_invalid", err)
 	}
-	stack, err := usernet.Open(ctx, packetSession, usernet.Config{
+	res, sessErr := establishIMSOverTunnel(ctx, cfg, packetSession, packetSession.PacketStats, info, localIP, dns, prepared, outer, peer, responderID)
+	if sessErr != nil {
+		return nil, sessErr
+	}
+	res.PacketSession = packetSession
+	return res, nil
+}
+
+func establishIMSOverTunnel(
+	ctx context.Context,
+	cfg SessionConfig,
+	packets usernet.PacketSession,
+	statsFn func() upstreamswu.PacketTunnelStats,
+	info provider.Info,
+	localIP netip.Addr,
+	dns []netip.Addr,
+	prepared identity.PreparedSession,
+	outer *outerudp.Transport,
+	peer *swupeer.Responder,
+	responderID string,
+) (*SessionResult, *SessionError) {
+	fail := func(layer, code string, err error) (*SessionResult, *SessionError) {
+		return nil, &SessionError{Layer: layer, Code: code, Err: err, Outer: outer}
+	}
+
+	stack, err := usernet.Open(ctx, packets, usernet.Config{
 		Addresses: []netip.Addr{localIP}, DNS: dns, MTU: cfg.MTU, CloseTimeout: cfg.CloseTimeout,
 	})
 	if err != nil {
-		_ = CloseBounded(cfg.CloseTimeout, packetSession.Close)
+		_ = CloseBounded(cfg.CloseTimeout, packets.Close)
 		return fail("tunnel", "userspace_stack_failed", err)
+	}
+	if cfg.OnStage != nil {
+		cfg.OnStage("tunnel_up", localIP.String(), cfg.EffectiveFamily)
 	}
 
 	msgService, tracker, inbound, err := cfg.CreateMessaging(prepared.Profile.IMSI)
@@ -254,6 +283,9 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 		EPDGAddress: info.EPDGAddress, LocalInnerIP: info.LocalInnerIP, RemoteInnerIP: info.RemoteInnerIP,
 		DNSServers: append([]string(nil), info.DNSServers...), IKEEstablished: true, IPsecEstablished: true,
 	}
+	if cfg.OnStage != nil {
+		cfg.OnStage("ims_registering", localIP.String(), cfg.EffectiveFamily)
+	}
 	registration, err := registrar.RegisterIMS(ctx, runtimehost.IMSRegistrationConfig{
 		DeviceID: cfg.DeviceID, TraceID: cfg.TraceID,
 		Profile: prepared.Profile, Prepared: &prepared, SIM: NewKnownSIM(cfg.SIMProvider, prepared.Profile.IMSI),
@@ -261,7 +293,10 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 		Tunnel: tunnel,
 	})
 	if err != nil || !registration.Registered {
-		stats := packetSession.PacketStats()
+		var stats upstreamswu.PacketTunnelStats
+		if statsFn != nil {
+			stats = statsFn()
+		}
 		if inbound != nil {
 			_ = CloseBounded(cfg.CloseTimeout, inbound.Close)
 		}
@@ -284,7 +319,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*SessionResult, *Sess
 	}
 
 	res := &SessionResult{
-		Peer: peer, Outer: outer, PacketSession: packetSession, Stack: stack,
+		Peer: peer, Outer: outer, Stack: stack,
 		Registration: registration, Messaging: msgService, Tracker: tracker, Inbound: inbound,
 		LocalIP: localIP.String(), PDNFamily: cfg.EffectiveFamily, ResponderID: responderID, EPDGAddr: prepared.EPDGAddr,
 	}

@@ -34,6 +34,96 @@ export function extractVerificationCode(body) {
   return ''
 }
 
+// Stable identity key for desktop SMS line selection. Local lines bind to the
+// exact (line_id, card_id, session_generation) tuple so a same-reader SIM swap
+// never lets an open compose draft silently adopt the replacement SIM.
+export function desktopLineSelectionKey(line) {
+  if (!line) return ''
+  const src = String(line.source || 'core')
+  const lineID = String(line.line_id || '')
+  const cardID = String(line.card_id || '')
+  if (src === 'local') {
+    const sessGen = String(line.session_generation || '')
+    return `local:${lineID}:${cardID}:${sessGen}`
+  }
+  return `${src}:${lineID}:${cardID}`
+}
+
+// Evaluates whether sending an SMS is permitted for the active compose draft or
+// selected conversation thread. Rejects stale/disabled local sessions, changed
+// SIM identities on an open compose draft, and legacy local threads lacking an
+// explicit original ICCID binding.
+export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, activeConvo, lines = [] } = {}) {
+  const list = Array.isArray(lines) ? lines : []
+  if (composeNew) {
+    if (!composeLineKey) {
+      return { blocked: true, reason: '请先选择发送线路', line: null }
+    }
+    const picked = list.find(l => desktopLineSelectionKey(l) === composeLineKey) || null
+    if (!picked) {
+      if (String(composeLineKey).startsWith('local:')) {
+        return {
+          blocked: true,
+          reason: '当前草稿原绑定的本机 SIM 卡或会话代次已变更/下线，已禁止静默改用替换 SIM 发送；请重新明确选择发送线路',
+          line: null,
+        }
+      }
+      return { blocked: true, reason: '原选定的发送线路当前不可用，请重新选择发送线路', line: null }
+    }
+    if (picked.source === 'local') {
+      if (picked.enabled === false) {
+        return {
+          blocked: true,
+          reason: '该本机 SIM 会话已失效（读卡器已换卡或切换模式），已禁止发送短信；现有通话挂断或租约核销请前往「通话」页',
+          line: picked,
+        }
+      }
+      if (!picked.vowifi_sms && !picked.vowifi_ready) {
+        return { blocked: true, reason: '所选本机 VoWiFi 线路尚未注册就绪，暂不可发送短信', line: picked }
+      }
+    }
+    return { blocked: false, reason: '', line: picked }
+  }
+
+  if (!activeConvo) {
+    return { blocked: false, reason: '', line: null }
+  }
+  if (activeConvo.source !== 'local') {
+    const coreLine = list.find(l => l.source === activeConvo.source && l.line_id === activeConvo.line_id) || null
+    return { blocked: false, reason: '', line: coreLine }
+  }
+  const convoCardID = String(activeConvo.card_id || '').trim()
+  if (!convoCardID) {
+    return {
+      blocked: true,
+      reason: '该历史本机短信会话缺少原始 SIM ICCID 绑定，为防止换卡误发已禁止直接回复；请点击“+ 新短信”并明确选择当前线路',
+      line: null,
+    }
+  }
+  const matchedLine = list.find(l => l.source === 'local' && l.line_id === activeConvo.line_id) || null
+  if (!matchedLine) {
+    return { blocked: true, reason: '原发送线路的本机 VoWiFi 当前未运行，已禁止直接回复', line: null }
+  }
+  if (matchedLine.enabled === false) {
+    return {
+      blocked: true,
+      reason: '该会话所属本机 SIM 卡已被替换或模式已变更（旧卡会话已停用），已禁止继续发送短信；如需挂断或核销通话锁请前往「通话」页',
+      line: matchedLine,
+    }
+  }
+  if (!matchedLine.card_id || convoCardID !== String(matchedLine.card_id).trim()) {
+    return {
+      blocked: true,
+      reason: '读卡器当前在位 SIM 卡与该历史会话不一致，已禁止直接回复；请新建短信并选择当前线路',
+      line: matchedLine,
+    }
+  }
+  if (!matchedLine.vowifi_sms && !matchedLine.vowifi_ready) {
+    return { blocked: true, reason: '该本机 VoWiFi 线路尚未注册就绪，暂不可发送短信', line: matchedLine }
+  }
+  return { blocked: false, reason: '', line: matchedLine }
+}
+
 export function createDesktopBridge({
   fetchImpl = (...args) => globalThis.fetch(...args),
   EventSourceImpl = globalThis.EventSource,

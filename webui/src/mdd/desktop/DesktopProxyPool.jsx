@@ -2,9 +2,12 @@ import React, { useMemo, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { deriveLocalReaderGuide } from './cardLifecycle.js'
 
-export default function DesktopProxyPool({ state, bridge, notify, onBusyChange }) {
+export default function DesktopProxyPool({ state, bridge, notify, onNavigate, onBusyChange }) {
   const pool = state?.proxy_pool?.config || {}
+  const core = state?.core || {}
+  const lines = state?.lines || []
   const profiles = pool.profiles || []
   const subscriptions = pool.subscriptions || []
   const bindings = pool.card_bindings || {}
@@ -265,24 +268,70 @@ export default function DesktopProxyPool({ state, bridge, notify, onBusyChange }
     }
   }
 
-  async function handleSaveBinding(ev) {
-    ev.preventDefault()
-    if (!bindCardID.trim()) {
+  function findAttachedReader(cid) {
+    const clean = String(cid || '').trim()
+    if (!clean) return null
+    return readers.find(r => r.card_present && String(r.effective_card_id || '').trim() === clean) || null
+  }
+
+  const matchedBindReader = findAttachedReader(bindCardID)
+  const matchedBindIsLocal = Boolean(matchedBindReader && String(matchedBindReader.sharing_mode || '').toLowerCase() === 'local')
+  const matchedBindStopped = Boolean(matchedBindIsLocal && (!matchedBindReader.vowifi_state || matchedBindReader.vowifi_state === 'stopped'))
+  const matchedBindGuide = matchedBindReader ? deriveLocalReaderGuide(matchedBindReader, pool, core, lines) : null
+
+  async function saveBinding({ applyAction }) {
+    const cid = bindCardID.trim()
+    if (!cid) {
       notify?.('请选择或输入完整的 SIM ICCID', 'error')
       return
     }
     setBusy(true)
     try {
-      await bridge.request('/proxypool/binding', {
+      const targetReader = applyAction && matchedBindIsLocal ? matchedBindReader.reader_name : ''
+      const res = await bridge.request('/proxypool/binding', {
         body: {
-          card_id: bindCardID.trim(),
+          card_id: cid,
           proxy_id: bindProxyID || 'direct',
           imei: bindIMEI.trim() === presetDefaultIMEI ? '' : bindIMEI.trim(),
+          apply_reader: targetReader,
+          start_if_stopped: Boolean(applyAction && matchedBindIsLocal && matchedBindStopped),
+          skip_apply: !applyAction,
         },
       })
-      notify?.(`已保存 ICCID ${formatMiddleEllipsis(bindCardID.trim(), 6, 4)} 的本地代理与 15 位 IMEI`)
+      if (res?.apply_warning) {
+        notify?.(`绑定已保存，但未能立即应用 VoWiFi：${res.apply_warning}`, 'error')
+      } else if (applyAction && matchedBindIsLocal) {
+        notify?.(matchedBindStopped
+          ? `已保存 ICCID ${formatMiddleEllipsis(cid, 6, 4)} 绑定，正在启动本机 VoWiFi…`
+          : `已保存 ICCID ${formatMiddleEllipsis(cid, 6, 4)} 绑定并触发本机 VoWiFi 重连`)
+      } else if (res?.applied) {
+        notify?.(`已保存 ICCID ${formatMiddleEllipsis(cid, 6, 4)} 绑定并应用至本机 VoWiFi`)
+      } else {
+        notify?.(`已保存 ICCID ${formatMiddleEllipsis(cid, 6, 4)} 的本地代理与 15 位 IMEI`)
+      }
     } catch (err) {
       notify?.(err.message || '保存绑定失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleSaveBinding(ev) {
+    ev.preventDefault()
+    await saveBinding({ applyAction: matchedBindIsLocal })
+  }
+
+  async function triggerReaderVoWiFi(reader) {
+    if (!reader) return
+    const isStopped = !reader.vowifi_state || reader.vowifi_state === 'stopped'
+    setBusy(true)
+    try {
+      await bridge.request(isStopped ? '/readers/vowifi/start' : '/readers/vowifi/reconnect', {
+        body: { reader_name: reader.reader_name },
+      })
+      notify?.(isStopped ? `正在为 ${reader.reader_name} 启动本机 VoWiFi…` : `已触发 ${reader.reader_name} 立即重连 VoWiFi`)
+    } catch (err) {
+      notify?.(err.message || '触发 VoWiFi 失败', 'error')
     } finally {
       setBusy(false)
     }
@@ -626,8 +675,43 @@ export default function DesktopProxyPool({ state, bridge, notify, onBusyChange }
                 </div>
               </div>
             </div>
+            {matchedBindReader && matchedBindGuide && (
+              <div className="dt-linked-banner">
+                <div className="dt-row" style={{ gap: 8 }}>
+                  <span className={`dt-pill ${matchedBindGuide.overallTone === 'ok' ? 'ok' : matchedBindGuide.overallTone === 'err' ? 'err' : 'warn'}`}>
+                    {matchedBindGuide.pillLabel}
+                  </span>
+                  <span>
+                    已关联在位读卡器 <b>{matchedBindReader.reader_name}</b>
+                    {matchedBindIsLocal
+                      ? '（本机独占，保存后可直接启动或重连 VoWiFi）'
+                      : '（当前为共享给 Core 模式，需切换为本机独占后才使用本地代理池）'}
+                  </span>
+                </div>
+                {onNavigate && (
+                  <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('readers')}>
+                    前往读卡器查看 5 步进度
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="dt-row">
-              <button type="submit" className="btn btn-primary" disabled={busy}>保存 ICCID 绑定</button>
+              <button type="submit" className="btn btn-primary" disabled={busy}>
+                {matchedBindIsLocal
+                  ? (matchedBindStopped ? '保存绑定并启动 VoWiFi' : '保存绑定并重连 VoWiFi')
+                  : '保存 ICCID 绑定'}
+              </button>
+              {matchedBindIsLocal && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={busy}
+                  onClick={() => saveBinding({ applyAction: false })}
+                >
+                  仅保存绑定
+                </button>
+              )}
             </div>
           </form>
 
@@ -638,35 +722,77 @@ export default function DesktopProxyPool({ state, bridge, notify, onBusyChange }
                   <th>SIM ICCID</th>
                   <th>绑定出口</th>
                   <th>15 位注册 IMEI</th>
+                  <th>在位状态 / VoWiFi</th>
                   <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
                 {Object.entries(bindings).length === 0 ? (
-                  <tr><td colSpan={4} style={{ color: 'var(--text-dim)' }}>暂无自定义 ICCID 绑定（所有本地独占卡将使用直连 + 默认预置 IMEI {presetDefaultIMEI}）。</td></tr>
+                  <tr><td colSpan={5} style={{ color: 'var(--text-dim)' }}>暂无自定义 ICCID 绑定（所有本地独占卡将使用直连 + 默认预置 IMEI {presetDefaultIMEI}）。</td></tr>
                 ) : (
                   Object.entries(bindings).map(([cid, b]) => {
                     const prof = profiles.find(p => p.id === b.proxy_id)
+                    const attached = findAttachedReader(cid)
+                    const attachedLocal = Boolean(attached && String(attached.sharing_mode || '').toLowerCase() === 'local')
+                    const attachedGuide = attached ? deriveLocalReaderGuide(attached, pool, core, lines) : null
+                    const attachedStopped = Boolean(attachedLocal && (!attached.vowifi_state || attached.vowifi_state === 'stopped'))
                     return (
                       <tr key={cid}>
                         <td className="mono">{cid}</td>
                         <td>{!b.proxy_id || b.proxy_id === 'direct' ? '直连（本机网络/VPN）' : (prof?.name || b.proxy_id)}</td>
                         <td className="mono">{b.imei || `${presetDefaultIMEI} (默认预置)`}</td>
+                        <td>
+                          {attached && attachedGuide ? (
+                            <div className="dt-row" style={{ gap: 6 }}>
+                              <span className={`dt-pill ${attachedGuide.overallTone === 'ok' ? 'ok' : attachedGuide.overallTone === 'err' ? 'err' : 'warn'}`}>
+                                {attachedGuide.pillLabel}
+                              </span>
+                              <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>{attached.reader_name}</span>
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: 12, color: 'var(--text-mute)' }}>未在位</span>
+                          )}
+                        </td>
                         <td style={{ textAlign: 'right' }}>
-                          <button
-                            type="button"
-                            className="btn btn-danger-outline"
-                            style={{ padding: '4px 9px', fontSize: 12 }}
-                            disabled={busy}
-                            onClick={async () => {
-                              const ok = await dialogs.confirm(`确认移除 ICCID ${cid} 的自定义本地绑定（恢复直连与默认预置 IMEI）？`)
-                              if (!ok) return
-                              await bridge.request('/proxypool/binding', { method: 'DELETE', body: { card_id: cid } })
-                              notify?.('已移除自定义绑定')
-                            }}
-                          >
-                            清除绑定
-                          </button>
+                          <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                            {attachedLocal && (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ padding: '4px 9px', fontSize: 12 }}
+                                disabled={busy}
+                                onClick={() => triggerReaderVoWiFi(attached)}
+                              >
+                                {attachedStopped ? '启动 VoWiFi' : '重连'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ padding: '4px 9px', fontSize: 12 }}
+                              onClick={() => {
+                                setBindCardID(cid)
+                                setBindProxyID(b.proxy_id || 'direct')
+                                setBindIMEI(b.imei || presetDefaultIMEI)
+                              }}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline"
+                              style={{ padding: '4px 9px', fontSize: 12 }}
+                              disabled={busy}
+                              onClick={async () => {
+                                const ok = await dialogs.confirm(`确认移除 ICCID ${cid} 的自定义本地绑定（恢复直连与默认预置 IMEI）？`)
+                                if (!ok) return
+                                await bridge.request('/proxypool/binding', { method: 'DELETE', body: { card_id: cid } })
+                                notify?.('已移除自定义绑定')
+                              }}
+                            >
+                              清除绑定
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     )

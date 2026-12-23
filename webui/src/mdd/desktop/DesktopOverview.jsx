@@ -1,5 +1,7 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { formatMiddleEllipsis } from '../linePresentation.js'
+import { deriveLocalReaderGuide } from './cardLifecycle.js'
+import { LocalModemGuide, LocalReaderGuide } from './DesktopCardGuide.jsx'
 
 export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge, notify }) {
   const gate = state?.gate || {}
@@ -7,12 +9,69 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
   const hw = state?.local_hardware || {}
   const lines = state?.lines || []
   const readers = hw.readers || []
+  const modems = hw.modems || []
   const pool = state?.proxy_pool?.config || {}
   const rt = state?.runtime || {}
   const attention = state?.attention || {}
+  const [busy, setBusy] = useState(false)
 
   const readyLines = lines.filter(l => l.vowifi_ready || l.cellular_call)
   const localReaders = readers.filter(r => String(r.sharing_mode || '').toLowerCase() === 'local')
+
+  async function handleGuideAction(actionId, reader) {
+    if (!actionId) return
+    if (actionId === 'go_calls') {
+      onNavigate('calls')
+      return
+    }
+    if (actionId === 'open_proxypool') {
+      onNavigate('proxypool')
+      return
+    }
+    if (actionId === 'open_login') {
+      onOpenLogin?.()
+      return
+    }
+    if (actionId === 'unlock_pin') {
+      onNavigate('readers')
+      return
+    }
+    setBusy(true)
+    try {
+      if (actionId === 'start_vowifi') {
+        await bridge.request('/readers/vowifi/start', { body: { reader_name: reader.reader_name } })
+        notify?.(`正在为 ${reader.reader_name} 启动本机 VoWiFi…`)
+      } else if (actionId === 'reconnect_vowifi') {
+        await bridge.request('/readers/vowifi/reconnect', { body: { reader_name: reader.reader_name } })
+        notify?.(`已触发 ${reader.reader_name} 立即重连 VoWiFi`)
+      } else if (actionId === 'read_sim') {
+        await bridge.request('/readers/sim-identity', { body: { reader_name: reader.reader_name } })
+        notify?.('已刷新本机 SIM 身份')
+      } else if (actionId === 'switch_local') {
+        await bridge.request('/readers/mode', { body: { reader_name: reader.reader_name, mode: 'local' } })
+        notify?.('已切换为本机独占模式，正在读取 SIM 卡信息…')
+      } else if (actionId === 'rescan') {
+        await bridge.request('/readers/rescan', { body: {} })
+        notify?.('已完成本机读卡器重新扫描')
+      }
+    } catch (err) {
+      notify?.(err.message || '操作失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleReconcileWFP() {
+    setBusy(true)
+    try {
+      await bridge.request('/fleet/data-guard/reconcile', { body: {} })
+      notify?.('已重新核验并加固本机 WFP 4G 隔离规则')
+    } catch (err) {
+      notify?.(err.message || 'WFP 隔离对账失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <div className="dt-page">
@@ -46,6 +105,48 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
           </small>
         </div>
       </div>
+
+      {(readers.length > 0 || modems.length > 0) && (
+        <div className="dt-section dt-stack">
+          <div className="dt-section-head">
+            <div>
+              <h2>SIM / 硬件就绪引导</h2>
+              <p className="dt-section-sub">按阶段指引完成插卡解锁、代理出口与 IMEI 绑定、VoWiFi 注册或蜂窝信号驻网</p>
+            </div>
+            <div className="dt-row" style={{ gap: 6 }}>
+              {attention.pending_setup_count > 0 ? (
+                <span className="dt-pill warn">{attention.pending_setup_count} 张卡待处理 / 注册中</span>
+              ) : (
+                <span className="dt-pill ok">本机硬件已就绪</span>
+              )}
+              <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('readers')}>
+                配置读卡器与出口
+              </button>
+            </div>
+          </div>
+          {readers.map(r => (
+            <LocalReaderGuide
+              key={r.reader_name}
+              reader={r}
+              proxyPool={pool}
+              core={core}
+              lines={lines}
+              compact
+              busy={busy}
+              onAction={handleGuideAction}
+            />
+          ))}
+          {modems.map(m => (
+            <LocalModemGuide
+              key={m.equipment_id}
+              modem={m}
+              compact
+              busy={busy}
+              onReconcileWFP={handleReconcileWFP}
+            />
+          ))}
+        </div>
+      )}
 
       <div className="dt-grid-2">
         <div className="dt-section dt-stack">
@@ -144,6 +245,8 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
               <tbody>
                 {readers.map(r => {
                   const isLocal = String(r.sharing_mode || '').toLowerCase() === 'local'
+                  const guide = deriveLocalReaderGuide(r, pool, core, lines)
+                  const pillTone = guide.overallTone === 'ok' ? 'ok' : guide.overallTone === 'err' ? 'err' : guide.overallTone === 'warn' || guide.overallTone === 'busy' ? 'warn' : ''
                   return (
                     <tr key={r.reader_name}>
                       <td><b>{r.reader_name}</b></td>
@@ -159,7 +262,22 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
                       <td style={{ fontSize: 12 }}>
                         {isLocal ? `${r.effective_proxy_label || '直连'} · IMEI ${formatMiddleEllipsis(r.effective_imei || '', 6, 4)}` : '由 Core 托管'}
                       </td>
-                      <td>{isLocal ? (r.vowifi_state || 'stopped') : (r.sharing_state || 'shared')}</td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 6 }}>
+                          <span className={`dt-pill ${pillTone}`}>{guide.pillLabel}</span>
+                          {guide.primaryAction && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ padding: '3px 8px', fontSize: 11.5 }}
+                              disabled={busy}
+                              onClick={() => handleGuideAction(guide.primaryAction.id, r)}
+                            >
+                              {guide.primaryAction.label}
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   )
                 })}

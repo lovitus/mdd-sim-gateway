@@ -140,6 +140,22 @@ type localModemStatus struct {
 	Mode            string               `json:"mode"`
 	RawSourceActive bool                 `json:"raw_source_active"`
 	DataGuard       localDataGuardStatus `json:"data_guard"`
+	Condition       string               `json:"condition,omitempty"`
+	Detail          string               `json:"detail,omitempty"`
+	CardID          string               `json:"card_id,omitempty"`
+	SIMState        string               `json:"sim_state,omitempty"`
+	PINState        string               `json:"pin_state,omitempty"`
+	Registration    string               `json:"registration,omitempty"`
+	OperatorID      string               `json:"operator_id,omitempty"`
+	OperatorName    string               `json:"operator_name,omitempty"`
+	SignalPercent   *uint32              `json:"signal_percent,omitempty"`
+	SoftwareRadio   string               `json:"software_radio,omitempty"`
+	HardwareRadio   string               `json:"hardware_radio,omitempty"`
+	DataState       string               `json:"data_state,omitempty"`
+	APN             string               `json:"apn,omitempty"`
+	VoiceReady      bool                 `json:"voice_ready,omitempty"`
+	SMSReady        bool                 `json:"sms_ready,omitempty"`
+	SMSCapable      bool                 `json:"sms_capable,omitempty"`
 }
 
 type localStatusResponse struct {
@@ -604,22 +620,53 @@ func (handler *localManagementHandler) buildLocalStatus(ctx context.Context, cap
 			if m.Policy != nil && m.Policy.DataLease != nil && m.Policy.DataLease.State == "active" {
 				borrowActive = true
 			}
+			guardHealthy := guardErr == nil && hostGuard.LastError == ""
 			modemGuard := localDataGuardStatus{
-				WFPEnforced:      hostGuard.WFPEnforced || m.Network.DataGuard == "protected",
-				QuarantineActive: hostGuard.QuarantineActive || m.Network.DataGuard == "protected",
+				WFPEnforced:      hostGuard.WFPEnforced || (guardHealthy && m.Network.DataGuard == "protected"),
+				QuarantineActive: hostGuard.QuarantineActive || (guardHealthy && m.Network.DataGuard == "protected"),
 				InterfaceLUID:    luid,
 				BorrowActive:     borrowActive,
 				LastError:        hostGuard.LastError,
 			}
-			if !modemGuard.QuarantineActive && m.Network.DataGuard != "" && m.Network.DataGuard != "protected" && modemGuard.LastError == "" {
-				modemGuard.LastError = m.Network.DataGuard
+			if m.Network.DataGuard != "" && m.Network.DataGuard != "protected" {
+				modemGuard.WFPEnforced = false
+				modemGuard.QuarantineActive = false
+				if modemGuard.LastError == "" {
+					if m.Network.DataGuardDetail != "" {
+						modemGuard.LastError = m.Network.DataGuardDetail
+					} else {
+						modemGuard.LastError = m.Network.DataGuard
+					}
+				}
 			}
+			var sigPct *uint32
+			if m.Network.SignalPercent != nil {
+				v := *m.Network.SignalPercent
+				sigPct = &v
+			}
+			adaptedReady := m.Condition == "ready" && m.SIM.State == "ready" && m.AT.State == "ready"
 			resp.Modems = append(resp.Modems, localModemStatus{
 				EquipmentID:     m.EquipmentID,
 				AttachmentID:    m.AttachmentID,
 				Mode:            mode,
 				RawSourceActive: rawActiveByEq[m.EquipmentID],
 				DataGuard:       modemGuard,
+				Condition:       string(m.Condition),
+				Detail:          m.Detail,
+				CardID:          m.SIM.ICCID,
+				SIMState:        m.SIM.State,
+				PINState:        m.SIM.PINState,
+				Registration:    m.Network.Registration,
+				OperatorID:      m.Network.OperatorID,
+				OperatorName:    m.Network.OperatorName,
+				SignalPercent:   sigPct,
+				SoftwareRadio:   m.Network.SoftwareRadio,
+				HardwareRadio:   m.Network.HardwareRadio,
+				DataState:       m.Network.Data,
+				APN:             m.Network.APN,
+				VoiceReady:      adaptedReady && m.AT.CallSignalling,
+				SMSReady:        adaptedReady && m.SIM.SessionGeneration != "" && m.AT.SMS,
+				SMSCapable:      m.AT.SMS || m.Capabilities.SMSReceive || m.Capabilities.SMSSend,
 			})
 		}
 		for eqID := range rawActiveByEq {

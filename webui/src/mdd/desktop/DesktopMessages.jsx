@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
-import { extractVerificationCode } from './desktopBridge.js'
+import { desktopLineSelectionKey, evaluateDesktopSmsSendGuard, extractVerificationCode } from './desktopBridge.js'
 import { dialogs } from '../../dialogs.js'
 
 export default function DesktopMessages({ state, bridge, notify, onBusyChange }) {
@@ -48,25 +48,44 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
 
   const lineOptions = useMemo(
     () =>
-      lines.map(l => ({
-        value: `${l.source}:${l.line_id}`,
-        title: l.name || l.line_id,
-        phone: l.msisdn || '',
-        iccid: l.card_id || '',
-        status: l.vowifi_sms || l.cellular_sms ? '短信就绪' : '未就绪',
-        statusTone: l.vowifi_sms || l.cellular_sms ? 'ready' : 'warning',
-        badges: [l.source === 'local' ? '本机' : 'Core', l.vowifi_sms ? 'VoWiFi' : '', l.cellular_sms ? '4G' : ''].filter(Boolean),
-        raw: l,
-      })),
+      lines.map(l => {
+        const staleLocal = l.source === 'local' && l.enabled === false
+        return {
+          value: desktopLineSelectionKey(l),
+          title: l.name || l.line_id,
+          phone: l.msisdn || '',
+          iccid: l.card_id || '',
+          status: staleLocal ? '旧卡会话（已停用）' : (l.vowifi_sms || l.cellular_sms ? '短信就绪' : '未就绪'),
+          statusTone: staleLocal ? 'error' : (l.vowifi_sms || l.cellular_sms ? 'ready' : 'warning'),
+          badges: [
+            l.source === 'local' ? '本机' : 'Core',
+            staleLocal ? '已停用' : '',
+            !staleLocal && l.vowifi_sms ? 'VoWiFi' : '',
+            l.cellular_sms ? '4G' : '',
+          ].filter(Boolean),
+          raw: l,
+        }
+      }),
     [lines],
   )
 
   useEffect(() => {
     if (!lineOptions.length) return
-    if (composeLineKey && lineOptions.some(o => o.value === composeLineKey)) return
-    const best = lineOptions.find(o => o.raw.vowifi_sms || o.raw.cellular_sms) || lineOptions[0]
+    // Never silently adopt a replacement SIM once a compose draft already holds a
+    // bound line selection key; only auto-pick when no line has been chosen yet.
+    if (composeLineKey) return
+    const best =
+      lineOptions.find(o => o.raw.enabled !== false && (o.raw.vowifi_sms || o.raw.cellular_sms))
+      || lineOptions.find(o => o.raw.enabled !== false)
+      || lineOptions[0]
     if (best) setComposeLineKey(best.value)
   }, [lineOptions, composeLineKey])
+
+  const sendGuard = useMemo(
+    () => evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, activeConvo, lines }),
+    [composeNew, composeLineKey, activeConvo, lines],
+  )
+  const sendBlockReason = sendGuard.reason
 
   const activeMessages = useMemo(() => {
     const list = activeConvo?.messages || []
@@ -106,6 +125,10 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
   async function handleSend() {
     const body = draftBody.trim()
     if (!body) return
+    if (sendBlockReason) {
+      notify?.(sendBlockReason, 'error')
+      return
+    }
     let source = 'core'
     let lineID = ''
     let transport = composeTransport
@@ -114,9 +137,9 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
     let expectedSessGen = ''
 
     if (composeNew || !activeConvo) {
-      const picked = lineOptions.find(o => o.value === composeLineKey)?.raw
+      const picked = sendGuard.line
       if (!picked) {
-        notify?.('请先选择发送线路', 'error')
+        notify?.(sendBlockReason || '请先选择发送线路', 'error')
         return
       }
       source = picked.source
@@ -131,8 +154,14 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
       transport = activeConvo.transport || composeTransport
       recipient = activeConvo.peer
       expectedCardID = activeConvo.card_id || ''
-      const matchedLine = lines.find(l => l.source === source && l.line_id === lineID)
-      if (matchedLine) {
+      const matchedLine = sendGuard.line
+      if (source === 'local') {
+        if (!expectedCardID || !matchedLine) {
+          notify?.(sendBlockReason || '该本机历史会话不可直接回复', 'error')
+          return
+        }
+        expectedSessGen = matchedLine.session_generation || ''
+      } else if (matchedLine) {
         expectedCardID = expectedCardID || matchedLine.card_id || ''
         expectedSessGen = matchedLine.session_generation || ''
       }
@@ -209,7 +238,16 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
                 type="button"
                 className="btn btn-primary"
                 style={{ padding: '5px 10px', fontSize: 12 }}
-                onClick={() => setComposeNew(true)}
+                onClick={() => {
+                  if (!draftBody.trim() && !composeRecipient.trim() && !lineOptions.some(o => o.value === composeLineKey)) {
+                    const best =
+                      lineOptions.find(o => o.raw.enabled !== false && (o.raw.vowifi_sms || o.raw.cellular_sms))
+                      || lineOptions.find(o => o.raw.enabled !== false)
+                      || lineOptions[0]
+                    setComposeLineKey(best ? best.value : '')
+                  }
+                  setComposeNew(true)
+                }}
               >
                 + 新短信
               </button>
@@ -368,11 +406,17 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
         )}
 
         <div className="dt-chat-composer">
+          {sendBlockReason && (
+            <div className="dt-pill err" style={{ borderRadius: 10, marginBottom: 8, whiteSpace: 'normal' }}>
+              {sendBlockReason}
+            </div>
+          )}
           <div className="dt-row">
             <textarea
               rows={2}
               style={{ flex: 1, resize: 'none' }}
               value={draftBody}
+              disabled={sending || Boolean(sendBlockReason)}
               onChange={e => setDraftBody(e.target.value)}
               onKeyDown={e => {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -380,12 +424,12 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
                   handleSend()
                 }
               }}
-              placeholder={composeNew ? '输入短信内容（Ctrl+Enter 发送）…' : (activeConvo ? `回复 ${activeConvo.peer}（Ctrl+Enter 发送）…` : '先选择会话或新建短信…')}
+              placeholder={sendBlockReason ? '当前线路不可发送短信…' : (composeNew ? '输入短信内容（Ctrl+Enter 发送）…' : (activeConvo ? `回复 ${activeConvo.peer}（Ctrl+Enter 发送）…` : '先选择会话或新建短信…'))}
             />
             <button
               type="button"
               className="btn btn-primary"
-              disabled={sending || !draftBody.trim() || (!composeNew && !activeConvo)}
+              disabled={sending || Boolean(sendBlockReason) || !draftBody.trim() || (!composeNew && !activeConvo)}
               onClick={handleSend}
             >
               {sending ? '发送中…' : '发送'}

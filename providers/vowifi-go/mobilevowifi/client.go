@@ -584,6 +584,23 @@ func (c *Client) Register(ctx context.Context) error {
 		UserAgent: cfg.UserAgent, AccessNetworkInfo: cfg.AccessNetworkInfo,
 		VisitedNetworkID: cfg.VisitedNetworkID, AccessType: cfg.AccessType, UserEqualsPhone: cfg.UserEqualsPhone,
 		UpdatePCSCF: func(addresses []string) { c.observePeerPCSCF(peerEpoch, addresses) },
+		OnStage: func(stage, localIP, pdnFamily string) {
+			detail := ""
+			switch stage {
+			case "tunnel_up":
+				detail = "SWu 隧道已建立，准备发起 IMS 注册…"
+			case "ims_registering":
+				detail = "正在向运营商发起 IMS SIP REGISTER…"
+			}
+			c.emitEvent(Event{
+				Kind:      EventRegistrationState,
+				State:     "registering",
+				Code:      stage,
+				Detail:    detail,
+				LocalIP:   localIP,
+				PDNFamily: pdnFamily,
+			})
+		},
 		CreateMessaging: func(imsi string) (*messaging.Service, *imsinbound.MessageTracker, *imsinbound.Handler, error) {
 			tracker := newMobileMessageTracker(c.emitEvent)
 			msgService := messaging.NewService(cfg.DeviceID, imsi, tracker, nil)

@@ -123,7 +123,7 @@ export default function DesktopApp() {
             onClose={() => setLoginOpen(false)}
             core={core}
             bridge={bridge}
-            notify={showToast}
+            notify={notify}
           />
         )}
         <div className="dt-gate-card">
@@ -229,7 +229,10 @@ export default function DesktopApp() {
                 ? (attention.unread_missed || 0)
                 : item.id === 'messages'
                   ? (attention.unread_sms || 0)
-                  : 0
+                  : item.id === 'readers'
+                    ? (attention.pending_setup_count || 0)
+                    : 0
+            const badgeTone = item.id === 'readers' ? 'warn' : ''
             return (
               <button
                 key={item.id}
@@ -238,7 +241,7 @@ export default function DesktopApp() {
                 onClick={() => navigate(item.id)}
               >
                 <span className="dt-nav-left">{item.label}</span>
-                {badge > 0 && <span className="dt-nav-badge">{badge}</span>}
+                {badge > 0 && <span className={`dt-nav-badge ${badgeTone}`}>{badge}</span>}
               </button>
             )
           })}
@@ -277,6 +280,11 @@ export default function DesktopApp() {
             </p>
           </div>
           <div className="dt-header-actions">
+            {attention.pending_setup_count > 0 && (
+              <button type="button" className="dt-pill warn dt-pill-btn" onClick={() => navigate('readers')}>
+                待就绪卡 {attention.pending_setup_count}
+              </button>
+            )}
             {attention.unread_missed > 0 && (
               <button type="button" className="dt-pill warn dt-pill-btn" onClick={() => navigate('calls')}>
                 未接来电 {attention.unread_missed}
@@ -345,10 +353,23 @@ export default function DesktopApp() {
             <DesktopMessages state={state} bridge={bridge} notify={notify} onBusyChange={setChildBusy} />
           )}
           {route === 'readers' && (
-            <DesktopReaders state={state} bridge={bridge} notify={notify} onNavigateProxyPool={() => navigate('proxypool')} />
+            <DesktopReaders
+              state={state}
+              bridge={bridge}
+              notify={notify}
+              onNavigate={navigate}
+              onOpenLogin={() => setLoginOpen(true)}
+              onNavigateProxyPool={() => navigate('proxypool')}
+            />
           )}
           {route === 'proxypool' && (
-            <DesktopProxyPool state={state} bridge={bridge} notify={notify} onBusyChange={setChildBusy} />
+            <DesktopProxyPool
+              state={state}
+              bridge={bridge}
+              notify={notify}
+              onNavigate={navigate}
+              onBusyChange={setChildBusy}
+            />
           )}
           {route === 'esim' && (
             <DesktopEsim state={state} bridge={bridge} notify={notify} onBusyChange={setChildBusy} />

@@ -151,15 +151,25 @@ func (s *dpapiVoWiFiOverridesStore) ensureLoadedLocked() {
 	s.state = loaded
 }
 
-func (s *dpapiVoWiFiOverridesStore) commitLocked() error {
+func (s *dpapiVoWiFiOverridesStore) cloneStateLocked() localVoWiFiOverridesState {
+	cp := s.state
+	cp.SchemaVersion = 1
+	cp.CardOverrides = make(map[string]localVoWiFiCarrierOverrides, len(s.state.CardOverrides))
+	for k, v := range s.state.CardOverrides {
+		cp.CardOverrides[k] = v
+	}
+	return cp
+}
+
+func (s *dpapiVoWiFiOverridesStore) commitStateLocked(next localVoWiFiOverridesState) error {
 	if s.unreadableErr != nil {
 		return fmt.Errorf("refusing to overwrite unreadable local VoWiFi overrides: %w", s.unreadableErr)
 	}
 	if s.path == "" || s.protect == nil {
 		return nil
 	}
-	s.state.SchemaVersion = 1
-	raw, err := json.Marshal(s.state)
+	next.SchemaVersion = 1
+	raw, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
@@ -207,6 +217,58 @@ func (s *dpapiVoWiFiOverridesStore) EffectiveForCard(cardICCID string) localVoWi
 	return normalizeCarrierOverrides(snap.DefaultOverrides)
 }
 
+type localVoWiFiCarrierOverridesPatch struct {
+	Preset              *string `json:"preset,omitempty"`
+	EPDGAddress         *string `json:"epdg_address,omitempty"`
+	PCSCF               *string `json:"pcscf,omitempty"`
+	IMSAPN              *string `json:"ims_apn,omitempty"`
+	AccessNetworkInfo   *string `json:"access_network_info,omitempty"`
+	UserAgent           *string `json:"user_agent,omitempty"`
+	Codec               *string `json:"codec,omitempty"`
+	PDNFamily           *string `json:"pdn_family,omitempty"`
+	SIPNetwork          *string `json:"sip_network,omitempty"`
+	IDRMode             *string `json:"idr_mode,omitempty"`
+	UserEqualsPhoneMode *string `json:"user_equals_phone_mode,omitempty"`
+}
+
+func applyCarrierOverridesPatch(base localVoWiFiCarrierOverrides, patch localVoWiFiCarrierOverridesPatch) localVoWiFiCarrierOverrides {
+	out := base
+	if patch.Preset != nil {
+		out.Preset = *patch.Preset
+	}
+	if patch.EPDGAddress != nil {
+		out.EPDGAddress = *patch.EPDGAddress
+	}
+	if patch.PCSCF != nil {
+		out.PCSCF = *patch.PCSCF
+	}
+	if patch.IMSAPN != nil {
+		out.IMSAPN = *patch.IMSAPN
+	}
+	if patch.AccessNetworkInfo != nil {
+		out.AccessNetworkInfo = *patch.AccessNetworkInfo
+	}
+	if patch.UserAgent != nil {
+		out.UserAgent = *patch.UserAgent
+	}
+	if patch.Codec != nil {
+		out.Codec = *patch.Codec
+	}
+	if patch.PDNFamily != nil {
+		out.PDNFamily = *patch.PDNFamily
+	}
+	if patch.SIPNetwork != nil {
+		out.SIPNetwork = *patch.SIPNetwork
+	}
+	if patch.IDRMode != nil {
+		out.IDRMode = *patch.IDRMode
+	}
+	if patch.UserEqualsPhoneMode != nil {
+		out.UserEqualsPhoneMode = *patch.UserEqualsPhoneMode
+	}
+	return normalizeCarrierOverrides(out)
+}
+
 func (s *dpapiVoWiFiOverridesStore) Save(cardICCID string, ov localVoWiFiCarrierOverrides, autoRegister *bool) error {
 	if s == nil {
 		return errors.New("overrides store unavailable")
@@ -215,18 +277,52 @@ func (s *dpapiVoWiFiOverridesStore) Save(cardICCID string, ov localVoWiFiCarrier
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
+	next := s.cloneStateLocked()
 	if autoRegister != nil {
-		s.state.AutoRegisterOnLocal = *autoRegister
+		next.AutoRegisterOnLocal = *autoRegister
 	}
 	if key := strings.TrimSpace(cardICCID); key != "" {
-		if s.state.CardOverrides == nil {
-			s.state.CardOverrides = make(map[string]localVoWiFiCarrierOverrides)
-		}
-		s.state.CardOverrides[key] = norm
+		next.CardOverrides[key] = norm
 	} else {
-		s.state.DefaultOverrides = norm
+		next.DefaultOverrides = norm
 	}
-	return s.commitLocked()
+	if err := s.commitStateLocked(next); err != nil {
+		return err
+	}
+	s.state = next
+	return nil
+}
+
+// Patch updates only the non-nil fields in patch while preserving all other
+// persisted carrier settings (such as PCSCF, SIPNetwork, Codec, UserAgent).
+// In-memory state is published only after durable commit succeeds.
+func (s *dpapiVoWiFiOverridesStore) Patch(cardICCID string, patch localVoWiFiCarrierOverridesPatch, autoRegister *bool) error {
+	if s == nil {
+		return errors.New("overrides store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	next := s.cloneStateLocked()
+	if autoRegister != nil {
+		next.AutoRegisterOnLocal = *autoRegister
+	}
+	hasPatchField := patch.Preset != nil || patch.EPDGAddress != nil || patch.PCSCF != nil ||
+		patch.IMSAPN != nil || patch.AccessNetworkInfo != nil || patch.UserAgent != nil ||
+		patch.Codec != nil || patch.PDNFamily != nil || patch.SIPNetwork != nil ||
+		patch.IDRMode != nil || patch.UserEqualsPhoneMode != nil
+	if hasPatchField {
+		if key := strings.TrimSpace(cardICCID); key != "" {
+			next.CardOverrides[key] = applyCarrierOverridesPatch(next.CardOverrides[key], patch)
+		} else {
+			next.DefaultOverrides = applyCarrierOverridesPatch(next.DefaultOverrides, patch)
+		}
+	}
+	if err := s.commitStateLocked(next); err != nil {
+		return err
+	}
+	s.state = next
+	return nil
 }
 
 func (s *dpapiVoWiFiOverridesStore) DeleteCardOverride(cardICCID string) error {
@@ -240,8 +336,13 @@ func (s *dpapiVoWiFiOverridesStore) DeleteCardOverride(cardICCID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
-	delete(s.state.CardOverrides, key)
-	return s.commitLocked()
+	next := s.cloneStateLocked()
+	delete(next.CardOverrides, key)
+	if err := s.commitStateLocked(next); err != nil {
+		return err
+	}
+	s.state = next
+	return nil
 }
 
 func normalizePDNFamilyValue(raw string) string {

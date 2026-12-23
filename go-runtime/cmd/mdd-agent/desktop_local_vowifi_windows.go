@@ -50,6 +50,7 @@ const (
 )
 
 var helperInstanceSeq atomic.Uint64
+var localVoWiFiRuntimeSeq atomic.Uint64
 
 type helperIPCEnvelope struct {
 	Type         string             `json:"type"`
@@ -133,6 +134,7 @@ type helperSMSResult struct {
 // localVoWiFiSessionState represents the live state of one local-exclusive
 // reader's client-local VoWiFi registration & call engine.
 type localVoWiFiSessionState struct {
+	RuntimeID                 uint64
 	LineID                    string
 	ReaderName                string
 	ICCID                     string
@@ -143,6 +145,11 @@ type localVoWiFiSessionState struct {
 	SessionGeneration         string
 	OwnershipGen              uint64
 	State                     string // "stopped" | "starting" | "registered" | "retrying" | "permanent_failed" | "pin_required"
+	Stage                     string // "idle" | "sim_check" | "epdg_connecting" | "aka_auth" | "tunnel_up" | "ims_registering" | "ready" | "backoff" | "blocked"
+	ErrorLayer                string // "sim" | "proxy" | "epdg_ike" | "eap_aka" | "ims_sip" | "call_lease" | "system"
+	TunnelIP                  string
+	PDNFamily                 string
+	SIPCode                   int
 	Code                      string
 	Detail                    string
 	Attempt                   int
@@ -155,6 +162,16 @@ type localVoWiFiSessionState struct {
 	PendingLeaseConfirmInstID uint64
 	PendingLeaseConfirmCallID string
 	PendingLeaseConfirmErr    string
+}
+
+func sameRuntimeInstance(a, b localVoWiFiSessionState) bool {
+	if a.RuntimeID != 0 || b.RuntimeID != 0 {
+		return a.RuntimeID == b.RuntimeID
+	}
+	return a.ReaderName == b.ReaderName &&
+		strings.TrimSpace(a.ICCID) == strings.TrimSpace(b.ICCID) &&
+		strings.TrimSpace(a.SessionGeneration) == strings.TrimSpace(b.SessionGeneration) &&
+		a.OwnershipGen == b.OwnershipGen
 }
 
 type localCarrierHoldoff struct {
@@ -531,15 +548,61 @@ func (hp *helperProcess) sendPCM(pcm []byte) error {
 	}
 }
 
+func (hp *helperProcess) trySendControlRaw(raw []byte) (bool, error) {
+	if hp == nil || hp.writerClosed.Load() {
+		return false, errors.New("helper ipc writer closed")
+	}
+	select {
+	case <-hp.writerStop:
+		return false, errors.New("helper ipc writer stopped")
+	case <-hp.done:
+		return false, errors.New("mdd-local-vowifi-helper exited")
+	default:
+	}
+	select {
+	case hp.ctrlQueue <- raw:
+		return true, nil
+	case <-hp.writerStop:
+		return false, errors.New("helper ipc writer stopped")
+	case <-hp.done:
+		return false, errors.New("mdd-local-vowifi-helper exited")
+	default:
+		return false, nil
+	}
+}
+
 func (hp *helperProcess) callRPC(ctx context.Context, method string, params any) (helperIPCEnvelope, error) {
+	resp, _, err := hp.callRPCWithGatedEnqueue(ctx, method, params, nil, nil)
+	return resp, err
+}
+
+// callRPCWithGatedEnqueue executes tryGateAndEnqueue around a nonblocking
+// hp.ctrlQueue send so callers can make final state validation and enqueue
+// atomic. If the queue is momentarily full, it releases any caller gate, waits
+// briefly, and re-runs tryGateAndEnqueue until enqueued, rejected, canceled,
+// or timed out. enqueued reports whether the RPC frame actually entered ctrlQueue.
+func (hp *helperProcess) callRPCWithGatedEnqueue(
+	ctx context.Context,
+	method string,
+	params any,
+	tryGateAndEnqueue func(tryEnqueue func() (bool, error)) (bool, error),
+	onEnqueued func(),
+) (helperIPCEnvelope, bool, error) {
 	id := fmt.Sprintf("rpc-%d", hp.rpcSeq.Add(1))
 	var rawParams json.RawMessage
 	if params != nil {
 		b, err := json.Marshal(params)
 		if err != nil {
-			return helperIPCEnvelope{}, err
+			return helperIPCEnvelope{}, false, err
 		}
 		rawParams = b
+	}
+	raw, err := json.Marshal(helperIPCEnvelope{Type: "rpc", ID: id, Method: method, Params: rawParams})
+	if err != nil {
+		return helperIPCEnvelope{}, false, err
+	}
+	if len(raw) > helperMaxFrameSize {
+		return helperIPCEnvelope{}, false, fmt.Errorf("control frame %d exceeds limit", len(raw))
 	}
 	ch := make(chan helperIPCEnvelope, 1)
 	hp.pendingMu.Lock()
@@ -551,19 +614,78 @@ func (hp *helperProcess) callRPC(ctx context.Context, method string, params any)
 		hp.pendingMu.Unlock()
 	}()
 
-	if err := hp.sendControlTimeout(ctx, helperIPCEnvelope{Type: "rpc", ID: id, Method: method, Params: rawParams}, helperCtrlEnqueueTimeout); err != nil {
-		return helperIPCEnvelope{}, err
+	if tryGateAndEnqueue == nil {
+		if err := hp.sendControlTimeout(ctx, helperIPCEnvelope{Type: "rpc", ID: id, Method: method, Params: rawParams}, helperCtrlEnqueueTimeout); err != nil {
+			return helperIPCEnvelope{}, false, err
+		}
+	} else {
+		timeout := helperCtrlEnqueueTimeout
+		deadline := time.Now().Add(timeout)
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		enqueued := false
+		for !enqueued {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return helperIPCEnvelope{}, false, err
+				}
+			}
+			if time.Now().After(deadline) {
+				return helperIPCEnvelope{}, false, errors.New("helper control queue saturated")
+			}
+			sent, gateErr := tryGateAndEnqueue(func() (bool, error) {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+				}
+				if time.Now().After(deadline) {
+					return false, errors.New("helper control queue saturated")
+				}
+				return hp.trySendControlRaw(raw)
+			})
+			if gateErr != nil {
+				return helperIPCEnvelope{}, false, gateErr
+			}
+			if sent {
+				enqueued = true
+				break
+			}
+			retryWait := time.NewTimer(5 * time.Millisecond)
+			select {
+			case <-retryWait.C:
+			case <-hp.writerStop:
+				retryWait.Stop()
+				return helperIPCEnvelope{}, false, errors.New("helper ipc writer stopped")
+			case <-hp.done:
+				retryWait.Stop()
+				return helperIPCEnvelope{}, false, errors.New("mdd-local-vowifi-helper exited")
+			case <-ctxDone:
+				retryWait.Stop()
+				return helperIPCEnvelope{}, false, ctx.Err()
+			case <-timer.C:
+				retryWait.Stop()
+				return helperIPCEnvelope{}, false, errors.New("helper control queue saturated")
+			}
+		}
+	}
+	if onEnqueued != nil {
+		onEnqueued()
 	}
 	select {
 	case resp, ok := <-ch:
 		if !ok {
-			return helperIPCEnvelope{}, errors.New("mdd-local-vowifi-helper exited")
+			return helperIPCEnvelope{}, true, errors.New("mdd-local-vowifi-helper exited")
 		}
-		return resp, nil
+		return resp, true, nil
 	case <-hp.done:
-		return helperIPCEnvelope{}, errors.New("mdd-local-vowifi-helper exited")
+		return helperIPCEnvelope{}, true, errors.New("mdd-local-vowifi-helper exited")
 	case <-ctx.Done():
-		return helperIPCEnvelope{}, ctx.Err()
+		return helperIPCEnvelope{}, true, ctx.Err()
 	}
 }
 
@@ -749,22 +871,36 @@ type localVoWiFiHost interface {
 	onLocalIncomingCall(inc incomingCallItem)
 }
 
+type localVoWiFiLiveReaderVerifier interface {
+	verifyLiveLocalReaderForRuntime(ctx context.Context, readerName, expectedICCID, expectedSessGen string, expectedOwnGen uint64) error
+	withPublishedReaderGate(readerName, expectedICCID, expectedSessGen string, expectedOwnGen uint64, fn func() (bool, error)) (bool, error)
+}
+
+type localVoWiFiLeaseClearHook interface {
+	onLocalCallLeaseCleared(readerName string)
+}
+
 // localVoWiFiManager supervises client-local standalone VoWiFi sessions for
 // readers switched into local exclusive mode.
 type localVoWiFiManager struct {
 	ws localVoWiFiHost
 
-	mu        sync.Mutex
-	sessions  map[string]*localVoWiFiRuntime // keyed by readerName
-	readerOps map[string]*sync.Mutex         // per-reader Start/Stop/Pause serialization (H4)
-	holdoffs  map[string]localCarrierHoldoff // keyed by stable ICCID (M1)
-	closed    bool
+	mu                       sync.Mutex
+	sessions                 map[string]*localVoWiFiRuntime // keyed by readerName
+	readerOps                map[string]*sync.Mutex         // per-reader Start/Stop/Pause serialization (H4)
+	holdoffs                 map[string]localCarrierHoldoff // keyed by stable ICCID (M1)
+	closed                   bool
+	testAfterSMSJournalWrite func(readerName, opID string)
+	testBeforeSMSTryEnqueue  func(readerName string)
+	testOnSMSQueueFull       func(readerName string)
 }
 
 type localVoWiFiRuntime struct {
-	readerName string
-	lineID     string
-	ctx        context.Context
+	readerName         string
+	lineID             string
+	expectedCardID     string
+	expectedSessionGen string
+	ctx                context.Context
 	cancel     context.CancelFunc
 	done       chan struct{}
 	restartCh  chan localRestartSignal
@@ -777,6 +913,7 @@ type localVoWiFiRuntime struct {
 	helperInstance         uint64
 	inFlightCallAdmissions int
 	inFlightCallIDs        map[string]bool
+	inFlightSMSAdmissions  int
 	teardownReservations   int
 	terminatedCalls        map[string]uint64 // callID -> helperInstanceID (H2/M2)
 	terminatedOrder        []string
@@ -860,6 +997,19 @@ func (m *localVoWiFiManager) getHoldoff(iccid, sessionGen string) (localCarrierH
 	return h, ok
 }
 
+// ActiveCarrierHoldoff reports whether a permanent rejection or unexpired
+// carrier Retry-After deadline is currently active for (iccid, sessionGen).
+func (m *localVoWiFiManager) ActiveCarrierHoldoff(iccid, sessionGen string) (localCarrierHoldoff, bool) {
+	h, ok := m.getHoldoff(iccid, sessionGen)
+	if !ok {
+		return localCarrierHoldoff{}, false
+	}
+	if h.Permanent || time.Until(h.Until) > 0 {
+		return h, true
+	}
+	return localCarrierHoldoff{}, false
+}
+
 func (m *localVoWiFiManager) recordHoldoff(iccid, sessionGen string, retryAfterMS int64, permanent bool, code, detail string) {
 	if m == nil || (strings.TrimSpace(iccid) == "" && strings.TrimSpace(sessionGen) == "") {
 		return
@@ -940,6 +1090,10 @@ func (m *localVoWiFiManager) reserveHelperTeardown(ctx context.Context, readerNa
 		if rt.inFlightCallAdmissions > 0 || rt.state.ActiveCall != nil || rt.state.EndingUnknown || rt.state.UncertainCallID != "" || rt.state.PendingLeaseConfirmCallID != "" {
 			rt.mu.Unlock()
 			return nil, fmt.Errorf("%w：当前存在进行中、正在建立或未确认挂断的本机通话", errLocalCallBlocksLifecycle)
+		}
+		if rt.inFlightSMSAdmissions > 0 {
+			rt.mu.Unlock()
+			return nil, fmt.Errorf("%w：当前正在向本机 VoWiFi 辅助进程提交短信，请稍后重试", errLocalCallBlocksLifecycle)
 		}
 		rt.teardownReservations++
 		rt.mu.Unlock()
@@ -1023,7 +1177,17 @@ func (m *localVoWiFiManager) confirmCallLeaseEnded(ctx context.Context, rt *loca
 	}
 	rt.mu.Unlock()
 	m.ws.scheduleRender()
+	m.notifyCallLeaseCleared(rt.readerName)
 	return nil
+}
+
+func (m *localVoWiFiManager) notifyCallLeaseCleared(readerName string) {
+	if m == nil || m.ws == nil {
+		return
+	}
+	if hook, ok := m.ws.(localVoWiFiLeaseClearHook); ok {
+		hook.onLocalCallLeaseCleared(readerName)
+	}
 }
 
 // RetryConfirmCallLease retries a failed terminal confirm_ended call lease
@@ -1068,6 +1232,17 @@ func (m *localVoWiFiManager) StartReaderChecked(reader localReaderStatus) error 
 	opMu := m.readerOpMu(name)
 	opMu.Lock()
 	defer opMu.Unlock()
+	return m.startReaderLocked(reader, strings.TrimSpace(reader.CardID))
+}
+
+// startReaderLocked starts or restarts the local VoWiFi runtime for reader.
+// Caller MUST hold m.readerOpMu(strings.TrimSpace(reader.ReaderName)).
+func (m *localVoWiFiManager) startReaderLocked(reader localReaderStatus, expectedCardID string) error {
+	if m == nil || strings.TrimSpace(reader.ReaderName) == "" {
+		return errors.New("未指定有效的本机读卡器")
+	}
+	name := strings.TrimSpace(reader.ReaderName)
+	expectedCardID = strings.TrimSpace(expectedCardID)
 
 	m.mu.Lock()
 	if m.closed {
@@ -1103,20 +1278,24 @@ func (m *localVoWiFiManager) StartReaderChecked(reader localReaderStatus) error 
 	}
 	ctx, cancel := context.WithCancel(m.ws.baseCtx())
 	rt := &localVoWiFiRuntime{
-		readerName: name,
-		lineID:     localVoWiFiLineID(name),
-		ctx:        ctx,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		restartCh:  make(chan localRestartSignal, 1),
-		retryNowCh: make(chan struct{}, 1),
+		readerName:         name,
+		lineID:             localVoWiFiLineID(name),
+		expectedCardID:     expectedCardID,
+		expectedSessionGen: strings.TrimSpace(reader.SessionGeneration),
+		ctx:                ctx,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		restartCh:      make(chan localRestartSignal, 1),
+		retryNowCh:     make(chan struct{}, 1),
 		state: localVoWiFiSessionState{
+			RuntimeID:         localVoWiFiRuntimeSeq.Add(1),
 			LineID:            localVoWiFiLineID(name),
 			ReaderName:        name,
-			ICCID:             reader.CardID,
+			ICCID:             firstNonEmpty(expectedCardID, reader.CardID),
 			SessionGeneration: reader.SessionGeneration,
 			OwnershipGen:      reader.OwnershipGeneration,
 			State:             "starting",
+			Stage:             "sim_check",
 			Code:              "initializing",
 		},
 	}
@@ -1145,7 +1324,15 @@ func (m *localVoWiFiManager) StopReaderChecked(readerName string) error {
 	opMu := m.readerOpMu(name)
 	opMu.Lock()
 	defer opMu.Unlock()
+	return m.stopReaderLocked(name)
+}
 
+// stopReaderLocked stops the local VoWiFi runtime for name.
+// Caller MUST hold m.readerOpMu(name).
+func (m *localVoWiFiManager) stopReaderLocked(name string) error {
+	if m == nil || name == "" {
+		return nil
+	}
 	m.mu.Lock()
 	rt, ok := m.sessions[name]
 	m.mu.Unlock()
@@ -1170,6 +1357,23 @@ func (m *localVoWiFiManager) StopReaderChecked(readerName string) error {
 	releaseTeardown()
 	m.ws.scheduleRender()
 	return nil
+}
+
+// SessionStateForReader returns a point-in-time copy of readerName's runtime state.
+func (m *localVoWiFiManager) SessionStateForReader(readerName string) (localVoWiFiSessionState, bool) {
+	if m == nil {
+		return localVoWiFiSessionState{}, false
+	}
+	m.mu.Lock()
+	rt := m.sessions[strings.TrimSpace(readerName)]
+	m.mu.Unlock()
+	if rt == nil {
+		return localVoWiFiSessionState{}, false
+	}
+	rt.mu.Lock()
+	cp := rt.state
+	rt.mu.Unlock()
+	return cp, true
 }
 
 // PauseReaderForMaintenance cleanly stops an active local VoWiFi runtime on
@@ -1313,7 +1517,10 @@ func (m *localVoWiFiManager) RetryNow(readerName string) bool {
 	iccid := rt.state.ICCID
 	sessGen := rt.state.SessionGeneration
 	rt.mu.Unlock()
-	if state == "permanent_failed" || state == "pin_required" || code == "call_lease_uncertain" {
+	// Only wake retryNowCh when superviseReader is actually sleeping in backoff.
+	// Returning false for "registered"/"starting" allows ReconnectLocalVoWiFi to
+	// cleanly restart the helper so updated proxy/IMEI/carrier overrides take effect.
+	if state != "retrying" || code == "call_lease_uncertain" {
 		return false
 	}
 	// Clear any non-permanent Retry-After holdoff on explicit user RetryNow.
@@ -1332,6 +1539,53 @@ func (m *localVoWiFiManager) RetryNow(readerName string) bool {
 		}
 	}
 	return false
+}
+
+// WakeLocalBackoffPreservingHoldoff wakes a local backoff sleep after a config
+// change WITHOUT deleting or bypassing any active carrier Retry-After deadline,
+// permanent carrier rejection, or call_lease_uncertain guard.
+func (m *localVoWiFiManager) WakeLocalBackoffPreservingHoldoff(readerName string) (woken bool, holdoffUntil time.Time, blockedReason string) {
+	if m == nil {
+		return false, time.Time{}, ""
+	}
+	name := strings.TrimSpace(readerName)
+	m.mu.Lock()
+	rt := m.sessions[name]
+	m.mu.Unlock()
+	if rt == nil {
+		return false, time.Time{}, ""
+	}
+	rt.mu.Lock()
+	state := rt.state.State
+	code := rt.state.Code
+	iccid := rt.state.ICCID
+	sessGen := rt.state.SessionGeneration
+	rt.mu.Unlock()
+	if state != "retrying" {
+		return false, time.Time{}, ""
+	}
+	if code == "call_lease_uncertain" {
+		return false, time.Time{}, "配置已保存；存在未核销的通话锁，已保持停机保护"
+	}
+	if h, active := m.ActiveCarrierHoldoff(iccid, sessGen); active {
+		if h.Permanent {
+			return false, time.Time{}, "配置已保存；该卡处于运营商永久拒绝保护状态"
+		}
+		remSec := int((time.Until(h.Until) + time.Second - 1) / time.Second)
+		if remSec < 1 {
+			remSec = 1
+		}
+		return false, h.Until, fmt.Sprintf("配置已保存；当前遵循运营商 Retry-After 退避窗口，将在 %ds 后自动按新配置重试", remSec)
+	}
+	if rt.retryNowCh != nil {
+		select {
+		case rt.retryNowCh <- struct{}{}:
+			return true, time.Time{}, ""
+		default:
+			return true, time.Time{}, ""
+		}
+	}
+	return false, time.Time{}, ""
 }
 
 // ReconcileActiveCall queries the live helper process status RPC for lineID to
@@ -1371,6 +1625,7 @@ func (m *localVoWiFiManager) ReconcileActiveCall(ctx context.Context, lineID str
 	if st.Status.ActiveCall != nil && st.Status.ActiveCall.CallID != "" {
 		return fmt.Sprintf("已核对本机通话 %s（状态：%s）", st.Status.ActiveCall.CallID, firstNonEmpty(st.Status.ActiveCall.State, "active")), nil
 	}
+	m.notifyCallLeaseCleared(rt.readerName)
 	return fmt.Sprintf("已核对本机 VoWiFi 状态：%s (%s)，当前无活跃通话", firstNonEmpty(st.Status.State, "unknown"), firstNonEmpty(st.Status.Code, "-")), nil
 }
 
@@ -1451,6 +1706,37 @@ func jitteredBackoff(attempt int) time.Duration {
 	return delay
 }
 
+func classifyLocalVoWiFiFailure(errLayer, code, detail string, sipCode int) string {
+	lowLayer := strings.ToLower(strings.TrimSpace(errLayer))
+	switch lowLayer {
+	case "sim", "proxy", "epdg_ike", "eap_aka", "ims_sip", "call_lease", "system":
+		return lowLayer
+	case "ike", "ipsec", "epdg", "tunnel":
+		return "epdg_ike"
+	case "aka", "eap":
+		return "eap_aka"
+	case "sip", "ims":
+		return "ims_sip"
+	}
+	comb := strings.ToLower(strings.TrimSpace(code + " " + detail))
+	switch {
+	case strings.Contains(comb, "call_lease"):
+		return "call_lease"
+	case strings.Contains(comb, "pin") || strings.Contains(comb, "sim_identity") || strings.Contains(comb, "no_card") || strings.Contains(comb, "scard"):
+		return "sim"
+	case strings.Contains(comb, "proxy") || strings.Contains(comb, "socks") || strings.Contains(comb, "sing-box") || strings.Contains(comb, "singbox") || strings.Contains(comb, "outbound"):
+		return "proxy"
+	case strings.Contains(comb, "aka") || strings.Contains(comb, "eap") || strings.Contains(comb, "auth_reject") || strings.Contains(comb, "authentication_rejected"):
+		return "eap_aka"
+	case sipCode >= 400 || strings.Contains(comb, "sip") || strings.Contains(comb, "ims"):
+		return "ims_sip"
+	case strings.Contains(comb, "epdg") || strings.Contains(comb, "ike") || strings.Contains(comb, "ipsec") || strings.Contains(comb, "udp") || strings.Contains(comb, "dpd") || strings.Contains(comb, "dns"):
+		return "epdg_ike"
+	default:
+		return "system"
+	}
+}
+
 func (rt *localVoWiFiRuntime) shutdownCurrentHelper(finalStop bool) {
 	rt.lifecycleMu.Lock()
 	defer rt.lifecycleMu.Unlock()
@@ -1475,6 +1761,7 @@ func (rt *localVoWiFiRuntime) shutdownCurrentHelper(finalStop bool) {
 	}
 	if finalStop && rt.state.State != "permanent_failed" && rt.state.State != "pin_required" {
 		rt.state.State = "stopped"
+		rt.state.Stage = "idle"
 		rt.state.Code = "stopped"
 	}
 	rt.mu.Unlock()
@@ -1511,7 +1798,13 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 
 		rt.mu.Lock()
 		ownGen := rt.state.OwnershipGen
+		rt.state.State = "starting"
+		rt.state.Stage = "sim_check"
+		rt.state.ErrorLayer = ""
+		rt.state.Code = "reading_sim"
+		rt.state.Detail = "正在校验本机 SIM 身份与 PIN 状态…"
 		rt.mu.Unlock()
+		m.ws.scheduleRender()
 
 		// 1. Read SIM identity from service-owned agentsim.Manager (tuple-bound to OwnershipGen).
 		idCtx, idCancel := context.WithTimeout(rt.ctx, 20*time.Second)
@@ -1535,6 +1828,8 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 			rt.mu.Lock()
 			if code == "sim_pin_required" || simID.PINRequired {
 				rt.state.State = "pin_required"
+				rt.state.Stage = "blocked"
+				rt.state.ErrorLayer = "sim"
 				rt.state.Code = "sim_pin_required"
 				rt.state.Detail = "SIM 卡需要 PIN 解锁后才能本机注册 VoWiFi"
 				rt.mu.Unlock()
@@ -1542,6 +1837,8 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 				return
 			}
 			rt.state.State = "retrying"
+			rt.state.Stage = "backoff"
+			rt.state.ErrorLayer = classifyLocalVoWiFiFailure("", code, idErr.Error(), 0)
 			rt.state.Code = code
 			rt.state.Detail = idErr.Error()
 			delay := jitteredBackoff(attempt)
@@ -1564,8 +1861,24 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 			rt.state.ICCID = simID.ICCID
 			rt.state.SessionGeneration = simID.SessionGeneration
 			rt.state.State = "pin_required"
+			rt.state.Stage = "blocked"
+			rt.state.ErrorLayer = "sim"
 			rt.state.Code = "sim_pin_required"
 			rt.state.Detail = "SIM 卡需要 PIN 解锁后才能本机注册 VoWiFi"
+			rt.mu.Unlock()
+			m.ws.scheduleRender()
+			return
+		}
+		if (rt.expectedCardID != "" && strings.TrimSpace(simID.ICCID) != "" && strings.TrimSpace(simID.ICCID) != rt.expectedCardID) ||
+			(rt.expectedSessionGen != "" && strings.TrimSpace(simID.SessionGeneration) != "" && strings.TrimSpace(simID.SessionGeneration) != rt.expectedSessionGen) {
+			rt.mu.Lock()
+			rt.state.ICCID = simID.ICCID
+			rt.state.SessionGeneration = simID.SessionGeneration
+			rt.state.State = "stopped"
+			rt.state.Stage = "idle"
+			rt.state.ErrorLayer = "sim"
+			rt.state.Code = "card_changed"
+			rt.state.Detail = "读卡器内 SIM 卡或会话代次已变更，已中止旧卡 VoWiFi 启动请求"
 			rt.mu.Unlock()
 			m.ws.scheduleRender()
 			return
@@ -1580,8 +1893,10 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 				rt.state.IMSI = simID.IMSI
 				rt.state.SessionGeneration = simID.SessionGeneration
 				rt.state.State = "permanent_failed"
+				rt.state.Stage = "blocked"
 				rt.state.Code = firstNonEmpty(holdoff.Code, "permanent_rejection")
 				rt.state.Detail = firstNonEmpty(holdoff.Detail, "运营商已永久拒绝该卡注册，已保持停机保护")
+				rt.state.ErrorLayer = classifyLocalVoWiFiFailure("", rt.state.Code, rt.state.Detail, 0)
 				rt.mu.Unlock()
 				m.ws.scheduleRender()
 				return
@@ -1592,8 +1907,10 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 				rt.state.IMSI = simID.IMSI
 				rt.state.SessionGeneration = simID.SessionGeneration
 				rt.state.State = "retrying"
+				rt.state.Stage = "backoff"
 				rt.state.Code = firstNonEmpty(holdoff.Code, "carrier_retry_after")
 				rt.state.Detail = firstNonEmpty(holdoff.Detail, "遵循运营商 Retry-After 退避窗口等待重连")
+				rt.state.ErrorLayer = classifyLocalVoWiFiFailure("", rt.state.Code, rt.state.Detail, 0)
 				rt.state.NextRetryAt = holdoff.Until
 				rt.mu.Unlock()
 				m.ws.scheduleRender()
@@ -1613,6 +1930,8 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 		if resolveErr != nil {
 			rt.mu.Lock()
 			rt.state.State = "permanent_failed"
+			rt.state.Stage = "blocked"
+			rt.state.ErrorLayer = "proxy"
 			rt.state.Code = "proxy_pool_unreadable"
 			rt.state.Detail = resolveErr.Error()
 			rt.mu.Unlock()
@@ -1634,8 +1953,13 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 		rt.state.ProxyLabel = proxyLabel
 		rt.state.SessionGeneration = sessGen
 		rt.state.State = "starting"
-		rt.state.Code = "registering"
-		rt.state.Detail = "正在建立 SWu 隧道与 IMS 注册…"
+		rt.state.Stage = "epdg_connecting"
+		rt.state.ErrorLayer = ""
+		rt.state.TunnelIP = ""
+		rt.state.PDNFamily = ""
+		rt.state.SIPCode = 0
+		rt.state.Code = "connecting_epdg"
+		rt.state.Detail = fmt.Sprintf("正在通过 [%s] 建立 SWu (ePDG) 隧道与 IMS 注册…", proxyLabel)
 		rt.mu.Unlock()
 		m.ws.scheduleRender()
 
@@ -1737,6 +2061,11 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 			rt.mu.Lock()
 			if rt.helperInstance == hp.instanceID && rt.state.SessionGeneration == sessGen {
 				rt.state.State = "registered"
+				rt.state.Stage = "ready"
+				rt.state.ErrorLayer = ""
+				if rt.state.SIPCode == 0 {
+					rt.state.SIPCode = 200
+				}
 				rt.state.Code = "ready"
 				rt.state.Detail = fmt.Sprintf("本机 VoWiFi 已注册 (%s · IMEI %s)", proxyLabel, imei)
 			}
@@ -1848,8 +2177,11 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 			m.recordHoldoff(cardICCID, sessGen, regResp.RetryAfterMS, true, regResp.ErrorCode, errMsg)
 			rt.mu.Lock()
 			rt.state.State = "permanent_failed"
+			rt.state.Stage = "blocked"
+			rt.state.SIPCode = regResp.SIPCode
 			rt.state.Code = firstNonEmpty(regResp.ErrorCode, "permanent_rejection")
 			rt.state.Detail = fmt.Sprintf("运营商永久拒绝或认证失败（已停止自动重试）：%s", errMsg)
+			rt.state.ErrorLayer = classifyLocalVoWiFiFailure(regResp.ErrorLayer, rt.state.Code, errMsg, regResp.SIPCode)
 			rt.mu.Unlock()
 			m.ws.dispatchLocalFaultAlert(rt.readerName, rt.state.Code, rt.state.Detail)
 			m.ws.scheduleRender()
@@ -1866,9 +2198,12 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 		attempt++
 		rt.mu.Lock()
 		rt.state.State = "retrying"
+		rt.state.Stage = "backoff"
 		rt.state.Attempt = attempt
+		rt.state.SIPCode = regResp.SIPCode
 		rt.state.Code = firstNonEmpty(regResp.ErrorCode, "register_failed")
 		rt.state.Detail = errMsg
+		rt.state.ErrorLayer = classifyLocalVoWiFiFailure(regResp.ErrorLayer, rt.state.Code, errMsg, regResp.SIPCode)
 		rt.state.NextRetryAt = time.Now().Add(delay)
 		rt.mu.Unlock()
 		m.ws.scheduleRender()
@@ -1885,10 +2220,22 @@ func (m *localVoWiFiManager) handleHelperAKA(rt *localVoWiFiRuntime, instID uint
 	rt.mu.Lock()
 	hp := rt.helper
 	valid := hp != nil && rt.helperInstance == instID && rt.state.SessionGeneration == expectedSessGen && rt.state.OwnershipGen == expectedOwnGen
+	if valid && rt.state.State == "starting" {
+		if rt.state.Stage == "tunnel_up" || rt.state.Stage == "ims_registering" {
+			rt.state.Stage = "ims_registering"
+			rt.state.Code = "ims_aka_auth"
+			rt.state.Detail = "正在执行 IMS SIP AKA 双向鉴权…"
+		} else if rt.state.Stage != "ready" {
+			rt.state.Stage = "aka_auth"
+			rt.state.Code = "eap_aka_auth"
+			rt.state.Detail = "正在执行 SIM 卡内 EAP-AKA 双向鉴权…"
+		}
+	}
 	rt.mu.Unlock()
 	if !valid {
 		return
 	}
+	m.ws.scheduleRender()
 	reply := helperIPCEnvelope{Type: "sim_aka_result", ID: env.ID}
 	randBytes, err1 := hex.DecodeString(strings.TrimSpace(env.RandHex))
 	autnBytes, err2 := hex.DecodeString(strings.TrimSpace(env.AutnHex))
@@ -1992,13 +2339,25 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 				}
 			}
 		}
+		if strings.TrimSpace(ev.LocalIP) != "" {
+			rt.state.TunnelIP = strings.TrimSpace(ev.LocalIP)
+		}
+		if strings.TrimSpace(ev.PDNFamily) != "" {
+			rt.state.PDNFamily = strings.TrimSpace(ev.PDNFamily)
+		}
+		if ev.SIPCode > 0 {
+			rt.state.SIPCode = ev.SIPCode
+		}
 		if ev.State == "failed" {
 			rt.state.State = "retrying"
+			rt.state.Stage = "backoff"
 			rt.state.Code = ev.Code
 			rt.state.Detail = ev.Detail
 			if ev.Permanent {
 				rt.state.State = "permanent_failed"
+				rt.state.Stage = "blocked"
 			}
+			rt.state.ErrorLayer = classifyLocalVoWiFiFailure("", ev.Code, ev.Detail, ev.SIPCode)
 			rt.mu.Unlock()
 			m.recordHoldoff(cardICCID, expectedSessGen, ev.RetryAfterMS, ev.Permanent, ev.Code, ev.Detail)
 			// Signal serialized teardown + holdoff inside superviseReader rather than
@@ -2017,7 +2376,25 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 			m.ws.scheduleRender()
 			return
 		}
+		if rt.state.State == "starting" {
+			lowState := strings.ToLower(strings.TrimSpace(ev.State))
+			lowCode := strings.ToLower(strings.TrimSpace(ev.Code))
+			if lowState == "registered" || lowCode == "ready" {
+				rt.state.Stage = "ready"
+			} else if lowCode == "ims_registering" || strings.Contains(lowState, "ims") || strings.Contains(lowCode, "ims") || strings.Contains(lowCode, "sip") {
+				rt.state.Stage = "ims_registering"
+			} else if lowCode == "tunnel_up" || rt.state.TunnelIP != "" || strings.Contains(lowCode, "tunnel") || strings.Contains(lowState, "tunnel") {
+				rt.state.Stage = "tunnel_up"
+			}
+			if strings.TrimSpace(ev.Code) != "" {
+				rt.state.Code = strings.TrimSpace(ev.Code)
+			}
+			if strings.TrimSpace(ev.Detail) != "" {
+				rt.state.Detail = strings.TrimSpace(ev.Detail)
+			}
+		}
 		rt.mu.Unlock()
+		m.ws.scheduleRender()
 
 	case "incoming_call":
 		rt.mu.Lock()
@@ -2342,7 +2719,11 @@ func (m *localVoWiFiManager) DialWithExpected(ctx context.Context, lineID, expec
 			rt.inFlightCallAdmissions--
 		}
 		delete(rt.inFlightCallIDs, callID)
+		nowIdle := rt.inFlightCallAdmissions == 0 && rt.inFlightSMSAdmissions == 0
 		rt.mu.Unlock()
+		if nowIdle {
+			m.notifyCallLeaseCleared(rt.readerName)
+		}
 	}()
 
 	// 1. Mandatory service-side call lease reservation BEFORE any paid INVITE (B5).
@@ -2590,7 +2971,11 @@ func (m *localVoWiFiManager) Answer(ctx context.Context, incoming incomingCallIt
 		if callID != "" {
 			delete(rt.inFlightCallIDs, callID)
 		}
+		nowIdle := rt.inFlightCallAdmissions == 0 && rt.inFlightSMSAdmissions == 0
 		rt.mu.Unlock()
+		if nowIdle {
+			m.notifyCallLeaseCleared(rt.readerName)
+		}
 	}()
 
 	// Mandatory lease acquisition before answering (B5).
@@ -3022,7 +3407,33 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	rt.smsMu.Lock()
 	defer rt.smsMu.Unlock()
 
+	// Serialize SMS admission with reader lifecycle/cleanup (reconcile/stop/start/mode switch)
+	// and verify the authoritative live reader tuple BEFORE writing any DPAPI dispatch intent
+	// or dispatching a paid send_sms RPC. Hangup and call lease reconciliation do not take
+	// readerOpMu or rt.smsMu, so existing calls remain controllable.
+	opMu := m.readerOpMu(rt.readerName)
+	opMu.Lock()
+	opLocked := true
+	unlockOp := func() {
+		if opLocked {
+			opLocked = false
+			opMu.Unlock()
+		}
+	}
+	defer unlockOp()
+
+	m.mu.Lock()
+	installed := m.sessions[rt.readerName] == rt
+	m.mu.Unlock()
+	if !installed {
+		return errors.New("本机 VoWiFi 会话已停止或已切换，请重新选择线路后再发送短信")
+	}
+
 	rt.mu.Lock()
+	if rt.teardownReservations > 0 {
+		rt.mu.Unlock()
+		return errors.New("本机 VoWiFi 正在停止或切换，已拒绝发送短信")
+	}
 	hp := rt.helper
 	if hp == nil || rt.state.State != "registered" {
 		rt.mu.Unlock()
@@ -3036,9 +3447,116 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		rt.mu.Unlock()
 		return errors.New("所选本机 SIM 会话代次已变更，请重新选择线路后再发送短信")
 	}
-	iccid := rt.state.ICCID
-	sessGen := rt.state.SessionGeneration
+	iccid := strings.TrimSpace(rt.state.ICCID)
+	sessGen := strings.TrimSpace(rt.state.SessionGeneration)
+	ownGen := rt.state.OwnershipGen
 	rt.mu.Unlock()
+
+	if iccid == "" || sessGen == "" {
+		return errors.New("本机 VoWiFi 线路缺少有效的 SIM 身份或会话代次，已拒绝发送短信")
+	}
+	if verifier, ok := m.ws.(localVoWiFiLiveReaderVerifier); ok {
+		if verifyErr := verifier.verifyLiveLocalReaderForRuntime(ctx, rt.readerName, iccid, sessGen, ownGen); verifyErr != nil {
+			return verifyErr
+		}
+	} else {
+		ops := m.ws.getLocalOps()
+		if ops == nil {
+			return errors.New("本机硬件通道不可用，拒绝发送短信")
+		}
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, 5*time.Second)
+		liveStatus, statusErr := ops.LocalStatus(verifyCtx)
+		if statusErr != nil {
+			verifyCancel()
+			return fmt.Errorf("实时核验读卡器 SIM 状态失败，已拒绝发送短信：%w", statusErr)
+		}
+		var liveReader localReaderStatus
+		foundLive := false
+		for _, r := range liveStatus.Readers {
+			if r.ReaderName == rt.readerName {
+				liveReader = r
+				foundLive = true
+				break
+			}
+		}
+		if !foundLive || strings.ToLower(strings.TrimSpace(liveReader.SharingMode)) != "local" || !liveReader.CardPresent {
+			verifyCancel()
+			return errors.New("本机读卡器当前未处于在位本机独占模式（旧卡会话），已拒绝发送短信")
+		}
+		liveSessGen := strings.TrimSpace(liveReader.SessionGeneration)
+		if liveSessGen == "" || liveSessGen != sessGen {
+			verifyCancel()
+			return errors.New("本机读卡器 SIM 会话代次已变更（旧卡会话），已拒绝发送短信")
+		}
+		if liveReader.OwnershipGeneration != 0 && ownGen != 0 && liveReader.OwnershipGeneration != ownGen {
+			verifyCancel()
+			return errors.New("本机读卡器独占归属代次已变更（旧卡会话），已拒绝发送短信")
+		}
+		liveCardID := strings.TrimSpace(liveReader.CardID)
+		if liveCardID == "" {
+			liveID, idErr := ops.ReadSIMIdentity(verifyCtx, localSIMIdentityRequest{
+				ReaderName:          rt.readerName,
+				OwnershipGeneration: liveReader.OwnershipGeneration,
+			})
+			if idErr != nil {
+				verifyCancel()
+				return fmt.Errorf("无法核验读卡器当前 SIM 卡 ICCID，已拒绝发送短信：%w", idErr)
+			}
+			if liveID.PINRequired {
+				verifyCancel()
+				return errors.New("本机 SIM 卡当前需要 PIN 解锁，已拒绝发送短信")
+			}
+			if idSess := strings.TrimSpace(liveID.SessionGeneration); idSess != "" && idSess != liveSessGen {
+				verifyCancel()
+				return errors.New("本机 SIM 会话代次在实时核验期间发生变更，已拒绝发送短信")
+			}
+			liveCardID = strings.TrimSpace(liveID.ICCID)
+		}
+		verifyCancel()
+		if liveCardID == "" || liveCardID != iccid {
+			return errors.New("本机读卡器当前 SIM 卡与所选 VoWiFi 线路不一致（旧卡会话），已拒绝发送短信")
+		}
+	}
+	if strings.TrimSpace(expectedICCID) != "" && iccid != strings.TrimSpace(expectedICCID) {
+		return errors.New("所选本机 SIM 卡身份与当前在位卡不一致，已拒绝发送短信")
+	}
+	if strings.TrimSpace(expectedSessionGen) != "" && sessGen != strings.TrimSpace(expectedSessionGen) {
+		return errors.New("所选本机 SIM 会话代次与当前在位卡不一致，已拒绝发送短信")
+	}
+
+	m.mu.Lock()
+	stillInstalled := m.sessions[rt.readerName] == rt
+	m.mu.Unlock()
+	if !stillInstalled {
+		return errors.New("本机 VoWiFi 会话已停止或已切换，已拒绝发送短信")
+	}
+	rt.mu.Lock()
+	if rt.teardownReservations > 0 || rt.helper != hp || rt.state.State != "registered" {
+		rt.mu.Unlock()
+		return errors.New("本机 VoWiFi 会话状态已变更，已拒绝发送短信")
+	}
+	// Reserve this validated runtime against teardown until the send_sms RPC frame
+	// has been enqueued onto the helper control channel.
+	rt.inFlightSMSAdmissions++
+	rt.mu.Unlock()
+	var releaseSMSOnce sync.Once
+	releaseSMSAdmission := func() {
+		releaseSMSOnce.Do(func() {
+			rt.mu.Lock()
+			if rt.inFlightSMSAdmissions > 0 {
+				rt.inFlightSMSAdmissions--
+			}
+			nowIdle := rt.inFlightCallAdmissions == 0 && rt.inFlightSMSAdmissions == 0
+			rt.mu.Unlock()
+			if nowIdle {
+				m.notifyCallLeaseCleared(rt.readerName)
+			}
+		})
+	}
+	defer func() {
+		unlockOp()
+		releaseSMSAdmission()
+	}()
 
 	bodySum := sha256.Sum256([]byte(body))
 	bodyHash := hex.EncodeToString(bodySum[:])
@@ -3070,8 +3588,8 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	msgID := newDesktopOpID("local-sms-out")
 	now := time.Now().UTC()
 
-	// B3: Durably persist dispatched_uncertain intent in DPAPI BEFORE helper RPC.
-	// Fail closed on any persistence error so no unrecorded paid SMS is ever sent.
+	// B3: Durably persist dispatched_uncertain intent + message atomically in DPAPI
+	// BEFORE helper enqueue. Fail closed on any persistence error so no unrecorded paid SMS is ever sent.
 	preIntent := localSMSIntent{
 		OperationID:       msgID,
 		ComposeOpID:       composeOpID,
@@ -3086,10 +3604,7 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	if err := journal.UpsertSMSIntent(preIntent); err != nil {
-		return fmt.Errorf("持久化本机短信发送意图失败（已拒绝发送）：%w", err)
-	}
-	if err := journal.UpsertMessage(providermessages.Record{
+	preMsg := providermessages.Record{
 		Event: providermessages.Event{
 			SchemaVersion: 1,
 			EventID:       msgID,
@@ -3107,15 +3622,94 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		Source:            "local",
 		CardID:            iccid,
 		SessionGeneration: sessGen,
-	}); err != nil {
-		return fmt.Errorf("持久化本机短信记录失败（已拒绝发送）：%w", err)
+	}
+	if err := journal.UpsertSMSIntentAndMessage(preIntent, preMsg); err != nil {
+		return fmt.Errorf("持久化本机短信发送意图失败（已拒绝发送）：%w", err)
 	}
 
-	resp, rpcErr := hp.callRPC(ctx, "send_sms", map[string]any{
+	m.mu.Lock()
+	afterJournalHook := m.testAfterSMSJournalWrite
+	beforeTryEnqueueHook := m.testBeforeSMSTryEnqueue
+	onQueueFullHook := m.testOnSMSQueueFull
+	m.mu.Unlock()
+	if afterJournalHook != nil {
+		afterJournalHook(rt.readerName, msgID)
+	}
+
+	// Atomically combine final runtime & published reader-tuple validation with a
+	// nonblocking enqueue onto hp.ctrlQueue. If the queue is momentarily full,
+	// withPublishedReaderGate releases c.mu before the retry sleep and revalidates
+	// atomically on the next attempt.
+	resp, enqueued, rpcErr := hp.callRPCWithGatedEnqueue(ctx, "send_sms", map[string]any{
 		"message_id": msgID,
 		"recipient":  recipient,
 		"body":       body,
+	}, func(tryEnqueue func() (bool, error)) (bool, error) {
+		m.mu.Lock()
+		stillSameRT := m.sessions[rt.readerName] == rt
+		m.mu.Unlock()
+		if !stillSameRT {
+			return false, errors.New("本机 VoWiFi 会话已停止或已切换，已拦截发送")
+		}
+		rt.mu.Lock()
+		stillReady := rt.teardownReservations == 0 && rt.helper == hp && rt.state.State == "registered"
+		rt.mu.Unlock()
+		if !stillReady {
+			return false, errors.New("本机 VoWiFi 会话状态已变更，已拦截发送")
+		}
+		if beforeTryEnqueueHook != nil {
+			beforeTryEnqueueHook(rt.readerName)
+		}
+		var sent bool
+		var gateErr error
+		if verifier, ok := m.ws.(localVoWiFiLiveReaderVerifier); ok {
+			sent, gateErr = verifier.withPublishedReaderGate(rt.readerName, iccid, sessGen, ownGen, tryEnqueue)
+		} else {
+			sent, gateErr = tryEnqueue()
+		}
+		if gateErr == nil && !sent && onQueueFullHook != nil {
+			onQueueFullHook(rt.readerName)
+		}
+		return sent, gateErr
+	}, func() {
+		unlockOp()
+		releaseSMSAdmission()
 	})
+	if !enqueued {
+		// Known pre-dispatch rejection: zero frames entered hp.ctrlQueue.
+		// Atomically transition both intent and message to "failed" and propagate any commit failure.
+		rejAt := time.Now().UTC()
+		preIntent.State = "failed"
+		preIntent.Error = "pre_dispatch_rejected: " + rpcErr.Error()
+		preIntent.UpdatedAt = rejAt
+		rejMsg := providermessages.Record{
+			Event: providermessages.Event{
+				SchemaVersion: 1,
+				EventID:       msgID,
+				LineID:        rt.lineID,
+				Kind:          providermessages.KindSubmitted,
+				ObservedAt:    now,
+				MessageID:     msgID,
+				Recipient:     recipient,
+				Body:          body,
+				State:         "failed",
+				Error:         "发送前已拦截未发出：" + rpcErr.Error(),
+			},
+			Transport:         "vowifi",
+			ReceivedAt:        now,
+			Source:            "local",
+			CardID:            iccid,
+			SessionGeneration: sessGen,
+		}
+		rejSaveErr := journal.UpsertSMSIntentAndMessage(preIntent, rejMsg)
+		m.ws.scheduleRender()
+		if rejSaveErr != nil {
+			return errors.Join(rpcErr, fmt.Errorf("持久化本机短信发送前拦截状态失败：%w", rejSaveErr))
+		}
+		return rpcErr
+	}
+	unlockOp()
+	releaseSMSAdmission()
 	var smsRes helperSMSResult
 	if len(resp.Result) > 0 {
 		_ = json.Unmarshal(resp.Result, &smsRes)
@@ -3148,8 +3742,7 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	preIntent.PartsTotal = smsRes.PartsTotal
 	preIntent.Error = errDetail
 	preIntent.UpdatedAt = after
-	intentSaveErr := journal.UpsertSMSIntent(preIntent)
-	msgSaveErr := journal.UpsertMessage(providermessages.Record{
+	persistErr := journal.UpsertSMSIntentAndMessage(preIntent, providermessages.Record{
 		Event: providermessages.Event{
 			SchemaVersion: 1,
 			EventID:       msgID,
@@ -3170,12 +3763,12 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	})
 	m.ws.scheduleRender()
 	if rpcErr != nil {
-		return errors.Join(rpcErr, intentSaveErr, msgSaveErr)
+		return errors.Join(rpcErr, persistErr)
 	}
 	if !resp.OK {
-		return errors.Join(errors.New(firstNonEmpty(errDetail, resp.Error, "本机短信发送失败")), intentSaveErr, msgSaveErr)
+		return errors.Join(errors.New(firstNonEmpty(errDetail, resp.Error, "本机短信发送失败")), persistErr)
 	}
-	if persistErr := errors.Join(intentSaveErr, msgSaveErr); persistErr != nil {
+	if persistErr != nil {
 		return fmt.Errorf("短信已提交但更新本地日志失败：%w", persistErr)
 	}
 	return nil
