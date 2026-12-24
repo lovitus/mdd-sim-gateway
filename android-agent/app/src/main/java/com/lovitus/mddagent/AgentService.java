@@ -17,6 +17,7 @@ import org.json.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** One process owner for foreground availability, reader I/O and the current call. */
 public final class AgentService extends Service {
@@ -55,7 +56,49 @@ public final class AgentService extends Service {
     private static final class ReaderScan {final ReaderHub hub;final Link link;final long epoch;ReaderScan(ReaderHub hub,Link link,long epoch){this.hub=hub;this.link=link;this.epoch=epoch;}}
     private final java.util.concurrent.atomic.AtomicReference<ReaderScan> scanOwner=new java.util.concurrent.atomic.AtomicReference<>();
     private final AtomicBoolean readerRecoveryEvent=new AtomicBoolean();
+    private static final long[] USB_SYNC_RETRY_DELAYS_MS={300L,1000L,2500L,5000L};
     private final AtomicBoolean usbAccessCheckPending=new AtomicBoolean();
+    private final AtomicBoolean initialUsbSyncCompleted=new AtomicBoolean();
+    private final AtomicBoolean usbSyncRetryPending=new AtomicBoolean();
+    private final AtomicInteger usbSyncInFlight=new AtomicInteger();
+    private final AtomicInteger usbSyncRetryCount=new AtomicInteger();
+    private volatile ScheduledFuture<?> usbSyncRetryTask;
+    static final class AttachedCcidInfo{
+        final String readerKey,label;
+        final boolean permitted;
+        final UsbDevice device;
+        AttachedCcidInfo(String readerKey,String label,boolean permitted,UsbDevice device){
+            this.readerKey=readerKey==null?"":readerKey;
+            this.label=label==null?"":label;
+            this.permitted=permitted;
+            this.device=device;
+        }
+    }
+    interface UsbInventoryHost{
+        List<AttachedCcidInfo> listAttachedCcidDevices()throws RuntimeException;
+    }
+    private volatile UsbInventoryHost usbInventoryHost=()->{
+        if(getBaseContext()==null)return Collections.emptyList();
+        UsbManager usb=getSystemService(UsbManager.class);
+        if(usb==null)return Collections.emptyList();
+        List<AttachedCcidInfo> out=new ArrayList<>();
+        for(UsbDevice dev:usb.getDeviceList().values()){
+            if(!ReaderUsbAccess.isCcidDevice(dev))continue;
+            String key=UsbPreferences.resolveReaderKey(usb,dev);
+            String label=UsbPreferences.buildLabel(usb,dev);
+            boolean permitted=usb.hasPermission(dev);
+            out.add(new AttachedCcidInfo(key,label,permitted,dev));
+        }
+        return out;
+    };
+    void setUsbInventoryHostForTest(UsbInventoryHost host){
+        if(host!=null){
+            this.usbInventoryHost=host;
+            this.initialUsbSyncCompleted.set(false);
+            this.usbSyncRetryPending.set(false);
+            this.usbSyncRetryCount.set(0);
+        }
+    }
     private ReaderUsbAccess usbAccess;
     private UsbPreferences usbPreferences;
     private LocalEsimNotificationStore notificationStore;
@@ -73,6 +116,9 @@ public final class AgentService extends Service {
     private ConnectivityManager connectivity;private ConnectivityManager.NetworkCallback networkCallback;
     private ConfigStore store;private volatile JSONObject config;private volatile GatewayApi api;private volatile Link observer,agent;private volatile ReaderHub hub;
     private volatile boolean destroyed,available,sharing,online;volatile boolean readerLinkOnline;private boolean foreground;private boolean localKeepaliveStarted;
+    private int activeForegroundType=-1;
+    private boolean activeForegroundMic;
+    private String lastAvailabilityNotifSig="";
     volatile JSONObject snapshot=Json.obj("lines",new JSONArray(),"messages",new JSONArray(),"cellular_calls",new JSONArray());
     private JSONArray catalogNumbers=new JSONArray();
     private GatewayApi numbersRequest;
@@ -181,7 +227,7 @@ public final class AgentService extends Service {
             }
             localKeepaliveStarted=false;
             if(!available){
-                if(foreground){stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;}
+                if(foreground){stopForeground(STOP_FOREGROUND_REMOVE);clearForegroundState();}
                 stopSelf();
             }
             return available?START_STICKY:START_NOT_STICKY;
@@ -204,20 +250,13 @@ public final class AgentService extends Service {
                     configurationLoaded=true;intentSaving=false;config=loaded;sharing=loaded.optBoolean("share");
                     if(!loaded.optBoolean("available")){
                         available=false;connection=UiText.of(R.string.paused);readerStatus=UiText.of(sharing?R.string.sharing_paused:R.string.sharing_off);
-                        LocalVowifiController lv=localVowifi;
-                        if(lv!=null&&shouldKeepLocalVowifiAlive(lv.state())){
-                            localKeepaliveStarted=true;
-                            promote(false);
-                        }else{
-                            localKeepaliveStarted=false;
-                            stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();
-                        }
+                        retainLocalKeepaliveOrStopSelf();
                         changed();return;
                     }
                     try{configure();startHealth();}
                     catch(Exception e){connection=UiText.of(R.string.settings_unavailable);changed();}
-                });}catch(Exception e){main.post(()->{if(destroyed||expected!=configurationEpoch)return;intentSaving=false;available=false;connection=UiText.of(R.string.settings_unavailable);stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();});}});
-            }catch(Exception failure){intentSaving=false;connection=UiText.of(R.string.availability_failed);available=false;stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();}
+                });}catch(Exception e){main.post(()->{if(destroyed||expected!=configurationEpoch)return;intentSaving=false;available=false;connection=UiText.of(R.string.settings_unavailable);retainLocalKeepaliveOrStopSelf();changed();});}});
+            }catch(Exception failure){intentSaving=false;connection=UiText.of(R.string.availability_failed);available=false;retainLocalKeepaliveOrStopSelf();changed();}
         }
         return (available||localKeepaliveStarted)?START_STICKY:START_NOT_STICKY;
     }
@@ -538,7 +577,7 @@ public final class AgentService extends Service {
         }else{
             if(foreground){
                 if(getBaseContext()!=null)stopForeground(STOP_FOREGROUND_REMOVE);
-                foreground=false;
+                clearForegroundState();
             }
             if(localKeepaliveStarted){
                 localKeepaliveStarted=false;
@@ -548,18 +587,91 @@ public final class AgentService extends Service {
         changed();
     }
 
+    private void retainLocalKeepaliveOrStopSelf(){
+        LocalVowifiController lv=localVowifi;
+        if(lv!=null&&shouldKeepLocalVowifiAlive(lv.state())){
+            localKeepaliveStarted=true;
+            promote(false);
+        }else{
+            localKeepaliveStarted=false;
+            if(foreground){
+                if(getBaseContext()!=null)stopForeground(STOP_FOREGROUND_REMOVE);
+                clearForegroundState();
+            }
+            if(getBaseContext()!=null)stopSelf();
+        }
+    }
+
+    private void clearForegroundState(){
+        foreground=false;
+        activeForegroundType=-1;
+        activeForegroundMic=false;
+        lastAvailabilityNotifSig="";
+    }
+
+    private boolean hasPermittedAttachedCcidForLocal(){
+        final boolean canRemoteShare=available&&online&&sharing&&!config.optString("token").isEmpty()&&!config.optString("agent_token").isEmpty();
+        try{
+            for(AttachedCcidInfo info:usbInventoryHost.listAttachedCcidDevices()){
+                if(info==null||!info.permitted||info.readerKey.isEmpty())continue;
+                if(usbPreferences==null)return true;
+                UsbPreferences.ReaderPref pref=usbPreferences.getReaderPref(info.readerKey,info.label);
+                UsbPreferences.TargetMode target=UsbPreferences.resolveTargetMode(pref,canRemoteShare);
+                if(target==UsbPreferences.TargetMode.LOCAL_OWNED)return true;
+            }
+        }catch(RuntimeException ignored){}
+        return false;
+    }
+
+    private boolean hasAnyPermittedAttachedCcidDevice(){
+        try{
+            for(AttachedCcidInfo info:usbInventoryHost.listAttachedCcidDevices()){
+                if(info!=null&&info.permitted&&!info.readerKey.isEmpty())return true;
+            }
+        }catch(RuntimeException ignored){}
+        return false;
+    }
+
+    private boolean hasPermittedUsbForegroundDevice(){
+        if(sharing)return true;
+        LocalVowifiController lv=localVowifi;
+        return lv!=null&&lv.state().desiredRegistered&&hasAnyPermittedAttachedCcidDevice();
+    }
+
+    void ensureLocalVowifiKeepaliveIfNeeded(){
+        if(destroyed||available)return;
+        LocalVowifiController lv=localVowifi;
+        if(lv==null||!shouldKeepLocalVowifiAlive(lv.state()))return;
+        if(!localKeepaliveStarted&&getBaseContext()!=null){
+            try{
+                startService(new Intent(this,AgentService.class).setAction(ACTION_LOCAL_VOWIFI_KEEPALIVE));
+                localKeepaliveStarted=true;
+            }catch(RuntimeException ignored){}
+        }
+        promote(false);
+    }
+
     boolean shouldKeepLocalVowifiAlive(LocalVowifiController.State st){
         if(st==null||!st.desiredRegistered)return false;
+        if(usbSyncRetryPending.get()||usbSyncInFlight.get()>0)return true;
         UsbReaderArbiter current=arbiter;
         if(current==null)return true;
         for(UsbReaderArbiter.ReaderSnapshot snap:current.snapshots()){
-            if(snap.attached&&snap.state==UsbReaderArbiter.ReaderState.LOCAL_OWNED)return true;
+            if(snap.attached&&(snap.state==UsbReaderArbiter.ReaderState.LOCAL_OWNED
+                    ||snap.state==UsbReaderArbiter.ReaderState.ACQUIRING_USB))return true;
+        }
+        if(!initialUsbSyncCompleted.get()){
+            return hasPermittedAttachedCcidForLocal();
         }
         return false;
     }
 
     public void setTestServices(UsbPreferences prefs,UsbReaderArbiter customArbiter,
                                 LocalEsimController customEsim,LocalVowifiController customVowifi){
+        initialUsbSyncCompleted.set(true);
+        usbSyncRetryPending.set(false);
+        usbSyncInFlight.set(0);
+        usbSyncRetryCount.set(0);
         if(prefs!=null)this.usbPreferences=prefs;
         if(customArbiter!=null){
             this.arbiter=customArbiter;
@@ -725,57 +837,139 @@ public final class AgentService extends Service {
     }
     public boolean isIntentSaving(){return intentSaving();}
 
-    public void syncAttachedUsbWithArbiter(boolean forceAutoConnect){
-        if(destroyed||arbiter==null||usbPreferences==null)return;
-        UsbManager usb=getSystemService(UsbManager.class);
-        if(usb==null)return;
-        final boolean canRemoteShare=available&&online&&sharing&&!config.optString("token").isEmpty()&&!config.optString("agent_token").isEmpty();
-        Map<String,UsbDevice> attachedMap;
+    private void scheduleUsbSyncRetry(boolean forceAutoConnect){
+        if(destroyed)return;
+        int attempt=usbSyncRetryCount.incrementAndGet();
+        if(attempt>USB_SYNC_RETRY_DELAYS_MS.length){
+            ScheduledFuture<?> old=usbSyncRetryTask;
+            usbSyncRetryTask=null;
+            if(old!=null)old.cancel(false);
+            usbSyncRetryPending.set(false);
+            usbSyncRetryCount.set(0);
+            initialUsbSyncCompleted.set(true);
+            main.post(()->{
+                ensureLocalVowifiKeepaliveIfNeeded();
+                changed();
+            });
+            return;
+        }
+        long delayMs=USB_SYNC_RETRY_DELAYS_MS[attempt-1];
+        usbSyncRetryPending.set(true);
+        initialUsbSyncCompleted.set(false);
+        ScheduledFuture<?> prev=usbSyncRetryTask;
+        if(prev!=null)prev.cancel(false);
         try{
-            attachedMap=new LinkedHashMap<>();
-            for(UsbDevice dev:usb.getDeviceList().values()){
-                if(ReaderUsbAccess.isCcidDevice(dev)){
-                    String readerKey=UsbPreferences.resolveReaderKey(usb,dev);
-                    deviceIdToReaderKey.put(dev.getDeviceId(),readerKey);
-                    readerKeyToDevice.put(readerKey,dev);
-                    attachedMap.put(readerKey,dev);
-                }
-            }
-        }catch(RuntimeException ignored){return;}
-
-        usbArbiterIO.execute(()->{
-            if(destroyed)return;
-            // Detach readers no longer present
-            for(UsbReaderArbiter.ReaderSnapshot snap:arbiter.snapshots()){
-                if(snap.attached&&!attachedMap.containsKey(snap.readerKey)&&readerKeyToDevice.containsKey(snap.readerKey)){
-                    readerKeyToDevice.remove(snap.readerKey);
-                    arbiter.onDetached(snap.readerKey);
-                }
-            }
-            for(Map.Entry<String,UsbDevice> entry:attachedMap.entrySet()){
-                String key=entry.getKey();
-                UsbDevice dev=entry.getValue();
-                boolean permitted=false;
-                try{permitted=usb.hasPermission(dev);}catch(RuntimeException ignored){}
-                String label=UsbPreferences.buildLabel(usb,dev);
-                UsbPreferences.ReaderPref pref=usbPreferences.getReaderPref(key,label);
-                UsbPreferences.TargetMode target=UsbPreferences.resolveTargetMode(pref,canRemoteShare);
-                UsbReaderArbiter.OwnerMode desired=target==UsbPreferences.TargetMode.REMOTE_SHARED
-                    ?UsbReaderArbiter.OwnerMode.REMOTE_SHARED:UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
-                UsbReaderArbiter.ReaderSnapshot snap=arbiter.snapshot(key);
-                boolean needsAttach=snap==null||snap.state==UsbReaderArbiter.ReaderState.DETACHED
-                    ||snap.state==UsbReaderArbiter.ReaderState.ACQUIRING_USB
-                    ||snap.state==UsbReaderArbiter.ReaderState.ERROR_RECOVERY;
-                if(needsAttach){
-                    if(!pref.autoConnect&&!forceAutoConnect)continue;
-                    arbiter.onAttached(key,pref.label.isEmpty()?label:pref.label,permitted,desired);
-                }else if(permitted&&((pref.preferredMode==UsbPreferences.PreferredMode.AUTO&&snap.ownerMode!=desired)
-                        ||(snap.state==UsbReaderArbiter.ReaderState.REMOTE_SHARED&&!canRemoteShare))){
-                    try{arbiter.switchMode(key,desired,false);}catch(Exception ignored){}
-                }
-            }
-            main.post(this::changed);
+            usbSyncRetryTask=loop.schedule(()->syncAttachedUsbWithArbiterInternal(forceAutoConnect),delayMs,TimeUnit.MILLISECONDS);
+        }catch(RejectedExecutionException ignored){
+            usbSyncRetryPending.set(false);
+            initialUsbSyncCompleted.set(true);
+        }
+        main.post(()->{
+            ensureLocalVowifiKeepaliveIfNeeded();
+            changed();
         });
+    }
+
+    public void syncAttachedUsbWithArbiter(boolean forceAutoConnect){
+        usbSyncRetryCount.set(0);
+        syncAttachedUsbWithArbiterInternal(forceAutoConnect);
+    }
+
+    private void syncAttachedUsbWithArbiterInternal(boolean forceAutoConnect){
+        if(destroyed||arbiter==null||usbPreferences==null){
+            usbSyncRetryPending.set(false);
+            initialUsbSyncCompleted.set(true);
+            return;
+        }
+        final boolean canRemoteShare=available&&online&&sharing&&!config.optString("token").isEmpty()&&!config.optString("agent_token").isEmpty();
+        final Map<String,AttachedCcidInfo> attachedMap=new LinkedHashMap<>();
+        try{
+            List<AttachedCcidInfo> discovered=usbInventoryHost.listAttachedCcidDevices();
+            if(discovered!=null){
+                for(AttachedCcidInfo info:discovered){
+                    if(info==null||info.readerKey.isEmpty())continue;
+                    if(info.device!=null){
+                        deviceIdToReaderKey.put(info.device.getDeviceId(),info.readerKey);
+                        readerKeyToDevice.put(info.readerKey,info.device);
+                    }
+                    attachedMap.put(info.readerKey,info);
+                }
+            }
+        }catch(RuntimeException scanFailure){
+            scheduleUsbSyncRetry(forceAutoConnect);
+            return;
+        }
+
+        usbSyncInFlight.incrementAndGet();
+        try{
+            usbArbiterIO.execute(()->{
+                boolean hadFailure=false;
+                try{
+                    if(destroyed)return;
+                    // Detach readers no longer present
+                    for(UsbReaderArbiter.ReaderSnapshot snap:arbiter.snapshots()){
+                        if(snap.attached&&!attachedMap.containsKey(snap.readerKey)&&readerKeyToDevice.containsKey(snap.readerKey)){
+                            readerKeyToDevice.remove(snap.readerKey);
+                            try{arbiter.onDetached(snap.readerKey);}catch(Exception detachErr){hadFailure=true;}
+                        }
+                    }
+                    for(Map.Entry<String,AttachedCcidInfo> entry:attachedMap.entrySet()){
+                        String key=entry.getKey();
+                        AttachedCcidInfo info=entry.getValue();
+                        boolean permitted=info.permitted;
+                        String label=info.label;
+                        try{
+                            UsbPreferences.ReaderPref pref=usbPreferences.getReaderPref(key,label);
+                            UsbPreferences.TargetMode target=UsbPreferences.resolveTargetMode(pref,canRemoteShare);
+                            UsbReaderArbiter.OwnerMode desired=target==UsbPreferences.TargetMode.REMOTE_SHARED
+                                ?UsbReaderArbiter.OwnerMode.REMOTE_SHARED:UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
+                            UsbReaderArbiter.ReaderSnapshot snap=arbiter.snapshot(key);
+                            boolean needsAttach=snap==null||snap.state==UsbReaderArbiter.ReaderState.DETACHED
+                                ||snap.state==UsbReaderArbiter.ReaderState.ACQUIRING_USB
+                                ||snap.state==UsbReaderArbiter.ReaderState.ERROR_RECOVERY;
+                            if(needsAttach){
+                                if(!pref.autoConnect&&!forceAutoConnect)continue;
+                                arbiter.onAttached(key,pref.label.isEmpty()?label:pref.label,permitted,desired);
+                                if(permitted){
+                                    UsbReaderArbiter.ReaderSnapshot after=arbiter.snapshot(key);
+                                    if(after==null||after.state==UsbReaderArbiter.ReaderState.ERROR_RECOVERY
+                                            ||after.state==UsbReaderArbiter.ReaderState.DETACHED){
+                                        hadFailure=true;
+                                    }
+                                }
+                            }else if(permitted&&((pref.preferredMode==UsbPreferences.PreferredMode.AUTO&&snap.ownerMode!=desired)
+                                    ||(snap.state==UsbReaderArbiter.ReaderState.REMOTE_SHARED&&!canRemoteShare))){
+                                arbiter.switchMode(key,desired,false);
+                            }
+                        }catch(Exception attachErr){
+                            hadFailure=true;
+                        }
+                    }
+                }finally{
+                    if(!destroyed){
+                        if(hadFailure){
+                            scheduleUsbSyncRetry(forceAutoConnect);
+                        }else{
+                            usbSyncRetryPending.set(false);
+                            usbSyncRetryCount.set(0);
+                            ScheduledFuture<?> old=usbSyncRetryTask;
+                            usbSyncRetryTask=null;
+                            if(old!=null)old.cancel(false);
+                            initialUsbSyncCompleted.set(true);
+                            main.post(()->{
+                                ensureLocalVowifiKeepaliveIfNeeded();
+                                changed();
+                            });
+                        }
+                    }
+                    usbSyncInFlight.decrementAndGet();
+                }
+            });
+        }catch(RejectedExecutionException ignored){
+            usbSyncInFlight.decrementAndGet();
+            usbSyncRetryPending.set(false);
+            initialUsbSyncCompleted.set(true);
+        }
     }
 
     public void switchReaderMode(String readerKey,UsbReaderArbiter.OwnerMode targetMode,boolean force,
@@ -1000,7 +1194,7 @@ public final class AgentService extends Service {
         if(call!=null||accountBusy()||intentSaving()||loginPending.get())throw new IllegalStateException(getString(R.string.account_busy));
         ConfigStore.requireResettable(config);
         stopConnections();sharing=false;sharingIntentEpoch++;intentSaving=true;storageResetting=true;
-        connection=UiText.of(R.string.paused);stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;changed();
+        connection=UiText.of(R.string.paused);stopForeground(STOP_FOREGROUND_REMOVE);clearForegroundState();changed();
     }
     void finishStorageReset(JSONObject fresh){
         if(destroyed)return;
@@ -1048,11 +1242,49 @@ public final class AgentService extends Service {
         main.post(()->{
             if(destroyed)return;
             for(Runnable l:listeners)l.run();
-            if(foreground&&(Build.VERSION.SDK_INT<33||checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED)){
-                NotificationManager nm=getSystemService(NotificationManager.class);
-                if(nm!=null)nm.notify(1,notification());
-            }
+            updateForegroundNotificationIfChanged();
         });
+    }
+    void updateForegroundNotificationIfChanged(){
+        if(destroyed||!foreground)return;
+        ForegroundHost host=foregroundHost;
+        if(!host.hasPostNotificationsPermission())return;
+        String sig=availabilityNotificationSignature();
+        if(sig.equals(lastAvailabilityNotifSig))return;
+        Notification note=host.buildAvailabilityNotification();
+        try{
+            host.notifyAvailability(1,note);
+            lastAvailabilityNotifSig=sig;
+        }catch(RuntimeException ignored){}
+    }
+    private String availabilityNotificationSignature(){
+        RemoteCall c=call;
+        LocalVowifiController.State lvState=localVowifi==null?null:localVowifi.state();
+        LocalVowifiController.ActiveCall localActive=lvState==null?null:lvState.activeCall;
+        boolean hasCall=c!=null||localActive!=null;
+        boolean hasCtx=getBaseContext()!=null;
+        if(hasCall){
+            String summary;
+            if(c!=null){
+                summary=hasCtx?c.state.render(this):("rc:"+c.state.resource);
+            }else{
+                summary="lv:"+(localActive.peer==null?"":localActive.peer);
+            }
+            boolean muted=c!=null?(c.audio!=null&&c.audio.muted):lvState.audioMuted;
+            return "call|"+summary+"|m="+muted;
+        }
+        if(!available&&lvState!=null&&lvState.desiredRegistered){
+            if(lvState.imsRegistered){
+                return "local|reg|"+(lvState.localIp==null?"":lvState.localIp);
+            }
+            if(lvState.reconnectAttempt>0){
+                return "local|recon|"+lvState.reconnectAttempt;
+            }
+            return "local|registering";
+        }
+        String connPart=hasCtx?connection.render(this):("res:"+connection.resource);
+        boolean waiting=usbAccess!=null&&usbAccess.waiting();
+        return "idle|"+connPart+"|s="+sharing+"|w="+waiting;
     }
     boolean isCallBusyForTile(){return call!=null||(localVowifi!=null&&localVowifi.hasActiveCall());}
     boolean isEuiccBusyForTile(){return arbiter!=null&&arbiter.hasAnyEuiccWriteBarrier();}
@@ -1120,7 +1352,7 @@ public final class AgentService extends Service {
         @Override public boolean hasPostNotificationsPermission(){return Build.VERSION.SDK_INT<33||checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED;}
         @Override public Notification buildAvailabilityNotification(){return notification();}
         @Override public void startAvailabilityForeground(int id,Notification note,int type){if(Build.VERSION.SDK_INT>=29)startForeground(id,note,type);else startForeground(id,note);}
-        @Override public void notifyAvailability(int id,Notification note){if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;NotificationManager nm=getSystemService(NotificationManager.class);if(nm!=null)nm.notify(id,note);}
+        @Override public void notifyAvailability(int id,Notification note){if(note==null)return;if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;NotificationManager nm=getSystemService(NotificationManager.class);if(nm!=null)nm.notify(id,note);}
     };
     void setForegroundHostForTest(ForegroundHost host){if(host!=null)this.foregroundHost=host;}
     boolean isForeground(){return foreground;}
@@ -1130,24 +1362,45 @@ public final class AgentService extends Service {
         return "android.app.ForegroundServiceStartNotAllowedException".equals(ex.getClass().getName());
     }
     boolean promote(boolean microphone){
+        return promoteInternal(microphone,false);
+    }
+    private boolean promoteInternal(boolean microphone,boolean forceStartCall){
         ForegroundHost host=foregroundHost;
         boolean micGranted=microphone&&host.hasRecordAudioPermission();
         int type=0;
-        if(Build.VERSION.SDK_INT>=34)type=ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|(sharing?ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE:0);
+        if(Build.VERSION.SDK_INT>=34)type=ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|(hasPermittedUsbForegroundDevice()?ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE:0);
         if(micGranted&&Build.VERSION.SDK_INT>=30)type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        String sig=availabilityNotificationSignature();
+        boolean typeChanged=(type!=activeForegroundType)||(micGranted!=activeForegroundMic);
+        if(!forceStartCall&&foreground&&!typeChanged){
+            if(!sig.equals(lastAvailabilityNotifSig)&&host.hasPostNotificationsPermission()){
+                Notification note=host.buildAvailabilityNotification();
+                try{
+                    host.notifyAvailability(1,note);
+                    lastAvailabilityNotifSig=sig;
+                }catch(RuntimeException ignored){}
+            }
+            return !microphone||micGranted;
+        }
         Notification note=host.buildAvailabilityNotification();
         try{
             host.startAvailabilityForeground(1,note,type);
             foreground=true;
+            activeForegroundType=type;
+            activeForegroundMic=micGranted;
+            lastAvailabilityNotifSig=sig;
             return !microphone||micGranted;
         }catch(RuntimeException denied){
             if(!isForegroundStartDenied(denied))throw denied;
             if(microphone){
-                promote(false);
+                promoteInternal(false,true);
                 return false;
             }
             if(foreground&&host.hasPostNotificationsPermission()){
-                try{host.notifyAvailability(1,note);}catch(RuntimeException ignored){}
+                try{
+                    host.notifyAvailability(1,note);
+                    lastAvailabilityNotifSig=sig;
+                }catch(RuntimeException ignored){}
             }
             return false;
         }
@@ -1674,18 +1927,19 @@ public final class AgentService extends Service {
     void pause(){
         if(accountBusy()||call!=null){notice=UiText.of(R.string.account_busy);changed();return;}
         stopConnections();final long expected=configurationEpoch;intentSaving=true;connection=UiText.of(R.string.saving_pause);changed();
-        ConfigStore.intent(()->{try{JSONObject saved=store.update(current->current.put("available",false));main.post(()->{if(destroyed||configurationEpoch!=expected)return;config=saved;intentSaving=false;connection=UiText.of(R.string.paused);stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();});}
+        ConfigStore.intent(()->{try{JSONObject saved=store.update(current->current.put("available",false));main.post(()->{if(destroyed||configurationEpoch!=expected)return;config=saved;intentSaving=false;connection=UiText.of(R.string.paused);stopForeground(STOP_FOREGROUND_REMOVE);clearForegroundState();stopSelf();changed();});}
             catch(Exception e){main.post(()->{if(destroyed||configurationEpoch!=expected)return;intentSaving=false;notice=UiText.of(R.string.pause_save_failed);changed();});}});
     }
     void logout(Runnable complete){
         if(accountBusy()){notice=UiText.of(R.string.account_busy);changed();return;}
         stopConnections();call=null;sharing=false;sharingIntentEpoch++;final long expected=configurationEpoch;intentSaving=true;
-        ConfigStore.intent(()->{try{JSONObject saved=store.signOut();main.post(()->{if(destroyed||configurationEpoch!=expected)return;config=saved;intentSaving=false;snapshot=Json.obj("lines",new JSONArray(),"incoming_lines",new JSONArray(),"messages",new JSONArray(),"cellular_calls",new JSONArray());synchronized(announced){announced.clear();}resetRemoteIncomingTracking();connection=UiText.of(R.string.paused);notice=UiText.of(R.string.signed_out_preserved);getSystemService(NotificationManager.class).cancelAll();stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf();changed();complete.run();});}
+        ConfigStore.intent(()->{try{JSONObject saved=store.signOut();main.post(()->{if(destroyed||configurationEpoch!=expected)return;config=saved;intentSaving=false;snapshot=Json.obj("lines",new JSONArray(),"incoming_lines",new JSONArray(),"messages",new JSONArray(),"cellular_calls",new JSONArray());synchronized(announced){announced.clear();}resetRemoteIncomingTracking();connection=UiText.of(R.string.paused);notice=UiText.of(R.string.signed_out_preserved);getSystemService(NotificationManager.class).cancelAll();stopForeground(STOP_FOREGROUND_REMOVE);clearForegroundState();stopSelf();changed();complete.run();});}
             catch(Exception e){main.post(()->{if(destroyed||configurationEpoch!=expected)return;intentSaving=false;notice=UiText.of(R.string.signout_failed);changed();});}});
     }
     @Override public void onDestroy(){
         if(activeInstance==this)activeInstance=null;
-        destroyed=true;readerRecoveryEvent.set(false);invalidateCall();closeLinks();
+        destroyed=true;usbSyncRetryPending.set(false);usbSyncInFlight.set(0);clearForegroundState();readerRecoveryEvent.set(false);invalidateCall();closeLinks();
+        ScheduledFuture<?> retryTask=usbSyncRetryTask;usbSyncRetryTask=null;if(retryTask!=null)retryTask.cancel(false);
         if(usbAccess!=null)usbAccess.cancel();
         if(call!=null)releaseWake(call);if(api!=null)api.close();
         try{connectivity.unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}

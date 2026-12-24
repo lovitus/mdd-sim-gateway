@@ -1,8 +1,12 @@
 package com.lovitus.mddagent;
 
+import android.app.Service;
 import android.app.UiAutomation;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
+import android.os.IBinder;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -12,6 +16,11 @@ import androidx.test.core.app.ActivityScenario;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import com.lovitus.mddagent.local.LocalHistoryStore;
+import com.lovitus.mddagent.local.LocalProxyPoolStore;
+import com.lovitus.mddagent.local.LocalVowifiController;
+import com.lovitus.mddagent.usb.UsbPreferences;
+import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
@@ -230,6 +239,178 @@ public class ReviewRegressionTest {
         writing.get(10,TimeUnit.SECONDS);assertTrue(uiProgress.await(10,TimeUnit.SECONDS));
         ConfigStore.intent(()->{}).get(10,TimeUnit.SECONDS);
         assertTrue("N3: snapshot/admission must not wait for the disk writer lock",responsive);
+    }
+
+    @Test public void localVowifiServiceRecreationRestoresPersistedSessionAcrossUsbRetryAndRealForegroundService()throws Exception{
+        stopAgent();
+        AndroidStateIO files=new AndroidStateIO();
+        File base=new File(context.getNoBackupFilesDir(),"private-state-v1");
+        ConfigStore store=new ConfigStore(context);store.clear();store.save(Json.obj("available",false));
+        byte[] original=files.read(base);
+        File sessionFile=new File(context.getNoBackupFilesDir(),"local-vowifi-session-v1.json");
+        File slotFile=new File(context.getNoBackupFilesDir(),"local-vowifi-session-v1.json.policy-slot");
+        File dirtyFile=new File(context.getNoBackupFilesDir(),"local-vowifi-session-v1.json.policy-dirty");
+        File incompleteFile=new File(context.getNoBackupFilesDir(),"local-vowifi-session-v1.json.policy-incomplete");
+        ServiceConnection conn1=null;
+        ServiceConnection conn=null;
+        LocalVowifiController customLv=null;
+        try{
+            remove(slotFile);remove(dirtyFile);remove(incompleteFile);
+            JSONObject legacyV339=Json.obj(
+                "desired_registered",true,
+                "reader_key","2ce3:9563",
+                "desired_card_id","8944110000000002420",
+                "manual_stop_reader_key","",
+                "manual_stop_iccid","",
+                "pending_policy_cards",new JSONArray(),
+                "active_carrier_sessions",Json.obj("card:8944110000000002420","6482e3e06b5e4ca1bffc8e220d58f22c"),
+                "committed_guard_txs",new JSONArray(),
+                "carrier_holdoffs",new JSONObject(),
+                "permanent_failures",new JSONObject()
+            );
+            files.writeSynced(sessionFile,legacyV339.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            // Corrupt remote ConfigStore so START_STICKY null-intent recreation hits ConfigStore load failure!
+            files.writeSynced(base,new byte[]{3});
+
+            // Phase A: Real Android framework Service creation -> destroy -> recreation WITHOUT injecting
+            // test doubles, verifying production AgentService.onCreate() -> initLocalAndArbiterServices()
+            // loads the persisted legacy v339 session cleanly without Policy Journal Corrupt lockout.
+            AtomicReference<AgentService> firstSvcRef=new AtomicReference<>();
+            CountDownLatch firstConnected=new CountDownLatch(1);
+            conn1=new ServiceConnection(){
+                @Override public void onServiceConnected(ComponentName name,IBinder binder){
+                    firstSvcRef.set(((AgentService.LocalBinder)binder).service());
+                    firstConnected.countDown();
+                }
+                @Override public void onServiceDisconnected(ComponentName name){}
+            };
+            assertTrue(context.bindService(new Intent(context,AgentService.class),conn1,Context.BIND_AUTO_CREATE));
+            assertTrue(firstConnected.await(5,TimeUnit.SECONDS));
+            AgentService svc1=firstSvcRef.get();
+            assertNotNull(svc1);
+            assertNotNull("Production AgentService.onCreate() must initialize LocalVowifiController",svc1.localVowifi());
+            assertFalse("Production onCreate() must NOT lock legacy v339 session as policyStorageUnrecoverable",
+                svc1.localVowifi().state().policyStorageUnrecoverable);
+            assertTrue("Production onCreate() must preserve persisted desired_registered intent",
+                svc1.localVowifi().state().desiredRegistered);
+
+            context.unbindService(conn1);
+            conn1=null;
+            context.stopService(new Intent(context,AgentService.class));
+            java.lang.reflect.Field destroyedField=AgentService.class.getDeclaredField("destroyed");
+            destroyedField.setAccessible(true);
+            long destroyDeadline=SystemClock.elapsedRealtime()+5000L;
+            while(!destroyedField.getBoolean(svc1)&&SystemClock.elapsedRealtime()<destroyDeadline){
+                SystemClock.sleep(50L);
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            }
+            assertTrue("First AgentService instance must be destroyed by Android framework before recreation",
+                destroyedField.getBoolean(svc1));
+
+            // Re-seed legacy JSON simulating unclean kill before unregister, then bind a brand-new Service instance.
+            files.writeSynced(sessionFile,legacyV339.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            AtomicReference<AgentService> boundSvc=new AtomicReference<>();
+            CountDownLatch connected=new CountDownLatch(1);
+            conn=new ServiceConnection(){
+                @Override public void onServiceConnected(ComponentName name,IBinder binder){
+                    boundSvc.set(((AgentService.LocalBinder)binder).service());
+                    connected.countDown();
+                }
+                @Override public void onServiceDisconnected(ComponentName name){}
+            };
+            assertTrue(context.bindService(new Intent(context,AgentService.class),conn,Context.BIND_AUTO_CREATE));
+            assertTrue(connected.await(5,TimeUnit.SECONDS));
+            AgentService svc=boundSvc.get();
+            assertNotNull(svc);
+            assertNotSame("Android framework must construct a fresh AgentService instance",svc1,svc);
+            assertFalse("Recreated production AgentService.onCreate() must stay healthy",
+                svc.localVowifi().state().policyStorageUnrecoverable);
+            assertTrue("Recreated production AgentService.onCreate() must retain desired_registered",
+                svc.localVowifi().state().desiredRegistered);
+
+            // Phase B: Real Service.startForeground() (API 28 + API 35 CONNECTED_DEVICE) + corrupted ConfigStore
+            // START_STICKY null-intent handling + transient USB scan/attach retries on the recreated Service.
+            FakeMddCoreBridge fakeBridge=new FakeMddCoreBridge();
+            AtomicInteger scanAttempts=new AtomicInteger();
+            AtomicInteger openAttempts=new AtomicInteger();
+            AtomicReference<LocalVowifiController> ctrlRef=new AtomicReference<>();
+            UsbReaderArbiter customArbiter=new UsbReaderArbiter(
+                (key,reset)->{
+                    if(openAttempts.incrementAndGet()==1){
+                        throw new java.io.IOException("transient ccid power-on failure");
+                    }
+                    return new MockUsbCardTransport(key);
+                },
+                null,
+                new UsbReaderArbiter.LocalOwnerHooks(){
+                    @Override public void onLocalReaderAvailable(String key){
+                        svc.io.execute(()->{
+                            LocalVowifiController lv=ctrlRef.get();
+                            if(lv!=null)lv.onLocalReaderAvailable(key);
+                        });
+                    }
+                    @Override public void onTeardownLocalReader(String key,boolean forceEndCall){
+                        LocalVowifiController lv=ctrlRef.get();
+                        if(lv!=null)lv.unregisterForReader(key,forceEndCall);
+                    }
+                    @Override public boolean isLocalCallActive(String key){
+                        LocalVowifiController lv=ctrlRef.get();
+                        return lv!=null&&lv.isCallActiveForReader(key);
+                    }
+                }
+            );
+            customLv=new LocalVowifiController(context,customArbiter,fakeBridge,false,
+                LocalHistoryStore.inMemory(),LocalProxyPoolStore.inMemory(),null,sessionFile);
+            ctrlRef.set(customLv);
+            assertFalse("Legacy v339 active_carrier_sessions must not lock policyStorageUnrecoverable",
+                customLv.state().policyStorageUnrecoverable);
+            assertTrue("Persisted desired_registered must survive reload",customLv.state().desiredRegistered);
+
+            final LocalVowifiController finalLv=customLv;
+            AtomicInteger startReturn=new AtomicInteger(-1);
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(()->{
+                svc.setTestServices(UsbPreferences.inMemory(),customArbiter,null,finalLv);
+                svc.setUsbInventoryHostForTest(()->{
+                    if(scanAttempts.incrementAndGet()==1){
+                        throw new RuntimeException("transient usb manager failure");
+                    }
+                    return Collections.singletonList(
+                        new AgentService.AttachedCcidInfo("2ce3:9563","Alcorlink CCID",true,null));
+                });
+                svc.syncAttachedUsbWithArbiter(false);
+                // Simulate Android START_STICKY null-intent recreation with real Service.startForeground()!
+                startReturn.set(svc.onStartCommand(null,0,1));
+            });
+            assertEquals("START_STICKY null-intent recreation must keep START_STICKY for local VoWiFi",
+                Service.START_STICKY,startReturn.get());
+
+            long deadline=SystemClock.elapsedRealtime()+10000L;
+            while(SystemClock.elapsedRealtime()<deadline){
+                if(customLv.state().imsRegistered&&svc.isForeground()
+                        &&svc.connectionResource()==R.string.settings_unavailable){
+                    break;
+                }
+                SystemClock.sleep(100L);
+            }
+            assertTrue("Expected USB scan retry after initial failure",scanAttempts.get()>=3);
+            assertTrue("Expected USB transport open retry after ERROR_RECOVERY",openAttempts.get()>=2);
+            assertEquals("Remote ConfigStore load error should surface without killing local VoWiFi",
+                R.string.settings_unavailable,svc.connectionResource());
+            assertTrue("Real Android Service.startForeground() must keep AgentService foreground (including API 34+ CONNECTED_DEVICE)",
+                svc.isForeground());
+            assertFalse(customLv.state().policyStorageUnrecoverable);
+            assertEquals(LocalVowifiController.RegistrationState.REGISTERED,customLv.state().registrationState);
+            assertTrue("Persisted local VoWiFi session must auto-restore after START_STICKY recreation",
+                customLv.state().imsRegistered);
+        }finally{
+            if(customLv!=null){try{customLv.unregister();}catch(Exception ignored){}}
+            if(conn1!=null){try{context.unbindService(conn1);}catch(Exception ignored){}}
+            if(conn!=null){try{context.unbindService(conn);}catch(Exception ignored){}}
+            stopAgent();
+            remove(slotFile);remove(dirtyFile);remove(incompleteFile);remove(sessionFile);
+            files.writeSynced(base,original);
+            new ConfigStore(context).retry();new ConfigStore(context).clear();
+        }
     }
 
     private void stopAgent()throws Exception{

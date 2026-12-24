@@ -1116,7 +1116,16 @@ public final class ReadersFragment extends Fragment {
         }
     }
 
+    private void postToActiveUi(Handler mainHandler, Runnable action) {
+        mainHandler.post(() -> {
+            if (!isAdded() || binding == null || bridge == null || getContext() == null) return;
+            action.run();
+        });
+    }
+
     private void stopVoWiFiChecked(LocalVowifiController lv) {
+        if (!isAdded() || bridge == null) return;
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
         bridge.ioExecutor().execute(() -> {
             String err = null;
             try {
@@ -1125,23 +1134,54 @@ public final class ReadersFragment extends Fragment {
                 err = ex.getMessage();
             }
             final String finalErr = err;
-            Activity act = getActivity();
-            if (act != null) {
-                act.runOnUiThread(() -> {
-                    if (!isAdded()) return;
-                    if (finalErr != null && !finalErr.isEmpty()) {
-                        bridge.showError(finalErr);
-                    }
-                    refreshState();
-                });
-            }
+            postToActiveUi(mainHandler, () -> {
+                if (finalErr != null && !finalErr.isEmpty()) {
+                    bridge.showError(finalErr);
+                }
+                refreshState();
+            });
         });
     }
 
     private void confirmPermanentRecovery(LocalVowifiController lv, String key, String cardId) {
         String cleanCard = cardId == null ? "" : cardId.trim();
         if (cleanCard.isEmpty()) {
-            bridge.showError(getString(R.string.guide_waiting_iccid_for_binding));
+            if (!isAdded() || bridge == null) return;
+            final Handler mainHandler = new Handler(Looper.getMainLooper());
+            bridge.ioExecutor().execute(() -> {
+                String readIccid = "";
+                String readErr = null;
+                try {
+                    LocalVowifiController.SimIdentity observed = lv.observeSimIdentity(key);
+                    if (observed != null && observed.iccid != null) {
+                        readIccid = observed.iccid.trim();
+                    }
+                } catch (Exception ex) {
+                    readErr = ex.getMessage();
+                }
+                final String finalIccid = readIccid;
+                final String finalErr = readErr;
+                postToActiveUi(mainHandler, () -> {
+                    if (finalIccid.isEmpty()) {
+                        bridge.showError(finalErr != null && !finalErr.isEmpty()
+                            ? finalErr : getString(R.string.guide_waiting_iccid_for_binding));
+                        refreshState();
+                        return;
+                    }
+                    UsbReaderArbiter arb = bridge.arbiter();
+                    UsbReaderArbiter.ReaderSnapshot curSnap = arb == null ? null : arb.snapshot(key);
+                    LocalVowifiController.SimIdentity curObs = lv.simForReader(key);
+                    String curIccid = (curObs == null || curObs.iccid == null) ? "" : curObs.iccid.trim();
+                    if ((curSnap != null && (!curSnap.attached || curSnap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED))
+                            || (!curIccid.isEmpty() && !finalIccid.equals(curIccid))) {
+                        refreshState();
+                        return;
+                    }
+                    bridge.showConfirm(
+                        getString(R.string.guide_permanent_recover_confirm, UiLabels.middleIccid(finalIccid)),
+                        () -> startOrRetryVoWiFi(lv, key, finalIccid, true));
+                });
+            });
             return;
         }
         bridge.showConfirm(
@@ -1150,6 +1190,8 @@ public final class ReadersFragment extends Fragment {
     }
 
     private void startOrRetryVoWiFi(LocalVowifiController lv, String key, String expectedCardId, boolean clearPermanent) {
+        if (!isAdded() || bridge == null) return;
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
         bridge.ioExecutor().execute(() -> {
             try {
                 if (clearPermanent) {
@@ -1157,20 +1199,15 @@ public final class ReadersFragment extends Fragment {
                 } else {
                     lv.register(key, null);
                 }
-                Activity act = getActivity();
-                if (act != null) act.runOnUiThread(() -> { if (isAdded()) refreshState(); });
+                postToActiveUi(mainHandler, this::refreshState);
             } catch (Exception e) {
                 LocalVowifiController.State cur = lv.state();
-                Activity act = getActivity();
-                if (act != null) {
-                    act.runOnUiThread(() -> {
-                        if (!isAdded()) return;
-                        if (!(cur != null && cur.reconnecting && !cur.permanentFailure && cur.nextRetryAtMs > 0)) {
-                            bridge.showError(e.getMessage());
-                        }
-                        refreshState();
-                    });
-                }
+                postToActiveUi(mainHandler, () -> {
+                    if (!(cur != null && cur.reconnecting && !cur.permanentFailure && cur.nextRetryAtMs > 0)) {
+                        bridge.showError(e.getMessage());
+                    }
+                    refreshState();
+                });
             }
         });
     }

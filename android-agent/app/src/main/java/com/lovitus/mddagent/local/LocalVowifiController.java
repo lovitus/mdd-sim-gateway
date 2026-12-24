@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -52,6 +53,8 @@ public final class LocalVowifiController {
     public static final long NETWORK_CHANGE_DEBOUNCE_MS = 1_000L;
     /** Shared symmetric byte limit enforced on BOTH reading and writing local-vowifi-session-v1.json and .policy-dirty. */
     public static final int MAX_SESSION_FILE_BYTES = 256 * 1024;
+    private static final int POLICY_SLOT_BYTES = 4096;
+    private static final int MAX_SLOT_TXS_PER_CARD = 4;
     private static final int MAX_COMMITTED_GUARD_TXS = 32;
 
     public interface ReconnectScheduler {
@@ -798,10 +801,10 @@ public final class LocalVowifiController {
     private boolean carrierPolicyPersistFailed = false;
     private boolean globalPolicyUnknown = false;
     private boolean dirtyMarkerNeedsFlush = false;
+    private boolean slotNeedsFlush = false;
     private boolean unrecoverableDirtyPolicy = false;
     private final Set<String> pendingPolicyCards = new LinkedHashSet<>();
     private final Map<String, Long> pendingPolicyAttemptByCard = new LinkedHashMap<>();
-    private final Map<String, String> activeCarrierSessions = new LinkedHashMap<>();
     private final LinkedHashSet<String> committedGuardTxs = new LinkedHashSet<>();
     private final Predicate<File> fileDeleter;
     public volatile Runnable beforeTerminalReduceHook;
@@ -1015,6 +1018,386 @@ public final class LocalVowifiController {
         return new File(sessionFile.getParentFile(), sessionFile.getName() + ".policy-incomplete");
     }
 
+    private File policySlotFile() {
+        if (sessionFile == null) return null;
+        return new File(sessionFile.getParentFile(), sessionFile.getName() + ".policy-slot");
+    }
+
+    private static final class PolicySlotParseResult {
+        final Set<String> cardKeys = new LinkedHashSet<>();
+        final Map<String, Long> holdoffUntilByCard = new LinkedHashMap<>();
+        final Map<String, PermanentFailureRecord> permanentByCard = new LinkedHashMap<>();
+        final Set<String> committedTxIds = new LinkedHashSet<>();
+        final Map<String, Set<String>> committedTxIdsByCard = new LinkedHashMap<>();
+        boolean corrupt;
+    }
+
+    private static String encodeHexUtf8(String value, int maxBytes) {
+        if (value == null || value.isEmpty()) return "";
+        byte[] raw = value.getBytes(StandardCharsets.UTF_8);
+        int len = raw.length;
+        if (len > maxBytes) {
+            // Trim on UTF-8 character boundary so decodeHexUtf8 never produces invalid sequences.
+            StringBuilder trimmed = new StringBuilder();
+            int used = 0;
+            for (int i = 0; i < value.length(); ) {
+                int cp = value.codePointAt(i);
+                int charCount = Character.charCount(cp);
+                byte[] chunk = value.substring(i, i + charCount).getBytes(StandardCharsets.UTF_8);
+                if (used + chunk.length > maxBytes) break;
+                trimmed.append(value, i, i + charCount);
+                used += chunk.length;
+                i += charCount;
+            }
+            raw = trimmed.toString().getBytes(StandardCharsets.UTF_8);
+            len = raw.length;
+        }
+        StringBuilder hex = new StringBuilder(len * 2);
+        for (int i = 0; i < len; i++) {
+            hex.append(String.format(Locale.ROOT, "%02x", raw[i] & 0xFF));
+        }
+        return hex.toString();
+    }
+
+    private static String decodeHexUtf8(String hex) {
+        if (hex == null) return null;
+        if (hex.isEmpty()) return "";
+        if ((hex.length() & 1) != 0) return null;
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return new String(out, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] buildPolicySlotFrame(String payloadLines) {
+        byte[] payloadBytes = payloadLines.getBytes(StandardCharsets.UTF_8);
+        // Trailer: "slot:end:" (9) + padSpaces + "|crc32=" (7) + 8hex + "\n" (1) = 25 + padSpaces bytes.
+        int trailerFixed = 25;
+        if (payloadBytes.length + trailerFixed > POLICY_SLOT_BYTES) {
+            return null;
+        }
+        int padSpaces = POLICY_SLOT_BYTES - payloadBytes.length - trailerFixed;
+        StringBuilder endBody = new StringBuilder(9 + padSpaces);
+        endBody.append("slot:end:");
+        for (int i = 0; i < padSpaces; i++) {
+            endBody.append(' ');
+        }
+        String trailer = endBody + "|crc32=" + dirtyRecordCrc32Hex(endBody.toString()) + "\n";
+        byte[] full = (payloadLines + trailer).getBytes(StandardCharsets.UTF_8);
+        return full.length == POLICY_SLOT_BYTES ? full : null;
+    }
+
+    private static void writePolicySlotBytes(File slot, byte[] frame) throws IOException {
+        if (frame == null || frame.length != POLICY_SLOT_BYTES) {
+            throw new IOException("Invalid policy slot frame size");
+        }
+        File parent = slot.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(slot, "rw")) {
+            if (raf.length() != POLICY_SLOT_BYTES) {
+                raf.setLength(POLICY_SLOT_BYTES);
+            }
+            raf.seek(0L);
+            raf.write(frame, 0, POLICY_SLOT_BYTES);
+            raf.getFD().sync();
+        }
+    }
+
+    private void writePolicySlotCleanLocked(File slot) throws IOException {
+        String cleanLine = "slot:clean|crc32=" + dirtyRecordCrc32Hex("slot:clean") + "\n";
+        writePolicySlotBytes(slot, buildPolicySlotFrame(cleanLine));
+    }
+
+    private void ensurePolicySlotProvisionedLocked() throws IOException {
+        File slot = policySlotFile();
+        if (slot == null) return;
+        if (!slot.exists()) {
+            writePolicySlotCleanLocked(slot);
+            return;
+        }
+        if (!slot.isFile() || !slot.canWrite()) {
+            throw new IOException("Policy recovery slot is not writable: " + slot.getName());
+        }
+        if (!slotNeedsFlush && slot.length() != POLICY_SLOT_BYTES) {
+            writePolicySlotCleanLocked(slot);
+        }
+    }
+
+    private static PolicySlotParseResult readPolicySlot(File slot) {
+        PolicySlotParseResult res = new PolicySlotParseResult();
+        if (slot == null || !slot.exists()) return res;
+        try (FileInputStream in = new FileInputStream(slot);
+             ByteArrayOutputStream out = new ByteArrayOutputStream(POLICY_SLOT_BYTES)) {
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (out.size() + n > POLICY_SLOT_BYTES) {
+                    res.corrupt = true;
+                    return res;
+                }
+                out.write(buf, 0, n);
+            }
+            if (out.size() != POLICY_SLOT_BYTES) {
+                res.corrupt = true;
+                return res;
+            }
+            String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            if (!text.endsWith("\n")) {
+                res.corrupt = true;
+                return res;
+            }
+            String[] rawLines = text.split("\n", -1);
+            if (rawLines.length < 3 || !rawLines[rawLines.length - 1].isEmpty()) {
+                res.corrupt = true;
+                return res;
+            }
+            String endLine = rawLines[rawLines.length - 2];
+            int endCrcIdx = endLine.lastIndexOf("|crc32=");
+            if (endCrcIdx <= 0) {
+                res.corrupt = true;
+                return res;
+            }
+            String endBody = endLine.substring(0, endCrcIdx);
+            String endExpected = endLine.substring(endCrcIdx + "|crc32=".length()).toLowerCase(Locale.ROOT);
+            if (endExpected.length() != 8 || !dirtyRecordCrc32Hex(endBody).equals(endExpected)
+                    || !endBody.startsWith("slot:end:")) {
+                res.corrupt = true;
+                return res;
+            }
+            for (int i = "slot:end:".length(); i < endBody.length(); i++) {
+                if (endBody.charAt(i) != ' ') {
+                    res.corrupt = true;
+                    return res;
+                }
+            }
+            int payloadCount = rawLines.length - 2;
+            for (int li = 0; li < payloadCount; li++) {
+                String line = rawLines[li];
+                int crcIdx = line.lastIndexOf("|crc32=");
+                if (crcIdx <= 0) {
+                    res.corrupt = true;
+                    return res;
+                }
+                String body = line.substring(0, crcIdx);
+                String expectedCrc = line.substring(crcIdx + "|crc32=".length()).toLowerCase(Locale.ROOT);
+                if (expectedCrc.length() != 8 || !dirtyRecordCrc32Hex(body).equals(expectedCrc)) {
+                    res.corrupt = true;
+                    return res;
+                }
+                if ("slot:clean".equals(body)) {
+                    if (payloadCount != 1) {
+                        res.corrupt = true;
+                    }
+                    return res;
+                }
+                if ("slot:overflow".equals(body) || !body.startsWith("slot:dirty:")) {
+                    res.corrupt = true;
+                    return res;
+                }
+                String rest = body.substring("slot:dirty:".length());
+                int sep = rest.indexOf(':');
+                if (sep <= 0 || sep + 1 >= rest.length()) {
+                    res.corrupt = true;
+                    return res;
+                }
+                String payload = rest.substring(sep + 1);
+                String[] parts = payload.split("\\|", -1);
+                String ck = parts[0];
+                if (!isValidPolicyCardKey(ck)) {
+                    res.corrupt = true;
+                    return res;
+                }
+                long parsedUntil = 0L;
+                PermanentFailureRecord parsedPerm = null;
+                Set<String> lineTxs = new LinkedHashSet<>();
+                for (int i = 1; i < parts.length; i++) {
+                    String tok = parts[i];
+                    if (tok.startsWith("until=")) {
+                        String rawNum = tok.substring("until=".length());
+                        if (!rawNum.equals(rawNum.trim())) {
+                            res.corrupt = true;
+                            return res;
+                        }
+                        long v = Long.parseLong(rawNum);
+                        if (v <= 0L) {
+                            res.corrupt = true;
+                            return res;
+                        }
+                        if (v > parsedUntil) parsedUntil = v;
+                    } else if (tok.startsWith("tx=")) {
+                        String tx = tok.substring("tx=".length());
+                        if (!isValidTokenId(tx)) {
+                            res.corrupt = true;
+                            return res;
+                        }
+                        lineTxs.add(tx);
+                    } else if (tok.startsWith("perm=")) {
+                        String[] pFields = tok.substring("perm=".length()).split(":", -1);
+                        if (pFields.length != 3) {
+                            res.corrupt = true;
+                            return res;
+                        }
+                        int sip = Integer.parseInt(pFields[0]);
+                        if (sip < 0) {
+                            res.corrupt = true;
+                            return res;
+                        }
+                        String pCode = decodeHexUtf8(pFields[1]);
+                        String pDetail = decodeHexUtf8(pFields[2]);
+                        if (pCode == null || pDetail == null) {
+                            res.corrupt = true;
+                            return res;
+                        }
+                        parsedPerm = new PermanentFailureRecord(pCode, pDetail, sip);
+                    } else {
+                        res.corrupt = true;
+                        return res;
+                    }
+                }
+                res.cardKeys.add(ck);
+                if (parsedUntil > 0L) {
+                    Long prev = res.holdoffUntilByCard.get(ck);
+                    if (prev == null || parsedUntil > prev) {
+                        res.holdoffUntilByCard.put(ck, parsedUntil);
+                    }
+                }
+                if (parsedPerm != null) {
+                    res.permanentByCard.put(ck, parsedPerm);
+                }
+                if (!lineTxs.isEmpty()) {
+                    res.committedTxIds.addAll(lineTxs);
+                    Set<String> cardTxs = res.committedTxIdsByCard.computeIfAbsent(ck, k -> new LinkedHashSet<>());
+                    cardTxs.addAll(lineTxs);
+                }
+            }
+            if (res.cardKeys.isEmpty()) {
+                res.corrupt = true;
+            }
+        } catch (Exception unreadable) {
+            res.corrupt = true;
+        }
+        return res;
+    }
+
+    private boolean writePolicySlotDirtyLocked(String reason, String ck, String newTxId) {
+        File slot = policySlotFile();
+        if (slot == null || !slot.exists() || !slot.isFile() || !isValidPolicyCardKey(ck)) {
+            return false;
+        }
+        PolicySlotParseResult existing = readPolicySlot(slot);
+        if (existing.corrupt) {
+            return false;
+        }
+        long now = scheduler.nowMs();
+        String safeReason = (reason == null || reason.trim().isEmpty())
+            ? "policy"
+            : reason.trim().replace(':', '_').replace('|', '_').replace('\n', '_').replace('\r', '_');
+        Set<String> dirtyCards = new LinkedHashSet<>(existing.cardKeys);
+        dirtyCards.addAll(pendingPolicyCards);
+        dirtyCards.add(ck);
+        StringBuilder payload = new StringBuilder();
+        for (String cardKey : dirtyCards) {
+            if (!isValidPolicyCardKey(cardKey)) return false;
+            String recReason = cardKey.equals(ck) ? safeReason : "retained";
+            StringBuilder lineBody = new StringBuilder();
+            lineBody.append("slot:dirty:").append(recReason).append(':').append(cardKey);
+            long deadline = 0L;
+            Long existingDl = existing.holdoffUntilByCard.get(cardKey);
+            if (existingDl != null && existingDl.longValue() > now) deadline = existingDl.longValue();
+            Long memDl = carrierHoldoffUntilByCard.get(cardKey);
+            if (memDl != null && memDl.longValue() > now && memDl.longValue() > deadline) deadline = memDl.longValue();
+            if (deadline > now) {
+                lineBody.append("|until=").append(deadline);
+            }
+            PermanentFailureRecord perm = permanentFailuresByCard.get(cardKey);
+            if (perm == null) perm = existing.permanentByCard.get(cardKey);
+            if (perm != null) {
+                lineBody.append("|perm=")
+                    .append(Math.max(0, perm.sipCode)).append(':')
+                    .append(encodeHexUtf8(perm.code, 48)).append(':')
+                    .append(encodeHexUtf8(perm.detail, 96));
+            }
+            LinkedHashSet<String> cardTxs = new LinkedHashSet<>();
+            Set<String> prevTxs = existing.committedTxIdsByCard.get(cardKey);
+            if (prevTxs != null) {
+                for (String t : prevTxs) {
+                    if (isValidTokenId(t)) {
+                        cardTxs.remove(t);
+                        cardTxs.add(t);
+                    }
+                }
+            }
+            if (cardKey.equals(ck) && isValidTokenId(newTxId)) {
+                cardTxs.remove(newTxId);
+                cardTxs.add(newTxId);
+            }
+            while (cardTxs.size() > MAX_SLOT_TXS_PER_CARD) {
+                Iterator<String> it = cardTxs.iterator();
+                if (!it.hasNext()) break;
+                it.next();
+                it.remove();
+            }
+            for (String t : cardTxs) {
+                lineBody.append("|tx=").append(t);
+            }
+            payload.append(lineBody).append("|crc32=").append(dirtyRecordCrc32Hex(lineBody.toString())).append('\n');
+        }
+        byte[] frame = buildPolicySlotFrame(payload.toString());
+        if (frame == null) {
+            try {
+                String ovLine = "slot:overflow|crc32=" + dirtyRecordCrc32Hex("slot:overflow") + "\n";
+                writePolicySlotBytes(slot, buildPolicySlotFrame(ovLine));
+            } catch (IOException ignored) {
+            }
+            return false;
+        }
+        try {
+            writePolicySlotBytes(slot, frame);
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private void mergeSlotPolicyLocked(PolicySlotParseResult slotParse) {
+        if (slotParse == null) return;
+        long now = scheduler.nowMs();
+        if (slotParse.corrupt) {
+            unrecoverableDirtyPolicy = true;
+        }
+        if (!slotParse.cardKeys.isEmpty()) {
+            pendingPolicyCards.addAll(slotParse.cardKeys);
+            slotNeedsFlush = true;
+            dirtyMarkerNeedsFlush = true;
+        }
+        for (Map.Entry<String, Long> e : slotParse.holdoffUntilByCard.entrySet()) {
+            long until = e.getValue() == null ? 0L : e.getValue().longValue();
+            if (until > now) {
+                Long prev = carrierHoldoffUntilByCard.get(e.getKey());
+                if (prev == null || until > prev) {
+                    carrierHoldoffUntilByCard.put(e.getKey(), until);
+                }
+            }
+        }
+        for (Map.Entry<String, PermanentFailureRecord> e : slotParse.permanentByCard.entrySet()) {
+            if (e.getValue() != null && !permanentFailuresByCard.containsKey(e.getKey())) {
+                permanentFailuresByCard.put(e.getKey(), e.getValue());
+            }
+        }
+        if (!slotParse.corrupt) {
+            for (String tx : slotParse.committedTxIds) {
+                recordCommittedGuardTxLocked(tx);
+            }
+        }
+    }
+
     private boolean deleteFile(File f) {
         if (f == null || !f.exists()) return true;
         return fileDeleter.test(f);
@@ -1162,7 +1545,6 @@ public final class LocalVowifiController {
         final Map<String, Long> holdoffUntilByCard = new LinkedHashMap<>();
         final Set<String> committedTxIds = new LinkedHashSet<>();
         final Map<String, Set<String>> committedTxIdsByCard = new LinkedHashMap<>();
-        final Map<String, Set<String>> committedSessionTxsByCard = new LinkedHashMap<>();
         boolean hasUnidentified;
     }
 
@@ -1186,13 +1568,13 @@ public final class LocalVowifiController {
         return String.format(Locale.ROOT, "%08x", crc.getValue());
     }
 
-    private boolean appendDirtyPolicyMarkerLocked(String reason, String ck, String txId, String sessionTx) {
+    private boolean appendDirtyPolicyMarkerLocked(String reason, String ck, String txId) {
         Long holdoffUntil = carrierHoldoffUntilByCard.get(ck);
-        return appendDirtyPolicyMarkerLocked(reason, ck, holdoffUntil == null ? 0L : holdoffUntil.longValue(), txId, sessionTx);
+        return appendDirtyPolicyMarkerLocked(reason, ck, holdoffUntil == null ? 0L : holdoffUntil.longValue(), txId);
     }
 
     private boolean appendDirtyPolicyMarkerLocked(String reason, String ck, long holdoffUntilMs,
-                                                  String txId, String sessionTx) {
+                                                  String txId) {
         File dirty = policyDirtyFile();
         if (dirty == null || !isValidPolicyCardKey(ck)) return false;
         String safeReason = (reason == null || reason.trim().isEmpty())
@@ -1206,16 +1588,13 @@ public final class LocalVowifiController {
         if (isValidTokenId(txId)) {
             body.append("|tx=").append(txId);
         }
-        if (isValidTokenId(sessionTx)) {
-            body.append("|stx=").append(sessionTx);
-        }
         String record = body.toString() + "|crc32=" + dirtyRecordCrc32Hex(body.toString()) + "\n";
         byte[] recordBytes = record.getBytes(StandardCharsets.UTF_8);
         if (recordBytes.length > MAX_SESSION_FILE_BYTES) {
             return false;
         }
         if (dirty.exists() && dirty.length() + recordBytes.length > MAX_SESSION_FILE_BYTES) {
-            return compactDirtyPolicyMarkerLocked(dirty, safeReason, ck, holdoffUntilMs, txId, sessionTx);
+            return compactDirtyPolicyMarkerLocked(dirty, safeReason, ck, holdoffUntilMs, txId);
         }
         try (FileOutputStream fos = new FileOutputStream(dirty, true)) {
             fos.write(recordBytes);
@@ -1227,7 +1606,7 @@ public final class LocalVowifiController {
     }
 
     private boolean compactDirtyPolicyMarkerLocked(File dirty, String newReason, String newCk,
-                                                   long newHoldoffUntilMs, String newTxId, String newSessionTx) {
+                                                   long newHoldoffUntilMs, String newTxId) {
         DirtyMarkerParseResult existing = readDirtyPolicyMarker(dirty);
         if (existing.hasUnidentified) {
             // Never overwrite an already-corrupted dirty marker; fail closed so caller preserves bytes.
@@ -1280,17 +1659,6 @@ public final class LocalVowifiController {
             }
             for (String t : cardTxs) {
                 lineBody.append("|tx=").append(t);
-            }
-            Set<String> cardStxs = new LinkedHashSet<>();
-            Set<String> prevStxs = existing.committedSessionTxsByCard.get(cardKey);
-            if (prevStxs != null) {
-                for (String s : prevStxs) addBoundedToken(cardStxs, s);
-            }
-            if (cardKey.equals(newCk)) {
-                addBoundedToken(cardStxs, newSessionTx);
-            }
-            for (String s : cardStxs) {
-                lineBody.append("|stx=").append(s);
             }
             compacted.append(lineBody).append("|crc32=").append(dirtyRecordCrc32Hex(lineBody.toString())).append('\n');
         }
@@ -1364,7 +1732,6 @@ public final class LocalVowifiController {
                 boolean metaValid = true;
                 long parsedUntil = 0L;
                 Set<String> lineTxs = new LinkedHashSet<>();
-                Set<String> lineStxs = new LinkedHashSet<>();
                 for (int i = 1; i < parts.length; i++) {
                     String tok = parts[i];
                     if (tok.startsWith("until=")) {
@@ -1392,12 +1759,12 @@ public final class LocalVowifiController {
                         }
                         lineTxs.add(tx);
                     } else if (tok.startsWith("stx=")) {
+                        // Backward compatibility: accept valid legacy stx tokens from v339 dirty markers.
                         String stx = tok.substring("stx=".length());
                         if (!isValidTokenId(stx)) {
                             metaValid = false;
                             break;
                         }
-                        lineStxs.add(stx);
                     } else {
                         metaValid = false;
                         break;
@@ -1418,10 +1785,6 @@ public final class LocalVowifiController {
                     res.committedTxIds.addAll(lineTxs);
                     Set<String> cardTxs = res.committedTxIdsByCard.computeIfAbsent(ck, k -> new LinkedHashSet<>());
                     cardTxs.addAll(lineTxs);
-                }
-                if (!lineStxs.isEmpty()) {
-                    Set<String> cardStxs = res.committedSessionTxsByCard.computeIfAbsent(ck, k -> new LinkedHashSet<>());
-                    cardStxs.addAll(lineStxs);
                 }
             }
             if (nonEmptyLines == 0) {
@@ -1453,7 +1816,7 @@ public final class LocalVowifiController {
     public boolean isSessionFileHealthy() {
         synchronized (stateLock) {
             return sessionFileHealthy && !carrierPolicyPersistFailed && !globalPolicyUnknown
-                && pendingPolicyCards.isEmpty() && !dirtyMarkerNeedsFlush;
+                && pendingPolicyCards.isEmpty() && !dirtyMarkerNeedsFlush && !slotNeedsFlush;
         }
     }
 
@@ -1543,13 +1906,17 @@ public final class LocalVowifiController {
         boolean dirtyExists = dirty != null && dirty.exists();
         File incomplete = policyIncompleteFile();
         boolean incompleteExists = incomplete != null && incomplete.exists();
+        File slot = policySlotFile();
+        boolean slotExists = slot != null && slot.exists();
         DirtyMarkerParseResult dirtyParse = dirtyExists ? readDirtyPolicyMarker(dirty) : new DirtyMarkerParseResult();
         IncompleteGuardParseResult incompleteParse = incompleteExists
             ? readIncompletePolicyGuard(incomplete) : new IncompleteGuardParseResult();
+        PolicySlotParseResult slotParse = slotExists ? readPolicySlot(slot) : new PolicySlotParseResult();
+        boolean slotHasDirty = !slotParse.cardKeys.isEmpty();
         if (sessionFile == null || !sessionFile.exists()) {
             boolean incompleteMatched = incompleteExists && !incompleteParse.corrupt
-                && dirtyExists && !dirtyParse.hasUnidentified
-                && dirtyParse.committedTxIds.contains(incompleteParse.txId);
+                && ((dirtyExists && !dirtyParse.hasUnidentified && dirtyParse.committedTxIds.contains(incompleteParse.txId))
+                    || (slotExists && !slotParse.corrupt && slotParse.committedTxIds.contains(incompleteParse.txId)));
             boolean incompleteUnmatched = incompleteExists && !incompleteMatched;
             synchronized (stateLock) {
                 desiredRegistered = false;
@@ -1558,14 +1925,14 @@ public final class LocalVowifiController {
                 volatileDesiredReaderKey = "";
                 pendingPolicyCards.clear();
                 pendingPolicyAttemptByCard.clear();
-                activeCarrierSessions.clear();
                 committedGuardTxs.clear();
+                slotNeedsFlush = false;
                 if (incompleteMatched) {
                     recordCommittedGuardTxLocked(incompleteParse.txId);
                     deleteFile(incomplete);
                 }
-                unrecoverableDirtyPolicy = incompleteUnmatched;
-                if (dirtyExists || incompleteUnmatched) {
+                unrecoverableDirtyPolicy = incompleteUnmatched || slotParse.corrupt;
+                if (dirtyExists || incompleteUnmatched || slotHasDirty || slotParse.corrupt) {
                     if (dirtyExists) {
                         pendingPolicyCards.addAll(dirtyParse.cardKeys);
                         mergeDirtyHoldoffsLocked(dirtyParse);
@@ -1578,7 +1945,10 @@ public final class LocalVowifiController {
                     } else {
                         dirtyMarkerNeedsFlush = false;
                     }
-                    if (incompleteUnmatched || dirtyParse.hasUnidentified) {
+                    if (slotExists) {
+                        mergeSlotPolicyLocked(slotParse);
+                    }
+                    if (incompleteUnmatched || dirtyParse.hasUnidentified || slotParse.corrupt) {
                         unrecoverableDirtyPolicy = true;
                         sessionFileHealthy = false;
                         carrierPolicyPersistFailed = true;
@@ -1677,8 +2047,10 @@ public final class LocalVowifiController {
                     parsedPending.add(ck);
                 }
             }
-            Map<String, String> parsedActiveSessions = new LinkedHashMap<>();
-            if (obj.has("active_carrier_sessions")) {
+            // Validate legacy active_carrier_sessions shape if present (reject malformed JSON types),
+            // but do NOT treat a prior established session left behind by normal Android process death
+            // (SIGKILL / LMK / swipe-away / reboot) as corrupt policy storage.
+            if (obj.has("active_carrier_sessions") && !obj.isNull("active_carrier_sessions")) {
                 Object rawActive = obj.get("active_carrier_sessions");
                 if (!(rawActive instanceof JSONObject)) {
                     throw new IOException("Malformed active_carrier_sessions field: expected JSON object");
@@ -1694,7 +2066,6 @@ public final class LocalVowifiController {
                     if (!(tokVal instanceof String) || !isValidTokenId((String) tokVal)) {
                         throw new IOException("Malformed active_carrier_sessions token for " + ck);
                     }
-                    parsedActiveSessions.put(ck, (String) tokVal);
                 }
             }
             LinkedHashSet<String> parsedCommittedTxs = new LinkedHashSet<>();
@@ -1727,21 +2098,9 @@ public final class LocalVowifiController {
 
             boolean incompleteMatched = incompleteExists && !incompleteParse.corrupt
                 && ((dirtyExists && !dirtyParse.hasUnidentified && dirtyParse.committedTxIds.contains(incompleteParse.txId))
+                    || (slotExists && !slotParse.corrupt && slotParse.committedTxIds.contains(incompleteParse.txId))
                     || parsedCommittedTxs.contains(incompleteParse.txId));
             boolean incompleteUnmatched = incompleteExists && !incompleteMatched;
-
-            boolean hasUnreconciledActiveSession = false;
-            for (Map.Entry<String, String> e : parsedActiveSessions.entrySet()) {
-                String ck = e.getKey();
-                String stx = e.getValue();
-                Set<String> committedStxs = (dirtyExists && !dirtyParse.hasUnidentified)
-                    ? dirtyParse.committedSessionTxsByCard.get(ck)
-                    : null;
-                if (committedStxs == null || !committedStxs.contains(stx)) {
-                    hasUnreconciledActiveSession = true;
-                    break;
-                }
-            }
 
             synchronized (stateLock) {
                 // Always publish validated policy maps even when dirty/WAL-pending so known holdoffs
@@ -1755,13 +2114,13 @@ public final class LocalVowifiController {
                 pendingPolicyCards.clear();
                 pendingPolicyAttemptByCard.clear();
                 pendingPolicyCards.addAll(parsedPending);
-                activeCarrierSessions.clear();
                 committedGuardTxs.clear();
                 for (String tx : parsedCommittedTxs) {
                     recordCommittedGuardTxLocked(tx);
                 }
+                slotNeedsFlush = false;
                 globalPolicyUnknown = parsedGlobalUnknown;
-                unrecoverableDirtyPolicy = incompleteUnmatched || hasUnreconciledActiveSession;
+                unrecoverableDirtyPolicy = incompleteUnmatched || slotParse.corrupt;
                 if (dirtyExists) {
                     pendingPolicyCards.addAll(dirtyParse.cardKeys);
                     mergeDirtyHoldoffsLocked(dirtyParse);
@@ -1777,16 +2136,16 @@ public final class LocalVowifiController {
                 } else {
                     dirtyMarkerNeedsFlush = false;
                 }
+                if (slotExists) {
+                    mergeSlotPolicyLocked(slotParse);
+                }
                 if (incompleteMatched) {
                     recordCommittedGuardTxLocked(incompleteParse.txId);
                     deleteFile(incomplete);
                 }
-                if (incompleteUnmatched || hasUnreconciledActiveSession) {
+                if (incompleteUnmatched || slotParse.corrupt) {
                     globalPolicyUnknown = true;
                     unrecoverableDirtyPolicy = true;
-                    if (hasUnreconciledActiveSession) {
-                        activeCarrierSessions.putAll(parsedActiveSessions);
-                    }
                 }
                 if (globalPolicyUnknown) {
                     desiredRegistered = false;
@@ -1800,7 +2159,7 @@ public final class LocalVowifiController {
                 } else {
                     sessionFileHealthy = true;
                     carrierPolicyPersistFailed = false;
-                    lastSessionEncoded = dirtyExists ? "" : raw;
+                    lastSessionEncoded = (dirtyExists || slotHasDirty) ? "" : raw;
                     // Preserve saved registration intent for a healthy card even if another card
                     // has a pending policy record; gate per-card admission at attach/register time.
                     boolean savedIntentBlockedByPending = !pendingPolicyCards.isEmpty()
@@ -1829,11 +2188,15 @@ public final class LocalVowifiController {
                 desiredCardId = "";
                 volatileDesiredReaderKey = "";
                 pendingPolicyAttemptByCard.clear();
+                slotNeedsFlush = false;
                 if (dirtyExists) {
                     pendingPolicyCards.addAll(dirtyParse.cardKeys);
                     mergeDirtyHoldoffsLocked(dirtyParse);
                 }
-                dirtyMarkerNeedsFlush = dirtyExists;
+                if (slotExists) {
+                    mergeSlotPolicyLocked(slotParse);
+                }
+                dirtyMarkerNeedsFlush = dirtyExists || slotNeedsFlush;
                 unrecoverableDirtyPolicy = true;
                 sessionFileHealthy = false;
                 carrierPolicyPersistFailed = true;
@@ -1909,13 +2272,6 @@ public final class LocalVowifiController {
                 if (ck != null && !ck.isEmpty()) pendingArr.put(ck);
             }
             obj.put("pending_policy_cards", pendingArr);
-            JSONObject activeSessObj = new JSONObject();
-            for (Map.Entry<String, String> e : activeCarrierSessions.entrySet()) {
-                if (isValidPolicyCardKey(e.getKey()) && isValidTokenId(e.getValue())) {
-                    activeSessObj.put(e.getKey(), e.getValue());
-                }
-            }
-            obj.put("active_carrier_sessions", activeSessObj);
             JSONArray txArr = new JSONArray();
             for (String tx : committedGuardTxs) {
                 if (isValidTokenId(tx)) txArr.put(tx);
@@ -1949,7 +2305,8 @@ public final class LocalVowifiController {
         }
         File dirty = policyDirtyFile();
         File incomplete = policyIncompleteFile();
-        boolean dirtyPresent = dirtyMarkerNeedsFlush || (dirty != null && dirty.exists());
+        File slot = policySlotFile();
+        boolean dirtyPresent = dirtyMarkerNeedsFlush || slotNeedsFlush || (dirty != null && dirty.exists());
         if (encoded.equals(lastSessionEncoded) && sessionFileHealthy && !carrierPolicyPersistFailed
                 && !globalPolicyUnknown && !dirtyPresent) {
             if (incomplete != null && incomplete.exists()) {
@@ -1969,13 +2326,21 @@ public final class LocalVowifiController {
             // Safe to remove .policy-dirty only AFTER writeAtomicUtf8 durably persisted all merged pending_policy_cards!
             deleteFile(dirty);
         }
+        if (slot != null && slot.exists() && slotNeedsFlush && (!globalPolicyUnknown || allowClearGlobalUnknown)) {
+            try {
+                writePolicySlotCleanLocked(slot);
+                slotNeedsFlush = false;
+            } catch (IOException ignored) {
+                slotNeedsFlush = true;
+            }
+        }
         if (incomplete != null && incomplete.exists()) {
             IncompleteGuardParseResult gp = readIncompletePolicyGuard(incomplete);
             if (!gp.corrupt && committedGuardTxs.contains(gp.txId)) {
                 deleteFile(incomplete);
             }
         }
-        dirtyMarkerNeedsFlush = dirty != null && dirty.exists();
+        dirtyMarkerNeedsFlush = slotNeedsFlush || (dirty != null && dirty.exists());
         lastSessionEncoded = encoded;
         sessionFileHealthy = true;
         carrierPolicyPersistFailed = false;
@@ -2017,8 +2382,7 @@ public final class LocalVowifiController {
             pendingPolicyAttemptByCard.remove(ck);
             pendingPolicyCards.remove(ck);
         }
-        String prevActiveSessionTx = activeCarrierSessions.remove(ck);
-        if (hasCarrierPolicy || canFinalizeWal || prevActiveSessionTx != null) {
+        if (hasCarrierPolicy || canFinalizeWal) {
             String reason = (permanent && holdoffMs > 0L) ? "holdoff_and_permanent"
                 : (permanent ? "permanent_rejection" : (holdoffMs > 0L ? "holdoff" : "finalize"));
             try {
@@ -2027,22 +2391,29 @@ public final class LocalVowifiController {
                 pendingPolicyCards.add(ck);
                 pendingPolicyAttemptByCard.remove(ck);
                 // Persist an incomplete-policy guard with a shared txId BEFORE relying on .policy-dirty
-                // append/compaction, and clear it ONLY after the new deadline & active session tx are durably persisted!
+                // append/compaction, and fall back to the pre-allocated in-place .policy-slot (with the same
+                // shared txId) if .policy-dirty is unavailable so carrier Retry-After & permanent rejections
+                // survive SIGKILL and reconcile cleanly with .policy-incomplete!
                 String txId = newGuardTokenId();
                 writeIncompletePolicyGuardLocked(reason, ck, txId);
-                boolean dirtyRecorded = appendDirtyPolicyMarkerLocked(reason, ck, txId, prevActiveSessionTx);
+                boolean dirtyRecorded = appendDirtyPolicyMarkerLocked(reason, ck, txId);
                 if (dirtyRecorded) {
                     recordCommittedGuardTxLocked(txId);
                     deleteIncompletePolicyGuardLocked();
                     dirtyMarkerNeedsFlush = true;
                 } else {
-                    if (prevActiveSessionTx != null) {
-                        activeCarrierSessions.put(ck, prevActiveSessionTx);
+                    boolean slotRecorded = writePolicySlotDirtyLocked(reason, ck, txId);
+                    if (slotRecorded) {
+                        recordCommittedGuardTxLocked(txId);
+                        deleteIncompletePolicyGuardLocked();
+                        dirtyMarkerNeedsFlush = true;
+                        slotNeedsFlush = true;
+                    } else {
+                        carrierPolicyPersistFailed = true;
+                        globalPolicyUnknown = true;
+                        unrecoverableDirtyPolicy = true;
+                        sessionFileHealthy = false;
                     }
-                    carrierPolicyPersistFailed = true;
-                    globalPolicyUnknown = true;
-                    unrecoverableDirtyPolicy = true;
-                    sessionFileHealthy = false;
                 }
                 desiredRegistered = false;
                 cancelRetryTimerLocked();
@@ -2058,7 +2429,7 @@ public final class LocalVowifiController {
         }
     }
 
-    private void finalizeAttemptWalLocked(String ck, long ownerAttemptId, boolean retainActiveSession) {
+    private void finalizeAttemptWalLocked(String ck, long ownerAttemptId) {
         if (ck == null || ck.isEmpty() || ownerAttemptId <= 0L) return;
         if (!Long.valueOf(ownerAttemptId).equals(pendingPolicyAttemptByCard.get(ck))) {
             return;
@@ -2067,26 +2438,30 @@ public final class LocalVowifiController {
         if (!pendingPolicyCards.remove(ck)) {
             return;
         }
-        String prevActiveSessionTx = retainActiveSession ? null : activeCarrierSessions.remove(ck);
         try {
             saveSessionIntentLockedChecked(false);
         } catch (IOException persistErr) {
             pendingPolicyCards.add(ck);
             String txId = newGuardTokenId();
             writeIncompletePolicyGuardLocked("finalize", ck, txId);
-            boolean dirtyRecorded = appendDirtyPolicyMarkerLocked("finalize", ck, txId, prevActiveSessionTx);
+            boolean dirtyRecorded = appendDirtyPolicyMarkerLocked("finalize", ck, txId);
             if (dirtyRecorded) {
                 recordCommittedGuardTxLocked(txId);
                 deleteIncompletePolicyGuardLocked();
                 dirtyMarkerNeedsFlush = true;
             } else {
-                if (prevActiveSessionTx != null) {
-                    activeCarrierSessions.put(ck, prevActiveSessionTx);
+                boolean slotRecorded = writePolicySlotDirtyLocked("finalize", ck, txId);
+                if (slotRecorded) {
+                    recordCommittedGuardTxLocked(txId);
+                    deleteIncompletePolicyGuardLocked();
+                    dirtyMarkerNeedsFlush = true;
+                    slotNeedsFlush = true;
+                } else {
+                    carrierPolicyPersistFailed = true;
+                    globalPolicyUnknown = true;
+                    unrecoverableDirtyPolicy = true;
+                    sessionFileHealthy = false;
                 }
-                carrierPolicyPersistFailed = true;
-                globalPolicyUnknown = true;
-                unrecoverableDirtyPolicy = true;
-                sessionFileHealthy = false;
             }
         }
     }
@@ -3063,21 +3438,20 @@ public final class LocalVowifiController {
             }
             attemptId = ++attemptSeq;
             // Single atomic pre-dispatch commit: transition directly from any prior permanent/pending guard
-            // into THIS attempt's WAL guard + active carrier session lease with lossless rollback on IOException!
+            // into THIS attempt's WAL guard with lossless rollback on IOException!
             PermanentFailureRecord prevPerm = permanentFailuresByCard.get(walCardKey);
             boolean prevPermFlag = permanentFailure;
             boolean alreadyPending = pendingPolicyCards.contains(walCardKey);
             Long prevAttemptOwner = pendingPolicyAttemptByCard.get(walCardKey);
-            String prevActiveSessionTx = activeCarrierSessions.get(walCardKey);
             if (deferredRecoveryCommit) {
                 permanentFailuresByCard.remove(walCardKey);
                 permanentFailure = false;
             }
             pendingPolicyCards.add(walCardKey);
             pendingPolicyAttemptByCard.put(walCardKey, attemptId);
-            activeCarrierSessions.put(walCardKey, newGuardTokenId());
             if (sessionFile != null) {
                 try {
+                    ensurePolicySlotProvisionedLocked();
                     saveSessionIntentLockedChecked(deferredRecoveryCommit);
                 } catch (IOException walErr) {
                     // Roll back EVERY in-memory policy mutation so failed recovery never drops prior guards!
@@ -3088,8 +3462,6 @@ public final class LocalVowifiController {
                     if (!alreadyPending) pendingPolicyCards.remove(walCardKey);
                     if (prevAttemptOwner == null) pendingPolicyAttemptByCard.remove(walCardKey);
                     else pendingPolicyAttemptByCard.put(walCardKey, prevAttemptOwner);
-                    if (prevActiveSessionTx == null) activeCarrierSessions.remove(walCardKey);
-                    else activeCarrierSessions.put(walCardKey, prevActiveSessionTx);
                     desiredRegistered = false;
                     regState = RegistrationState.FAILED;
                     registrationStage = "stopped";
@@ -3290,7 +3662,6 @@ public final class LocalVowifiController {
             String ck = cardPolicyKey(iccid, key);
             pendingPolicyCards.add(ck);
             pendingPolicyAttemptByCard.remove(ck);
-            String prevActiveSessionTx = activeCarrierSessions.remove(ck);
             if (capturedHoldoff > 0L) {
                 long until = scheduler.nowMs() + capturedHoldoff;
                 Long prev = carrierHoldoffUntilByCard.get(ck);
@@ -3313,19 +3684,24 @@ public final class LocalVowifiController {
             } catch (IOException ignored) {
                 String txId = newGuardTokenId();
                 writeIncompletePolicyGuardLocked("ambiguous", ck, txId);
-                boolean dirtyRecorded = appendDirtyPolicyMarkerLocked("ambiguous", ck, txId, prevActiveSessionTx);
+                boolean dirtyRecorded = appendDirtyPolicyMarkerLocked("ambiguous", ck, txId);
                 if (dirtyRecorded) {
                     recordCommittedGuardTxLocked(txId);
                     deleteIncompletePolicyGuardLocked();
                     dirtyMarkerNeedsFlush = true;
                 } else {
-                    if (prevActiveSessionTx != null) {
-                        activeCarrierSessions.put(ck, prevActiveSessionTx);
+                    boolean slotRecorded = writePolicySlotDirtyLocked("ambiguous", ck, txId);
+                    if (slotRecorded) {
+                        recordCommittedGuardTxLocked(txId);
+                        deleteIncompletePolicyGuardLocked();
+                        dirtyMarkerNeedsFlush = true;
+                        slotNeedsFlush = true;
+                    } else {
+                        carrierPolicyPersistFailed = true;
+                        globalPolicyUnknown = true;
+                        unrecoverableDirtyPolicy = true;
+                        sessionFileHealthy = false;
                     }
-                    carrierPolicyPersistFailed = true;
-                    globalPolicyUnknown = true;
-                    unrecoverableDirtyPolicy = true;
-                    sessionFileHealthy = false;
                 }
             }
         }
@@ -3576,8 +3952,6 @@ public final class LocalVowifiController {
         long oldHandle;
         LocalAudioBridge oldAudio;
         LocalCallRecord endedCallRecord = null;
-        final String oldSessionCk;
-        final String oldSessionTx;
         synchronized (stateLock) {
             if (expectedHandle > 0L && runtimeHandle != expectedHandle) {
                 return; // Runtime already replaced or torn down
@@ -3644,9 +4018,6 @@ public final class LocalVowifiController {
                 shuttingDown = true;
             }
             oldHandle = runtimeHandle;
-            oldSessionCk = (!sessionIccid.isEmpty() || !sessionReaderKey.isEmpty())
-                ? cardPolicyKey(sessionIccid, sessionReaderKey) : "";
-            oldSessionTx = oldSessionCk.isEmpty() ? null : activeCarrierSessions.get(oldSessionCk);
             runtimeHandle = 0;
             sessionReaderKey = "";
             sessionOwnershipGen = 0L;
@@ -3695,20 +4066,6 @@ public final class LocalVowifiController {
             } catch (RuntimeException ignored) {
             }
             bridge.destroyRuntime(oldHandle);
-            if (!oldSessionCk.isEmpty() && oldSessionTx != null) {
-                synchronized (stateLock) {
-                    if (oldSessionTx.equals(activeCarrierSessions.get(oldSessionCk))
-                            && !pendingPolicyCards.contains(oldSessionCk)
-                            && !unrecoverableDirtyPolicy && !globalPolicyUnknown && sessionFileHealthy) {
-                        activeCarrierSessions.remove(oldSessionCk);
-                        try {
-                            saveSessionIntentLockedChecked(false);
-                        } catch (IOException clearErr) {
-                            activeCarrierSessions.put(oldSessionCk, oldSessionTx);
-                        }
-                    }
-                }
-            }
         }
         if (endedCallRecord != null) {
             try {
@@ -3725,21 +4082,6 @@ public final class LocalVowifiController {
         synchronized (stateLock) {
             handle = runtimeHandle;
             gen = opGeneration;
-            if (handle > 0L && sessionFile != null && !shuttingDown) {
-                String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
-                String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : readerKey;
-                String ck = cardPolicyKey(curCard, curKey);
-                if (isValidPolicyCardKey(ck) && !activeCarrierSessions.containsKey(ck)) {
-                    String stx = newGuardTokenId();
-                    activeCarrierSessions.put(ck, stx);
-                    try {
-                        saveSessionIntentLockedChecked(false);
-                    } catch (IOException guardErr) {
-                        activeCarrierSessions.remove(ck);
-                        return state();
-                    }
-                }
-            }
         }
         if (handle <= 0) return state();
         try {
@@ -4997,8 +5339,7 @@ public final class LocalVowifiController {
                 }
             }
             if (!finalizedByPolicySave && expectedAttemptId > 0L && finalizeCardKey != null && !finalizeCardKey.isEmpty()) {
-                boolean retainActive = (regState == RegistrationState.REGISTERED || regState == RegistrationState.REGISTERING);
-                finalizeAttemptWalLocked(finalizeCardKey, expectedAttemptId, retainActive);
+                finalizeAttemptWalLocked(finalizeCardKey, expectedAttemptId);
             }
             String pendingId = st.optString("pending_incoming_call_id");
             if (!pendingId.isEmpty() && activeCall == null && !callOperationInFlight && !endingUnknown && !isExternalCallBusy()

@@ -789,6 +789,7 @@ public class LocalVowifiReconnectTest {
             LocalVowifiController.State recovered = recreated.acknowledgePermanentFailureAndRegister(READER, CARD_UK);
             assertEquals(LocalVowifiController.RegistrationState.REGISTERED, recovered.registrationState);
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -1155,6 +1156,7 @@ public class LocalVowifiReconnectTest {
             assertEquals("Restarted controller with auto-start off must NOT register SIM B for SIM A's saved desire",
                 callsBeforeRestart, bridge.registerCalls.get());
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -1309,48 +1311,38 @@ public class LocalVowifiReconnectTest {
             assertFalse("Marker file could not be created in read-only dir", dirtyFile.exists());
 
             // Restore directory writability (simulating reboot onto recovered filesystem) and recreate controller:
-            // Unreconciled active_carrier_sessions + WAL pending MUST fail closed with policyStorageUnrecoverable
-            // for auto-start, ordinary register(), AND explicit recovery (since an unpersisted Retry-After could have occurred)!
+            // Pre-register WAL pending_policy_cards on disk MUST still fail closed for CARD_UK (blocking
+            // auto-start and ordinary register() with 0 REGISTER calls), while allowing explicit card-verified
+            // reconciliation via acknowledgePermanentFailureAndRegister(READER, CARD_UK) without root/file edits!
             assertTrue(tmpDir.setWritable(true));
             int callsBeforeRec = bridge.registerCalls.get();
             LocalVowifiController recreated = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
             recreated.saveOverridesChecked(autoOn);
-            assertFalse("Recreated controller must detect unreconciled active session / WAL fail-closed state",
+            assertFalse("Recreated controller must detect pending WAL fail-closed state",
                 recreated.isSessionFileHealthy());
-            assertTrue("Unreconciled active carrier session after read-only failure must set policyStorageUnrecoverable",
+            assertFalse("Intact session.json with pending WAL must remain card-reconcilable (not bricked)",
                 recreated.state().policyStorageUnrecoverable);
+            assertTrue("CARD_UK must remain marked carrier-policy-unknown via pre-register WAL",
+                recreated.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+            assertTrue("In-place pre-allocated .policy-slot must ALSO preserve the 403 permanent rejection across read-only failure",
+                recreated.state().isPermanentFailureFor(CARD_UK, READER));
             recreated.onLocalReaderAvailable(READER);
-            assertEquals("Auto-start must be refused until journal is restored", callsBeforeRec, bridge.registerCalls.get());
+            assertEquals("Auto-start must be refused until explicitly reconciled", callsBeforeRec, bridge.registerCalls.get());
             assertThrows("Ordinary register() must NOT silently clear unknown carrier policy",
                 IOException.class, () -> recreated.register(READER, null));
-            assertThrows("Explicit recovery must ALSO stay blocked while active carrier session outcome is unrecoverable",
-                IOException.class, () -> recreated.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
-            assertEquals("Zero REGISTER calls allowed before intact journal is restored",
+            assertEquals("Zero REGISTER calls allowed before explicit card-verified reconciliation",
                 callsBeforeRec, bridge.registerCalls.get());
 
-            // Once an intact journal is restored on disk (without an unreconciled active session, e.g. marking SIM A pending),
-            // explicit card-verified recovery succeeds cleanly!
-            JSONObject restoredJournal = new JSONObject();
-            restoredJournal.put("desired_registered", false);
-            restoredJournal.put("reader_key", "");
-            restoredJournal.put("desired_card_id", "");
-            restoredJournal.put("pending_policy_cards", new org.json.JSONArray(
-                java.util.Collections.singletonList(LocalVowifiController.cardPolicyKey(CARD_UK, READER))));
-            Files.write(sessionFile.toPath(), restoredJournal.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            LocalVowifiController restored = new LocalVowifiController(
-                null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
-            assertFalse("Restored intact journal must clear policyStorageUnrecoverable",
-                restored.state().policyStorageUnrecoverable);
-            assertTrue("Restored journal still requires explicit card-verified recovery for SIM A",
-                restored.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+            // Explicit card-verified reconciliation recovers cleanly on recovered storage.
             bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::77"));
-            LocalVowifiController.State reconciled = restored.acknowledgePermanentFailureAndRegister(READER, CARD_UK);
+            LocalVowifiController.State reconciled = recreated.acknowledgePermanentFailureAndRegister(READER, CARD_UK);
             assertEquals(LocalVowifiController.RegistrationState.REGISTERED, reconciled.registrationState);
-            assertTrue(restored.isSessionFileHealthy());
+            assertTrue(recreated.isSessionFileHealthy());
         } finally {
             tmpDir.setWritable(true);
             new File(sessionFile, "blocker").delete();
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             dirtyFile.delete();
             tmpDir.delete();
@@ -1423,6 +1415,7 @@ public class LocalVowifiReconnectTest {
             assertThrows(IOException.class, () -> recreated.register(READER, null));
             assertEquals(callsBeforeSimA, bridge.registerCalls.get());
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -1723,6 +1716,7 @@ public class LocalVowifiReconnectTest {
             assertEquals("SIM A pending-only record must block ordinary register without permanent latch",
                 callsBeforeSimA, bridge.registerCalls.get());
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -1943,6 +1937,7 @@ public class LocalVowifiReconnectTest {
                 raceFile.delete();
             }
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -2218,6 +2213,7 @@ public class LocalVowifiReconnectTest {
             assertEquals(com.lovitus.mddagent.ui.common.CardLifecycleGuide.ActionId.STOP_VOWIFI,
                 midGuide.get().primaryAction.id);
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -2290,6 +2286,7 @@ public class LocalVowifiReconnectTest {
             assertEquals("Original unreadable sessionFile must remain intact on disk until restored",
                 oversizedBytes.length, Files.readAllBytes(sessionFile.toPath()).length);
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -2347,6 +2344,7 @@ public class LocalVowifiReconnectTest {
                 callsBefore, bridge.registerCalls.get());
             assertEquals(trailingSpaceJson, new String(Files.readAllBytes(sessionFile.toPath()), java.nio.charset.StandardCharsets.UTF_8));
         } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }
@@ -2454,56 +2452,109 @@ public class LocalVowifiReconnectTest {
                 LocalVowifiController.RegistrationState.REGISTERED,
                 restarted.register(READER, null).registrationState);
 
-            // 5. Failed compaction path: register SIM A cleanly, re-seed nearly full .policy-dirty, block BOTH
-            // session.json.new AND session.json.policy-dirty.new, then deliver a 120s Retry-After for SIM A!
-            // On restart, incomplete-policy guard MUST keep SIM A blocked with 0 REGISTER calls!
+            // 5a. Compaction blocked while .policy-slot IS writable (even when .policy-incomplete deletion fails,
+            // simulating crash after .policy-slot write and before .policy-incomplete delete):
+            // .policy-slot embeds the shared txId + 120s Retry-After, so restart reconciles .policy-incomplete
+            // cleanly via .policy-slot's txId WITHOUT bricking unrelated cards, while enforcing SIM A's 120s holdoff!
+            File slotFile = new File(tmpDir, sessionFile.getName() + ".policy-slot");
+            final java.util.function.Predicate<File> refuseIncompleteDelete =
+                f -> !f.getName().endsWith(".policy-incomplete") && f.delete();
             scheduler.advanceBy(61_000L); // clear SIM A's earlier 120s holdoff so we can register SIM A cleanly
+            LocalVowifiController slotFallbackCtrl = new LocalVowifiController(
+                null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(),
+                scheduler, sessionFile, refuseIncompleteDelete);
             bridge.nextSimIccid.set(CARD_UK);
-            restarted.observeSimIdentity(READER);
+            slotFallbackCtrl.observeSimIdentity(READER);
             bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::a2"));
             assertEquals(LocalVowifiController.RegistrationState.REGISTERED,
-                restarted.acknowledgePermanentFailureAndRegister(READER, CARD_UK).registrationState);
+                slotFallbackCtrl.acknowledgePermanentFailureAndRegister(READER, CARD_UK).registrationState);
             Files.write(dirtyFile.toPath(), seededDirtyBytes);
             assertTrue(atomicBlockerDir.mkdir());
             assertTrue(dirtyBlockerDir.mkdir());
-            restarted.refreshStatus();
-            assertTrue("Incomplete guard must remain on disk when compaction replacement fails",
-                incompleteFile.exists());
+            slotFallbackCtrl.refreshStatus();
+            assertTrue("Simulated undeletable .policy-incomplete remains on disk", incompleteFile.exists());
+            assertFalse("Live controller must NOT lock out when .policy-slot durably recorded the shared txId",
+                slotFallbackCtrl.state().policyStorageUnrecoverable);
             assertTrue(atomicBlockerDir.delete());
             assertTrue(dirtyBlockerDir.delete());
 
+            LocalVowifiController afterSlotFallback = new LocalVowifiController(
+                null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(),
+                scheduler, sessionFile);
+            assertFalse("Matched .policy-incomplete via .policy-slot shared txId must NOT brick storage",
+                afterSlotFallback.state().policyStorageUnrecoverable);
+            assertFalse("Matched .policy-incomplete must be cleaned up on restart once deletable",
+                incompleteFile.exists());
+            assertTrue("SIM A must remain carrier-policy-unknown via .policy-slot",
+                afterSlotFallback.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+            int callsBeforeSlotHold = bridge.registerCalls.get();
+            assertThrows("SIM A's 120s Retry-After from .policy-slot must still block explicit recovery",
+                LocalVowifiController.CarrierHoldoffException.class,
+                () -> afterSlotFallback.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
+            assertEquals(callsBeforeSlotHold, bridge.registerCalls.get());
+
+            // 5b. Failed compaction AND unwritable .policy-slot: BOTH .policy-dirty AND .policy-slot fail while
+            // .policy-incomplete WAS written on disk -> unmatched .policy-incomplete MUST lock storage fail-closed!
+            scheduler.advanceBy(121_000L);
+            bridge.nextSimIccid.set(CARD_UK);
+            afterSlotFallback.observeSimIdentity(READER);
+            bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::a2b"));
+            assertEquals(LocalVowifiController.RegistrationState.REGISTERED,
+                afterSlotFallback.acknowledgePermanentFailureAndRegister(READER, CARD_UK).registrationState);
+            Files.write(dirtyFile.toPath(), seededDirtyBytes);
+            assertTrue(atomicBlockerDir.mkdir());
+            assertTrue(dirtyBlockerDir.mkdir());
+            assertTrue(slotFile.setWritable(false));
+            try {
+                afterSlotFallback.refreshStatus();
+                assertTrue("Unmatched .policy-incomplete must remain on disk when BOTH compaction and .policy-slot fail",
+                    incompleteFile.exists());
+                assertTrue("Live controller must lock fail-closed when both fallbacks fail",
+                    afterSlotFallback.state().policyStorageUnrecoverable);
+            } finally {
+                slotFile.setWritable(true);
+                atomicBlockerDir.delete();
+                dirtyBlockerDir.delete();
+            }
+
             LocalVowifiController afterFailedCompaction = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
-            assertTrue("Restart after failed compaction must stay locked via incomplete guard",
+            assertTrue("Restart after unmatched .policy-incomplete must stay locked fail-closed",
                 afterFailedCompaction.state().policyStorageUnrecoverable);
             int callsBeforeFailedCompact = bridge.registerCalls.get();
             assertThrows(IOException.class, () -> afterFailedCompaction.register(READER, null));
             assertThrows(IOException.class, () -> afterFailedCompaction.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
-            assertEquals("Zero REGISTER calls allowed for SIM A after failed compaction + restart",
+            assertEquals("Zero REGISTER calls allowed after failed compaction + failed slot fallback",
                 callsBeforeFailedCompact, bridge.registerCalls.get());
 
-            // 5b. Read-only directory after SIM A is REGISTERED: session.json replacement, .policy-incomplete
-            // creation, AND .policy-dirty compaction ALL fail simultaneously -> active_carrier_sessions lease
-            // on disk MUST still lock out SIM A on restart even with !incompleteFile.exists()!
+            // 5c. Read-only directory after SIM A is REGISTERED: session.json replacement, .policy-incomplete
+            // creation, AND .policy-dirty compaction ALL fail simultaneously -> pre-allocated in-place
+            // .policy-slot MUST still durably persist SIM A's 120s Retry-After across SIGKILL + restart!
             assertTrue(incompleteFile.delete());
             assertTrue(dirtyFile.delete());
             assertTrue(sessionFile.delete());
+            slotFile.delete();
             LocalVowifiController roCtrl = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
             bridge.nextSimIccid.set(CARD_UK);
             bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::a3"));
             assertEquals(LocalVowifiController.RegistrationState.REGISTERED,
                 roCtrl.register(READER, null).registrationState);
+            assertTrue("Pre-allocated 4 KiB .policy-slot must exist once registered",
+                slotFile.exists() && slotFile.length() == 4096L);
             Files.write(dirtyFile.toPath(), seededDirtyBytes);
             assertTrue(tmpDir.setWritable(false));
             try {
                 roCtrl.refreshStatus();
                 assertFalse("Read-only directory must refuse creating .policy-incomplete", incompleteFile.exists());
-                assertTrue("In-memory controller must immediately lock when all persistence paths fail",
-                    roCtrl.state().policyStorageUnrecoverable);
+                assertFalse("In-memory controller must mark session unhealthy after in-place slot fallback",
+                    roCtrl.isSessionFileHealthy());
+                assertTrue("CARD_UK must be marked pending via in-place .policy-slot fallback",
+                    roCtrl.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
             } finally {
                 assertTrue(tmpDir.setWritable(true));
             }
+            // Simulate Android SIGKILL (drop roCtrl without shutdown()) and restart onto recovered filesystem:
             LocalVowifiController afterReadOnlyRestart = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
             LocalVowifiController.Overrides curRo = afterReadOnlyRestart.getOverrides();
@@ -2512,16 +2563,48 @@ public class LocalVowifiReconnectTest {
                 true, curRo.idrMode, curRo.pdnFamily, curRo.sipNetwork, curRo.userAgent,
                 curRo.userEqualsPhone, curRo.presetId
             ));
-            assertTrue("Restart after read-only mid-session Retry-After must stay locked via active_carrier_sessions lease",
+            assertFalse("In-place .policy-slot must keep SIM A pending without bricking storage",
                 afterReadOnlyRestart.state().policyStorageUnrecoverable);
+            assertTrue("In-place .policy-slot must keep SIM A policy-unknown across SIGKILL + restart",
+                afterReadOnlyRestart.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+            assertFalse("Persisted desired_registered must be cleared for SIM A after unpersisted Retry-After",
+                afterReadOnlyRestart.state().desiredRegistered);
             int callsBeforeRo = bridge.registerCalls.get();
             afterReadOnlyRestart.onLocalReaderAvailable(READER);
-            assertThrows(IOException.class, () -> afterReadOnlyRestart.register(READER, null));
-            assertThrows(IOException.class, () -> afterReadOnlyRestart.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
-            assertEquals("Zero REGISTER calls allowed after read-only mid-session Retry-After + restart",
+            assertThrows("Ordinary register() must stay blocked during Retry-After",
+                IOException.class, () -> afterReadOnlyRestart.register(READER, null));
+            assertThrows("Even explicit card-verified recovery must honor the 120s Retry-After from .policy-slot",
+                LocalVowifiController.CarrierHoldoffException.class,
+                () -> afterReadOnlyRestart.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
+            assertEquals("Zero REGISTER calls allowed during .policy-slot Retry-After window after SIGKILL",
                 callsBeforeRo, bridge.registerCalls.get());
+            scheduler.advanceBy(121_000L);
+            bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::a4"));
+            assertEquals("Once 120s Retry-After expires, explicit verified recovery succeeds and cleans .policy-slot",
+                LocalVowifiController.RegistrationState.REGISTERED,
+                afterReadOnlyRestart.acknowledgePermanentFailureAndRegister(READER, CARD_UK).registrationState);
+
+            // 5d. When BOTH tmpDir AND .policy-slot are unwritable simultaneously, live controller locks fail-closed!
+            assertTrue(slotFile.setWritable(false));
+            assertTrue(tmpDir.setWritable(false));
+            try {
+                afterReadOnlyRestart.refreshStatus();
+                assertTrue("In-memory controller must immediately lock when ALL persistence paths including .policy-slot fail",
+                    afterReadOnlyRestart.state().policyStorageUnrecoverable);
+                int callsWhileFullyLocked = bridge.registerCalls.get();
+                assertThrows(IOException.class, () -> afterReadOnlyRestart.register(READER, null));
+                assertThrows(IOException.class, () -> afterReadOnlyRestart.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
+                assertEquals("Zero REGISTER calls allowed when every persistence path failed",
+                    callsWhileFullyLocked, bridge.registerCalls.get());
+            } finally {
+                tmpDir.setWritable(true);
+                slotFile.setWritable(true);
+            }
         } finally {
             tmpDir.setWritable(true);
+            File slotCleanup = new File(tmpDir, sessionFile.getName() + ".policy-slot");
+            slotCleanup.setWritable(true);
+            slotCleanup.delete();
             dirtyBlockerDir.delete();
             atomicBlockerDir.delete();
             incompleteFile.delete();
@@ -2680,6 +2763,273 @@ public class LocalVowifiReconnectTest {
             atomicBlockerDir.delete();
             incompleteFile.delete();
             dirtyFile.delete();
+            sessionFile.delete();
+            tmpDir.delete();
+        }
+    }
+
+    @Test
+    public void registeredSessionSurvivesUncleanProcessKillAndAutoRestoresOnReaderAttach() throws Exception {
+        File tmpDir = Files.createTempDirectory("mdd-vowifi-sigkill-restore").toFile();
+        File sessionFile = new File(tmpDir, "session.json");
+        try {
+            UsbReaderArbiter arbiter = newLocalArbiter();
+            ProgrammableBridge bridge = new ProgrammableBridge();
+            DeterministicScheduler scheduler = new DeterministicScheduler();
+
+            // Part A: Exact v339 on-disk JSON produced by an established REGISTERED session that was later
+            // SIGKILLed by Android LMK / MIUI without running Service.onDestroy() -> shutdown().
+            JSONObject legacyV339 = new JSONObject();
+            legacyV339.put("desired_registered", true);
+            legacyV339.put("reader_key", READER);
+            legacyV339.put("desired_card_id", CARD_UK);
+            legacyV339.put("manual_stop_reader_key", "");
+            legacyV339.put("manual_stop_iccid", "");
+            legacyV339.put("pending_policy_cards", new org.json.JSONArray());
+            legacyV339.put("active_carrier_sessions", new JSONObject()
+                .put(LocalVowifiController.cardPolicyKey(CARD_UK, READER), "6482e3e06b5e4ca1bffc8e220d58f22c"));
+            legacyV339.put("committed_guard_txs", new org.json.JSONArray());
+            legacyV339.put("carrier_holdoffs", new JSONObject());
+            legacyV339.put("permanent_failures", new JSONObject());
+            Files.write(sessionFile.toPath(), legacyV339.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            bridge.nextSimIccid.set(CARD_UK);
+            bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::f1"));
+            LocalVowifiController migrated = new LocalVowifiController(
+                null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(),
+                scheduler, sessionFile);
+            assertFalse("Legacy v339 session after SIGKILL must NOT lock into policyStorageUnrecoverable",
+                migrated.state().policyStorageUnrecoverable);
+            assertFalse("Legacy v339 session must NOT set globalPolicyUnknown",
+                migrated.state().globalPolicyUnknown);
+            assertTrue("Legacy v339 session must load healthy", migrated.isSessionFileHealthy());
+            assertTrue("Persisted desired_registered intent must survive SIGKILL",
+                migrated.state().desiredRegistered);
+            assertFalse("autoRegisterOnLocal stays false by default while savedIntentMatches restores the active card",
+                migrated.getOverrides().autoRegisterOnLocal);
+
+            // Reader attaches on restart -> automatically restores VoWiFi for CARD_UK without user tapping Start!
+            int callsBeforeLegacyRestore = bridge.registerCalls.get();
+            migrated.onLocalReaderAvailable(READER);
+            assertEquals("Expected exactly one auto-restore REGISTER attempt",
+                callsBeforeLegacyRestore + 1, bridge.registerCalls.get());
+            assertEquals(LocalVowifiController.RegistrationState.REGISTERED, migrated.state().registrationState);
+            assertTrue(migrated.state().imsRegistered);
+            String migratedJson = new String(Files.readAllBytes(sessionFile.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            assertFalse("Migrated session file must omit legacy active_carrier_sessions field",
+                new JSONObject(migratedJson).has("active_carrier_sessions"));
+
+            // Part B: Drop live REGISTERED controller WITHOUT calling shutdown() (simulating Android SIGKILL / force-stop),
+            // then instantiate a brand-new controller over the same sessionFile and attach the reader!
+            bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::f2"));
+            LocalVowifiController restarted = new LocalVowifiController(
+                null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(),
+                scheduler, sessionFile);
+            assertFalse("Unclean SIGKILL while REGISTERED must NOT set policyStorageUnrecoverable",
+                restarted.state().policyStorageUnrecoverable);
+            assertTrue("Session file must remain healthy across SIGKILL while REGISTERED",
+                restarted.isSessionFileHealthy());
+            assertTrue("desired_registered intent must persist across SIGKILL",
+                restarted.state().desiredRegistered);
+            int callsBeforeKillRestore = bridge.registerCalls.get();
+            restarted.onLocalReaderAvailable(READER);
+            assertEquals("Expected automatic re-registration on reader attach after SIGKILL",
+                callsBeforeKillRestore + 1, bridge.registerCalls.get());
+            assertEquals(LocalVowifiController.RegistrationState.REGISTERED, restarted.state().registrationState);
+            assertEquals("2001:db8::f2", restarted.state().localIp);
+        } finally {
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
+            sessionFile.delete();
+            tmpDir.delete();
+        }
+    }
+
+    @Test
+    public void agentServiceDeduplicatesSteadyStateHealthPollForegroundNotifications() throws Exception {
+        UsbReaderArbiter arbiter = newLocalArbiter();
+        ProgrammableBridge bridge = new ProgrammableBridge();
+        DeterministicScheduler scheduler = new DeterministicScheduler();
+        LocalVowifiController ctrl = new LocalVowifiController(
+            null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler);
+
+        AgentService svc = new AgentService();
+        Field availField = AgentService.class.getDeclaredField("available");
+        availField.setAccessible(true);
+        availField.set(svc, false);
+
+        AtomicInteger fgStarts = new AtomicInteger();
+        AtomicInteger notifyCalls = new AtomicInteger();
+        svc.setForegroundHostForTest(new AgentService.ForegroundHost() {
+            @Override public boolean hasRecordAudioPermission() { return true; }
+            @Override public boolean hasPostNotificationsPermission() { return true; }
+            @Override public Notification buildAvailabilityNotification() { return null; }
+            @Override public void startAvailabilityForeground(int id, Notification note, int type) {
+                fgStarts.incrementAndGet();
+            }
+            @Override public void notifyAvailability(int id, Notification note) {
+                notifyCalls.incrementAndGet();
+            }
+        });
+        svc.setTestServices(UsbPreferences.inMemory(), arbiter, null, ctrl);
+        ctrl.addListener(st -> {
+            svc.handleLocalVowifiState(st);
+            svc.updateForegroundNotificationIfChanged();
+        });
+
+        // 1. Initial registration promotes foreground service ONCE (registering) and updates notification ONCE
+        // when transitioning to REGISTERED (with zero duplicate notify() calls from changed()).
+        bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::99"));
+        bridge.nextStatusResponse.set(ProgrammableBridge.registeredResponse("2001:db8::99").getJSONObject("status"));
+        ctrl.register(READER, null);
+        assertTrue(svc.isForeground());
+        int fgAfterReg = fgStarts.get();
+        int notifyAfterReg = notifyCalls.get();
+        assertEquals("Initial registration should call startAvailabilityForeground once", 1, fgAfterReg);
+        assertEquals("Registering -> registered transition should emit exactly one notification update",
+            1, notifyAfterReg);
+        svc.updateForegroundNotificationIfChanged();
+        assertEquals("Immediate changed() re-check must emit zero duplicate notifications",
+            notifyAfterReg, notifyCalls.get());
+
+        // 2. Advance 4 consecutive 25-second steady-state health polls with identical REGISTERED state & IP:
+        // ZERO additional startForeground or NotificationManager.notify() calls must occur!
+        for (int i = 0; i < 4; i++) {
+            scheduler.advanceBy(LocalVowifiController.HEALTH_POLL_INTERVAL_MS);
+        }
+        assertEquals("Steady-state health polls must not re-invoke startForeground", fgAfterReg, fgStarts.get());
+        assertEquals("Steady-state health polls must not churn NotificationManager.notify()",
+            notifyAfterReg, notifyCalls.get());
+
+        // 3. When VoWiFi state genuinely changes (e.g. tunnel drops -> reconnecting #1), notification updates once!
+        bridge.events.onEvent("{\"kind\":\"error\",\"code\":\"tunnel_fault\",\"detail\":\"roam\"}");
+        assertTrue("Service must stay foreground during reconnect", svc.isForeground());
+        assertEquals("State transition on same foreground type must not re-call startForeground",
+            fgAfterReg, fgStarts.get());
+        assertEquals("Real state transition must update availability notification once",
+            notifyAfterReg + 1, notifyCalls.get());
+    }
+
+    @Test
+    public void agentServiceUsbSyncRetriesTransientScanAndAttachFailures() throws Exception {
+        File tmpDir = Files.createTempDirectory("mdd-service-usb-retry").toFile();
+        File sessionFile = new File(tmpDir, "session.json");
+        AgentService svc = null;
+        try {
+            JSONObject persisted = new JSONObject();
+            persisted.put("desired_registered", true);
+            persisted.put("reader_key", READER);
+            persisted.put("desired_card_id", CARD_UK);
+            persisted.put("pending_policy_cards", new org.json.JSONArray());
+            Files.write(sessionFile.toPath(), persisted.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            ProgrammableBridge bridge = new ProgrammableBridge();
+            bridge.nextSimIccid.set(CARD_UK);
+            bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::ab"));
+
+            AtomicInteger openAttempts = new AtomicInteger();
+            AtomicInteger scanAttempts = new AtomicInteger();
+            AtomicBoolean failNextOpen = new AtomicBoolean(true);
+            AtomicReference<LocalVowifiController> ctrlRef = new AtomicReference<>();
+            UsbReaderArbiter arbiter = new UsbReaderArbiter(
+                (key, reset) -> {
+                    openAttempts.incrementAndGet();
+                    if (failNextOpen.compareAndSet(true, false)) {
+                        throw new IOException("transient ccid busy");
+                    }
+                    return new StubTransport();
+                },
+                null,
+                new UsbReaderArbiter.LocalOwnerHooks() {
+                    @Override public void onLocalReaderAvailable(String key) {
+                        LocalVowifiController c = ctrlRef.get();
+                        if (c != null) c.onLocalReaderAvailable(key);
+                    }
+                    @Override public void onTeardownLocalReader(String key, boolean forceEndCall) {
+                        LocalVowifiController c = ctrlRef.get();
+                        if (c != null) c.unregisterForReader(key, forceEndCall);
+                    }
+                    @Override public boolean isLocalCallActive(String key) { return false; }
+                }
+            );
+            DeterministicScheduler scheduler = new DeterministicScheduler();
+            LocalVowifiController ctrl = new LocalVowifiController(
+                null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(),
+                scheduler, sessionFile);
+            ctrlRef.set(ctrl);
+
+            svc = new AgentService();
+            Field availField = AgentService.class.getDeclaredField("available");
+            availField.setAccessible(true);
+            availField.set(svc, false);
+            svc.setForegroundHostForTest(new AgentService.ForegroundHost() {
+                @Override public boolean hasRecordAudioPermission() { return true; }
+                @Override public boolean hasPostNotificationsPermission() { return true; }
+                @Override public Notification buildAvailabilityNotification() { return null; }
+                @Override public void startAvailabilityForeground(int id, Notification note, int type) {}
+                @Override public void notifyAvailability(int id, Notification note) {}
+            });
+            svc.setTestServices(UsbPreferences.inMemory(), arbiter, null, ctrl);
+            svc.setUsbInventoryHostForTest(() -> {
+                if (scanAttempts.incrementAndGet() == 1) {
+                    throw new RuntimeException("transient usb inventory error");
+                }
+                return java.util.Collections.singletonList(
+                    new AgentService.AttachedCcidInfo(READER, "Alcorlink CCID", true, null));
+            });
+
+            // Part 1: Initial sync hits scan #1 throw -> retry #1 keeps shouldKeepLocalVowifiAlive true,
+            // scan #2 triggers transport open #1 failure (ERROR_RECOVERY) -> retry #2 succeeds & restores VoWiFi!
+            svc.syncAttachedUsbWithArbiter(false);
+            assertTrue("Keepalive must remain true while bounded USB sync retry is pending after scan failure",
+                svc.shouldKeepLocalVowifiAlive(ctrl.state()));
+
+            long deadline = System.currentTimeMillis() + 6000L;
+            while (!ctrl.state().imsRegistered && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50);
+            }
+            assertTrue("Expected at least 3 USB inventory attempts (fail -> attach fail -> success)",
+                scanAttempts.get() >= 3);
+            assertTrue("Expected at least 2 transport open attempts (fail -> success)",
+                openAttempts.get() >= 2);
+            assertEquals("Persisted local VoWiFi session must auto-restore after transient USB failures",
+                LocalVowifiController.RegistrationState.REGISTERED, ctrl.state().registrationState);
+            svc.handleLocalVowifiState(ctrl.state());
+            assertTrue("Service must be foreground once initial sync succeeds", svc.isForeground());
+
+            // Part 2: Post-initial hot detach & reattach transient failure AFTER initialUsbSyncCompleted==true!
+            // Service MUST keep shouldKeepLocalVowifiAlive==true and stay foreground while retry recovers the reader!
+            int opensBeforeReattach = openAttempts.get();
+            arbiter.onDetached(READER);
+            failNextOpen.set(true);
+            bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::ac"));
+            svc.syncAttachedUsbWithArbiter(false);
+
+            long errorWait = System.currentTimeMillis() + 3000L;
+            while ((openAttempts.get() == opensBeforeReattach
+                    || arbiter.snapshot(READER) == null
+                    || arbiter.snapshot(READER).state != UsbReaderArbiter.ReaderState.ERROR_RECOVERY)
+                    && System.currentTimeMillis() < errorWait) {
+                Thread.sleep(10);
+            }
+            // During the ERROR_RECOVERY retry window, local controller notification must NOT drop foreground!
+            svc.handleLocalVowifiState(ctrl.state());
+            assertTrue("Keepalive must remain true during post-initial reattach retry",
+                svc.shouldKeepLocalVowifiAlive(ctrl.state()));
+            assertTrue("Foreground service must NOT drop during post-initial USB reattach retry",
+                svc.isForeground());
+
+            long reattachDeadline = System.currentTimeMillis() + 6000L;
+            while (!(ctrl.state().imsRegistered && "2001:db8::ac".equals(ctrl.state().localIp))
+                    && System.currentTimeMillis() < reattachDeadline) {
+                Thread.sleep(50);
+            }
+            assertEquals("Post-initial USB reattach retry must restore VoWiFi REGISTERED",
+                LocalVowifiController.RegistrationState.REGISTERED, ctrl.state().registrationState);
+            assertEquals("2001:db8::ac", ctrl.state().localIp);
+            assertTrue(svc.isForeground());
+        } finally {
+            if (svc != null) svc.onDestroy();
+            new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
             tmpDir.delete();
         }

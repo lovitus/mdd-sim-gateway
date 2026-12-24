@@ -115,6 +115,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             service.addListener(update);
             render();
             resumeSavedAvailability();
+            service.ensureLocalVowifiKeepaliveIfNeeded();
             maybeExecutePendingAnswer();
             if (resumed) service.readerEnvironmentChanged();
         }
