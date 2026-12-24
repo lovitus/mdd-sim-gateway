@@ -758,4 +758,16 @@
 <string name="guide_policy_storage_unrecoverable_btn">策略日志损坏</string>
 <string name="guide_policy_storage_unrecoverable_msg">运营商策略日志或脏标记损坏/不可读，必须先恢复完整的策略日志记录后才可继续注册。</string>
 <string name="guide_save_only_overrides">仅保存覆盖参数</string>
+<string name="dismiss_notice">清除提示</string>
+<string name="gateway_pill_connect">连接网关</string>
+<string name="gateway_online_counts">网关在线 · %1$d/%2$d</string>
+<string name="gateway_hub_title">Core 网关</string>
+<string name="gateway_hub_offline_note">本地 USB eSIM 与 VoWiFi 无需登录即可使用；登录网关后可统一管理远端服务器线路。</string>
+<string name="gateway_hub_lines_summary">远端线路：%1$d/%2$d 条就绪</string>
+<string name="gateway_hub_lines_summary_offline">远端线路：%1$d/%2$d 条就绪 · %3$d 条离线</string>
+<string name="gateway_hub_reconnect_refresh">重连 / 刷新</string>
+<string name="home_connect_gateway_hint">点击右上角「连接网关」即可使用云端 SIM</string>
+<string name="home_ready_lines_with_offline">%1$d 条可通话 · %2$d 条可发短信 · %3$d 条在线（%4$d 条离线）</string>
+<string name="home_show_offline_cards">显示 %1$d 张离线卡</string>
+<string name="home_hide_offline_cards">隐藏 %1$d 张离线卡</string>
 </resources>

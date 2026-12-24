@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	armingDuration     = 30 * time.Second
-	leaseDuration      = 10 * time.Second
-	watchdogEvery      = 500 * time.Millisecond
-	hangupRetryBase    = time.Second
-	hangupRetryMaximum = 30 * time.Second
+	armingDuration         = 30 * time.Second
+	leaseDuration          = 10 * time.Second
+	remoteIdleConfirmDelay = 350 * time.Millisecond
+	watchdogEvery          = 500 * time.Millisecond
+	hangupRetryBase        = time.Second
+	hangupRetryMaximum     = 30 * time.Second
 )
 
 type paidCallConflict struct{}
@@ -96,7 +97,72 @@ func (manager *Manager) Operate(ctx context.Context, operation agentmodem.Operat
 		}
 		return result, err
 	case agentmodem.OperationCallRenew:
+		if err := ctx.Err(); err != nil {
+			return agentmodem.OperationResult{}, err
+		}
 		now := manager.now().UTC()
+		if _, err := manager.store.Require(operation.AttachmentID, operation.EquipmentID,
+			operation.CardID, operation.LeaseID, now); err != nil {
+			return agentmodem.OperationResult{}, err
+		}
+		statusOp := operation
+		statusOp.Action = agentmodem.OperationCallStatus
+		statusRes, statusErr := manager.operator.Operate(ctx, statusOp)
+		if err := ctx.Err(); err != nil {
+			return agentmodem.OperationResult{}, err
+		}
+		var call agentmodem.CallResult
+		if statusErr == nil && statusRes.Call.Authoritative {
+			if statusRes.Call.State == "idle" {
+				timer := time.NewTimer(remoteIdleConfirmDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return agentmodem.OperationResult{}, ctx.Err()
+				case <-timer.C:
+				}
+				if err := ctx.Err(); err != nil {
+					return agentmodem.OperationResult{}, err
+				}
+				confirmRes, confirmErr := manager.operator.Operate(ctx, statusOp)
+				if confirmErr == nil && confirmRes.Call.Authoritative && confirmRes.Call.State == "idle" {
+					if clearErr := manager.store.ClearTarget(operation.AttachmentID, operation.EquipmentID, operation.CardID); clearErr != nil {
+						return agentmodem.OperationResult{}, clearErr
+					}
+					manager.resetAttempts(operation.EquipmentID)
+					manager.nudgeWatchdog()
+					observedAt := confirmRes.Call.ObservedAt
+					if observedAt.IsZero() {
+						observedAt = manager.now().UTC()
+					}
+					return agentmodem.OperationResult{Call: agentmodem.CallResult{
+						State:             "idle",
+						ObservedAt:        observedAt,
+						Authoritative:     true,
+						TerminalConfirmed: true,
+						Strategy:          "remote_idle",
+					}}, nil
+				}
+				if err := ctx.Err(); err != nil {
+					return agentmodem.OperationResult{}, err
+				}
+				if confirmErr == nil && confirmRes.Call.Authoritative {
+					call = confirmRes.Call
+					if call.ObservedAt.IsZero() {
+						call.ObservedAt = manager.now().UTC()
+					}
+				}
+			} else {
+				call = statusRes.Call
+				if call.ObservedAt.IsZero() {
+					call.ObservedAt = now
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return agentmodem.OperationResult{}, err
+		}
+		now = manager.now().UTC()
 		record, err := manager.store.Renew(operation.AttachmentID, operation.EquipmentID, operation.CardID, operation.LeaseID,
 			now, now.Add(leaseDuration))
 		if err != nil {
@@ -104,7 +170,7 @@ func (manager *Manager) Operate(ctx context.Context, operation agentmodem.Operat
 		}
 		manager.resetAttempts(record.EquipmentID)
 		manager.wakeWatchdog()
-		return agentmodem.OperationResult{LeaseID: record.LeaseID, LeaseUntil: record.ExpiresAt}, nil
+		return agentmodem.OperationResult{Call: call, LeaseID: record.LeaseID, LeaseUntil: record.ExpiresAt}, nil
 	case agentmodem.OperationCallDTMF:
 		if _, err := manager.store.Require(operation.AttachmentID, operation.EquipmentID,
 			operation.CardID, operation.LeaseID, manager.now().UTC()); err != nil {

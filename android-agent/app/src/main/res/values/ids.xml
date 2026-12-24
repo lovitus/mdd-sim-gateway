@@ -46,6 +46,11 @@
   <item type="id" name="dial_plus" /><item type="id" name="dial_backspace" />
   <item type="id" name="message_reply" />
   <item type="id" name="operation_notice" />
+  <item type="id" name="operation_notice_bar" />
+  <item type="id" name="operation_notice_close" />
+  <item type="id" name="home_offline_lines_toggle" />
+  <item type="id" name="gateway_hub_lines_summary" />
+  <item type="id" name="gateway_hub_refresh" />
   <item type="id" name="home_usb_state" />
   <item type="id" name="reader_usb_state" />
   <item type="id" name="storage_reset" />

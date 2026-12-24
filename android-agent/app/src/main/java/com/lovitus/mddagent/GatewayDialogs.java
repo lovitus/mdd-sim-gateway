@@ -2,22 +2,30 @@ package com.lovitus.mddagent;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.lovitus.mddagent.ui.common.DtmfKeypadDialog;
 import com.lovitus.mddagent.ui.common.ReplyLineRowView;
+import com.lovitus.mddagent.ui.common.StatusBadgeView;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
 
 import org.json.JSONArray;
@@ -32,6 +40,21 @@ import java.util.function.Consumer;
 final class GatewayDialogs {
     interface Host {
         AgentService service();
+        boolean isLoggedIn();
+        boolean isOnline();
+        boolean isAvailable();
+        JSONObject savedConfig();
+        JSONArray linesArray();
+        void populateLoginSection(LinearLayout container);
+        void onGatewayHubLoginDestroyed(boolean persistDraft);
+        long loginFormRevision();
+        void startAvailability();
+        void pauseAvailability();
+        void refreshGatewayStatus();
+        void openGatewayBrowser();
+        void signInAgain();
+        void logoutAccount();
+        void onGatewayHubDismissedByUser();
         void showError(String message);
         void showConfirm(String message, Runnable onConfirm);
         void startRemoteCall(JSONObject line, String mode, String number, JSONObject incoming);
@@ -53,6 +76,18 @@ final class GatewayDialogs {
     private long historyAccountEpoch;
     private BottomSheetDialog activeLineSheet;
 
+    private BottomSheetDialog activeGatewayHubSheet;
+    private LinearLayout gatewayHubBody;
+    private boolean gatewayHubBuiltLoggedIn;
+    private long gatewayHubLoginRev = -1L;
+    private StatusBadgeView hubModeBadge;
+    private TextView hubConnectionView;
+    private TextView hubServerView;
+    private TextView hubLinesSummaryView;
+    private MaterialSwitch hubAvailabilitySwitch;
+    private TextView hubAvailabilityStateView;
+    private boolean hubUpdatingAvailability;
+
     GatewayDialogs(Activity activity, Host host) {
         this.activity = activity;
         this.host = host;
@@ -62,6 +97,296 @@ final class GatewayDialogs {
         closeHistory();
         dismissLineSheet();
         dismissToneDialog();
+        dismissGatewayHub(false);
+    }
+
+    Dialog gatewayHubDialog() {
+        return activeGatewayHubSheet;
+    }
+
+    boolean isGatewayHubShowing() {
+        return activeGatewayHubSheet != null && activeGatewayHubSheet.isShowing();
+    }
+
+    void dismissGatewayHub(boolean userDismiss) {
+        BottomSheetDialog sheet = activeGatewayHubSheet;
+        if (sheet == null) return;
+        // Clean up synchronously before sheet.dismiss() because Android posts OnDismissListener
+        // asynchronously; clearing activeGatewayHubSheet makes the delayed callback a safe no-op.
+        cleanupGatewayHubState(sheet, !userDismiss);
+        if (sheet.isShowing()) {
+            sheet.dismiss();
+        }
+    }
+
+    void openGatewayHubSheet() {
+        if (activeGatewayHubSheet != null && activeGatewayHubSheet.isShowing()) {
+            updateGatewayHubSheet();
+            return;
+        }
+        dismissGatewayHub(false);
+
+        BottomSheetDialog sheet = new BottomSheetDialog(activity);
+        activeGatewayHubSheet = sheet;
+        if (sheet.getWindow() != null) {
+            sheet.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        int fullHeight = activity.getResources().getDisplayMetrics().heightPixels;
+        sheet.getBehavior().setPeekHeight(fullHeight);
+        sheet.getBehavior().setSkipCollapsed(true);
+        sheet.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
+        sheet.setOnShowListener(d -> {
+            sheet.getBehavior().setPeekHeight(fullHeight);
+            sheet.getBehavior().setSkipCollapsed(true);
+            sheet.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
+        });
+        sheet.setOnDismissListener(d -> cleanupGatewayHubState(sheet, false));
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(ThemeTokens.rounded(activity, ThemeTokens.bgCard(activity), 0, 20, 0));
+        root.setPadding(ThemeTokens.dp(activity, 14), ThemeTokens.dp(activity, 8),
+            ThemeTokens.dp(activity, 14), ThemeTokens.dp(activity, 14));
+
+        View handle = new View(activity);
+        handle.setBackground(ThemeTokens.rounded(activity, ThemeTokens.divider(activity), 0, 999, 0));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(
+            ThemeTokens.dp(activity, 36), ThemeTokens.dp(activity, 4));
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        handleLp.bottomMargin = ThemeTokens.dp(activity, 6);
+        root.addView(handle, handleLp);
+
+        LinearLayout header = ThemeTokens.horizontalRow(activity, 0, 6);
+        TextView title = ThemeTokens.text(activity, activity.getString(R.string.gateway_hub_title), 17.5f);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(-2, -2));
+
+        hubModeBadge = new StatusBadgeView(activity);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(-2, -2);
+        badgeLp.setMarginStart(ThemeTokens.dp(activity, 8));
+        header.addView(hubModeBadge, badgeLp);
+
+        header.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        ImageButton closeBtn = new ImageButton(activity);
+        closeBtn.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
+        closeBtn.setImageTintList(ColorStateList.valueOf(ThemeTokens.textSecondary(activity)));
+        closeBtn.setContentDescription(activity.getString(R.string.close));
+        closeBtn.setPadding(ThemeTokens.dp(activity, 8), ThemeTokens.dp(activity, 8),
+            ThemeTokens.dp(activity, 8), ThemeTokens.dp(activity, 8));
+        android.util.TypedValue ripple = new android.util.TypedValue();
+        activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true);
+        closeBtn.setBackgroundResource(ripple.resourceId);
+        closeBtn.setOnClickListener(v -> dismissGatewayHub(true));
+        header.addView(closeBtn, new LinearLayout.LayoutParams(
+            ThemeTokens.dp(activity, 40), ThemeTokens.dp(activity, 40)));
+        root.addView(header);
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setFillViewport(true);
+        gatewayHubBody = new LinearLayout(activity);
+        gatewayHubBody.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(gatewayHubBody, new ViewGroup.LayoutParams(-1, -2));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+
+        rebuildGatewayHubBody();
+        sheet.setContentView(root);
+        sheet.show();
+    }
+
+    void updateGatewayHubSheet() {
+        if (!isGatewayHubShowing() || gatewayHubBody == null) return;
+        boolean loggedIn = host.isLoggedIn();
+        if (loggedIn != gatewayHubBuiltLoggedIn) {
+            if (!gatewayHubBuiltLoggedIn) {
+                host.onGatewayHubLoginDestroyed(false);
+            }
+            rebuildGatewayHubBody();
+            return;
+        }
+        if (!loggedIn) {
+            if (host.loginFormRevision() != gatewayHubLoginRev) {
+                rebuildGatewayHubBody();
+            }
+            return;
+        }
+        bindLoggedInHubValues();
+    }
+
+    private void rebuildGatewayHubBody() {
+        if (gatewayHubBody == null) return;
+        gatewayHubBody.removeAllViews();
+        hubConnectionView = null;
+        hubServerView = null;
+        hubLinesSummaryView = null;
+        hubAvailabilitySwitch = null;
+        hubAvailabilityStateView = null;
+
+        boolean loggedIn = host.isLoggedIn();
+        gatewayHubBuiltLoggedIn = loggedIn;
+        gatewayHubLoginRev = host.loginFormRevision();
+
+        if (hubModeBadge != null) {
+            hubModeBadge.setBadge(
+                activity.getString(loggedIn ? R.string.mode_online_unified : R.string.mode_offline_local),
+                loggedIn ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.INFO
+            );
+        }
+
+        if (!loggedIn) {
+            TextView note = ThemeTokens.text(activity, activity.getString(R.string.gateway_hub_offline_note), 12f);
+            note.setTextColor(ThemeTokens.textSecondary(activity));
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+            nlp.bottomMargin = ThemeTokens.dp(activity, 6);
+            gatewayHubBody.addView(note, nlp);
+
+            LinearLayout loginBox = new LinearLayout(activity);
+            loginBox.setOrientation(LinearLayout.VERTICAL);
+            host.populateLoginSection(loginBox);
+            gatewayHubBody.addView(loginBox, new LinearLayout.LayoutParams(-1, -2));
+            return;
+        }
+
+        LinearLayout statusCard = ThemeTokens.card(activity,
+            ThemeTokens.bgElevated(activity), ThemeTokens.tonalTealStroke(activity), 14, 12, 12);
+
+        hubConnectionView = ThemeTokens.text(activity, "", 17f);
+        hubConnectionView.setId(R.id.home_connection_state);
+        hubConnectionView.setTypeface(null, Typeface.BOLD);
+        statusCard.addView(hubConnectionView);
+
+        hubServerView = ThemeTokens.text(activity, "", 12.5f);
+        hubServerView.setTextColor(ThemeTokens.textSecondary(activity));
+        statusCard.addView(hubServerView);
+
+        hubLinesSummaryView = ThemeTokens.text(activity, "", 13f);
+        hubLinesSummaryView.setId(R.id.gateway_hub_lines_summary);
+        hubLinesSummaryView.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-1, -2);
+        llp.topMargin = ThemeTokens.dp(activity, 4);
+        statusCard.addView(hubLinesSummaryView, llp);
+
+        View div = new View(activity);
+        div.setBackgroundColor(ThemeTokens.divider(activity));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, Math.max(1, ThemeTokens.dp(activity, 1)));
+        dlp.setMargins(0, ThemeTokens.dp(activity, 8), 0, ThemeTokens.dp(activity, 6));
+        statusCard.addView(div, dlp);
+
+        hubAvailabilitySwitch = new MaterialSwitch(activity);
+        hubAvailabilitySwitch.setId(R.id.home_availability_toggle);
+        hubAvailabilitySwitch.setText(R.string.stay_connected);
+        hubAvailabilitySwitch.setTextSize(14f);
+        hubAvailabilitySwitch.setMinHeight(ThemeTokens.dp(activity, 48));
+        hubAvailabilitySwitch.setOnCheckedChangeListener((v, checked) -> {
+            if (hubUpdatingAvailability || host.service() == null) return;
+            if (checked) host.startAvailability();
+            else host.pauseAvailability();
+            bindLoggedInHubValues();
+        });
+        statusCard.addView(hubAvailabilitySwitch, new LinearLayout.LayoutParams(-1, -2));
+
+        hubAvailabilityStateView = ThemeTokens.text(activity, "", 12.5f);
+        hubAvailabilityStateView.setId(R.id.home_availability_state);
+        statusCard.addView(hubAvailabilityStateView);
+        gatewayHubBody.addView(statusCard);
+
+        LinearLayout row1 = ThemeTokens.horizontalRow(activity, 0, 8);
+        MaterialButton refreshBtn = ThemeTokens.tonalButton(activity,
+            activity.getString(R.string.gateway_hub_reconnect_refresh), R.drawable.ic_mdd_refresh);
+        refreshBtn.setId(R.id.gateway_hub_refresh);
+        refreshBtn.setOnClickListener(v -> host.refreshGatewayStatus());
+        ThemeTokens.addWeighted(row1, refreshBtn, 0);
+
+        MaterialButton webUiBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.gateway));
+        webUiBtn.setOnClickListener(v -> host.openGatewayBrowser());
+        ThemeTokens.addWeighted(row1, webUiBtn, 8);
+        gatewayHubBody.addView(row1);
+
+        LinearLayout row2 = ThemeTokens.horizontalRow(activity, 0, 0);
+        MaterialButton signInBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.sign_in_again));
+        signInBtn.setOnClickListener(v -> host.signInAgain());
+        ThemeTokens.addWeighted(row2, signInBtn, 0);
+
+        MaterialButton logoutBtn = ThemeTokens.dangerButton(activity, activity.getString(R.string.logout), 0);
+        logoutBtn.setOnClickListener(v -> host.logoutAccount());
+        ThemeTokens.addWeighted(row2, logoutBtn, 8);
+        gatewayHubBody.addView(row2);
+
+        bindLoggedInHubValues();
+    }
+
+    private void bindLoggedInHubValues() {
+        if (hubConnectionView == null) return;
+        AgentService svc = host.service();
+        JSONObject cfg = host.savedConfig();
+        if (hubServerView != null) {
+            String srv = cfg == null ? "" : cfg.optString("server");
+            String tls = activity.getString(cfg == null || cfg.optString("pin").isEmpty()
+                ? R.string.tls_system : R.string.tls_pinned);
+            hubServerView.setText(srv.isEmpty() ? tls : (srv + " · " + tls));
+        }
+        if (hubAvailabilitySwitch != null) {
+            hubUpdatingAvailability = true;
+            hubAvailabilitySwitch.setChecked(host.isAvailable());
+            hubAvailabilitySwitch.setEnabled(svc != null && !svc.isIntentSaving() && cfg != null && !cfg.isNull("token"));
+            hubUpdatingAvailability = false;
+        }
+        if (svc == null) {
+            hubConnectionView.setText(R.string.local_service_connecting);
+            hubConnectionView.setTextColor(ThemeTokens.neutral(activity));
+            if (hubAvailabilityStateView != null) {
+                hubAvailabilityStateView.setText(R.string.not_available);
+                hubAvailabilityStateView.setTextColor(ThemeTokens.neutral(activity));
+            }
+            if (hubLinesSummaryView != null) {
+                hubLinesSummaryView.setText(R.string.not_available);
+                hubLinesSummaryView.setTextColor(ThemeTokens.neutral(activity));
+            }
+            return;
+        }
+        hubConnectionView.setText(svc.connectionText(activity));
+        hubConnectionView.setTextColor(host.isOnline() ? ThemeTokens.ok(activity)
+            : host.isAvailable() ? ThemeTokens.warning(activity) : ThemeTokens.neutral(activity));
+        if (hubAvailabilityStateView != null) {
+            hubAvailabilityStateView.setText(activity.getString(R.string.home_availability_status,
+                activity.getString(host.isAvailable() ? R.string.availability_on : R.string.paused)));
+            hubAvailabilityStateView.setTextColor(host.isAvailable() ? ThemeTokens.ok(activity) : ThemeTokens.neutral(activity));
+        }
+        if (hubLinesSummaryView != null) {
+            int[] counts = UiLabels.countRemoteLineReadiness(host.linesArray(), host.isOnline());
+            int ready = counts != null && counts.length > 0 ? counts[0] : 0;
+            int attached = counts != null && counts.length > 1 ? counts[1] : 0;
+            int total = counts != null && counts.length > 2 ? counts[2] : 0;
+            int offline = Math.max(0, total - attached);
+            if (offline > 0) {
+                hubLinesSummaryView.setText(activity.getString(
+                    R.string.gateway_hub_lines_summary_offline, ready, attached, offline));
+            } else {
+                hubLinesSummaryView.setText(activity.getString(
+                    R.string.gateway_hub_lines_summary, ready, attached));
+            }
+            hubLinesSummaryView.setTextColor(host.isOnline() && ready > 0
+                ? ThemeTokens.ok(activity) : ThemeTokens.textSecondary(activity));
+        }
+    }
+
+    private void cleanupGatewayHubState(BottomSheetDialog sheet, boolean suppressed) {
+        if (activeGatewayHubSheet != sheet) return;
+        boolean wasLoggedOut = !gatewayHubBuiltLoggedIn;
+        activeGatewayHubSheet = null;
+        gatewayHubBody = null;
+        hubModeBadge = null;
+        hubConnectionView = null;
+        hubServerView = null;
+        hubLinesSummaryView = null;
+        hubAvailabilitySwitch = null;
+        hubAvailabilityStateView = null;
+        if (wasLoggedOut) {
+            host.onGatewayHubLoginDestroyed(!suppressed);
+        }
+        if (!suppressed) {
+            host.onGatewayHubDismissedByUser();
+        }
     }
 
     void checkAccountEpoch(AgentService service) {

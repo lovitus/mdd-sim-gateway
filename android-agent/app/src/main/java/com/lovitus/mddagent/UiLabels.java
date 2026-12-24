@@ -1,6 +1,7 @@
 package com.lovitus.mddagent;
 
 import android.content.Context;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -13,14 +14,83 @@ public final class UiLabels {
     private static final Pattern OTP_SUFFIX = Pattern.compile(
         "(?i)(?<![0-9+-])([0-9]{4,8})(?![0-9-])[^\\n]{0,20}(?:验证码|校验码|动态码|确认码|安全码|is\\s+your\\s+[a-z0-9 _-]{0,24}(?:code|otp|passcode)|for\\s+verification)");
     private UiLabels(){}
+    private static boolean hasFactCode(JSONArray facts,String target){
+        if(facts==null||target==null)return false;
+        for(int i=0;i<facts.length();i++){
+            JSONObject fact=facts.optJSONObject(i);
+            if(fact!=null&&target.equals(fact.optString("code")))return true;
+        }
+        return false;
+    }
+    private static boolean hasAnyFactCode(JSONArray facts,String... targets){
+        if(facts==null||targets==null)return false;
+        for(int i=0;i<facts.length();i++){
+            JSONObject fact=facts.optJSONObject(i);
+            if(fact==null)continue;
+            String code=fact.optString("code");
+            for(String target:targets){
+                if(target.equals(code))return true;
+            }
+        }
+        return false;
+    }
+    public static boolean isDetachedOfflineLine(JSONObject line){
+        if(line==null||line.optBoolean("is_local"))return false;
+        if(!Json.object(line,"active").optString("call_id").isEmpty())return false;
+        if(!Json.object(line,"incoming").optString("call_id").isEmpty())return false;
+        JSONObject cellIncoming=line.optJSONObject("cellular_incoming");
+        if(cellIncoming!=null&&(cellIncoming.optBoolean("actionable")
+            ||!cellIncoming.optString("incoming_event_id").isEmpty()
+            ||!cellIncoming.optString("call_id").isEmpty()))return false;
+        JSONObject ops=line.optJSONObject("operations");
+        if(ops==null)return false;
+        int present=0;
+        for(String key:new String[]{"vowifi_call","cellular_call","vowifi_sms","cellular_sms"}){
+            JSONObject op=ops.optJSONObject(key);
+            if(op==null)continue;
+            present++;
+            if(op.optBoolean("ready"))return false;
+            JSONArray facts=Json.array(op,"facts");
+            if(!hasAnyFactCode(facts,"card_not_present","hardware_not_found","agent_target_not_found"))return false;
+        }
+        return present>0;
+    }
+    public static boolean isCellularNotApplicable(JSONObject line){
+        if(line==null)return false;
+        if(line.optBoolean("is_local"))return true;
+        JSONObject ops=Json.object(line,"operations");
+        JSONObject cellCall=ops.optJSONObject("cellular_call");
+        JSONObject cellSms=ops.optJSONObject("cellular_sms");
+        JSONArray cellCallFacts=cellCall==null?new JSONArray():Json.array(cellCall,"facts");
+        JSONArray cellSmsFacts=cellSms==null?new JSONArray():Json.array(cellSms,"facts");
+        if(hasFactCode(cellCallFacts,"cellular_not_applicable")||hasFactCode(cellSmsFacts,"cellular_not_applicable"))return true;
+        if(cellCall==null||cellCall.optBoolean("ready"))return false;
+        if(cellSms!=null&&cellSms.optBoolean("ready"))return false;
+        JSONObject cellData=ops.optJSONObject("cellular_data");
+        if(cellData!=null&&(cellData.optBoolean("ready")||hasFactCode(Json.array(cellData,"facts"),"cellular_data_guarded")))return false;
+        if(hasAnyFactCode(cellCallFacts,"cellular_voice_ready","pin_not_required","pin_required","puk_required","other_lock"))return false;
+        if(hasAnyFactCode(cellSmsFacts,"cellular_sms_ready","smsc_ready","pin_not_required","pin_required","puk_required","other_lock"))return false;
+        if(!hasFactCode(cellCallFacts,"cellular_voice_unavailable")||!hasFactCode(cellCallFacts,"hardware_ready"))return false;
+        JSONObject wifiCall=ops.optJSONObject("vowifi_call");
+        JSONObject wifiSms=ops.optJSONObject("vowifi_sms");
+        boolean wifiReadyOrPresent=(wifiCall!=null&&(wifiCall.optBoolean("ready")
+            ||hasAnyFactCode(Json.array(wifiCall,"facts"),"card_present","card_route_current")))
+            ||(wifiSms!=null&&(wifiSms.optBoolean("ready")
+            ||hasAnyFactCode(Json.array(wifiSms,"facts"),"card_present","card_route_current")));
+        return wifiReadyOrPresent;
+    }
     public static int routeState(JSONObject line,String mode,boolean sms,boolean online){
         if(!online)return R.string.route_offline;
+        if(line==null)return R.string.route_unknown;
         if(!line.optBoolean("enabled"))return R.string.route_disabled;
+        if("cellular".equals(mode)&&line.optBoolean("is_local"))return R.string.route_disabled;
         JSONObject readiness=Json.object(Json.object(line,"operations"),mode+(sms?"_sms":"_call"));
-        if(!sms&&mode.equals("vowifi")&&!Json.object(line,"active").optString("call_id").isEmpty())return R.string.route_busy;
+        if(!sms&&"vowifi".equals(mode)&&!Json.object(line,"active").optString("call_id").isEmpty())return R.string.route_busy;
         if(!readiness.has("ready"))return R.string.route_unknown;
         if(readiness.optBoolean("ready"))return R.string.route_ready;
-        org.json.JSONArray facts=Json.array(readiness,"facts");
+        JSONArray facts=Json.array(readiness,"facts");
+        if("cellular".equals(mode)&&hasFactCode(facts,"cellular_not_applicable"))return R.string.route_disabled;
+        if(hasAnyFactCode(facts,"card_not_present","hardware_not_found","agent_target_not_found"))return R.string.route_offline;
         for(int i=0;i<facts.length();i++){
             JSONObject fact=facts.optJSONObject(i);if(fact==null)continue;
             String code=fact.optString("code");
@@ -28,6 +98,25 @@ public final class UiLabels {
             if(code.equals("opening_swu")||code.equals("registering"))return R.string.route_connecting;
         }
         return R.string.route_unavailable;
+    }
+    public static int[] countRemoteLineReadiness(JSONArray lines,boolean online){
+        int totalCount=lines==null?0:lines.length();
+        int readyCount=0;
+        int attachedCount=0;
+        if(lines!=null){
+            for(int i=0;i<lines.length();i++){
+                JSONObject line=lines.optJSONObject(i);
+                if(line==null)continue;
+                boolean ready=routeState(line,"vowifi",false,online)==R.string.route_ready
+                    ||routeState(line,"cellular",false,online)==R.string.route_ready
+                    ||routeState(line,"vowifi",true,online)==R.string.route_ready
+                    ||routeState(line,"cellular",true,online)==R.string.route_ready;
+                if(ready)readyCount++;
+                if(line.optBoolean("enabled")&&!isDetachedOfflineLine(line))attachedCount++;
+            }
+        }
+        attachedCount=Math.max(attachedCount,readyCount);
+        return new int[]{readyCount,attachedCount,totalCount};
     }
     public static int routeColor(int state){
         if(state==R.string.route_ready)return 0xff137333;

@@ -372,13 +372,14 @@ public final class LineRouteSelectorHelper {
                     boolean rowVoiceReady = rowImsReg && lvState.voiceAvailable;
                     boolean rowSmsReady = rowImsReg && lvState.messagingAvailable;
                     boolean localReady = smsMode ? rowSmsReady : rowVoiceReady;
+                    JSONObject cellularNa = new JSONObject()
+                        .put("ready", false)
+                        .put("facts", new JSONArray().put(new JSONObject().put("code", "cellular_not_applicable")));
                     JSONObject ops = new JSONObject()
                         .put("vowifi_sms", new JSONObject().put("ready", rowSmsReady))
-                        .put("cellular_sms", new JSONObject().put("ready", false));
-                    if (!smsMode) {
-                        ops.put("vowifi_call", new JSONObject().put("ready", rowVoiceReady))
-                            .put("cellular_call", new JSONObject().put("ready", false));
-                    }
+                        .put("cellular_sms", new JSONObject(cellularNa.toString()))
+                        .put("vowifi_call", new JSONObject().put("ready", rowVoiceReady))
+                        .put("cellular_call", new JSONObject(cellularNa.toString()));
                     String baseName = c.getString(smsMode ? R.string.local_vowifi_sms_label : R.string.local_vowifi_label);
                     String rowName = localReaders.size() > 1 ? (baseName + " · " + lr.label) : baseName;
                     JSONObject localLine = new JSONObject()

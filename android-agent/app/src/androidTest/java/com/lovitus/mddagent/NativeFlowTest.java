@@ -40,7 +40,7 @@ public class NativeFlowTest {
             try(ActivityScenario<MainActivity> scene=ActivityScenario.launch(MainActivity.class)){
                 try {
                 assertTrue(linked.await(10,TimeUnit.SECONDS));
-                awaitView(scene,R.id.home_availability_toggle);capture(context,"home");
+                awaitView(scene,R.id.home_line_state);awaitView(scene,R.id.gateway_status);capture(context,"home");
                 awaitView(scene,R.id.tab_calls);scene.onActivity(a->a.findViewById(R.id.tab_calls).performClick());awaitView(scene,R.id.dial_number);
                 awaitView(scene,R.id.call_dial);
                 scene.onActivity(a->{View action=a.findViewById(R.id.call_dial);android.graphics.Rect visible=new android.graphics.Rect();assertTrue(action.getGlobalVisibleRect(visible));assertTrue("Primary call action must fit the first viewport",visible.height()>=action.getHeight());});

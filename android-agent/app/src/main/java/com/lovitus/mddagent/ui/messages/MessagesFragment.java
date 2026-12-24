@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
@@ -23,6 +24,10 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
+import androidx.recyclerview.widget.DiffUtil;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.SimpleItemAnimator;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
@@ -42,14 +47,19 @@ import org.json.JSONObject;
 
 import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
 
 /** Unified Messaging Inbox & Composer for Remote VoWiFi/Cellular SMS and Local VoWiFi SIP SMS. */
 public final class MessagesFragment extends Fragment {
+    private static final int MAX_RECENT_COMPOSE_MESSAGES = 25;
+
     private FragmentMessagesBinding binding;
     private AppBridge bridge;
 
@@ -63,7 +73,8 @@ public final class MessagesFragment extends Fragment {
     private EditText inboxSearch;
     private TextView inboxStatus;
     private MaterialButton markAllReadBtn;
-    private LinearLayout inboxItems;
+    private TextView emptyInboxText;
+    private ConversationAdapter inboxAdapter;
 
     private JSONArray conversations = new JSONArray();
     private String inboxSnapshotKey = "";
@@ -71,6 +82,8 @@ public final class MessagesFragment extends Fragment {
     private boolean inboxLoading;
     private long inboxAccount = -1;
     private long inboxVersion;
+    private long inboxDataVersion;
+    private String lastInboxRenderSig = "";
     private String messageViewKey = "";
     private String messageOperationView = "";
     private String builtModeKey = "";
@@ -102,6 +115,9 @@ public final class MessagesFragment extends Fragment {
     public void onDestroyView() {
         captureDraft();
         super.onDestroyView();
+        if (binding != null) {
+            binding.messageConversationList.setAdapter(null);
+        }
         binding = null;
         lineSelector = null;
         localUnreadyNoticeCard = null;
@@ -112,7 +128,9 @@ public final class MessagesFragment extends Fragment {
         inboxSearch = null;
         inboxStatus = null;
         markAllReadBtn = null;
-        inboxItems = null;
+        emptyInboxText = null;
+        inboxAdapter = null;
+        lastInboxRenderSig = "";
     }
 
     public void captureDraft() {
@@ -141,9 +159,12 @@ public final class MessagesFragment extends Fragment {
     private void rebuild() {
         if (binding == null || bridge == null || getContext() == null) return;
         Context c = getContext();
-        LinearLayout content = binding.messagesContent;
         LinearLayout primaryBar = bridge.primaryBar();
-        content.removeAllViews();
+        binding.messagesModeBar.removeAllViews();
+        binding.messagesInboxHeader.removeAllViews();
+        binding.messagesInboxEmpty.removeAllViews();
+        binding.messagesComposeContent.removeAllViews();
+        binding.messageConversationList.setAdapter(null);
         if (primaryBar != null) {
             primaryBar.removeAllViews();
             primaryBar.setVisibility(View.GONE);
@@ -157,10 +178,12 @@ public final class MessagesFragment extends Fragment {
         inboxSearch = null;
         inboxStatus = null;
         markAllReadBtn = null;
-        inboxItems = null;
+        emptyInboxText = null;
+        inboxAdapter = null;
         messageViewKey = "";
         messageOperationView = "";
         inboxSnapshotKey = "";
+        lastInboxRenderSig = "";
         inboxLoading = false;
 
         boolean composing = bridge.isComposingMessage();
@@ -187,7 +210,7 @@ public final class MessagesFragment extends Fragment {
         views.check(composing ? R.id.message_compose : R.id.message_inbox);
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(-1, -2);
         vlp.bottomMargin = ThemeTokens.dp(c, 10);
-        content.addView(views, vlp);
+        binding.messagesModeBar.addView(views, vlp);
         views.addOnButtonCheckedListener((group, id, checked) -> {
             if (checked) {
                 captureDraft();
@@ -197,14 +220,18 @@ public final class MessagesFragment extends Fragment {
         });
 
         if (!composing) {
-            buildInbox(c, content);
+            binding.messagesInboxPane.setVisibility(View.VISIBLE);
+            binding.messagesComposeScroll.setVisibility(View.GONE);
+            buildInbox(c, binding.messagesInboxHeader);
         } else {
-            buildCompose(c, content, primaryBar);
+            binding.messagesInboxPane.setVisibility(View.GONE);
+            binding.messagesComposeScroll.setVisibility(View.VISIBLE);
+            buildCompose(c, binding.messagesComposeContent, primaryBar);
         }
         bindDynamicValues();
     }
 
-    private void buildInbox(Context c, LinearLayout content) {
+    private void buildInbox(Context c, LinearLayout header) {
         LinearLayout searchBar = new LinearLayout(c);
         searchBar.setGravity(Gravity.CENTER_VERTICAL);
         searchBar.setBackground(ThemeTokens.rounded(c, ThemeTokens.bgCard(c), ThemeTokens.strokeCard(c), 999, 1));
@@ -232,7 +259,7 @@ public final class MessagesFragment extends Fragment {
         searchBar.addView(refresh, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 44), ThemeTokens.dp(c, 44)));
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(-1, -2);
         sblp.bottomMargin = ThemeTokens.dp(c, 6);
-        content.addView(searchBar, sblp);
+        header.addView(searchBar, sblp);
 
         LinearLayout statusRow = ThemeTokens.horizontalRow(c, 0, 6);
         inboxStatus = ThemeTokens.text(c, "", 12f);
@@ -243,22 +270,43 @@ public final class MessagesFragment extends Fragment {
         markAllReadBtn = ThemeTokens.chip(c, 0, getString(R.string.mark_all_read),
             ThemeTokens.error(c), ThemeTokens.errorBg(c), ThemeTokens.errorStroke(c), () -> {
                 bridge.markAllSmsRead();
+                inboxDataVersion++;
                 renderInbox();
             });
         markAllReadBtn.setId(R.id.message_mark_all_read);
         markAllReadBtn.setVisibility(View.GONE);
         statusRow.addView(markAllReadBtn);
-        content.addView(statusRow);
+        header.addView(statusRow);
 
         messageOperations = new LinearLayout(c);
         messageOperations.setId(R.id.message_operations);
         messageOperations.setOrientation(LinearLayout.VERTICAL);
-        content.addView(messageOperations);
+        header.addView(messageOperations);
 
-        inboxItems = new LinearLayout(c);
-        inboxItems.setId(R.id.message_conversation_list);
-        inboxItems.setOrientation(LinearLayout.VERTICAL);
-        content.addView(inboxItems);
+        RecyclerView rv = binding.messageConversationList;
+        if (rv.getLayoutManager() == null) {
+            rv.setLayoutManager(new LinearLayoutManager(c));
+        }
+        rv.setItemViewCacheSize(12);
+        if (rv.getItemAnimator() instanceof SimpleItemAnimator) {
+            ((SimpleItemAnimator) rv.getItemAnimator()).setSupportsChangeAnimations(false);
+        }
+        inboxAdapter = new ConversationAdapter(item -> {
+            if (!isAdded() || bridge == null || getContext() == null) return;
+            if (item.isLocal) {
+                openLocalThreadDialog(getContext(), item.peer, item.localItems);
+            } else {
+                bridge.openConversationThreadDialog(item.lineId, item.transport, item.peer, item.peer);
+            }
+        });
+        rv.setAdapter(inboxAdapter);
+
+        LinearLayout emptyCard = ThemeTokens.surfaceCard(c);
+        emptyInboxText = ThemeTokens.text(c, "", 13.5f);
+        emptyInboxText.setTextColor(ThemeTokens.textSecondary(c));
+        emptyCard.addView(emptyInboxText);
+        binding.messagesInboxEmpty.addView(emptyCard);
+        binding.messagesInboxEmpty.setVisibility(View.GONE);
 
         inboxSearch.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -496,13 +544,26 @@ public final class MessagesFragment extends Fragment {
         String scope = privateState.optString("account_scope");
         if (privateState.optString("token").isEmpty()
                 || !privateState.optString("server").equals(bridge.savedConfig().optString("server"))) {
-            container.removeAllViews();
+            if (container.getChildCount() > 0) container.removeAllViews();
             messageOperationView = "";
             return;
         }
-        JSONArray operations = privateState == null ? null : privateState.optJSONArray("message_operations");
+        JSONArray operations = privateState.optJSONArray("message_operations");
         if (operations == null) operations = new JSONArray();
-        String sig = scope + "|" + operations + "|" + service.canQueryMessages() + "|" + composingMode;
+        StringBuilder sigBuf = new StringBuilder();
+        sigBuf.append(scope).append('|').append(service.canQueryMessages())
+            .append('|').append(composingMode).append('|').append(operations.length());
+        for (int i = operations.length() - 1; i >= 0; i--) {
+            JSONObject rec = operations.optJSONObject(i);
+            if (rec == null || !scope.equals(rec.optString("scope"))) continue;
+            if (!composingMode && MessageJournal.resolved(rec)) continue;
+            String opId = rec.optString("operation_id");
+            sigBuf.append(';').append(opId)
+                .append(':').append(rec.optString("state"))
+                .append(':').append(rec.optString("submission_state"))
+                .append(':').append(service.messageChecking(scope, opId));
+        }
+        String sig = sigBuf.toString();
         if (sig.equals(messageOperationView)) return;
         messageOperationView = sig;
         container.removeAllViews();
@@ -533,11 +594,12 @@ public final class MessagesFragment extends Fragment {
     }
 
     private void loadInbox(boolean manual) {
-        if (inboxItems == null || bridge == null) return;
+        if (inboxAdapter == null || bridge == null) return;
         long account = bridge.accountEpoch();
         if (inboxAccount != account) {
             inboxAccount = account;
             inboxVersion++;
+            inboxDataVersion++;
             inboxLoading = false;
             conversations = new JSONArray();
             inboxSnapshotKey = "";
@@ -548,68 +610,97 @@ public final class MessagesFragment extends Fragment {
             return;
         }
         JSONArray msgs = bridge.snapshotJson().optJSONArray("messages");
-        String key = msgs == null ? "" : msgs.toString();
+        String key = messageArrayFingerprint(msgs);
         if (inboxLoading || (!manual && key.equals(inboxSnapshotKey))) return;
         inboxSnapshotKey = key;
         inboxLoading = true;
         inboxFailure = "";
         final long ver = ++inboxVersion;
-        if (inboxStatus != null) {
+        if (inboxStatus != null && getContext() != null) {
             inboxStatus.setText(R.string.reading_conversations);
-            inboxStatus.setTextColor(ThemeTokens.neutral(requireContext()));
+            inboxStatus.setTextColor(ThemeTokens.neutral(getContext()));
         }
         bridge.loadRemoteConversations(rows -> {
             if (!isAdded() || ver != inboxVersion || account != bridge.accountEpoch()) return;
             inboxLoading = false;
-            conversations = rows;
+            conversations = rows == null ? new JSONArray() : rows;
+            inboxDataVersion++;
             renderInbox();
         }, failure -> {
             if (!isAdded() || ver != inboxVersion || account != bridge.accountEpoch()) return;
             inboxLoading = false;
-            inboxFailure = failure;
-            if (inboxStatus != null) {
-                inboxStatus.setText(failure);
-                inboxStatus.setTextColor(ThemeTokens.error(requireContext()));
+            inboxFailure = failure == null ? "" : failure;
+            inboxDataVersion++;
+            if (inboxStatus != null && getContext() != null) {
+                inboxStatus.setText(inboxFailure);
+                inboxStatus.setTextColor(ThemeTokens.error(getContext()));
             }
+            renderInbox();
         });
     }
 
     private void renderInbox() {
-        if (inboxItems == null || bridge == null || getContext() == null) return;
+        if (inboxAdapter == null || binding == null || bridge == null || getContext() == null) return;
         Context c = getContext();
-        inboxItems.removeAllViews();
         String query = inboxSearch == null ? "" : inboxSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
-        final class ThreadEntry {
-            final long timestampMs;
-            final View view;
-            ThreadEntry(long timestampMs, View view) {
-                this.timestampMs = timestampMs;
-                this.view = view;
-            }
-        }
-        List<ThreadEntry> entries = new ArrayList<>();
 
-        // 1. Local VoWiFi SMS threads
         LocalVowifiController lv = bridge.localVowifi();
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
-        if (lvState != null && !lvState.smsMessages.isEmpty()) {
+        int localSize = (lvState == null || lvState.smsMessages == null) ? 0 : lvState.smsMessages.size();
+        String localSig = localMessagesFingerprint(lvState == null ? null : lvState.smsMessages);
+        JSONArray lines = bridge.linesArray();
+        String sig = inboxVersion + "|" + inboxDataVersion + "|" + inboxLoading
+            + "|" + conversations.length()
+            + "|" + localSig
+            + "|" + bridge.unreadSmsCount()
+            + "|" + query
+            + "|" + bridge.isOnline()
+            + "|" + inboxFailure
+            + "|" + linesFingerprint(lines)
+            + "|" + bridge.accountEpoch();
+        if (sig.equals(lastInboxRenderSig)) return;
+        lastInboxRenderSig = sig;
+
+        List<ConversationItem> entries = new ArrayList<>();
+
+        // 1. Local VoWiFi SMS threads
+        if (localSize > 0) {
             Map<String, List<LocalVowifiController.LocalSmsRecord>> byPeer = new LinkedHashMap<>();
             for (LocalVowifiController.LocalSmsRecord r : lvState.smsMessages) {
                 byPeer.computeIfAbsent(r.peer, k -> new ArrayList<>()).add(r);
             }
+            String localChip = getString(R.string.local_vowifi_sms_label);
+            DateFormat shortTime = DateFormat.getTimeInstance(DateFormat.SHORT);
             for (Map.Entry<String, List<LocalVowifiController.LocalSmsRecord>> entry : byPeer.entrySet()) {
                 String peer = entry.getKey();
                 List<LocalVowifiController.LocalSmsRecord> list = entry.getValue();
                 list.sort((a, b) -> Long.compare(b.observedAtMs, a.observedAtMs));
                 LocalVowifiController.LocalSmsRecord last = list.get(0);
-                if (!(peer + " " + last.body + " local vowifi").toLowerCase(Locale.ROOT).contains(query)) continue;
+                if (!query.isEmpty() && !(peer + " " + last.body + " local vowifi").toLowerCase(Locale.ROOT).contains(query)) {
+                    continue;
+                }
                 int localUnread = bridge.unreadSmsCountForLocalThread(peer);
-                entries.add(new ThreadEntry(
+                String timeLabel = shortTime.format(new Date(last.observedAtMs));
+                String timeCount = timeLabel + " · "
+                    + getResources().getQuantityString(R.plurals.history_event_count, list.size(), list.size());
+                String unreadDesc = localUnread > 0 ? getString(R.string.unread_badge_label, localUnread) : "";
+                entries.add(new ConversationItem(
+                    "local:" + peer,
+                    true,
+                    peer,
+                    "",
+                    "vowifi",
+                    avatarText(peer),
+                    peer.isEmpty() ? getString(R.string.number_unavailable) : peer,
+                    timeCount,
+                    last.body,
+                    localChip,
+                    list.size(),
+                    localUnread,
+                    unreadDesc,
                     last.observedAtMs,
-                    buildConversationCard(c, peer, last.body,
-                        DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(last.observedAtMs)),
-                        list.size(), localUnread, getString(R.string.local_vowifi_sms_label),
-                        () -> openLocalThreadDialog(c, peer, list))));
+                    list
+                ));
             }
         }
 
@@ -619,36 +710,50 @@ public final class MessagesFragment extends Fragment {
             if (conv == null) continue;
             JSONObject last = conv.optJSONObject("last");
             if (last == null) last = new JSONObject();
-            JSONObject line = bridge.messageLine(conv.optString("line_id"));
+            String lineId = conv.optString("line_id");
+            String transport = conv.optString("transport");
+            JSONObject line = bridge.messageLine(lineId);
             String peer = conv.optString("peer");
             String body = last.optString("body");
             String card = line.optString("card_id");
-            if (!(peer + " " + body + " " + UiLabels.line(c, line) + " " + card).toLowerCase(Locale.ROOT).contains(query)) continue;
+            if (!query.isEmpty()
+                    && !(peer + " " + body + " " + UiLabels.line(c, line) + " " + card).toLowerCase(Locale.ROOT).contains(query)) {
+                continue;
+            }
 
             String lineName = line.optString("name", line.optString("id"));
             if (lineName.isEmpty()) lineName = line.optString("id");
             String chipStr = lineName + (card.isEmpty() ? "" : " · " + UiLabels.middleIccid(card))
-                + " · " + UiLabels.transport(c, conv.optString("transport"));
-            final String lineId = conv.optString("line_id");
-            final String transport = conv.optString("transport");
+                + " · " + UiLabels.transport(c, transport);
             long ts = UiLabels.parseTimestampMs(last.optString("received_at",
                 last.optString("observed_at", last.optString("created_at"))));
             int remoteUnread = bridge.unreadSmsCountForRemoteThread(lineId, transport, peer);
-            entries.add(new ThreadEntry(
+            int count = conv.optInt("count");
+            String timeCount = UiLabels.messageTime(c, last) + " · "
+                + getResources().getQuantityString(R.plurals.history_event_count, count, count);
+            String preview = body.isEmpty() ? UiLabels.messageEvent(c, last) : body;
+            String unreadDesc = remoteUnread > 0 ? getString(R.string.unread_badge_label, remoteUnread) : "";
+            entries.add(new ConversationItem(
+                "remote:" + lineId + "|" + transport + "|" + peer,
+                false,
+                peer,
+                lineId,
+                transport,
+                avatarText(peer),
+                peer.isEmpty() ? getString(R.string.number_unavailable) : peer,
+                timeCount,
+                preview,
+                chipStr,
+                count,
+                remoteUnread,
+                unreadDesc,
                 ts,
-                buildConversationCard(c, peer,
-                    body.isEmpty() ? UiLabels.messageEvent(c, last) : body,
-                    UiLabels.messageTime(c, last),
-                    conv.optInt("count"),
-                    remoteUnread,
-                    chipStr,
-                    () -> bridge.openConversationThreadDialog(lineId, transport, peer, peer))));
+                Collections.emptyList()
+            ));
         }
 
         entries.sort((a, b) -> Long.compare(b.timestampMs, a.timestampMs));
-        for (ThreadEntry te : entries) {
-            inboxItems.addView(te.view);
-        }
+        inboxAdapter.submitItems(entries);
         int visible = entries.size();
 
         if (markAllReadBtn != null) {
@@ -656,7 +761,10 @@ public final class MessagesFragment extends Fragment {
         }
 
         if (inboxStatus != null) {
-            if (!bridge.isOnline() && visible == 0) {
+            if (inboxLoading && visible == 0) {
+                inboxStatus.setText(R.string.reading_conversations);
+                inboxStatus.setTextColor(ThemeTokens.neutral(c));
+            } else if (!bridge.isOnline() && visible == 0) {
                 inboxStatus.setText(R.string.directory_offline);
                 inboxStatus.setTextColor(ThemeTokens.warning(c));
             } else if (!inboxFailure.isEmpty()) {
@@ -668,96 +776,26 @@ public final class MessagesFragment extends Fragment {
             }
         }
 
-        if (visible == 0) {
-            LinearLayout emptyCard = ThemeTokens.surfaceCard(c);
-            TextView emptyText = ThemeTokens.text(c, getString(R.string.no_conversations), 13.5f);
-            emptyText.setTextColor(ThemeTokens.textSecondary(c));
-            emptyCard.addView(emptyText);
-            inboxItems.addView(emptyCard);
+        if (emptyInboxText != null) {
+            if (visible == 0) {
+                emptyInboxText.setText(R.string.no_conversations);
+                binding.messagesInboxEmpty.setVisibility(View.VISIBLE);
+            } else {
+                emptyInboxText.setText("");
+                binding.messagesInboxEmpty.setVisibility(View.GONE);
+            }
         }
     }
 
-    private View buildConversationCard(Context c, String peer, String previewBody, String timeLabel,
-                                       int count, int unreadCount, String chipStr, Runnable onClick) {
-        LinearLayout cardRow = ThemeTokens.card(c, ThemeTokens.bgCard(c),
-            unreadCount > 0 ? ThemeTokens.errorStroke(c) : ThemeTokens.strokeCard(c), 12, 11, 8);
-        LinearLayout outer = new LinearLayout(c);
-        outer.setOrientation(LinearLayout.HORIZONTAL);
-        outer.setGravity(Gravity.TOP);
-
-        TextView avatar = new TextView(c);
-        String digits = peer.replaceAll("[^0-9A-Za-z]", "");
-        avatar.setText(digits.isEmpty() ? "#" : digits.substring(Math.max(0, digits.length() - 2)));
-        avatar.setTextSize(13f);
-        avatar.setTypeface(null, Typeface.BOLD);
-        avatar.setTextColor(ThemeTokens.tonalTealText(c));
-        avatar.setGravity(Gravity.CENTER);
-        avatar.setBackground(ThemeTokens.rounded(c, ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), 999, 1));
-        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(ThemeTokens.dp(c, 40), ThemeTokens.dp(c, 40));
-        avLp.setMarginEnd(ThemeTokens.dp(c, 10));
-        avLp.topMargin = ThemeTokens.dp(c, 2);
-        outer.addView(avatar, avLp);
-
-        LinearLayout stack = new LinearLayout(c);
-        stack.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout top = ThemeTokens.horizontalRow(c, 0, 0);
-        TextView title = ThemeTokens.text(c, peer.isEmpty() ? getString(R.string.number_unavailable) : peer, 15.5f);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setSingleLine(true);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-
-        TextView at = ThemeTokens.text(c,
-            timeLabel + " · " + getResources().getQuantityString(R.plurals.history_event_count, count, count), 11f);
-        at.setTextColor(ThemeTokens.textSecondary(c));
-        at.setSingleLine(true);
-        top.addView(at, new LinearLayout.LayoutParams(-2, -2));
-        if (unreadCount > 0) {
-            TextView unreadPill = new TextView(c);
-            unreadPill.setText(String.valueOf(Math.min(unreadCount, 99)));
-            unreadPill.setTextSize(11f);
-            unreadPill.setTypeface(null, Typeface.BOLD);
-            unreadPill.setTextColor(0xFFFFFFFF);
-            unreadPill.setGravity(Gravity.CENTER);
-            unreadPill.setContentDescription(getString(R.string.unread_badge_label, unreadCount));
-            unreadPill.setBackground(ThemeTokens.rounded(c, 0xFFB3261E, 0xFFB3261E, 999, 0));
-            unreadPill.setPadding(ThemeTokens.dp(c, 7), ThemeTokens.dp(c, 1), ThemeTokens.dp(c, 7), ThemeTokens.dp(c, 1));
-            unreadPill.setMinWidth(ThemeTokens.dp(c, 20));
-            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-2, -2);
-            ulp.setMarginStart(ThemeTokens.dp(c, 6));
-            top.addView(unreadPill, ulp);
-        }
-        stack.addView(top);
-
-        TextView preview = ThemeTokens.text(c, previewBody, 14f);
-        preview.setMaxLines(2);
-        preview.setEllipsize(TextUtils.TruncateAt.END);
-        preview.setTextColor(ThemeTokens.textPrimary(c));
-        if (unreadCount > 0) preview.setTypeface(null, Typeface.BOLD);
-        stack.addView(preview);
-
-        TextView chip = ThemeTokens.text(c, chipStr, 11f);
-        chip.setTextColor(ThemeTokens.tonalTealText(c));
-        chip.setMaxLines(2);
-        chip.setEllipsize(TextUtils.TruncateAt.END);
-        chip.setBackground(ThemeTokens.rounded(c, ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), 10, 1));
-        chip.setPadding(ThemeTokens.dp(c, 8), ThemeTokens.dp(c, 3), ThemeTokens.dp(c, 8), ThemeTokens.dp(c, 3));
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
-        clp.topMargin = ThemeTokens.dp(c, 4);
-        stack.addView(chip, clp);
-
-        outer.addView(stack, new LinearLayout.LayoutParams(0, -2, 1));
-        cardRow.addView(outer);
-        cardRow.setClickable(true);
-        cardRow.setFocusable(true);
-        cardRow.setOnClickListener(v -> onClick.run());
-        return cardRow;
+    private static String avatarText(String peer) {
+        String digits = peer == null ? "" : peer.replaceAll("[^0-9A-Za-z]", "");
+        return digits.isEmpty() ? "#" : digits.substring(Math.max(0, digits.length() - 2));
     }
 
     private void openLocalThreadDialog(Context c, String peer, List<LocalVowifiController.LocalSmsRecord> items) {
         if (bridge != null) {
             bridge.markLocalSmsThreadRead(peer);
+            inboxDataVersion++;
             renderInbox();
         }
         LinearLayout box = new LinearLayout(c);
@@ -811,12 +849,12 @@ public final class MessagesFragment extends Fragment {
     private void updateRecentMessages() {
         if (messageList == null || bridge == null || getContext() == null) return;
         Context c = getContext();
-        JSONArray remoteMessages = MessageJournal.history(bridge.snapshotJson().optJSONArray("messages"));
+        JSONArray rawMsgs = bridge.snapshotJson().optJSONArray("messages");
         LocalVowifiController lv = bridge.localVowifi();
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
-        int localCount = lvState == null ? 0 : lvState.smsMessages.size();
-
-        String key = remoteMessages + "|" + localCount + "|" + bridge.accountEpoch();
+        int localCount = (lvState == null || lvState.smsMessages == null) ? 0 : lvState.smsMessages.size();
+        String localSig = localMessagesFingerprint(lvState == null ? null : lvState.smsMessages);
+        String key = messageArrayFingerprint(rawMsgs) + "|" + localSig + "|" + bridge.accountEpoch();
         if (messageList.getChildCount() > 0 && key.equals(messageViewKey)) return;
         messageViewKey = key;
         messageList.removeAllViews();
@@ -839,6 +877,7 @@ public final class MessagesFragment extends Fragment {
             }
         }
 
+        JSONArray remoteMessages = MessageJournal.history(rawMsgs == null ? new JSONArray() : rawMsgs);
         if (remoteMessages.length() == 0 && localCount == 0) {
             TextView empty = ThemeTokens.text(c, getString(R.string.no_conversations), 13f);
             empty.setTextColor(ThemeTokens.textSecondary(c));
@@ -846,7 +885,9 @@ public final class MessagesFragment extends Fragment {
             return;
         }
 
-        for (int i = 0; i < remoteMessages.length(); i++) {
+        int totalRemote = remoteMessages.length();
+        int startIdx = Math.max(0, totalRemote - MAX_RECENT_COMPOSE_MESSAGES);
+        for (int i = totalRemote - 1; i >= startIdx; i--) {
             JSONObject ev = remoteMessages.optJSONObject(i);
             if (ev == null) continue;
             messageList.addView(buildRemoteMessageRow(c, ev));
@@ -857,7 +898,6 @@ public final class MessagesFragment extends Fragment {
         String kind = event.optString("kind");
         String body = event.optString("body").trim();
         String peer = UiLabels.messagePeer(event);
-        String lineId = event.optString("line_id");
         String transport = event.optString("transport");
         boolean outbound = !"received".equals(kind);
 
@@ -889,5 +929,333 @@ public final class MessagesFragment extends Fragment {
             box.addView(replyBtn, rlp);
         }
         return box;
+    }
+
+    private static final long FNV_OFFSET = 0xcbf29ce484222325L;
+    private static final long FNV_PRIME = 0x100000001b3L;
+
+    private static long fnvMixString(long h, String s) {
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                h ^= s.charAt(i);
+                h *= FNV_PRIME;
+            }
+        }
+        h ^= 0x1fL;
+        return h * FNV_PRIME;
+    }
+
+    private static long fnvMixLong(long h, long v) {
+        for (int shift = 0; shift < 64; shift += 8) {
+            h ^= (v >>> shift) & 0xffL;
+            h *= FNV_PRIME;
+        }
+        return h;
+    }
+
+    /**
+     * Lightweight O(n) FNV-1a 64-bit fingerprint over all elements of the bounded snapshot
+     * messages array (zero JSONArray.toString allocation), so delivery/receipt/failure updates
+     * on interior items (1..n-2) always invalidate inbox and compose caches.
+     */
+    public static String messageArrayFingerprint(JSONArray msgs) {
+        if (msgs == null || msgs.length() == 0) return "0";
+        int n = msgs.length();
+        long h = fnvMixLong(FNV_OFFSET, n);
+        for (int i = 0; i < n; i++) {
+            JSONObject o = msgs.optJSONObject(i);
+            if (o == null) {
+                h = fnvMixLong(h, -1L);
+                continue;
+            }
+            h = fnvMixString(h, o.optString("event_id"));
+            h = fnvMixString(h, o.optString("message_id"));
+            h = fnvMixString(h, o.optString("kind"));
+            h = fnvMixString(h, o.optString("state"));
+            h = fnvMixString(h, o.optString("delivery_state"));
+            h = fnvMixString(h, o.optString("observed_at"));
+            h = fnvMixString(h, o.optString("direction"));
+            h = fnvMixString(h, o.optString("body"));
+        }
+        return n + ":" + Long.toHexString(h);
+    }
+
+    private static String localMessagesFingerprint(List<LocalVowifiController.LocalSmsRecord> items) {
+        if (items == null || items.isEmpty()) return "0";
+        int n = items.size();
+        long h = fnvMixLong(FNV_OFFSET, n);
+        for (int i = 0; i < n; i++) {
+            LocalVowifiController.LocalSmsRecord r = items.get(i);
+            if (r == null) {
+                h = fnvMixLong(h, -1L);
+                continue;
+            }
+            h = fnvMixString(h, r.messageId);
+            h = fnvMixString(h, r.peer);
+            h = fnvMixString(h, r.state);
+            h = fnvMixLong(h, r.observedAtMs);
+            h = fnvMixString(h, r.body);
+        }
+        return n + ":" + Long.toHexString(h);
+    }
+
+    private static String linesFingerprint(JSONArray lines) {
+        if (lines == null || lines.length() == 0) return "0";
+        int n = lines.length();
+        long h = fnvMixLong(FNV_OFFSET, n);
+        for (int i = 0; i < n; i++) {
+            JSONObject l = lines.optJSONObject(i);
+            if (l == null) {
+                h = fnvMixLong(h, -1L);
+                continue;
+            }
+            h = fnvMixString(h, l.optString("id"));
+            h = fnvMixString(h, l.optString("name"));
+            h = fnvMixString(h, l.optString("card_id"));
+            h = fnvMixString(h, l.optString("number"));
+        }
+        return n + ":" + Long.toHexString(h);
+    }
+
+    private static final class ConversationItem {
+        final String stableKey;
+        final boolean isLocal;
+        final String peer;
+        final String lineId;
+        final String transport;
+        final String avatarText;
+        final String titleText;
+        final String timeCountText;
+        final String previewBody;
+        final String chipText;
+        final int count;
+        final int unreadCount;
+        final String unreadContentDesc;
+        final long timestampMs;
+        final List<LocalVowifiController.LocalSmsRecord> localItems;
+
+        ConversationItem(String stableKey, boolean isLocal, String peer, String lineId, String transport,
+                         String avatarText, String titleText, String timeCountText, String previewBody,
+                         String chipText, int count, int unreadCount, String unreadContentDesc,
+                         long timestampMs, List<LocalVowifiController.LocalSmsRecord> localItems) {
+            this.stableKey = stableKey;
+            this.isLocal = isLocal;
+            this.peer = peer;
+            this.lineId = lineId;
+            this.transport = transport;
+            this.avatarText = avatarText;
+            this.titleText = titleText;
+            this.timeCountText = timeCountText;
+            this.previewBody = previewBody;
+            this.chipText = chipText;
+            this.count = count;
+            this.unreadCount = unreadCount;
+            this.unreadContentDesc = unreadContentDesc;
+            this.timestampMs = timestampMs;
+            this.localItems = localItems;
+        }
+
+        boolean contentEquals(ConversationItem o) {
+            if (this == o) return true;
+            if (o == null || isLocal != o.isLocal || count != o.count
+                    || unreadCount != o.unreadCount || timestampMs != o.timestampMs) {
+                return false;
+            }
+            if (!Objects.equals(avatarText, o.avatarText)
+                    || !Objects.equals(titleText, o.titleText)
+                    || !Objects.equals(timeCountText, o.timeCountText)
+                    || !Objects.equals(previewBody, o.previewBody)
+                    || !Objects.equals(chipText, o.chipText)) {
+                return false;
+            }
+            if (isLocal) {
+                if (localItems.size() != o.localItems.size()) return false;
+                if (!localItems.isEmpty()) {
+                    LocalVowifiController.LocalSmsRecord a = localItems.get(0);
+                    LocalVowifiController.LocalSmsRecord b = o.localItems.get(0);
+                    return Objects.equals(a.messageId, b.messageId) && Objects.equals(a.state, b.state);
+                }
+            }
+            return true;
+        }
+    }
+
+    private static final class ConversationViewHolder extends RecyclerView.ViewHolder {
+        final LinearLayout cardRow;
+        final TextView avatar;
+        final TextView title;
+        final TextView at;
+        final TextView unreadPill;
+        final TextView preview;
+        final TextView chip;
+        final GradientDrawable bgNormal;
+        final GradientDrawable bgUnread;
+        ConversationItem boundItem;
+        Boolean boundUnreadState;
+
+        ConversationViewHolder(LinearLayout cardRow, TextView avatar, TextView title, TextView at,
+                               TextView unreadPill, TextView preview, TextView chip,
+                               GradientDrawable bgNormal, GradientDrawable bgUnread,
+                               Consumer<ConversationItem> onClick) {
+            super(cardRow);
+            this.cardRow = cardRow;
+            this.avatar = avatar;
+            this.title = title;
+            this.at = at;
+            this.unreadPill = unreadPill;
+            this.preview = preview;
+            this.chip = chip;
+            this.bgNormal = bgNormal;
+            this.bgUnread = bgUnread;
+            this.cardRow.setOnClickListener(v -> {
+                if (boundItem != null) onClick.accept(boundItem);
+            });
+        }
+
+        void bind(ConversationItem item) {
+            boundItem = item;
+            boolean isUnread = item.unreadCount > 0;
+            if (boundUnreadState == null || boundUnreadState != isUnread) {
+                boundUnreadState = isUnread;
+                cardRow.setBackground(isUnread ? bgUnread : bgNormal);
+                preview.setTypeface(null, isUnread ? Typeface.BOLD : Typeface.NORMAL);
+            }
+            avatar.setText(item.avatarText);
+            title.setText(item.titleText);
+            at.setText(item.timeCountText);
+            if (isUnread) {
+                unreadPill.setText(String.valueOf(Math.min(item.unreadCount, 99)));
+                unreadPill.setContentDescription(item.unreadContentDesc);
+                if (unreadPill.getVisibility() != View.VISIBLE) unreadPill.setVisibility(View.VISIBLE);
+            } else if (unreadPill.getVisibility() != View.GONE) {
+                unreadPill.setVisibility(View.GONE);
+            }
+            preview.setText(item.previewBody);
+            chip.setText(item.chipText);
+        }
+
+        static ConversationViewHolder create(Context c, Consumer<ConversationItem> onClick) {
+            GradientDrawable bgNormal = ThemeTokens.rounded(c, ThemeTokens.bgCard(c), ThemeTokens.strokeCard(c), 16, 1);
+            GradientDrawable bgUnread = ThemeTokens.rounded(c, ThemeTokens.bgCard(c), ThemeTokens.errorStroke(c), 16, 1);
+
+            LinearLayout cardRow = new LinearLayout(c);
+            cardRow.setOrientation(LinearLayout.VERTICAL);
+            cardRow.setBackground(bgNormal);
+            cardRow.setPadding(ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 11),
+                ThemeTokens.dp(c, 12), ThemeTokens.dp(c, 11));
+            RecyclerView.LayoutParams rootLp = new RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rootLp.bottomMargin = ThemeTokens.dp(c, 8);
+            cardRow.setLayoutParams(rootLp);
+            cardRow.setClickable(true);
+            cardRow.setFocusable(true);
+
+            LinearLayout outer = new LinearLayout(c);
+            outer.setOrientation(LinearLayout.HORIZONTAL);
+            outer.setGravity(Gravity.TOP);
+
+            TextView avatar = new TextView(c);
+            avatar.setTextSize(13f);
+            avatar.setTypeface(null, Typeface.BOLD);
+            avatar.setTextColor(ThemeTokens.tonalTealText(c));
+            avatar.setGravity(Gravity.CENTER);
+            avatar.setBackground(ThemeTokens.rounded(c, ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), 999, 1));
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(ThemeTokens.dp(c, 40), ThemeTokens.dp(c, 40));
+            avLp.setMarginEnd(ThemeTokens.dp(c, 10));
+            avLp.topMargin = ThemeTokens.dp(c, 2);
+            outer.addView(avatar, avLp);
+
+            LinearLayout stack = new LinearLayout(c);
+            stack.setOrientation(LinearLayout.VERTICAL);
+
+            LinearLayout top = ThemeTokens.horizontalRow(c, 0, 0);
+            TextView title = ThemeTokens.text(c, "", 15.5f);
+            title.setTypeface(null, Typeface.BOLD);
+            title.setSingleLine(true);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+
+            TextView at = ThemeTokens.text(c, "", 11f);
+            at.setTextColor(ThemeTokens.textSecondary(c));
+            at.setSingleLine(true);
+            top.addView(at, new LinearLayout.LayoutParams(-2, -2));
+
+            TextView unreadPill = new TextView(c);
+            unreadPill.setTextSize(11f);
+            unreadPill.setTypeface(null, Typeface.BOLD);
+            unreadPill.setTextColor(0xFFFFFFFF);
+            unreadPill.setGravity(Gravity.CENTER);
+            unreadPill.setBackground(ThemeTokens.rounded(c, 0xFFB3261E, 0xFFB3261E, 999, 0));
+            unreadPill.setPadding(ThemeTokens.dp(c, 7), ThemeTokens.dp(c, 1), ThemeTokens.dp(c, 7), ThemeTokens.dp(c, 1));
+            unreadPill.setMinWidth(ThemeTokens.dp(c, 20));
+            unreadPill.setVisibility(View.GONE);
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-2, -2);
+            ulp.setMarginStart(ThemeTokens.dp(c, 6));
+            top.addView(unreadPill, ulp);
+            stack.addView(top);
+
+            TextView preview = ThemeTokens.text(c, "", 14f);
+            preview.setMaxLines(2);
+            preview.setEllipsize(TextUtils.TruncateAt.END);
+            preview.setTextColor(ThemeTokens.textPrimary(c));
+            stack.addView(preview);
+
+            TextView chip = ThemeTokens.text(c, "", 11f);
+            chip.setTextColor(ThemeTokens.tonalTealText(c));
+            chip.setMaxLines(2);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setBackground(ThemeTokens.rounded(c, ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c), 10, 1));
+            chip.setPadding(ThemeTokens.dp(c, 8), ThemeTokens.dp(c, 3), ThemeTokens.dp(c, 8), ThemeTokens.dp(c, 3));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.topMargin = ThemeTokens.dp(c, 4);
+            stack.addView(chip, clp);
+
+            outer.addView(stack, new LinearLayout.LayoutParams(0, -2, 1));
+            cardRow.addView(outer);
+            return new ConversationViewHolder(cardRow, avatar, title, at, unreadPill, preview, chip,
+                bgNormal, bgUnread, onClick);
+        }
+    }
+
+    private static final class ConversationAdapter extends RecyclerView.Adapter<ConversationViewHolder> {
+        private final Consumer<ConversationItem> onClick;
+        private List<ConversationItem> items = Collections.emptyList();
+
+        ConversationAdapter(Consumer<ConversationItem> onClick) {
+            this.onClick = onClick;
+        }
+
+        void submitItems(List<ConversationItem> next) {
+            final List<ConversationItem> oldList = this.items;
+            final List<ConversationItem> newList = next == null ? Collections.emptyList() : next;
+            DiffUtil.DiffResult diff = DiffUtil.calculateDiff(new DiffUtil.Callback() {
+                @Override public int getOldListSize() { return oldList.size(); }
+                @Override public int getNewListSize() { return newList.size(); }
+                @Override public boolean areItemsTheSame(int oldPos, int newPos) {
+                    return oldList.get(oldPos).stableKey.equals(newList.get(newPos).stableKey);
+                }
+                @Override public boolean areContentsTheSame(int oldPos, int newPos) {
+                    return oldList.get(oldPos).contentEquals(newList.get(newPos));
+                }
+            });
+            this.items = newList;
+            diff.dispatchUpdatesTo(this);
+        }
+
+        @NonNull
+        @Override
+        public ConversationViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            return ConversationViewHolder.create(parent.getContext(), onClick);
+        }
+
+        @Override
+        public void onBindViewHolder(@NonNull ConversationViewHolder holder, int position) {
+            holder.bind(items.get(position));
+        }
+
+        @Override
+        public int getItemCount() {
+            return items.size();
+        }
     }
 }

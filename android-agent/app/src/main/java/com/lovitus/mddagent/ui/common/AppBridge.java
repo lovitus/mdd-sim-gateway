@@ -60,6 +60,7 @@ public interface AppBridge {
     void copyToClipboard(String label, String value);
 
     // Gateway / onboarding helpers
+    void openGatewayHub();
     void populateLoginSection(LinearLayout container);
     void onHomeDestroyView();
     void startAvailability();

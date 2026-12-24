@@ -84,6 +84,28 @@ func (service *Service) answerIncoming(response http.ResponseWriter, request *ht
 		writeJSON(response, http.StatusNotFound, map[string]string{"code": "cellular_incoming_session_not_found"})
 		return
 	}
+	current.mu.Lock()
+	if current.phase == "active" {
+		needPersist := service.config.Incoming != nil && !current.incomingAnswerPersisted
+		callState := current.callState
+		current.mu.Unlock()
+		if needPersist {
+			if persistErr := service.config.Incoming.MarkCellularAnswered(input.IncomingEventID, service.config.Now().UTC()); persistErr != nil {
+				writeJSON(response, http.StatusInternalServerError, map[string]string{"code": "cellular_call_persist_failed"})
+				return
+			}
+			current.mu.Lock()
+			current.incomingAnswerPersisted = true
+			if callState == "active" {
+				current.answeredRecorded = true
+			}
+			current.mu.Unlock()
+		}
+		writeJSON(response, http.StatusOK, map[string]any{"code": "cellular_incoming_answered", "session_id": current.id,
+			"incoming_event_id": input.IncomingEventID})
+		return
+	}
+	current.mu.Unlock()
 	if _, err := service.liveIncoming(lineID, input.IncomingEventID); err != nil {
 		service.releaseClaim(input.IncomingEventID, input.OperationID)
 		writeServiceError(response, err)
@@ -91,12 +113,6 @@ func (service *Service) answerIncoming(response http.ResponseWriter, request *ht
 	}
 	now := service.config.Now().UTC()
 	current.mu.Lock()
-	if current.phase == "active" {
-		current.mu.Unlock()
-		writeJSON(response, http.StatusOK, map[string]any{"code": "cellular_incoming_answered", "session_id": current.id,
-			"incoming_event_id": input.IncomingEventID})
-		return
-	}
 	if current.phase != "ready" || !current.canaryReady || current.connection == nil || now.Sub(current.lastHeartbeat) >= heartbeatTimeout {
 		current.mu.Unlock()
 		writeJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "cellular_media_not_ready"})
@@ -114,16 +130,34 @@ func (service *Service) answerIncoming(response http.ResponseWriter, request *ht
 	cancel()
 	current.mu.Lock()
 	if err == nil {
-		current.phase, current.nextRenew = "active", service.config.Now().UTC().Add(renewEvery)
+		callState := ""
+		if result.Call != nil {
+			callState = result.Call.State
+		}
+		current.phase, current.callState, current.nextRenew = "active", callState, service.config.Now().UTC().Add(renewEvery)
+		recordFallbackActive := service.config.Incoming == nil && callState == "active"
+		if recordFallbackActive {
+			current.answeredRecorded = true
+		}
 		current.mu.Unlock()
 		service.finishClaim(input.IncomingEventID, input.OperationID, "active", "cellular_incoming_answered")
-		if persistErr := service.config.Incoming.MarkCellularAnswered(input.IncomingEventID, service.config.Now().UTC()); persistErr != nil {
-			writeJSON(response, http.StatusInternalServerError, map[string]string{"code": "cellular_call_persist_failed"})
-			return
+		if service.config.Incoming != nil {
+			if persistErr := service.config.Incoming.MarkCellularAnswered(input.IncomingEventID, service.config.Now().UTC()); persistErr != nil {
+				writeJSON(response, http.StatusInternalServerError, map[string]string{"code": "cellular_call_persist_failed"})
+				return
+			}
+			current.mu.Lock()
+			current.incomingAnswerPersisted = true
+			if callState == "active" {
+				current.answeredRecorded = true
+			}
+			current.mu.Unlock()
+		} else if recordFallbackActive && service.config.Calls != nil {
+			_ = service.config.Calls.Active(lineID, "cellular", current.callID, service.config.Now().UTC())
 		}
 		writeJSON(response, http.StatusOK, map[string]any{"code": "cellular_incoming_answered",
 			"session_id": current.id, "incoming_event_id": input.IncomingEventID,
-			"state": result.Call.State, "lease_expires_at": result.Lease.ExpiresAt})
+			"state": callState, "lease_expires_at": result.Lease.ExpiresAt})
 		return
 	}
 	if incomingActionDefinitelyFailed(err) {
@@ -300,15 +334,24 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 	cancel()
 	current.mu.Lock()
 	if err == nil {
+		callState := ""
+		if result.Call != nil {
+			callState = result.Call.State
+		}
 		current.phase = "active"
+		current.callState = callState
+		recordActive := callState == "active"
+		if recordActive {
+			current.answeredRecorded = true
+		}
 		current.nextRenew = service.config.Now().UTC().Add(renewEvery)
 		current.mu.Unlock()
-		if service.config.Calls != nil {
+		if recordActive && service.config.Calls != nil {
 			_ = service.config.Calls.Active(lineID, "cellular", current.callID, service.config.Now().UTC())
 		}
 		writeJSON(response, http.StatusOK, map[string]any{
 			"code": "cellular_call_started", "session_id": current.id, "call_id": current.callID,
-			"state": result.Call.State, "lease_expires_at": result.Lease.ExpiresAt,
+			"state": callState, "lease_expires_at": result.Lease.ExpiresAt,
 		})
 		return
 	}
@@ -363,7 +406,7 @@ func (service *Service) hangupCall(response http.ResponseWriter, request *http.R
 
 func (service *Service) renew(current *session) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	_, err := service.config.Agents.ExecuteModem(ctx, current.target.AgentID, current.target.ProcessGeneration,
+	result, err := service.config.Agents.ExecuteModem(ctx, current.target.AgentID, current.target.ProcessGeneration,
 		agentlink.ModemRequest{
 			OperationID: "renew-" + current.id, AttachmentID: current.target.AttachmentID,
 			EquipmentID: current.target.EquipmentID, CardID: current.target.CardID,
@@ -373,6 +416,86 @@ func (service *Service) renew(current *session) {
 	current.mu.Lock()
 	current.renewing = false
 	if err == nil && (current.phase == "active" || current.phase == "uncertain") {
+		if result.Call != nil && result.Call.Authoritative {
+			if result.Call.State == "idle" || result.Call.TerminalConfirmed {
+				current.phase = "ended"
+				current.terminal = true
+				current.callState = "idle"
+				current.lastFailure = ""
+				incoming := current.incoming
+				current.mu.Unlock()
+				now := service.config.Now().UTC()
+				// Keep session removal and media teardown immediate and non-blocking
+				// (matching hangup()); if local history persistence transiently fails,
+				// enqueue a bounded retry on Service so /v1/calls and incoming state
+				// still converge to ended.
+				needCallFinish := false
+				needIncomingEnd := false
+				var persistErr error
+				if service.config.Calls != nil {
+					if finishErr := service.config.Calls.Finish(current.lineID, "cellular", current.callID, "ended", now); finishErr != nil {
+						needCallFinish = true
+						persistErr = finishErr
+					}
+				}
+				if incoming != nil && service.config.Incoming != nil {
+					if endErr := service.config.Incoming.MarkCellularEnded(incoming.eventID, now); endErr != nil {
+						needIncomingEnd = true
+						if persistErr == nil {
+							persistErr = endErr
+						}
+					}
+				}
+				if persistErr != nil {
+					current.mu.Lock()
+					current.lastFailure = persistErr.Error()
+					current.mu.Unlock()
+					incomingEventID := ""
+					if incoming != nil {
+						incomingEventID = incoming.eventID
+					}
+					service.enqueueTerminalPersistRetry(terminalPersistRetry{
+						lineID:          current.lineID,
+						callID:          current.callID,
+						incomingEventID: incomingEventID,
+						endedAt:         now,
+						needCallFinish:  needCallFinish,
+						needIncomingEnd: needIncomingEnd,
+					})
+				}
+				service.remove(current)
+				service.stopMedia(current)
+				return
+			}
+			retryIncomingAnswer := false
+			recordActive := false
+			incoming := current.incoming
+			if result.Call.State == "active" {
+				if incoming != nil && service.config.Incoming != nil && !current.incomingAnswerPersisted {
+					retryIncomingAnswer = true
+				} else if incoming == nil && !current.answeredRecorded {
+					current.answeredRecorded = true
+					recordActive = true
+				} else if incoming != nil && current.incomingAnswerPersisted && !current.answeredRecorded {
+					current.answeredRecorded = true
+					recordActive = true
+				}
+			}
+			current.callState = result.Call.State
+			current.nextRenew = service.config.Now().UTC().Add(renewEvery)
+			current.mu.Unlock()
+			if retryIncomingAnswer {
+				if persistErr := service.config.Incoming.MarkCellularAnswered(incoming.eventID, service.config.Now().UTC()); persistErr == nil {
+					current.mu.Lock()
+					current.incomingAnswerPersisted = true
+					current.answeredRecorded = true
+					current.mu.Unlock()
+				}
+			} else if recordActive && service.config.Calls != nil {
+				_ = service.config.Calls.Active(current.lineID, "cellular", current.callID, service.config.Now().UTC())
+			}
+			return
+		}
 		current.nextRenew = service.config.Now().UTC().Add(renewEvery)
 		current.mu.Unlock()
 		return
@@ -415,6 +538,7 @@ func (service *Service) hangup(current *session, operationID, reason string) (bo
 	if err == nil && result.Call != nil && result.Call.TerminalConfirmed {
 		current.phase = "ended"
 		current.terminal = true
+		current.callState = "idle"
 		current.lastFailure = ""
 		current.mu.Unlock()
 		if service.config.Calls != nil {
@@ -449,6 +573,7 @@ func (service *Service) writeCallStatus(response http.ResponseWriter, lineID str
 		SessionID     string    `json:"session_id"`
 		CallID        string    `json:"call_id"`
 		Phase         string    `json:"phase"`
+		CallState     string    `json:"call_state,omitempty"`
 		LastHeartbeat time.Time `json:"last_heartbeat"`
 		Failure       string    `json:"failure,omitempty"`
 	}
@@ -461,7 +586,7 @@ func (service *Service) writeCallStatus(response http.ResponseWriter, lineID str
 		current.mu.Lock()
 		views = append(views, view{
 			SessionID: current.id, CallID: current.callID, Phase: current.phase,
-			LastHeartbeat: current.lastHeartbeat, Failure: current.lastFailure,
+			CallState: current.callState, LastHeartbeat: current.lastHeartbeat, Failure: current.lastFailure,
 		})
 		current.mu.Unlock()
 	}

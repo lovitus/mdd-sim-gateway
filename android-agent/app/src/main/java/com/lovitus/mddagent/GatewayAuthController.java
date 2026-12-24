@@ -56,6 +56,9 @@ final class GatewayAuthController {
     private EditText server, pin, username, password;
     private CheckBox rememberLogin;
     private TextView draftStatus;
+    private MaterialButton connectBtn;
+    private Runnable onAuthenticatedHook;
+    private long formRevision;
     private boolean certificateExpanded;
     private boolean populatingLogin;
     private volatile boolean loginBusy;
@@ -95,6 +98,20 @@ final class GatewayAuthController {
 
     void resetOnStorageReset() {
         loginProfile = null;
+        clearLoginViews();
+        formRevision++;
+    }
+
+    void setOnAuthenticatedHook(Runnable hook) {
+        this.onAuthenticatedHook = hook;
+    }
+
+    long formRevision() {
+        return formRevision;
+    }
+
+    boolean isLoginBusy() {
+        return loginBusy;
     }
 
     void onStop() {
@@ -111,11 +128,20 @@ final class GatewayAuthController {
         draftHandler.removeCallbacks(saveDraft);
     }
 
-    void onHomeDestroyView() {
+    void onLoginContainerDestroyed() {
         captureLoginDraft();
+        clearLoginViews();
+    }
+
+    private void clearLoginViews() {
         server = pin = username = password = null;
         rememberLogin = null;
         draftStatus = null;
+        connectBtn = null;
+    }
+
+    void onHomeDestroyView() {
+        onLoginContainerDestroyed();
     }
 
     void populateLoginSection(LinearLayout container) {
@@ -205,12 +231,12 @@ final class GatewayAuthController {
                 persistLoginDraft();
             });
 
-            MaterialButton connectBtn = ThemeTokens.primaryButton(activity, activity.getString(R.string.connect), 0);
-            connectBtn.setId(R.id.connect_gateway);
-            connectBtn.setOnClickListener(v -> login());
+            this.connectBtn = ThemeTokens.primaryButton(activity, activity.getString(R.string.connect), 0);
+            this.connectBtn.setId(R.id.connect_gateway);
+            this.connectBtn.setOnClickListener(v -> login());
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
             clp.topMargin = ThemeTokens.dp(activity, 8);
-            container.addView(connectBtn, clp);
+            container.addView(this.connectBtn, clp);
             setLoginBusy(loginBusy);
         } finally {
             populatingLogin = false;
@@ -350,7 +376,7 @@ final class GatewayAuthController {
             if (f != null) f.setEnabled(!busy);
         }
         if (rememberLogin != null) rememberLogin.setEnabled(!busy);
-        Button connect = activity.findViewById(R.id.connect_gateway);
+        Button connect = this.connectBtn != null ? this.connectBtn : activity.findViewById(R.id.connect_gateway);
         if (connect != null) {
             connect.setEnabled(!busy);
             connect.setText(busy ? R.string.connecting : R.string.connect);
@@ -371,10 +397,13 @@ final class GatewayAuthController {
     }
 
     void forgetSavedPassword() {
-        if (loginProfile == null) loginProfile = LoginProfile.read(host.savedConfig(), host.savedStorageEpoch());
+        if (loginProfile == null || loginProfile.storageEpoch != host.savedStorageEpoch()) {
+            loginProfile = LoginProfile.read(host.savedConfig(), host.savedStorageEpoch());
+        }
         loginProfile.password = "";
         loginProfile.remember = false;
         loginVersion++;
+        formRevision++;
         setLoginBusy(false);
         persistLoginDraft(() -> host.showError(activity.getString(R.string.password_forgotten)));
     }
@@ -507,6 +536,7 @@ final class GatewayAuthController {
                                     if (!currentLogin(version)) return;
                                     setLoginBusy(false);
                                     host.onAuthenticated(cfg);
+                                    if (onAuthenticatedHook != null) onAuthenticatedHook.run();
                                 });
                             } catch (Exception failure) {
                                 loginFailed(version, failure);
@@ -541,7 +571,8 @@ final class GatewayAuthController {
                     loginProfile.enrollmentOrigin = s.agentID.isEmpty() ? "" : s.endpoint.origin;
                     loginProfile.agentID = s.agentID;
                     loginProfile.agentToken = s.agentToken;
-                    server = pin = username = password = null;
+                    clearLoginViews();
+                    formRevision++;
                     persistLoginDraft();
                     host.render();
                 });

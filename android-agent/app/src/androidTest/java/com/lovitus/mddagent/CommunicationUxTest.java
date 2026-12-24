@@ -33,11 +33,16 @@ public class CommunicationUxTest {
     @Test public void homeAndLineDotsDescribeServerCommunicationWithoutReader()throws Exception{
         try(Fixture fixture=new Fixture();ActivityScenario<MainActivity> scene=fixture.launch()){
             await(scene,a->a.findViewById(R.id.home_line_state)!=null&&((TextView)a.findViewById(R.id.home_line_state)).getText().toString().contains("1"));
+            scene.onActivity(a->a.findViewById(R.id.gateway_status).performClick());
+            await(scene,a->a.findGatewayHubView(R.id.home_availability_toggle)!=null);
             scene.onActivity(a->{
-                assertTrue("Home availability must be an intent switch",a.findViewById(R.id.home_availability_toggle) instanceof CompoundButton);
+                assertTrue("Gateway Hub availability must be an intent switch",a.findGatewayHubView(R.id.home_availability_toggle) instanceof CompoundButton);
                 assertFalse("A communication-only device never enables reader sharing",fixture.service.sharing());
-                a.findViewById(R.id.tab_calls).performClick();
+                android.app.Dialog d=a.gatewayHubDialog();
+                if(d!=null&&d.isShowing())d.dismiss();
             });
+            await(scene,a->a.gatewayHubDialog()==null);
+            scene.onActivity(a->a.findViewById(R.id.tab_calls).performClick());
             await(scene,a->a.findViewById(R.id.line_selector)!=null);
             scene.onActivity(a->{
                 TextView wifi=a.findViewById(id("line_vowifi_state")),cell=a.findViewById(id("line_cellular_state"));
@@ -72,9 +77,14 @@ public class CommunicationUxTest {
                 java.lang.reflect.Field field=MainActivity.class.getDeclaredField("binding");field.setAccessible(true);binding.set((ServiceConnection)field.get(a));
                 // Exercise the existing Activity callback, not physical Service/USB recovery.
                 binding.get().onServiceDisconnected(new ComponentName(context,AgentService.class));
-                for(int id:new int[]{R.id.home_connection_state,R.id.home_availability_state,R.id.home_reader_state,R.id.home_line_state,R.id.home_activity_state})
+                for(int id:new int[]{R.id.gateway_status,R.id.home_reader_state,R.id.home_line_state,R.id.home_activity_state})
                     assertEquals("Unavailable service must clear previous readiness color",UiLabels.NEUTRAL,((TextView)a.findViewById(id)).getCurrentTextColor());
                 assertEquals(View.GONE,a.findViewById(R.id.home_directory_notice).getVisibility());
+                a.findViewById(R.id.gateway_status).performClick();
+                for(int id:new int[]{R.id.home_connection_state,R.id.home_availability_state})
+                    assertEquals("Unavailable service must clear Gateway Hub readiness color",UiLabels.NEUTRAL,((TextView)a.findGatewayHubView(id)).getCurrentTextColor());
+                android.app.Dialog d=a.gatewayHubDialog();
+                if(d!=null&&d.isShowing())d.dismiss();
             }catch(ReflectiveOperationException e){throw new AssertionError(e);}});
             saveScreen("home-service-unavailable");
             scene.onActivity(a->binding.get().onServiceConnected(new ComponentName(context,AgentService.class),fixture.service.onBind(new Intent())));

@@ -148,9 +148,17 @@ public final class LineStatusView extends LinearLayout {
         iccid.setText(card.isEmpty()?ctx.getString(R.string.iccid_missing):UiLabels.middleIccid(card));
         int wifiState=UiLabels.routeState(line,"vowifi",sms,online);
         int cellState=UiLabels.routeState(line,"cellular",sms,online);
+        if(cellState!=R.string.route_ready&&cellState!=R.string.route_offline&&UiLabels.isCellularNotApplicable(line)){
+            cellState=R.string.route_disabled;
+        }
+        boolean detachedOffline=UiLabels.isDetachedOfflineLine(line);
+        if(detachedOffline){
+            if(wifiState==R.string.route_unavailable)wifiState=R.string.route_offline;
+            if(cellState==R.string.route_unavailable)cellState=R.string.route_offline;
+        }
         bindRoute(wifi,"vowifi",wifiState);
         bindRoute(cell,"cellular",cellState);
-        int overall=bindSummary(wifiState,cellState);
+        int overall=bindSummary(wifiState,cellState,detachedOffline);
         GradientDrawable badge=new GradientDrawable();
         badge.setCornerRadius(dp(10));
         badge.setColor(ThemeTokens.routeBg(ctx,overall,UiLabels.routePillBg(overall)));
@@ -168,13 +176,16 @@ public final class LineStatusView extends LinearLayout {
         view.setContentDescription(value);
     }
 
-    private int bindSummary(int wifiState,int cellState){
+    private int bindSummary(int wifiState,int cellState,boolean detachedOffline){
         Context ctx=getContext();
         boolean wifiReady=wifiState==R.string.route_ready,cellReady=cellState==R.string.route_ready;
         int state,label;
         if(wifiReady||cellReady){
             state=R.string.route_ready;
             label=wifiReady&&cellReady?R.string.line_both_available:wifiReady?R.string.line_vowifi_available:R.string.line_cellular_available;
+        }else if(detachedOffline){
+            state=R.string.route_offline;
+            label=R.string.route_offline;
         }else{
             state=R.string.route_unavailable;
             if(wifiState==R.string.route_offline&&cellState==R.string.route_offline)state=R.string.route_offline;

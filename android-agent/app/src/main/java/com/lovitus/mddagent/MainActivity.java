@@ -88,6 +88,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     private String pendingAnswerLocalCallId = "";
     private boolean startupNotifPrompted;
     private boolean startupBatteryPrompted;
+    private boolean gatewaySheetOpen;
 
     // Test overrides (when service is absent or overridden by instrumentation)
     private UsbPreferences testUsbPrefs;
@@ -146,6 +147,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             replyBannerPeer = state.getString("reply_peer", "");
             startupNotifPrompted = state.getBoolean("startup_notif_prompted", false);
             startupBatteryPrompted = state.getBoolean("startup_battery_prompted", false);
+            gatewaySheetOpen = state.getBoolean("gateway_sheet_open", false);
         } else {
             readNotification(getIntent());
         }
@@ -203,6 +205,35 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
         dialogs = new GatewayDialogs(this, new GatewayDialogs.Host() {
             @Override public AgentService service() { return service; }
+            @Override public boolean isLoggedIn() { return MainActivity.this.isLoggedIn(); }
+            @Override public boolean isOnline() { return MainActivity.this.isOnline(); }
+            @Override public boolean isAvailable() { return MainActivity.this.isAvailable(); }
+            @Override public JSONObject savedConfig() { return savedConfig; }
+            @Override public JSONArray linesArray() { return MainActivity.this.linesArray(); }
+            @Override public void populateLoginSection(LinearLayout container) { auth.populateLoginSection(container); }
+            @Override public void onGatewayHubLoginDestroyed(boolean persistDraft) {
+                auth.captureLoginDraft();
+                if (persistDraft && !auth.isLoginBusy()) auth.persistLoginDraft();
+                auth.onLoginContainerDestroyed();
+            }
+            @Override public long loginFormRevision() { return auth.formRevision(); }
+            @Override public void startAvailability() { MainActivity.this.startAvailability(); }
+            @Override public void pauseAvailability() { MainActivity.this.pauseAvailability(); }
+            @Override public void refreshGatewayStatus() {
+                if (service == null) return;
+                if (MainActivity.this.isLoggedIn() && !MainActivity.this.isAvailable()) {
+                    MainActivity.this.startAvailability();
+                } else {
+                    MainActivity.this.refreshLineNumbers(true);
+                    MainActivity.this.syncMessages();
+                    service.syncAttachedUsbWithArbiter(false);
+                }
+                updateState();
+            }
+            @Override public void openGatewayBrowser() { MainActivity.this.openGatewayBrowser(); }
+            @Override public void signInAgain() { MainActivity.this.signInAgain(); }
+            @Override public void logoutAccount() { MainActivity.this.logoutAccount(); }
+            @Override public void onGatewayHubDismissedByUser() { gatewaySheetOpen = false; }
             @Override public void showError(String message) { MainActivity.this.showError(message); }
             @Override public void showConfirm(String message, Runnable onConfirm) { MainActivity.this.showConfirm(message, onConfirm); }
             @Override public void startRemoteCall(JSONObject line, String mode, String number, JSONObject incoming) {
@@ -254,11 +285,21 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         views.bottomNavigation.setItemTextColor(navColors);
 
         views.pageTitle.setTextColor(ThemeTokens.textPrimary(this));
-        views.gatewayStatus.setOnClickListener(v -> {
-            if (service != null) showError(service.connection.render(this));
+        views.gatewayStatus.setOnClickListener(v -> openGatewayHub());
+        views.operationNoticeClose.setOnClickListener(v -> {
+            if (service != null) service.dismissNotice();
         });
         views.operationNotice.setOnClickListener(v -> {
-            if (service != null) showError(service.notice.render(this));
+            if (service == null) return;
+            String text = service.notice.render(this);
+            if (text.isEmpty()) return;
+            new AlertDialog.Builder(this)
+                .setMessage(text)
+                .setPositiveButton(R.string.dismiss_notice, (d, w) -> {
+                    if (service != null) service.dismissNotice();
+                })
+                .setNegativeButton(R.string.close, null)
+                .show();
         });
         views.headerEsimBtn.setBackgroundTintList(ColorStateList.valueOf(ThemeTokens.tonalTealBg(this)));
         views.headerEsimBtn.setTextColor(ThemeTokens.tonalTealText(this));
@@ -450,6 +491,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         state.putString("reply_peer", replyBannerPeer);
         state.putBoolean("startup_notif_prompted", startupNotifPrompted);
         state.putBoolean("startup_battery_prompted", startupBatteryPrompted);
+        state.putBoolean("gateway_sheet_open", gatewaySheetOpen);
         super.onSaveInstanceState(state);
     }
 
@@ -586,6 +628,8 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
                                     composeDraftVersion++;
                                     storageError = "";
                                     startRequested = false;
+                                    gatewaySheetOpen = false;
+                                    dialogs.dismissGatewayHub(false);
                                     tab = TAB_HOME;
                                     render();
                                 });
@@ -661,6 +705,10 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     private void updateState() {
         if (views == null) return;
         if (!storageLoaded || !storageError.isEmpty()) {
+            if (!storageError.isEmpty()) {
+                gatewaySheetOpen = false;
+                dialogs.dismissGatewayHub(false);
+            }
             refreshCurrentFragment();
             return;
         }
@@ -672,14 +720,16 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             statusText = getString(R.string.local_service_connecting);
             statusCol = ThemeTokens.neutral(this);
         } else if (!isLoggedIn()) {
-            LocalVowifiController lv = localVowifi();
-            if (lv != null && lv.state().imsRegistered) {
-                statusText = getString(R.string.local_vowifi_label);
-                statusCol = ThemeTokens.ok(this);
+            statusText = getString(R.string.gateway_pill_connect);
+            statusCol = ThemeTokens.primary(this);
+        } else if (isOnline()) {
+            int[] counts = UiLabels.countRemoteLineReadiness(linesArray(), true);
+            if (counts != null && counts.length >= 2 && counts[1] > 0) {
+                statusText = getString(R.string.gateway_online_counts, counts[0], counts[1]);
             } else {
-                statusText = getString(R.string.mode_offline_local);
-                statusCol = ThemeTokens.primary(this);
+                statusText = service.connection.render(this);
             }
+            statusCol = ThemeTokens.adaptiveStatusColor(this, UiLabels.statusColor(service.connection));
         } else {
             statusText = service.connection.render(this);
             statusCol = ThemeTokens.adaptiveStatusColor(this, UiLabels.statusColor(service.connection));
@@ -689,18 +739,28 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
         String noticeText = service == null ? "" : service.notice.render(this);
         views.operationNotice.setText(noticeText);
-        views.operationNotice.setVisibility(noticeText.isEmpty() ? View.GONE : View.VISIBLE);
+        int noticeVis = noticeText.isEmpty() ? View.GONE : View.VISIBLE;
+        views.operationNoticeBar.setVisibility(noticeVis);
+        views.operationNotice.setVisibility(noticeVis);
         if (!noticeText.isEmpty() && service != null) {
             int rawNoticeCol = UiLabels.statusColor(service.notice);
-            views.operationNotice.setTextColor(ThemeTokens.adaptiveStatusColor(this, rawNoticeCol));
-            views.operationNotice.setBackground(ThemeTokens.rounded(this,
+            int noticeFg = ThemeTokens.adaptiveStatusColor(this, rawNoticeCol);
+            views.operationNotice.setTextColor(noticeFg);
+            views.operationNoticeClose.setImageTintList(ColorStateList.valueOf(noticeFg));
+            views.operationNoticeBar.setBackground(ThemeTokens.rounded(this,
                 rawNoticeCol == UiLabels.ERROR ? ThemeTokens.errorBg(this)
                     : rawNoticeCol == UiLabels.OK ? ThemeTokens.tonalTealBg(this) : ThemeTokens.warningBg(this),
                 rawNoticeCol == UiLabels.ERROR ? ThemeTokens.errorStroke(this)
                     : rawNoticeCol == UiLabels.OK ? ThemeTokens.tonalTealStroke(this) : ThemeTokens.warningStroke(this),
                 12, 1));
-            views.operationNotice.setPadding(ThemeTokens.dp(this, 12), ThemeTokens.dp(this, 8),
-                ThemeTokens.dp(this, 12), ThemeTokens.dp(this, 8));
+        }
+
+        if (gatewaySheetOpen && !isFinishing() && !isDestroyed()) {
+            if (!dialogs.isGatewayHubShowing()) {
+                dialogs.openGatewayHubSheet();
+            } else {
+                dialogs.updateGatewayHubSheet();
+            }
         }
 
         if (tab == TAB_CALLS && resumed && service != null && service.missedCallCount() > 0) {
@@ -857,8 +917,31 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
 
     @Override public void renderCurrent() { render(); }
     @Override public LinearLayout primaryBar() { return views == null ? null : views.primaryBar; }
+
+    @Override
+    public void openGatewayHub() {
+        if (!storageLoaded || resettingStorage || !storageError.isEmpty() || isFinishing() || isDestroyed()) {
+            return;
+        }
+        gatewaySheetOpen = true;
+        dialogs.openGatewayHubSheet();
+    }
+
+    android.app.Dialog gatewayHubDialog() {
+        return dialogs == null ? null : dialogs.gatewayHubDialog();
+    }
+
+    View findGatewayHubView(int id) {
+        android.app.Dialog d = gatewayHubDialog();
+        return (d != null && d.isShowing()) ? d.findViewById(id) : null;
+    }
+
     @Override public void populateLoginSection(LinearLayout container) { auth.populateLoginSection(container); }
-    @Override public void onHomeDestroyView() { auth.onHomeDestroyView(); }
+    @Override public void onHomeDestroyView() {
+        if (dialogs == null || !dialogs.isGatewayHubShowing()) {
+            auth.onHomeDestroyView();
+        }
+    }
 
     @Override
     public void showError(String message) {
@@ -964,6 +1047,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
                 });
                 runOnUiThread(() -> {
                     tab = TAB_HOME;
+                    gatewaySheetOpen = true;
                     reloadStorage();
                 });
             } catch (Exception failure) {
@@ -978,6 +1062,8 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     public void logoutAccount() {
         showConfirm(getString(R.string.logout_confirm), () -> {
             auth.cancelLogin();
+            gatewaySheetOpen = false;
+            dialogs.dismissGatewayHub(false);
             if (service != null) service.logout(this::reloadStorage);
         });
     }

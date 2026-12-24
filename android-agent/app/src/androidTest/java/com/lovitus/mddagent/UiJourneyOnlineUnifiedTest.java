@@ -271,7 +271,9 @@ public class UiJourneyOnlineUnifiedTest {
                         a.service() != null
                             && a.isStorageLoaded()
                             && svc.online()
-                            && a.findViewById(R.id.home_availability_toggle) != null
+                            && a.findViewById(R.id.gateway_status) != null
+                            && ScreenshotCaptureRule.viewTextContains(a, R.id.gateway_status,
+                                context.getString(R.string.gateway_online_counts, 2, 2))
                             && a.findViewById(R.id.home_line_state) != null
                             && ScreenshotCaptureRule.viewTextContains(a, R.id.home_line_state, "2")
                             && containsText(a, "UK Primary")
@@ -279,7 +281,7 @@ public class UiJourneyOnlineUnifiedTest {
                     await(scene, homeOnlineReady);
 
                     // 1. Capture Home Online Light & Dark
-                    screenshots.captureBothThemes(scene, "02_home_online", "home", R.id.home_availability_toggle, homeOnlineReady);
+                    screenshots.captureBothThemes(scene, "02_home_online", "home", R.id.home_line_state, homeOnlineReady);
 
                     // 2. Capture Messages Inbox Light & Dark
                     java.util.function.Predicate<MainActivity> messagesReady = a ->

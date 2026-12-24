@@ -1960,7 +1960,21 @@ func (response ModemResponse) ValidateFor(request ModemRequest) error {
 		return nil
 	}
 	if request.Action == ModemCallRenew {
-		if response.Call != nil || response.SMS != nil || response.Lease == nil || response.Lease.ValidateFor(request.LeaseID) != nil {
+		if response.SMS != nil {
+			return errors.New("invalid successful modem lease renewal")
+		}
+		if response.Call != nil {
+			if response.Call.ValidateFor(request.Action) != nil {
+				return errors.New("invalid successful modem lease renewal")
+			}
+			if response.Call.TerminalConfirmed {
+				if response.Lease != nil {
+					return errors.New("invalid successful modem lease renewal")
+				}
+				return nil
+			}
+		}
+		if response.Lease == nil || response.Lease.ValidateFor(request.LeaseID) != nil {
 			return errors.New("invalid successful modem lease renewal")
 		}
 		return nil
@@ -2028,6 +2042,14 @@ func (result ModemCallResult) ValidateFor(action ModemAction) error {
 			(action == ModemCallHangup && !oneOf(result.Strategy, "already_idle", "chup", "chup_ath") ||
 				action == ModemCallReject && result.Strategy != "incoming_chup") {
 			return errors.New("modem hangup lacks terminal confirmation")
+		}
+	} else if action == ModemCallRenew {
+		if result.TerminalConfirmed {
+			if result.State != "idle" || result.Strategy != "remote_idle" {
+				return errors.New("modem renewal lacks remote idle terminal confirmation")
+			}
+		} else if result.Strategy != "" || result.State == "idle" {
+			return errors.New("modem renewal call status is invalid")
 		}
 	} else if result.TerminalConfirmed || result.Strategy != "" {
 		return errors.New("modem status contains hangup state")

@@ -10,9 +10,10 @@ final class RemoteCall {
     private final GatewayApi api;
     private final ExecutorService io;
     private final String origin,pin;
-    private final AtomicBoolean ending=new AtomicBoolean(),checking=new AtomicBoolean();
+    private final AtomicBoolean ending=new AtomicBoolean(),checking=new AtomicBoolean(),watching=new AtomicBoolean();
     private int reconcileAttempts;
     private ScheduledFuture<?> reconcileTimer;
+    private ScheduledFuture<?> activeWatch;
     android.os.PowerManager.WakeLock wake;
     volatile NativeAudio audio;
     volatile UiText state=UiText.of(R.string.call_preparing);
@@ -36,7 +37,10 @@ final class RemoteCall {
     boolean busy(){return starting||audio!=null&&!audio.closed;}
     void invalidate(){
         invalidated=true;ended=true;
-        synchronized(this){if(reconcileTimer!=null)reconcileTimer.cancel(false);}
+        synchronized(this){
+            if(reconcileTimer!=null){reconcileTimer.cancel(false);reconcileTimer=null;}
+            if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}
+        }
         api.cancel(this);NativeAudio current=audio;if(current!=null)current.close();service.microphoneFinished(this);
     }
     private void requireOwner(){if(!ownsRecord())throw new IllegalStateException("Call owner was replaced");}
@@ -74,7 +78,10 @@ final class RemoteCall {
         admissionAccepted=true;
         // A late response must not reactivate audio after the user has hung up.
         boolean activate;synchronized(this){activate=ownsRecord()&&!ended&&!retired;if(activate){phase="ACTIVE";state=UiText.of(R.string.call_request_accepted);}}
-        if(activate)audio.markActive();
+        if(activate){
+            audio.markActive();
+            if(plan.mode.equals("cellular"))startCellularWatch();
+        }
         else if(ownsRecord()&&ended)service.controlIO.execute(()->{if(!endDispatched&&!phase.equals("TERMINAL"))hangup();});
     }catch(Exception e){
         if(submitted&&CallRecovery.rejectedAdmission(plan,e)){
@@ -84,6 +91,107 @@ final class RemoteCall {
         if(audio!=null)audio.close();service.microphoneFinished(this);
         if(!submitted||admissionRejected)finishPreparation();else if(ownsRecord()&&!ending.get()){state=UiText.of(R.string.call_result_unknown);service.reconcileSoon(this);}
     }finally{starting=false;service.changed();}});}
+    private void startCellularWatch(){
+        synchronized(this){
+            if(invalidated||ended||retired||activeWatch!=null)return;
+            try{
+                activeWatch=service.loop.scheduleWithFixedDelay(this::watchCellularTick,3,3,TimeUnit.SECONDS);
+            }catch(RejectedExecutionException ignored){}
+        }
+    }
+    private void cancelCellularWatch(){
+        synchronized(this){
+            if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}
+        }
+    }
+    static int mapCellularCallState(String callState,String phase){
+        String effective=(callState==null||callState.trim().isEmpty())
+            ?(phase==null?"":phase.trim()):callState.trim();
+        switch(effective.toLowerCase(java.util.Locale.ROOT)){
+            case "dialing":return R.string.call_history_dialing;
+            case "ringing_out":
+            case "ringing":return R.string.call_history_ringing;
+            case "active":return R.string.state_active;
+            default:return 0;
+        }
+    }
+    static boolean isCellularRowTerminal(String callState,String phase){
+        String p=phase==null?"":phase.trim().toLowerCase(java.util.Locale.ROOT);
+        String cs=callState==null?"":callState.trim().toLowerCase(java.util.Locale.ROOT);
+        return "ended".equals(p)||"terminal".equals(p)||"failed".equals(p)||"idle".equals(cs);
+    }
+    void watchCellularTick(){
+        if(!ownsRecord()||ended||retired||ending.get()||!admissionAccepted||!plan.mode.equals("cellular"))return;
+        if(!watching.compareAndSet(false,true))return;
+        try{
+            io.execute(()->{
+                try{pollCellularStatusOnce();}
+                finally{watching.set(false);}
+            });
+        }catch(RejectedExecutionException ignored){
+            watching.set(false);
+        }
+    }
+    void pollCellularStatusOnce(){
+        if(!ownsRecord()||ended||retired||ending.get()||!admissionAccepted||!plan.mode.equals("cellular"))return;
+        if(!authorized())return;
+        try{
+            JSONObject status=api.json("GET",plan.prefix()+"status",null);
+            if(!ownsRecord()||ended||retired||ending.get())return;
+            JSONArray rows=Json.array(status,"sessions");
+            JSONObject matched=null;
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);
+                if(row!=null&&session.equals(row.optString("session_id"))&&plan.id.equals(row.optString("call_id"))){
+                    matched=row;
+                    break;
+                }
+            }
+            if(matched!=null){
+                String rowPhase=matched.optString("phase");
+                String rowCallState=matched.optString("call_state");
+                if(isCellularRowTerminal(rowCallState,rowPhase)){
+                    cancelCellularWatch();
+                    synchronized(this){ended=true;}
+                    NativeAudio currentAudio=audio;
+                    if(currentAudio!=null)currentAudio.close();
+                    service.microphoneFinished(this);
+                    reconcile(true);
+                    return;
+                }
+                int mapped=mapCellularCallState(rowCallState,rowPhase);
+                if(mapped!=0&&state.resource!=mapped){
+                    state=UiText.of(mapped);
+                    service.changed();
+                }
+                return;
+            }
+            JSONObject history=api.json("GET","/v1/calls?line_id="+CallPlan.encode(plan.line)+"&transport=cellular&limit=20",null);
+            if(!ownsRecord()||ended||retired||ending.get())return;
+            if(hasEndedHistoryRecord(history)){
+                cancelCellularWatch();
+                synchronized(this){ended=true;phase="TERMINAL";}
+                NativeAudio currentAudio=audio;
+                if(currentAudio!=null)currentAudio.close();
+                service.microphoneFinished(this);
+                retire(UiText.of(R.string.call_remote_ended));
+            }
+        }catch(Exception ignored){
+            // Transient poll failure leaves live call intact; next scheduled tick or audio close will re-check.
+        }
+    }
+    private boolean hasEndedHistoryRecord(JSONObject history){
+        JSONArray records=Json.array(history,"calls");
+        for(int i=0;i<records.length();i++){
+            JSONObject record=records.optJSONObject(i);
+            if(record!=null&&plan.mode.equals("vowifi")&&plan.incoming!=null&&record.optString("status").equals("failed"))continue;
+            if(record!=null&&plan.id.equals(record.optString("call_id"))&&plan.line.equals(record.optString("line_id"))
+                &&plan.mode.equals(record.optString("transport"))&&!record.isNull("ended_at")&&!record.optString("ended_at").isEmpty()){
+                return true;
+            }
+        }
+        return false;
+    }
     private void finishPreparationAsync(){io.execute(this::finishPreparation);}
     private void finishPreparation(){
         retire(preparationFailure.empty()?UiText.of(R.string.call_not_started):preparationFailure);
@@ -104,8 +212,26 @@ final class RemoteCall {
         boolean observedActive=false;
         if(plan.mode.equals("cellular")){
             JSONArray rows=Json.array(status,"sessions");boolean found=false;
-            for(int i=0;i<rows.length();i++){JSONObject row=rows.optJSONObject(i);if(row!=null&&session.equals(row.optString("session_id"))&&plan.id.equals(row.optString("call_id"))){found=true;state=UiText.of(R.string.call_remote_state,UiLabels.unconfirmedCallState(row.optString("phase")));break;}}
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);
+                if(row!=null&&session.equals(row.optString("session_id"))&&plan.id.equals(row.optString("call_id"))){
+                    found=true;
+                    String rowPhase=row.optString("phase");
+                    String rowCallState=row.optString("call_state");
+                    observedActive=!isCellularRowTerminal(rowCallState,rowPhase);
+                    String stateCode=rowCallState.isEmpty()?rowPhase:rowCallState;
+                    state=UiText.of(R.string.call_remote_state,UiLabels.unconfirmedCallState(stateCode));
+                    break;
+                }
+            }
             if(!found)state=UiText.of(R.string.call_no_evidence);
+            else if(!observedActive){
+                cancelCellularWatch();
+                synchronized(this){ended=true;}
+                NativeAudio currentAudio=audio;
+                if(currentAudio!=null)currentAudio.close();
+                service.microphoneFinished(this);
+            }
         }else{
             JSONObject active=status.optJSONObject("active_call");
             observedActive=active!=null&&plan.id.equals(active.optString("call_id"))||
@@ -114,17 +240,17 @@ final class RemoteCall {
         }
         // Shared display history may contain a losing answer's failed/ended row.
         // It cannot override live ownership or retire an answer still in flight.
-        if((audio==null||audio.closed)&&!starting&&!observedActive){
+        boolean cellularRemoteEndCheck=plan.mode.equals("cellular")&&admissionAccepted&&!observedActive;
+        if(((audio==null||audio.closed)||cellularRemoteEndCheck)&&!starting&&!observedActive){
             JSONObject history=api.json("GET","/v1/calls?line_id="+CallPlan.encode(plan.line)+"&transport="+plan.mode+"&limit=100",null);
             if(!ownsRecord()){retry=false;return;}
             if(admissionRejected){finishPreparation();return;}
-            JSONArray records=Json.array(history,"calls");
-            for(int i=0;i<records.length();i++){
-                JSONObject record=records.optJSONObject(i);
-                if(record!=null&&plan.mode.equals("vowifi")&&plan.incoming!=null&&record.optString("status").equals("failed"))continue;
-                if(record!=null&&plan.id.equals(record.optString("call_id"))&&plan.line.equals(record.optString("line_id"))&&plan.mode.equals(record.optString("transport"))&&!record.isNull("ended_at")&&!record.optString("ended_at").isEmpty()){
-                    phase="TERMINAL";retire(UiText.of(R.string.call_ended));break;
-                }
+            if(hasEndedHistoryRecord(history)){
+                cancelCellularWatch();
+                NativeAudio currentAudio=audio;
+                if(currentAudio!=null)currentAudio.close();
+                phase="TERMINAL";
+                retire(UiText.of(cellularRemoteEndCheck&&!endDispatched?R.string.call_remote_ended:R.string.call_ended));
             }
         }
     }catch(Exception e){if(admissionRejected){finishPreparation();}else{state=UiText.of(R.string.call_check_failed);if(e instanceof GatewayApi.Failure){int status=((GatewayApi.Failure)e).status;if(status==401||status==403){retry=false;state=UiText.of(R.string.call_login_required);}else if(status==404){retry=false;state=UiText.of(R.string.call_evidence_unavailable);}}}}
@@ -134,7 +260,7 @@ final class RemoteCall {
         if(!authorized()){state=UiText.of(R.string.call_owner_changed);service.changed();return;}
         if(admissionRejected){service.controlIO.execute(this::finishPreparation);return;}
         if(!ending.compareAndSet(false,true))return;
-        synchronized(this){ended=true;}
+        synchronized(this){ended=true;if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}}
         api.cancel(this);if(audio!=null)audio.close();service.microphoneFinished(this);
         service.controlIO.execute(()->{try{
             if(!service.ownsCall(this))return;
@@ -156,10 +282,10 @@ final class RemoteCall {
     }
     private void retire(UiText message){
         if(!ownsRecord())return;
-        synchronized(this){if(retired||retiring)return;retiring=true;ended=true;}
+        synchronized(this){if(retired||retiring)return;retiring=true;ended=true;if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}}
         if(audio!=null)audio.close();service.microphoneFinished(this);
         if(!release()&&!phase.equals("TERMINAL")){state=preparationFailure.empty()?UiText.of(R.string.call_prepare_cleanup_unknown):UiText.of(R.string.call_reason,UiText.of(R.string.call_prepare_cleanup_unknown),preparationFailure);retiring=false;service.changed();return;}
-        synchronized(this){retired=true;retiring=false;phase="TERMINAL";if(reconcileTimer!=null)reconcileTimer.cancel(false);}
+        synchronized(this){retired=true;retiring=false;phase="TERMINAL";if(reconcileTimer!=null){reconcileTimer.cancel(false);reconcileTimer=null;}if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}}
         // A terminal history record confirms the end, not the absence of a media failure.
         if(submitted&&mediaEndReason!=0){
             boolean closedNormally=mediaEndReason==R.string.audio_transport_closed;

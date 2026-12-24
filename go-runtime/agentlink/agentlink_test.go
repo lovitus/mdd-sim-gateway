@@ -1996,3 +1996,90 @@ func TestReaderDiagnosticFeatureGatingForLegacyAndCapableCore(t *testing.T) {
 	cancel2()
 	<-done2
 }
+
+func TestModemCallRenewResponseValidation(t *testing.T) {
+	now := time.Now().UTC()
+	req := ModemRequest{
+		OperationID: "renew-1", AttachmentID: "attachment-1",
+		EquipmentID: "862547055201716", CardID: "8985200000000000001",
+		Action: ModemCallRenew, LeaseID: "paid-call-1",
+	}
+	base := ModemResponse{
+		OperationID: req.OperationID, AttachmentID: req.AttachmentID,
+		EquipmentID: req.EquipmentID, CardID: req.CardID,
+	}
+
+	legacy := base
+	legacy.Lease = &ModemLeaseResult{LeaseID: req.LeaseID, ExpiresAt: now.Add(10 * time.Second)}
+	if err := legacy.ValidateFor(req); err != nil {
+		t.Fatalf("legacy renewal rejected: %v", err)
+	}
+
+	active := base
+	active.Call = &ModemCallResult{
+		State: "ringing_out", Direction: "out", Number: "+15550100123",
+		ObservedAt: now, Authoritative: true,
+	}
+	active.Lease = &ModemLeaseResult{LeaseID: req.LeaseID, ExpiresAt: now.Add(10 * time.Second)}
+	if err := active.ValidateFor(req); err != nil {
+		t.Fatalf("authoritative non-idle renewal rejected: %v", err)
+	}
+
+	remoteIdle := base
+	remoteIdle.Call = &ModemCallResult{
+		State: "idle", ObservedAt: now, Authoritative: true,
+		TerminalConfirmed: true, Strategy: "remote_idle",
+	}
+	if err := remoteIdle.ValidateFor(req); err != nil {
+		t.Fatalf("confirmed remote-idle renewal rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		resp ModemResponse
+	}{
+		{
+			name: "terminal idle with lingering lease",
+			resp: ModemResponse{
+				OperationID: req.OperationID, AttachmentID: req.AttachmentID,
+				EquipmentID: req.EquipmentID, CardID: req.CardID,
+				Call:  remoteIdle.Call,
+				Lease: &ModemLeaseResult{LeaseID: req.LeaseID, ExpiresAt: now.Add(10 * time.Second)},
+			},
+		},
+		{
+			name: "terminal idle with wrong strategy",
+			resp: ModemResponse{
+				OperationID: req.OperationID, AttachmentID: req.AttachmentID,
+				EquipmentID: req.EquipmentID, CardID: req.CardID,
+				Call: &ModemCallResult{
+					State: "idle", ObservedAt: now, Authoritative: true,
+					TerminalConfirmed: true, Strategy: "chup",
+				},
+			},
+		},
+		{
+			name: "unconfirmed idle with lease",
+			resp: ModemResponse{
+				OperationID: req.OperationID, AttachmentID: req.AttachmentID,
+				EquipmentID: req.EquipmentID, CardID: req.CardID,
+				Call: &ModemCallResult{
+					State: "idle", ObservedAt: now, Authoritative: true,
+				},
+				Lease: &ModemLeaseResult{LeaseID: req.LeaseID, ExpiresAt: now.Add(10 * time.Second)},
+			},
+		},
+		{
+			name: "non-terminal call missing lease",
+			resp: ModemResponse{
+				OperationID: req.OperationID, AttachmentID: req.AttachmentID,
+				EquipmentID: req.EquipmentID, CardID: req.CardID,
+				Call: active.Call,
+			},
+		},
+	} {
+		if err := tc.resp.ValidateFor(req); err == nil {
+			t.Fatalf("%s unexpectedly passed validation", tc.name)
+		}
+	}
+}

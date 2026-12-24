@@ -21,10 +21,19 @@ public class DeviceTest {
             long deadline=android.os.SystemClock.elapsedRealtime()+5000;
             while(!ready.get()&&android.os.SystemClock.elapsedRealtime()<deadline){
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync();
-                scene.onActivity(a->ready.set(a.findViewById(R.id.connect_gateway)!=null));
+                scene.onActivity(a->ready.set(a.isStorageLoaded()&&a.findViewById(R.id.gateway_status)!=null));
                 if(!ready.get())android.os.SystemClock.sleep(100);
             }
             assertTrue("Native setup must become actionable after asynchronous storage load",ready.get());
+            scene.onActivity(a->a.findViewById(R.id.gateway_status).performClick());
+            ready.set(false);
+            deadline=android.os.SystemClock.elapsedRealtime()+5000;
+            while(!ready.get()&&android.os.SystemClock.elapsedRealtime()<deadline){
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+                scene.onActivity(a->ready.set(a.findGatewayHubView(R.id.connect_gateway)!=null));
+                if(!ready.get())android.os.SystemClock.sleep(100);
+            }
+            assertTrue("Gateway Hub login action must become actionable from gateway status pill",ready.get());
             store.save(Json.obj("server","https://gateway.test","token","opaque-test","csrf","csrf"));assertEquals("opaque-test",new ConfigStore(c).load().getString("token"));
             byte[] raw=java.nio.file.Files.readAllBytes(new java.io.File(c.getNoBackupFilesDir(),"private-state-v1").toPath());assertTrue(raw.length>28);assertFalse(new String(raw,java.nio.charset.StandardCharsets.UTF_8).contains("opaque-test"));
         }finally{store.clear();}

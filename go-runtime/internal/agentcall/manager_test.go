@@ -135,20 +135,253 @@ func TestLeaseRenewalRequiresExactAttachmentCardAndLease(t *testing.T) {
 	if _, _, err := store.Begin(testRecord(now.Add(time.Second))); err != nil {
 		t.Fatal(err)
 	}
-	manager, _ := NewManager(store, operatorFunc(func(context.Context, agentmodem.Operation) (agentmodem.OperationResult, error) {
-		t.Fatal("renewal touched the modem")
-		return agentmodem.OperationResult{}, nil
+	statusCalls := 0
+	manager, _ := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+		if operation.Action != agentmodem.OperationCallStatus {
+			t.Fatalf("unexpected modem action during renewal: %s", operation.Action)
+		}
+		statusCalls++
+		return callResult("active", false), nil
 	}))
 	manager.now = func() time.Time { return now }
 	operation := testOperation(agentmodem.OperationCallRenew)
 	result, err := manager.Operate(context.Background(), operation)
-	if err != nil || !result.LeaseUntil.Equal(now.Add(leaseDuration)) {
-		t.Fatalf("result=%+v err=%v", result, err)
+	if err != nil || !result.LeaseUntil.Equal(now.Add(leaseDuration)) ||
+		!result.Call.Authoritative || result.Call.State != "active" || statusCalls != 1 {
+		t.Fatalf("result=%+v statusCalls=%d err=%v", result, statusCalls, err)
 	}
 	operation.AttachmentID = "replacement"
 	if _, err := manager.Operate(context.Background(), operation); !errors.Is(err, ErrLeaseMismatch) {
 		t.Fatalf("replacement renewal error=%v", err)
 	}
+	if statusCalls != 1 {
+		t.Fatalf("mismatched renewal touched the modem: statusCalls=%d", statusCalls)
+	}
+}
+
+func TestLeaseRenewalDoubleConfirmsRemoteIdleAndClearsLease(t *testing.T) {
+	for _, initialState := range []string{"ringing_out", "active"} {
+		t.Run(initialState, func(t *testing.T) {
+			store := openTestStore(t)
+			now := time.Unix(1700000000, 0).UTC()
+			if _, _, err := store.Begin(testRecord(now.Add(5 * time.Second))); err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			states := []string{initialState, "idle", "idle"}
+			var statusTimes []time.Time
+			manager, _ := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+				if operation.Action != agentmodem.OperationCallStatus {
+					t.Fatalf("unexpected operation=%s", operation.Action)
+				}
+				mu.Lock()
+				idx := len(statusTimes)
+				statusTimes = append(statusTimes, time.Now())
+				state := states[idx]
+				mu.Unlock()
+				return callResult(state, false), nil
+			}))
+			manager.now = func() time.Time { return now }
+
+			operation := testOperation(agentmodem.OperationCallRenew)
+			first, err := manager.Operate(context.Background(), operation)
+			if err != nil || first.LeaseID != operation.LeaseID || !first.Call.Authoritative ||
+				first.Call.State != initialState || first.Call.TerminalConfirmed {
+				t.Fatalf("first renew=%+v err=%v", first, err)
+			}
+			records, err := store.Records()
+			if err != nil || len(records) != 1 {
+				t.Fatalf("expected active lease after %s: records=%+v err=%v", initialState, records, err)
+			}
+
+			second, err := manager.Operate(context.Background(), operation)
+			if err != nil {
+				t.Fatalf("remote idle renew err=%v", err)
+			}
+			if second.LeaseID != "" || !second.LeaseUntil.IsZero() {
+				t.Fatalf("confirmed remote idle kept lease: %+v", second)
+			}
+			if !second.Call.Authoritative || second.Call.State != "idle" ||
+				!second.Call.TerminalConfirmed || second.Call.Strategy != "remote_idle" ||
+				second.Call.ObservedAt.IsZero() {
+				t.Fatalf("unexpected remote idle result: %+v", second.Call)
+			}
+			records, err = store.Records()
+			if err != nil || len(records) != 0 {
+				t.Fatalf("durable lease was not cleared on confirmed remote idle: records=%+v err=%v", records, err)
+			}
+			if len(statusTimes) != 3 {
+				t.Fatalf("statusCalls=%d want 3", len(statusTimes))
+			}
+			if gap := statusTimes[2].Sub(statusTimes[1]); gap < 300*time.Millisecond {
+				t.Fatalf("double-confirm wait was too short: %s", gap)
+			}
+		})
+	}
+}
+
+func TestLeaseRenewalSingleIdleGlitchRetainsLeaseAndReturnsFreshState(t *testing.T) {
+	t.Run("second sample non-idle", func(t *testing.T) {
+		store := openTestStore(t)
+		now := time.Unix(1700000000, 0).UTC()
+		if _, _, err := store.Begin(testRecord(now.Add(5 * time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		manager, _ := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+			if operation.Action != agentmodem.OperationCallStatus {
+				t.Fatalf("unexpected operation=%s", operation.Action)
+			}
+			calls++
+			if calls == 1 {
+				return callResult("idle", false), nil
+			}
+			return callResult("active", false), nil
+		}))
+		manager.now = func() time.Time { return now }
+		operation := testOperation(agentmodem.OperationCallRenew)
+		result, err := manager.Operate(context.Background(), operation)
+		if err != nil {
+			t.Fatalf("single-glitch renew err=%v", err)
+		}
+		if calls != 2 || result.LeaseID != operation.LeaseID || !result.LeaseUntil.Equal(now.Add(leaseDuration)) {
+			t.Fatalf("calls=%d result=%+v", calls, result)
+		}
+		if !result.Call.Authoritative || result.Call.State != "active" || result.Call.TerminalConfirmed {
+			t.Fatalf("single-glitch returned stale/idle call state: %+v", result.Call)
+		}
+		records, err := store.Records()
+		if err != nil || len(records) != 1 {
+			t.Fatalf("single-glitch cleared lease: records=%+v err=%v", records, err)
+		}
+	})
+
+	t.Run("second sample error", func(t *testing.T) {
+		store := openTestStore(t)
+		now := time.Unix(1700000000, 0).UTC()
+		if _, _, err := store.Begin(testRecord(now.Add(5 * time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		manager, _ := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+			calls++
+			if calls == 1 {
+				return callResult("idle", false), nil
+			}
+			return agentmodem.OperationResult{}, errors.New("temporary AT glitch")
+		}))
+		manager.now = func() time.Time { return now }
+		operation := testOperation(agentmodem.OperationCallRenew)
+		result, err := manager.Operate(context.Background(), operation)
+		if err != nil {
+			t.Fatalf("renew err=%v", err)
+		}
+		if calls != 2 || result.LeaseID != operation.LeaseID || result.Call.Authoritative || result.Call.State != "" {
+			t.Fatalf("unconfirmed idle leaked after second-sample error: calls=%d result=%+v", calls, result)
+		}
+		records, err := store.Records()
+		if err != nil || len(records) != 1 {
+			t.Fatalf("unconfirmed idle cleared lease: records=%+v err=%v", records, err)
+		}
+	})
+}
+
+func TestLeaseRenewalPreservesRenewWhenStatusQueryFails(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Unix(1700000000, 0).UTC()
+	if _, _, err := store.Begin(testRecord(now.Add(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	manager, _ := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+		return agentmodem.OperationResult{}, errors.New("AT busy")
+	}))
+	manager.now = func() time.Time { return now }
+	operation := testOperation(agentmodem.OperationCallRenew)
+	result, err := manager.Operate(context.Background(), operation)
+	if err != nil {
+		t.Fatalf("status failure broke renew: %v", err)
+	}
+	if result.LeaseID != operation.LeaseID || !result.LeaseUntil.Equal(now.Add(leaseDuration)) ||
+		result.Call.Authoritative || result.Call.State != "" {
+		t.Fatalf("unexpected result=%+v", result)
+	}
+}
+
+func TestLeaseRenewalRespectsContextCancelDuringRemoteIdleConfirmation(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Unix(1700000000, 0).UTC()
+	if _, _, err := store.Begin(testRecord(now.Add(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	manager, _ := NewManager(store, operatorFunc(func(_ context.Context, operation agentmodem.Operation) (agentmodem.OperationResult, error) {
+		calls++
+		return callResult("idle", false), nil
+	}))
+	manager.now = func() time.Time { return now }
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := manager.Operate(ctx, testOperation(agentmodem.OperationCallRenew)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("canceled wait still re-queried status: calls=%d", calls)
+	}
+	records, err := store.Records()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("canceled wait cleared lease: records=%+v err=%v", records, err)
+	}
+}
+
+func TestLeaseRenewalCanceledContextDuringStatusProbeDoesNotRenewLease(t *testing.T) {
+	t.Run("canceled during first status probe", func(t *testing.T) {
+		store := openTestStore(t)
+		now := time.Unix(1700000000, 0).UTC()
+		initialExpiry := now.Add(5 * time.Second)
+		if _, _, err := store.Begin(testRecord(initialExpiry)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		manager, _ := NewManager(store, operatorFunc(func(_ context.Context, _ agentmodem.Operation) (agentmodem.OperationResult, error) {
+			cancel()
+			return agentmodem.OperationResult{}, errors.New("status interrupted")
+		}))
+		manager.now = func() time.Time { return now }
+		if _, err := manager.Operate(ctx, testOperation(agentmodem.OperationCallRenew)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		records, err := store.Records()
+		if err != nil || len(records) != 1 || !records[0].ExpiresAt.Equal(initialExpiry) {
+			t.Fatalf("canceled first status probe extended lease: records=%+v want=%s err=%v", records, initialExpiry, err)
+		}
+	})
+
+	t.Run("canceled during second status probe", func(t *testing.T) {
+		store := openTestStore(t)
+		now := time.Unix(1700000000, 0).UTC()
+		initialExpiry := now.Add(5 * time.Second)
+		if _, _, err := store.Begin(testRecord(initialExpiry)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		manager, _ := NewManager(store, operatorFunc(func(_ context.Context, _ agentmodem.Operation) (agentmodem.OperationResult, error) {
+			calls++
+			if calls == 1 {
+				return callResult("idle", false), nil
+			}
+			cancel()
+			return agentmodem.OperationResult{}, errors.New("confirm interrupted")
+		}))
+		manager.now = func() time.Time { return now }
+		if _, err := manager.Operate(ctx, testOperation(agentmodem.OperationCallRenew)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		records, err := store.Records()
+		if err != nil || len(records) != 1 || !records[0].ExpiresAt.Equal(initialExpiry) {
+			t.Fatalf("canceled second status probe extended lease: records=%+v want=%s err=%v", records, initialExpiry, err)
+		}
+	})
 }
 
 func TestDTMFRequiresExactLeaseWithoutExtendingIt(t *testing.T) {

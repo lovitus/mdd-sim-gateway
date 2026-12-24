@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/operations"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
@@ -128,6 +129,10 @@ func (s *Server) readMobileSnapshot(ctx context.Context) mobileData {
 				line.IMS = "disabled"
 				return
 			}
+			if ims, skip := vowifiStatusSkipIMS(line.Operations); skip {
+				line.IMS = ims
+				return
+			}
 			select {
 			case slots <- struct{}{}:
 			case <-deadline.Done():
@@ -151,6 +156,64 @@ func (s *Server) readMobileSnapshot(ctx context.Context) mobileData {
 		}
 	}
 	return result
+}
+
+func vowifiStatusSkipIMS(ops map[string]state.Readiness) (string, bool) {
+	if len(ops) == 0 {
+		return "", false
+	}
+	var (
+		vowifiEnabled       bool
+		vowifiDisabled      bool
+		intentUninitialized bool
+		providerUnavailable bool
+	)
+	for _, name := range []string{operations.VoWiFiCall, operations.VoWiFiSMS} {
+		readiness, ok := ops[name]
+		if !ok {
+			continue
+		}
+		for _, fact := range readiness.Facts {
+			if !fact.Fresh {
+				continue
+			}
+			switch fact.Layer {
+			case state.LayerVoWiFiIntent:
+				if fact.Available || fact.Code == "vowifi_enabled" {
+					vowifiEnabled = true
+				} else if fact.Code == "vowifi_disabled" {
+					vowifiDisabled = true
+				} else if fact.Code == "runtime_intent_uninitialized" {
+					intentUninitialized = true
+				}
+			case state.LayerAdmission:
+				if !fact.Available {
+					switch fact.Code {
+					case "vowifi_disabled":
+						vowifiDisabled = true
+					case "runtime_intent_uninitialized":
+						intentUninitialized = true
+					case "provider_unavailable":
+						providerUnavailable = true
+					}
+				}
+			case state.LayerEngineProcess:
+				if !fact.Available && fact.Code == "provider_unavailable" {
+					providerUnavailable = true
+				}
+			}
+		}
+	}
+	if vowifiEnabled {
+		return "", false
+	}
+	if vowifiDisabled {
+		return "disabled", true
+	}
+	if intentUninitialized || providerUnavailable {
+		return "stopped", true
+	}
+	return "", false
 }
 
 func mobileDigest(data mobileData) ([32]byte, error) {

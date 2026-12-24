@@ -1005,7 +1005,7 @@ func (worker *Worker) ExecuteModem(ctx context.Context, request agentlink.ModemR
 		response.SMS = &agentlink.ModemSMSResult{
 			State: result.SMS.State, Messages: messages, References: append([]int(nil), result.SMS.References...),
 		}
-	} else if request.Action != agentlink.ModemCallRenew {
+	} else if request.Action != agentlink.ModemCallRenew || result.Call.Authoritative {
 		response.Call = &agentlink.ModemCallResult{
 			State: result.Call.State, Direction: result.Call.Direction, Number: result.Call.Number,
 			NativeCallIndex: result.Call.NativeIndex, VoiceCalls: result.Call.VoiceCalls,

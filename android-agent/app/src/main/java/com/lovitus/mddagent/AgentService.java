@@ -31,6 +31,20 @@ public final class AgentService extends Service {
     final ExecutorService io=Executors.newFixedThreadPool(4);
     final ExecutorService controlIO=Executors.newSingleThreadExecutor();
     private final Handler main=new Handler(Looper.getMainLooper());
+    interface MainDispatcher{boolean post(Runnable task);}
+    private volatile MainDispatcher mainDispatcher=main::post;
+    void setMainDispatcherForTest(MainDispatcher dispatcher){if(dispatcher!=null)this.mainDispatcher=dispatcher;}
+    interface TileRefreshHost{void requestRefresh(Context context);}
+    private volatile TileRefreshHost tileRefreshHost=AgentTileService::requestRefresh;
+    void setTileRefreshHostForTest(TileRefreshHost host){if(host!=null)this.tileRefreshHost=host;}
+    private final AtomicBoolean uiDispatchPending=new AtomicBoolean(false);
+    private final Object tileRefreshLock=new Object();
+    private volatile String lastTileRefreshSig="";
+    private static final long SMS_NOTICE_AUTO_CLEAR_MS=8_000L;
+    private volatile long smsNoticeAutoClearMs=SMS_NOTICE_AUTO_CLEAR_MS;
+    private volatile String lastSmsNoticeOpId="";
+    private volatile ScheduledFuture<?> smsNoticeClearTask;
+    void setSmsNoticeAutoClearDelayMsForTest(long delayMs){this.smsNoticeAutoClearMs=Math.max(1L,delayMs);}
     private final CopyOnWriteArrayList<Runnable> listeners=new CopyOnWriteArrayList<>();
     final AgentActivityLog activityLog=new AgentActivityLog();
     private boolean activityObserved,activityAvailable,activityOnline,activitySharing,activityReaderOnline,activityCallPresent;
@@ -274,6 +288,7 @@ public final class AgentService extends Service {
         configurationEpoch++;closeLinks();if(api!=null){api.close();api=null;}
         if(healthTask!=null)healthTask.cancel(false);
         resetRemoteIncomingTracking();
+        cancelPendingSmsNoticeClear();lastSmsNoticeOpId="";
         snapshot=Json.obj("lines",new JSONArray(),"messages",new JSONArray(),"incoming_lines",new JSONArray(),"cellular_calls",new JSONArray());notice=UiText.EMPTY;
         connection=UiText.of(R.string.signin_original);changed();
     }
@@ -632,10 +647,16 @@ public final class AgentService extends Service {
         return false;
     }
 
-    private boolean hasPermittedUsbForegroundDevice(){
-        if(sharing)return true;
+    boolean hasPermittedUsbForegroundDevice(){
         LocalVowifiController lv=localVowifi;
-        return lv!=null&&lv.state().desiredRegistered&&hasAnyPermittedAttachedCcidDevice();
+        boolean wantsUsb=sharing||(lv!=null&&lv.state().desiredRegistered);
+        return wantsUsb&&hasAnyPermittedAttachedCcidDevice();
+    }
+    int computeForegroundServiceType(int sdkInt,boolean micGranted){
+        int type=0;
+        if(sdkInt>=34)type=ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|(hasPermittedUsbForegroundDevice()?ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE:0);
+        if(micGranted&&sdkInt>=30)type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        return type;
     }
 
     void ensureLocalVowifiKeepaliveIfNeeded(){
@@ -1236,14 +1257,85 @@ public final class AgentService extends Service {
         if(resource==R.string.message_sync_gap)return R.string.activity_sms_sync_gap;
         return 0;
     }
+    private void cancelPendingSmsNoticeClear(){
+        ScheduledFuture<?> task=smsNoticeClearTask;
+        smsNoticeClearTask=null;
+        if(task!=null)task.cancel(false);
+    }
+    void scheduleSmsNoticeAutoClear(String opId){
+        cancelPendingSmsNoticeClear();
+        if(destroyed||opId==null||opId.isEmpty())return;
+        try{
+            smsNoticeClearTask=loop.schedule(()->{
+                if(destroyed)return;
+                if(opId.equals(lastSmsNoticeOpId)&&notice.resource==R.string.message_result_returned){
+                    notice=UiText.EMPTY;
+                    lastSmsNoticeOpId="";
+                    smsNoticeClearTask=null;
+                    changed();
+                }
+            },smsNoticeAutoClearMs,TimeUnit.MILLISECONDS);
+        }catch(RejectedExecutionException ignored){}
+    }
+    public void dismissNotice(){
+        notice=UiText.EMPTY;
+        lastSmsNoticeOpId="";
+        cancelPendingSmsNoticeClear();
+        changed();
+    }
+    boolean reconcileSmsNoticeFromEvents(JSONArray received){
+        String trackedOpId=lastSmsNoticeOpId;
+        if(trackedOpId==null||trackedOpId.isEmpty()||received==null)return false;
+        boolean sawFailed=false;
+        boolean sawSubmittedOrDelivery=false;
+        for(int i=0;i<received.length();i++){
+            JSONObject ev=received.optJSONObject(i);
+            if(ev==null)continue;
+            if(!trackedOpId.equals(ev.optString("message_id")))continue;
+            String state=ev.optString("state");
+            String kind=ev.optString("kind");
+            if("failed".equals(state)){
+                sawFailed=true;
+                break;
+            }
+            if("delivery".equals(kind)||"submitted".equals(kind)){
+                sawSubmittedOrDelivery=true;
+            }
+        }
+        if(!sawFailed&&!sawSubmittedOrDelivery)return false;
+        if(!trackedOpId.equals(lastSmsNoticeOpId))return false;
+        lastSmsNoticeOpId="";
+        cancelPendingSmsNoticeClear();
+        if(sawFailed){
+            notice=UiText.of(R.string.message_failure_observed);
+        }else if(notice.resource==R.string.message_result_returned||notice.resource==R.string.message_saving){
+            notice=UiText.EMPTY;
+        }
+        changed();
+        return true;
+    }
     void changed(){
         captureActivity();
-        AgentTileService.requestRefresh(this);
-        main.post(()->{
-            if(destroyed)return;
-            for(Runnable l:listeners)l.run();
-            updateForegroundNotificationIfChanged();
-        });
+        String tileSig=available+"|"+isCallBusyForTile()+"|"+isEuiccBusyForTile();
+        boolean refreshTile;
+        synchronized(tileRefreshLock){
+            if(!tileSig.equals(lastTileRefreshSig)){
+                lastTileRefreshSig=tileSig;
+                refreshTile=true;
+            }else{
+                refreshTile=false;
+            }
+        }
+        if(refreshTile)tileRefreshHost.requestRefresh(this);
+        if(uiDispatchPending.compareAndSet(false,true)){
+            boolean posted=mainDispatcher.post(()->{
+                uiDispatchPending.set(false);
+                if(destroyed)return;
+                for(Runnable l:listeners)l.run();
+                updateForegroundNotificationIfChanged();
+            });
+            if(!posted)uiDispatchPending.set(false);
+        }
     }
     void updateForegroundNotificationIfChanged(){
         if(destroyed||!foreground)return;
@@ -1257,7 +1349,184 @@ public final class AgentService extends Service {
             lastAvailabilityNotifSig=sig;
         }catch(RuntimeException ignored){}
     }
-    private String availabilityNotificationSignature(){
+    static final class NotificationSummary{
+        final String title;
+        final String oneLineText;
+        final String expandedText;
+        final String gatewayPart;
+        final String localPart;
+        final String unreadPart;
+        final int readyCount;
+        final int attachedCount;
+        final int totalCount;
+        final int unreadSms;
+        final int missedCalls;
+        final int badgeNumber;
+        final String signature;
+        NotificationSummary(String title,String oneLineText,String expandedText,
+                            String gatewayPart,String localPart,String unreadPart,
+                            int readyCount,int attachedCount,int totalCount,
+                            int unreadSms,int missedCalls,String signature){
+            this.title=title;
+            this.oneLineText=oneLineText;
+            this.expandedText=expandedText;
+            this.gatewayPart=gatewayPart;
+            this.localPart=localPart;
+            this.unreadPart=unreadPart;
+            this.readyCount=readyCount;
+            this.attachedCount=attachedCount;
+            this.totalCount=totalCount;
+            this.unreadSms=unreadSms;
+            this.missedCalls=missedCalls;
+            this.badgeNumber=unreadSms+missedCalls;
+            this.signature=signature;
+        }
+    }
+    static NotificationSummary buildNotificationSummary(boolean available,boolean online,String connectionLabel,
+                                                        JSONArray lines,LocalVowifiController.State localState,
+                                                        boolean hasLocalReader,boolean hasSharedReader,
+                                                        boolean sharing,boolean waitingUsbPermission,
+                                                        int unreadSms,int missedCalls){
+        int[] counts=UiLabels.countRemoteLineReadiness(lines,available&&online);
+        int readyCount=counts[0],attachedCount=counts[1],totalCount=counts[2];
+        int safeUnreadSms=Math.max(0,unreadSms);
+        int safeMissedCalls=Math.max(0,missedCalls);
+        int badgeNumber=safeUnreadSms+safeMissedCalls;
+        String cleanConn=connectionLabel==null?"":connectionLabel.trim();
+
+        String gatewayPart;
+        String gatewayTitle;
+        if(!available){
+            gatewayPart="Offline Local Mode";
+            gatewayTitle="Offline Local Mode";
+        }else if(online){
+            if(attachedCount>0){
+                gatewayPart="Gateway online · "+readyCount+"/"+attachedCount;
+                gatewayTitle="Gateway online ("+readyCount+"/"+attachedCount+")";
+            }else if(totalCount>0){
+                gatewayPart="Gateway online · 0/"+totalCount;
+                gatewayTitle="Gateway online (0/"+totalCount+")";
+            }else{
+                String base=cleanConn.isEmpty()?"Gateway online":cleanConn;
+                gatewayPart=base;
+                gatewayTitle=base;
+            }
+        }else{
+            String base=cleanConn.isEmpty()?"Connecting":cleanConn;
+            gatewayPart=base;
+            gatewayTitle=base;
+        }
+
+        String simTag="";
+        if(localState!=null){
+            String carrier="";
+            if(localState.simIdentity!=null){
+                if(localState.simIdentity.efSpn!=null&&!localState.simIdentity.efSpn.trim().isEmpty()){
+                    carrier=localState.simIdentity.efSpn.trim();
+                }else if(localState.simIdentity.carrierProfile!=null&&!localState.simIdentity.carrierProfile.trim().isEmpty()){
+                    carrier=localState.simIdentity.carrierProfile.trim();
+                }
+            }
+            String rawIccid=(localState.sessionIccid!=null&&!localState.sessionIccid.isEmpty())
+                ?localState.sessionIccid:(localState.simIdentity==null?"":localState.simIdentity.iccid);
+            String shortIccid=UiLabels.middleIccid(rawIccid);
+            simTag=!carrier.isEmpty()?carrier:shortIccid;
+        }
+
+        String localPart;
+        String localStateKey;
+        String localTitle;
+        if(localState!=null&&localState.imsRegistered){
+            localPart=simTag.isEmpty()?"Local VoWiFi Ready":("Local VoWiFi Ready · "+simTag);
+            localTitle="Local VoWiFi Ready";
+            localStateKey="reg|"+simTag+"|"+(localState.localIp==null?"":localState.localIp);
+        }else if(localState!=null&&localState.desiredRegistered&&(localState.reconnecting||localState.reconnectAttempt>0)){
+            int attempt=Math.max(1,localState.reconnectAttempt);
+            localPart="Local VoWiFi Reconnecting (#"+attempt+")";
+            localTitle="Local VoWiFi Reconnecting";
+            localStateKey="recon|"+attempt;
+        }else if(localState!=null&&(localState.registrationState==LocalVowifiController.RegistrationState.REGISTERING||localState.desiredRegistered)){
+            localPart="Local VoWiFi Registering";
+            localTitle="Local VoWiFi Registering";
+            localStateKey="registering";
+        }else if(waitingUsbPermission){
+            localPart="USB access required";
+            localTitle="Offline Local Mode";
+            localStateKey="usb_perm";
+        }else if(sharing&&hasSharedReader){
+            localPart="Shared";
+            localTitle="Offline Local Mode";
+            localStateKey="shared";
+        }else if(sharing){
+            localPart="Reader sharing on";
+            localTitle="Offline Local Mode";
+            localStateKey="sharing";
+        }else if(hasLocalReader){
+            localPart=simTag.isEmpty()?"Local reader ready":("Local SIM · "+simTag);
+            localTitle="Offline Local Mode";
+            localStateKey="local_idle|"+simTag;
+        }else{
+            localPart="No local reader";
+            localTitle="Offline Local Mode";
+            localStateKey="no_reader";
+        }
+
+        String unreadPart;
+        if(safeUnreadSms>0&&safeMissedCalls>0){
+            unreadPart=safeUnreadSms+" unread SMS · "+safeMissedCalls+" missed";
+        }else if(safeUnreadSms>0){
+            unreadPart=safeUnreadSms+" unread SMS";
+        }else if(safeMissedCalls>0){
+            unreadPart=safeMissedCalls+" missed call"+(safeMissedCalls==1?"":"s");
+        }else{
+            unreadPart="";
+        }
+
+        String headline=available?gatewayTitle:localTitle;
+        String title="MDD · "+headline+(badgeNumber>0?(" · "+badgeNumber+" new"):"");
+        String oneLine=(available?(gatewayPart+" · "+localPart):(localPart+" · "+gatewayPart))
+            +(unreadPart.isEmpty()?"":(" · "+unreadPart));
+        StringBuilder expanded=new StringBuilder();
+        expanded.append("Gateway: ").append(gatewayPart);
+        if(available&&online&&totalCount>attachedCount){
+            expanded.append(" (").append(totalCount-attachedCount).append(" offline)");
+        }
+        expanded.append("\nLocal SIM: ").append(localPart);
+        if(!unreadPart.isEmpty()){
+            expanded.append("\nAttention: ").append(unreadPart);
+        }
+        String signature="idle|a="+available
+            +"|o="+online
+            +"|c="+cleanConn
+            +"|l="+readyCount+"/"+attachedCount+"/"+totalCount
+            +"|loc="+localStateKey
+            +"|u="+safeUnreadSms+"/"+safeMissedCalls
+            +"|s="+sharing+"/"+hasSharedReader+"/"+hasLocalReader
+            +"|w="+waitingUsbPermission;
+        return new NotificationSummary(title,oneLine,expanded.toString(),
+            gatewayPart,localPart,unreadPart,readyCount,attachedCount,totalCount,
+            safeUnreadSms,safeMissedCalls,signature);
+    }
+    NotificationSummary currentNotificationSummary(){
+        boolean hasCtx=getBaseContext()!=null;
+        String connPart=hasCtx?connection.render(this):("res:"+connection.resource);
+        boolean waiting=usbAccess!=null&&usbAccess.waiting();
+        boolean hasLocalReader=false;
+        boolean hasSharedReader=false;
+        UsbReaderArbiter currentArbiter=arbiter;
+        if(currentArbiter!=null){
+            for(UsbReaderArbiter.ReaderSnapshot snap:currentArbiter.snapshots()){
+                if(!snap.attached)continue;
+                if(snap.state==UsbReaderArbiter.ReaderState.LOCAL_OWNED)hasLocalReader=true;
+                else if(snap.state==UsbReaderArbiter.ReaderState.REMOTE_SHARED)hasSharedReader=true;
+            }
+        }
+        LocalVowifiController.State lvState=localVowifi==null?null:localVowifi.state();
+        JSONArray lines=Json.array(snapshot,"lines");
+        return buildNotificationSummary(available,online,connPart,lines,lvState,
+            hasLocalReader,hasSharedReader,sharing,waiting,unreadSmsCount(),missedCallCount());
+    }
+    String availabilityNotificationSignature(){
         RemoteCall c=call;
         LocalVowifiController.State lvState=localVowifi==null?null:localVowifi.state();
         LocalVowifiController.ActiveCall localActive=lvState==null?null:lvState.activeCall;
@@ -1273,18 +1542,7 @@ public final class AgentService extends Service {
             boolean muted=c!=null?(c.audio!=null&&c.audio.muted):lvState.audioMuted;
             return "call|"+summary+"|m="+muted;
         }
-        if(!available&&lvState!=null&&lvState.desiredRegistered){
-            if(lvState.imsRegistered){
-                return "local|reg|"+(lvState.localIp==null?"":lvState.localIp);
-            }
-            if(lvState.reconnectAttempt>0){
-                return "local|recon|"+lvState.reconnectAttempt;
-            }
-            return "local|registering";
-        }
-        String connPart=hasCtx?connection.render(this):("res:"+connection.resource);
-        boolean waiting=usbAccess!=null&&usbAccess.waiting();
-        return "idle|"+connPart+"|s="+sharing+"|w="+waiting;
+        return currentNotificationSummary().signature;
     }
     boolean isCallBusyForTile(){return call!=null||(localVowifi!=null&&localVowifi.hasActiveCall());}
     boolean isEuiccBusyForTile(){return arbiter!=null&&arbiter.hasAnyEuiccWriteBarrier();}
@@ -1318,25 +1576,20 @@ public final class AgentService extends Service {
                 .setCategory(Notification.CATEGORY_CALL)
                 .addAction(new Notification.Action.Builder(null,getString(R.string.hangup),hangupPi).build())
                 .addAction(new Notification.Action.Builder(null,getString(muted?R.string.unmute:R.string.mute),mutePi).build());
-        }else if(!available&&lvState!=null&&lvState.desiredRegistered){
-            String localSummary;
-            if(lvState.imsRegistered){
-                localSummary=getString(R.string.local_vowifi_registered,lvState.localIp);
-            }else if(lvState.reconnectAttempt>0){
-                localSummary=getString(R.string.local_vowifi_reconnecting_notif,lvState.reconnectAttempt);
-            }else{
-                localSummary=getString(R.string.local_vowifi_registering);
-            }
-            PendingIntent stopLocalPi=PendingIntent.getService(this,12,new Intent(this,AgentService.class).setAction(ACTION_LOCAL_VOWIFI_STOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
-            b.setContentText(localSummary)
-                .setCategory(Notification.CATEGORY_SERVICE)
-                .addAction(new Notification.Action.Builder(null,getString(R.string.local_vowifi_unregister),stopLocalPi).build());
         }else{
-            String idleSummary=connection.render(this)+(sharing?" · "+getString(usbAccess!=null&&usbAccess.waiting()?R.string.reader_usb_wait_permission:R.string.readers_shared_suffix):"");
-            PendingIntent pausePi=PendingIntent.getService(this,1,new Intent(this,AgentService.class).setAction(PAUSE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
-            b.setContentText(idleSummary)
-                .setCategory(Notification.CATEGORY_SERVICE)
-                .addAction(new Notification.Action.Builder(null,getString(R.string.pause),pausePi).build());
+            NotificationSummary summary=currentNotificationSummary();
+            b.setContentTitle(summary.title)
+                .setContentText(summary.oneLineText)
+                .setStyle(new Notification.BigTextStyle().bigText(summary.expandedText))
+                .setNumber(summary.badgeNumber)
+                .setCategory(Notification.CATEGORY_SERVICE);
+            if(!available&&lvState!=null&&lvState.desiredRegistered){
+                PendingIntent stopLocalPi=PendingIntent.getService(this,12,new Intent(this,AgentService.class).setAction(ACTION_LOCAL_VOWIFI_STOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+                b.addAction(new Notification.Action.Builder(null,getString(R.string.local_vowifi_unregister),stopLocalPi).build());
+            }else{
+                PendingIntent pausePi=PendingIntent.getService(this,1,new Intent(this,AgentService.class).setAction(PAUSE),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+                b.addAction(new Notification.Action.Builder(null,getString(R.string.pause),pausePi).build());
+            }
         }
         return b.build();
     }
@@ -1367,9 +1620,7 @@ public final class AgentService extends Service {
     private boolean promoteInternal(boolean microphone,boolean forceStartCall){
         ForegroundHost host=foregroundHost;
         boolean micGranted=microphone&&host.hasRecordAudioPermission();
-        int type=0;
-        if(Build.VERSION.SDK_INT>=34)type=ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|(hasPermittedUsbForegroundDevice()?ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE:0);
-        if(micGranted&&Build.VERSION.SDK_INT>=30)type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        int type=computeForegroundServiceType(Build.VERSION.SDK_INT,micGranted);
         String sig=availabilityNotificationSignature();
         boolean typeChanged=(type!=activeForegroundType)||(micGranted!=activeForegroundMic);
         if(!forceStartCall&&foreground&&!typeChanged){
@@ -1420,14 +1671,14 @@ public final class AgentService extends Service {
         changed();}
     boolean ownsCall(RemoteCall owner){return !destroyed&&call==owner;}
     private void invalidateCall(){RemoteCall old=call;if(old!=null)old.invalidate();}
-    void microphoneFinished(RemoteCall owner){main.post(()->{releaseWake(owner);if(!destroyed&&available&&(call==owner||call==null))promote(false);});}
+    void microphoneFinished(RemoteCall owner){mainDispatcher.post(()->{releaseWake(owner);if(!destroyed&&available&&(call==owner||call==null))promote(false);});}
     private void releaseWake(RemoteCall owner){if(owner.wake!=null&&owner.wake.isHeld())owner.wake.release();owner.wake=null;}
     void callAudioEnded(RemoteCall owner){microphoneFinished(owner);if(owner.submitted)owner.reconcile();changed();}
     void reconcileSoon(RemoteCall owner){
         if(destroyed)return;
         try{loop.schedule(()->{if(available&&call==owner&&!owner.phase.equals("TERMINAL"))owner.reconcile();},1,TimeUnit.SECONDS);}catch(RejectedExecutionException ignored){}
     }
-    void clearCall(RemoteCall owner,UiText message){main.post(()->{if(ownsCall(owner)){releaseWake(owner);notice=message;call=null;readerEnvironmentChanged();changed();}});}
+    void clearCall(RemoteCall owner,UiText message){mainDispatcher.post(()->{if(ownsCall(owner)){releaseWake(owner);notice=message;call=null;readerEnvironmentChanged();changed();}});}
     void hangup(){RemoteCall c=call;if(c!=null)c.hangup();}
     void reject(JSONObject line,String mode,JSONObject incoming,Runnable confirmed){if(!online()||api==null)return;final GatewayApi owner=api;
         if(incoming!=null){
@@ -1448,6 +1699,7 @@ public final class AgentService extends Service {
         final String id=Json.id();final JSONObject payload;try{payload=CallPlan.sms(line.getString("card_id"),to,body,id);}catch(Exception e){smsPending.set(false);throw e;}
         final String path="/v1/lines/"+CallPlan.encode(line.getString("id"))+"/"+mode+(mode.equals("cellular")?"/messages":"/messages/send");final GatewayApi owner=api;
         // Durable uncertainty marker before side effects, never an automatic resend queue.
+        cancelPendingSmsNoticeClear();lastSmsNoticeOpId=id;
         notice=UiText.of(R.string.message_saving);changed();io.execute(()->{
             String scope="";boolean recorded=false,dispatch=false;
             try{
@@ -1460,11 +1712,19 @@ public final class AgentService extends Service {
                 dispatch=true;
                 JSONObject result=owner.json("POST",path,payload);
                 store.update(current->MessageJournal.response(current,account,id,result));
-                if(api==owner)notice=UiText.of(R.string.message_result_returned);
+                if(api==owner){
+                    notice=UiText.of(R.string.message_result_returned);
+                    lastSmsNoticeOpId=id;
+                    scheduleSmsNoticeAutoClear(id);
+                }
             }catch(Exception e){
                 if(recorded&&!dispatch){final String account=scope;try{store.update(current->MessageJournal.notDispatched(current,account,id));}catch(Exception ignored){}}
                 if(recorded){final String account=scope;try{store.update(current->MessageJournal.failure(current,account,id,e));}catch(Exception ignored){}}
-                if(api==owner)notice=dispatch?UiText.of(R.string.message_request_failed,id,RemoteCall.safe(e)):UiText.of(R.string.message_not_dispatched);
+                if(api==owner){
+                    cancelPendingSmsNoticeClear();
+                    lastSmsNoticeOpId="";
+                    notice=dispatch?UiText.of(R.string.message_request_failed,id,RemoteCall.safe(e)):UiText.of(R.string.message_not_dispatched);
+                }
             }finally{smsPending.set(false);refreshPrivateState(owner);observeMessageEvents(owner,Json.array(snapshot,"messages"),true);}
         });
     }
@@ -1472,23 +1732,30 @@ public final class AgentService extends Service {
     private void refreshPrivateState(GatewayApi owner){ConfigStore.intent(()->{try{JSONObject saved=store.load();main.post(()->{if(destroyed||api!=owner)return;config=saved;changed();});}catch(Exception failure){main.post(()->{if(api==owner){notice=UiText.of(R.string.message_state_unreadable);changed();}});}});}
     private void observeMessageEvents(GatewayApi owner,JSONArray events,boolean force){
         final String encoded=events.toString();
-        main.post(()->{
+        mainDispatcher.post(()->{
             if(destroyed||!available||api!=owner)return;
             if(!force&&messageEventsOwner==owner&&encoded.equals(messageEventsKey))return;
             messageEventsOwner=owner;messageEventsKey=encoded;
             ConfigStore.intent(()->{
                 try{
-                    JSONObject current=store.load();requireMessageOwner(current,owner);
-                    String scope=current.optString("account_scope");if(scope.isEmpty())return;
                     JSONArray received=new JSONArray(encoded);
-                    if(!MessageJournal.observe(current,scope,received))return;
-                    store.update(saved->{
-                        requireMessageOwner(saved,owner);
-                        if(!scope.equals(saved.optString("account_scope")))throw new IllegalStateException("Account changed");
-                        MessageJournal.observe(saved,scope,received);
-                    });
-                    refreshPrivateState(owner);
-                }catch(Exception failure){main.post(()->{if(api==owner&&available){notice=UiText.of(R.string.message_state_unreadable);changed();}});}
+                    JSONObject current=store.load();requireMessageOwner(current,owner);
+                    String scope=current.optString("account_scope");
+                    if(!scope.isEmpty()&&MessageJournal.observe(current,scope,received)){
+                        store.update(saved->{
+                            requireMessageOwner(saved,owner);
+                            if(!scope.equals(saved.optString("account_scope")))throw new IllegalStateException("Account changed");
+                            MessageJournal.observe(saved,scope,received);
+                        });
+                        refreshPrivateState(owner);
+                    }
+                    if(!lastSmsNoticeOpId.isEmpty()){
+                        mainDispatcher.post(()->{
+                            if(destroyed||!available||api!=owner)return;
+                            reconcileSmsNoticeFromEvents(received);
+                        });
+                    }
+                }catch(Exception failure){mainDispatcher.post(()->{if(api==owner&&available){notice=UiText.of(R.string.message_state_unreadable);changed();}});}
             });
         });
     }
@@ -1922,6 +2189,7 @@ public final class AgentService extends Service {
         ReaderHub old=hub;hub=null;if(old!=null)readerIO.execute(old::close);
         if(arbiter!=null&&!destroyed){try{usbArbiterIO.execute(this::switchRemoteReadersToLocal);}catch(RejectedExecutionException ignored){}}
         if(api!=null){api.close();api=null;}
+        cancelPendingSmsNoticeClear();lastSmsNoticeOpId="";
         readerStatus=UiText.of(sharing?R.string.sharing_paused:R.string.sharing_off);notice=UiText.EMPTY;
     }
     void pause(){
@@ -1939,6 +2207,7 @@ public final class AgentService extends Service {
     @Override public void onDestroy(){
         if(activeInstance==this)activeInstance=null;
         destroyed=true;usbSyncRetryPending.set(false);usbSyncInFlight.set(0);clearForegroundState();readerRecoveryEvent.set(false);invalidateCall();closeLinks();
+        cancelPendingSmsNoticeClear();lastSmsNoticeOpId="";lastTileRefreshSig="";
         ScheduledFuture<?> retryTask=usbSyncRetryTask;usbSyncRetryTask=null;if(retryTask!=null)retryTask.cancel(false);
         if(usbAccess!=null)usbAccess.cancel();
         if(call!=null)releaseWake(call);if(api!=null)api.close();

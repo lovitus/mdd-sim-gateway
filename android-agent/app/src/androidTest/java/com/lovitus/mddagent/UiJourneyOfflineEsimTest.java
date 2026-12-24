@@ -97,7 +97,9 @@ public class UiJourneyOfflineEsimTest {
                     a.service() != null
                         && a.isStorageLoaded()
                         && a.findViewById(R.id.home_connection_state) != null
-                        && a.findViewById(R.id.gateway_password) != null
+                        && a.findViewById(R.id.gateway_password) == null
+                        && a.findViewById(R.id.gateway_status) != null
+                        && ScreenshotCaptureRule.viewTextContains(a, R.id.gateway_status, context.getString(R.string.gateway_pill_connect))
                         && ScreenshotCaptureRule.viewTextContains(a, R.id.home_connection_state, "10.88.0.2")
                         && ScreenshotCaptureRule.viewTextContains(a, R.id.home_line_state, "1");
                 await(scene, homeOfflineReady);

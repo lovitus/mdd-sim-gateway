@@ -117,7 +117,7 @@ public final class SettingsFragment extends Fragment {
 
             gwBtn = ThemeTokens.outlinedButton(c, getString(R.string.connect_gateway_cta));
             gwBtn.setId(R.id.gateway_manage);
-            gwBtn.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_HOME));
+            gwBtn.setOnClickListener(v -> bridge.openGatewayHub());
         }
         LinearLayout.LayoutParams gwLp = new LinearLayout.LayoutParams(-1, -2);
         gwLp.topMargin = ThemeTokens.dp(c, 8);

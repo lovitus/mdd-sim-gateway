@@ -26,12 +26,14 @@ import (
 )
 
 const (
-	maximumRequestBytes    = 4096
-	defaultCapacity        = 64
-	prepareTTL             = 2 * time.Minute
-	heartbeatTimeout       = 10 * time.Second
-	renewEvery             = 3 * time.Second
-	incomingEventFreshness = agentlink.ModemEventRetryEvery + 3*time.Second
+	maximumRequestBytes        = 4096
+	defaultCapacity            = 64
+	prepareTTL                 = 2 * time.Minute
+	heartbeatTimeout           = 10 * time.Second
+	renewEvery                 = 3 * time.Second
+	incomingEventFreshness     = agentlink.ModemEventRetryEvery + 3*time.Second
+	maxTerminalPersistRetries  = 5
+	maxPendingTerminalPersists = 256
 )
 
 type BrowserAuth interface {
@@ -82,11 +84,22 @@ type Service struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
-	sessions map[string]*session
-	claims   map[string]*incomingClaim
-	wait     sync.WaitGroup
-	onChange atomic.Pointer[func()]
+	mu              sync.Mutex
+	sessions        map[string]*session
+	claims          map[string]*incomingClaim
+	terminalRetries []*terminalPersistRetry
+	wait            sync.WaitGroup
+	onChange        atomic.Pointer[func()]
+}
+
+type terminalPersistRetry struct {
+	lineID          string
+	callID          string
+	incomingEventID string
+	endedAt         time.Time
+	needCallFinish  bool
+	needIncomingEnd bool
+	attempts        int
 }
 
 func (service *Service) SetOnChange(fn func()) {
@@ -123,18 +136,21 @@ type session struct {
 	createdAt time.Time
 	expiresAt time.Time
 
-	phase           string
-	lastHeartbeat   time.Time
-	nextRenew       time.Time
-	renewing        bool
-	hangupStarted   bool
-	terminal        bool
-	lastFailure     string
-	connection      *browserConnection
-	connectionID    uint64
-	connectionEpoch uint64
-	challenge       string
-	resumeTicket    string
+	phase                   string
+	callState               string
+	answeredRecorded        bool
+	incomingAnswerPersisted bool
+	lastHeartbeat           time.Time
+	nextRenew               time.Time
+	renewing                bool
+	hangupStarted           bool
+	terminal                bool
+	lastFailure             string
+	connection              *browserConnection
+	connectionID            uint64
+	connectionEpoch         uint64
+	challenge               string
+	resumeTicket            string
 
 	inputFrames  uint64
 	inputSignal  uint64
@@ -203,12 +219,14 @@ func New(config Config) (*Service, error) {
 func (service *Service) Close() error {
 	service.cancel()
 	service.wait.Wait()
+	service.retryTerminalPersistence()
 	service.mu.Lock()
 	sessions := make([]*session, 0, len(service.sessions))
 	for _, current := range service.sessions {
 		sessions = append(sessions, current)
 	}
 	service.sessions = map[string]*session{}
+	service.terminalRetries = nil
 	service.mu.Unlock()
 	for _, current := range sessions {
 		service.stopMedia(current)
@@ -706,6 +724,71 @@ func (service *Service) sweep(now time.Time) {
 	if claimsChanged {
 		service.notifyChanged()
 	}
+	service.retryTerminalPersistence()
+}
+
+func (service *Service) enqueueTerminalPersistRetry(entry terminalPersistRetry) {
+	if !entry.needCallFinish && !entry.needIncomingEnd {
+		return
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.ctx != nil && service.ctx.Err() != nil {
+		return
+	}
+	if len(service.terminalRetries) >= maxPendingTerminalPersists {
+		service.terminalRetries = append(service.terminalRetries[1:], &entry)
+		return
+	}
+	service.terminalRetries = append(service.terminalRetries, &entry)
+}
+
+func (service *Service) retryTerminalPersistence() {
+	service.mu.Lock()
+	if len(service.terminalRetries) == 0 {
+		service.mu.Unlock()
+		return
+	}
+	pending := service.terminalRetries
+	service.terminalRetries = nil
+	service.mu.Unlock()
+
+	var remaining []*terminalPersistRetry
+	for _, entry := range pending {
+		if entry.needCallFinish && service.config.Calls != nil {
+			if err := service.config.Calls.Finish(entry.lineID, "cellular", entry.callID, "ended", entry.endedAt); err == nil {
+				entry.needCallFinish = false
+			}
+		} else {
+			entry.needCallFinish = false
+		}
+		if entry.needIncomingEnd && entry.incomingEventID != "" && service.config.Incoming != nil {
+			if err := service.config.Incoming.MarkCellularEnded(entry.incomingEventID, entry.endedAt); err == nil {
+				entry.needIncomingEnd = false
+			}
+		} else {
+			entry.needIncomingEnd = false
+		}
+		if !entry.needCallFinish && !entry.needIncomingEnd {
+			continue
+		}
+		entry.attempts++
+		if entry.attempts < maxTerminalPersistRetries {
+			remaining = append(remaining, entry)
+		}
+	}
+	if len(remaining) == 0 {
+		return
+	}
+	service.mu.Lock()
+	if service.ctx == nil || service.ctx.Err() == nil {
+		combined := append(remaining, service.terminalRetries...)
+		if len(combined) > maxPendingTerminalPersists {
+			combined = combined[len(combined)-maxPendingTerminalPersists:]
+		}
+		service.terminalRetries = combined
+	}
+	service.mu.Unlock()
 }
 
 var (

@@ -440,3 +440,90 @@ func TestAgentHostReconnectsFastInsteadOfClampingFirstRetryTo30Seconds(t *testin
 	}
 	waitConnected("post-drop fast reconnect", 2*time.Second)
 }
+
+type fakeModemOperatorFunc func(context.Context, agentmodem.Operation) (agentmodem.OperationResult, error)
+
+func (fn fakeModemOperatorFunc) Operate(ctx context.Context, op agentmodem.Operation) (agentmodem.OperationResult, error) {
+	return fn(ctx, op)
+}
+
+func (fakeModemOperatorFunc) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWorkerExecuteModemCallRenewPopulatesAuthoritativeCallAndKeepsLegacyCompat(t *testing.T) {
+	now := time.Now().UTC()
+	sim, err := agentsim.NewManager(unusedConnector{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := agentlink.ModemRequest{
+		OperationID: "renew-1", AttachmentID: "attachment-1",
+		EquipmentID: "862547055201716", CardID: "8985200000000000001",
+		Action: agentlink.ModemCallRenew, LeaseID: "paid-call-1",
+	}
+
+	t.Run("authoritative ringing_out populates Call and Lease", func(t *testing.T) {
+		w := &Worker{
+			manager: sim,
+			config: Config{Operations: fakeModemOperatorFunc(func(context.Context, agentmodem.Operation) (agentmodem.OperationResult, error) {
+				return agentmodem.OperationResult{
+					Call: agentmodem.CallResult{
+						State: "ringing_out", Direction: "out", Number: "+15550100123",
+						ObservedAt: now, Authoritative: true,
+					},
+					LeaseID: req.LeaseID, LeaseUntil: now.Add(10 * time.Second),
+				}, nil
+			})},
+		}
+		resp := w.ExecuteModem(context.Background(), req)
+		if resp.Failure != nil || resp.Call == nil || !resp.Call.Authoritative || resp.Call.State != "ringing_out" ||
+			resp.Lease == nil || resp.Lease.LeaseID != req.LeaseID {
+			t.Fatalf("resp=%+v", resp)
+		}
+		if err := resp.ValidateFor(req); err != nil {
+			t.Fatalf("ValidateFor failed: %v", err)
+		}
+	})
+
+	t.Run("confirmed remote idle populates Call and omits Lease", func(t *testing.T) {
+		w := &Worker{
+			manager: sim,
+			config: Config{Operations: fakeModemOperatorFunc(func(context.Context, agentmodem.Operation) (agentmodem.OperationResult, error) {
+				return agentmodem.OperationResult{
+					Call: agentmodem.CallResult{
+						State: "idle", ObservedAt: now, Authoritative: true,
+						TerminalConfirmed: true, Strategy: "remote_idle",
+					},
+				}, nil
+			})},
+		}
+		resp := w.ExecuteModem(context.Background(), req)
+		if resp.Failure != nil || resp.Call == nil || !resp.Call.Authoritative || resp.Call.State != "idle" ||
+			!resp.Call.TerminalConfirmed || resp.Call.Strategy != "remote_idle" || resp.Lease != nil {
+			t.Fatalf("resp=%+v", resp)
+		}
+		if err := resp.ValidateFor(req); err != nil {
+			t.Fatalf("ValidateFor failed: %v", err)
+		}
+	})
+
+	t.Run("non-authoritative renewal keeps Call nil for backward compatibility", func(t *testing.T) {
+		w := &Worker{
+			manager: sim,
+			config: Config{Operations: fakeModemOperatorFunc(func(context.Context, agentmodem.Operation) (agentmodem.OperationResult, error) {
+				return agentmodem.OperationResult{
+					LeaseID: req.LeaseID, LeaseUntil: now.Add(10 * time.Second),
+				}, nil
+			})},
+		}
+		resp := w.ExecuteModem(context.Background(), req)
+		if resp.Failure != nil || resp.Call != nil || resp.Lease == nil || resp.Lease.LeaseID != req.LeaseID {
+			t.Fatalf("resp=%+v", resp)
+		}
+		if err := resp.ValidateFor(req); err != nil {
+			t.Fatalf("ValidateFor failed: %v", err)
+		}
+	})
+}

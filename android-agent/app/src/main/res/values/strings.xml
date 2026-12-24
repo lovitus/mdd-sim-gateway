@@ -759,4 +759,16 @@ Stay available uses a visible foreground notification and network-change callbac
 <string name="guide_policy_storage_unrecoverable_btn">Policy Corrupt</string>
 <string name="guide_policy_storage_unrecoverable_msg">Carrier policy journal or dirty marker is corrupt/unreadable; restore an intact policy record before registering.</string>
 <string name="guide_save_only_overrides">Save Overrides Only</string>
+<string name="dismiss_notice">Dismiss</string>
+<string name="gateway_pill_connect">Connect Gateway</string>
+<string name="gateway_online_counts">Gateway online · %1$d/%2$d</string>
+<string name="gateway_hub_title">Core Gateway</string>
+<string name="gateway_hub_offline_note">Local USB eSIM &amp; VoWiFi work without login. Sign in to connect remote server SIMs.</string>
+<string name="gateway_hub_lines_summary">Remote lines: %1$d/%2$d ready</string>
+<string name="gateway_hub_lines_summary_offline">Remote lines: %1$d/%2$d ready · %3$d offline</string>
+<string name="gateway_hub_reconnect_refresh">Reconnect / Refresh</string>
+<string name="home_connect_gateway_hint">Tap Connect Gateway above for remote SIMs</string>
+<string name="home_ready_lines_with_offline">%1$d call-ready · %2$d SMS-ready · %3$d active (%4$d offline)</string>
+<string name="home_show_offline_cards">Show %1$d offline cards</string>
+<string name="home_hide_offline_cards">Hide %1$d offline cards</string>
 </resources>

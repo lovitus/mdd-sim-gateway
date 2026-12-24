@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,4 +226,192 @@ func TestMobileDigestRetainsIdentityAndBusinessChanges(t *testing.T) {
 			t.Fatalf("%s change suppressed: err=%v", test.name, err)
 		}
 	}
+}
+
+type fakeMobileStatusControl struct {
+	mu    sync.Mutex
+	calls map[string]int
+	fn    func(context.Context, string) (vowifiipc.Snapshot, error)
+}
+
+func (f *fakeMobileStatusControl) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func (f *fakeMobileStatusControl) Status(ctx context.Context, lineID string) (vowifiipc.Snapshot, error) {
+	f.mu.Lock()
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[lineID]++
+	fn := f.fn
+	f.mu.Unlock()
+	return fn(ctx, lineID)
+}
+
+func (f *fakeMobileStatusControl) count(lineID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[lineID]
+}
+
+func applyCoreFact(t *testing.T, replay *events.Replay, at time.Time, seq uint64, lineID string, layer state.Layer, cond state.Condition, available bool, code string) {
+	t.Helper()
+	if _, err := replay.Apply(events.Record{
+		ReceivedAt: at, Epoch: 1,
+		Event: events.Event{
+			SchemaVersion: events.SchemaVersion,
+			EventID:       lineID + "-" + string(layer) + "-" + code,
+			LineID:        lineID,
+			ProducerRole:  events.RoleCore,
+			ProducerID:    "core-1",
+			Layer:         layer,
+			Condition:     cond,
+			Available:     available,
+			Code:          code,
+			Generation:    "config-1",
+			Sequence:      seq,
+			ObservedAt:    at,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadMobileSnapshotSkipsDisabledOrUninitializedVoWiFiAndKeepsRealErrorsIncomplete(t *testing.T) {
+	at := time.Unix(1_800_000_000, 0).UTC()
+	now := func() time.Time { return at }
+
+	t.Run("cellular-only and uninitialized lines do not set Incomplete", func(t *testing.T) {
+		replay, err := events.NewReplay(30 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog, err := linecatalog.Open(filepath.Join(t.TempDir(), "lines.db"), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer catalog.Close()
+
+		for _, line := range []linecatalog.Line{
+			{ID: "line-vowifi-off", Enabled: true, CardID: "8944100000000000001", SIM: linecatalog.SIMConfig{IMSI: "234100000000001", MCC: "234", MNC: "10"}},
+			{ID: "line-uninit", Enabled: true, CardID: "8944100000000000002", SIM: linecatalog.SIMConfig{IMSI: "234100000000002", MCC: "234", MNC: "10"}},
+			{ID: "line-prov-unavail", Enabled: true, CardID: "8944100000000000003", SIM: linecatalog.SIMConfig{IMSI: "234100000000003", MCC: "234", MNC: "10"}},
+			{ID: "line-vowifi-on", Enabled: true, CardID: "8944100000000000004", SIM: linecatalog.SIMConfig{IMSI: "234100000000004", MCC: "234", MNC: "10"}},
+			{ID: "line-disabled", Enabled: false, CardID: "8944100000000000005", SIM: linecatalog.SIMConfig{IMSI: "234100000000005", MCC: "234", MNC: "10"}},
+		} {
+			if _, err := catalog.Put(line); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		applyCoreFact(t, replay, at, 1, "line-vowifi-off", state.LayerVoWiFiIntent, state.ConditionInactive, false, "vowifi_disabled")
+		applyCoreFact(t, replay, at, 2, "line-vowifi-off", state.LayerEngineProcess, state.ConditionUnknown, false, "provider_unavailable")
+		applyCoreFact(t, replay, at, 1, "line-uninit", state.LayerVoWiFiIntent, state.ConditionUnknown, false, "runtime_intent_uninitialized")
+		applyCoreFact(t, replay, at, 1, "line-prov-unavail", state.LayerEngineProcess, state.ConditionUnknown, false, "provider_unavailable")
+		applyCoreFact(t, replay, at, 1, "line-vowifi-on", state.LayerVoWiFiIntent, state.ConditionReady, true, "vowifi_enabled")
+		applyCoreFact(t, replay, at, 2, "line-vowifi-on", state.LayerEngineProcess, state.ConditionReady, true, "provider_reachable")
+
+		control := &fakeMobileStatusControl{
+			fn: func(_ context.Context, lineID string) (vowifiipc.Snapshot, error) {
+				if lineID != "line-vowifi-on" {
+					return vowifiipc.Snapshot{}, errors.New("provider_unavailable")
+				}
+				return vowifiipc.Snapshot{IMS: vowifiipc.LayerStatus{Condition: vowifiipc.LayerReady, Available: true}}, nil
+			},
+		}
+		server := NewServer(replay, now, WithLineCatalog(catalog, nil), WithVoWiFiControl(control))
+		snap := server.readMobileSnapshot(context.Background())
+
+		if snap.Incomplete {
+			t.Fatalf("spurious Incomplete=true on disabled/uninitialized VoWiFi lines: %+v", snap.Lines)
+		}
+		byID := map[string]mobileLine{}
+		for _, l := range snap.Lines {
+			byID[l.ID] = l
+		}
+		if l := byID["line-vowifi-off"]; l.IMS != "disabled" || l.Failure != "" || control.count(l.ID) != 0 {
+			t.Fatalf("line-vowifi-off=%+v calls=%d", l, control.count(l.ID))
+		}
+		if l := byID["line-uninit"]; l.IMS != "stopped" || l.Failure != "" || control.count(l.ID) != 0 {
+			t.Fatalf("line-uninit=%+v calls=%d", l, control.count(l.ID))
+		}
+		if l := byID["line-prov-unavail"]; l.IMS != "stopped" || l.Failure != "" || control.count(l.ID) != 0 {
+			t.Fatalf("line-prov-unavail=%+v calls=%d", l, control.count(l.ID))
+		}
+		if l := byID["line-disabled"]; l.IMS != "disabled" || l.Failure != "" || control.count(l.ID) != 0 {
+			t.Fatalf("line-disabled=%+v calls=%d", l, control.count(l.ID))
+		}
+		if l := byID["line-vowifi-on"]; l.IMS != string(vowifiipc.LayerReady) || l.Failure != "" || control.count(l.ID) != 1 {
+			t.Fatalf("line-vowifi-on=%+v calls=%d", l, control.count(l.ID))
+		}
+	})
+
+	t.Run("real IPC error on enabled VoWiFi provider keeps Incomplete true", func(t *testing.T) {
+		replay, err := events.NewReplay(30 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog, err := linecatalog.Open(filepath.Join(t.TempDir(), "lines.db"), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer catalog.Close()
+		if _, err := catalog.Put(linecatalog.Line{
+			ID: "line-active-err", Enabled: true, CardID: "8944100000000000009",
+			SIM: linecatalog.SIMConfig{IMSI: "234100000000009", MCC: "234", MNC: "10"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Even if LayerEngineProcess reports provider_unavailable, VoWiFi intent IS enabled so we must observe failure.
+		applyCoreFact(t, replay, at, 1, "line-active-err", state.LayerVoWiFiIntent, state.ConditionReady, true, "vowifi_enabled")
+		applyCoreFact(t, replay, at, 2, "line-active-err", state.LayerEngineProcess, state.ConditionUnknown, false, "provider_unavailable")
+
+		control := &fakeMobileStatusControl{
+			fn: func(context.Context, string) (vowifiipc.Snapshot, error) {
+				return vowifiipc.Snapshot{}, errors.New("ipc dial failed")
+			},
+		}
+		server := NewServer(replay, now, WithLineCatalog(catalog, nil), WithVoWiFiControl(control))
+		snap := server.readMobileSnapshot(context.Background())
+
+		if !snap.Incomplete || control.count("line-active-err") != 1 || len(snap.Lines) != 1 || snap.Lines[0].Failure != "provider_status_unavailable" {
+			t.Fatalf("expected Incomplete=true for real IPC error on active VoWiFi line: snap=%+v calls=%d", snap, control.count("line-active-err"))
+		}
+	})
+
+	t.Run("real IPC timeout on active VoWiFi provider keeps Incomplete true", func(t *testing.T) {
+		replay, err := events.NewReplay(30 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog, err := linecatalog.Open(filepath.Join(t.TempDir(), "lines.db"), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer catalog.Close()
+		if _, err := catalog.Put(linecatalog.Line{
+			ID: "line-timeout", Enabled: true, CardID: "8944100000000000010",
+			SIM: linecatalog.SIMConfig{IMSI: "234100000000010", MCC: "234", MNC: "10"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		applyCoreFact(t, replay, at, 1, "line-timeout", state.LayerVoWiFiIntent, state.ConditionReady, true, "vowifi_enabled")
+		applyCoreFact(t, replay, at, 2, "line-timeout", state.LayerEngineProcess, state.ConditionReady, true, "provider_reachable")
+
+		control := &fakeMobileStatusControl{
+			fn: func(ctx context.Context, _ string) (vowifiipc.Snapshot, error) {
+				<-ctx.Done()
+				return vowifiipc.Snapshot{}, ctx.Err()
+			},
+		}
+		server := NewServer(replay, now, WithLineCatalog(catalog, nil), WithVoWiFiControl(control))
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		snap := server.readMobileSnapshot(ctx)
+
+		if !snap.Incomplete || len(snap.Lines) != 1 || snap.Lines[0].Failure == "" {
+			t.Fatalf("expected Incomplete=true for IPC timeout on active VoWiFi line: snap=%+v", snap)
+		}
+	})
 }

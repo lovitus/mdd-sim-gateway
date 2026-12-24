@@ -140,7 +140,9 @@ public class ReviewRegressionTest {
                     click(scene,R.id.storage_reset);dialogButton(true);dialogButton(false);
                     assertFalse("Second confirmation can also be cancelled",base.exists());
                     click(scene,R.id.storage_reset);dialogButton(true);dialogButton(true);
-                    await(scene,a->a.findViewById(R.id.connect_gateway)!=null);
+                    await(scene,a->a.isStorageLoaded()&&a.storageError().isEmpty()&&a.findViewById(R.id.storage_reset)==null&&a.findViewById(R.id.gateway_status)!=null);
+                    click(scene,R.id.gateway_status);
+                    await(scene,a->a.findGatewayHubView(R.id.connect_gateway)!=null);
                     JSONObject fresh=new ConfigStore(context).load();
                     assertFalse(fresh.optBoolean("available",true));assertFalse(fresh.optBoolean("share",true));assertFalse(fresh.has("token"));
                     File archive=new File(context.getNoBackupFilesDir(),fresh.getString("retained_recovery_archive"));
@@ -173,7 +175,9 @@ public class ReviewRegressionTest {
                 }finally{release.countDown();}
                 gate.get(10,TimeUnit.SECONDS);
                 try{late.get(10,TimeUnit.SECONDS);fail("Pre-reset queued writer must not resurrect credentials");}catch(ExecutionException expected){assertTrue(expected.getCause() instanceof IllegalStateException);}
-                await(scene,a->a.findViewById(R.id.connect_gateway)!=null);
+                await(scene,a->a.isStorageLoaded()&&a.storageError().isEmpty()&&a.findViewById(R.id.storage_reset)==null&&a.findViewById(R.id.gateway_status)!=null);
+                click(scene,R.id.gateway_status);
+                await(scene,a->a.findGatewayHubView(R.id.connect_gateway)!=null);
                 assertFalse(new ConfigStore(context).load().has("token"));
                 try{store.save(Json.obj("token","stale-instance"));fail("Old store must not write after reset");}catch(IllegalStateException expected){assertFalse(new ConfigStore(context).load().has("token"));}
             }
@@ -195,9 +199,11 @@ public class ReviewRegressionTest {
         File base=new File(context.getNoBackupFilesDir(),"private-state-v1");AndroidStateIO files=new AndroidStateIO();
         byte[] original=files.read(base);File marker=new File(base+".reset");byte[] originalMarker=marker.exists()?files.read(marker):null;
         try(ActivityScenario<MainActivity> scene=ActivityScenario.launch(MainActivity.class)){
-            await(scene,a->a.findViewById(R.id.gateway_password)!=null);
-            scene.recreate();await(scene,a->a.findViewById(R.id.gateway_password)!=null);
-            scene.onActivity(a->assertEquals("Ordinary recreation keeps the valid draft","old-fixture-password",((EditText)a.findViewById(R.id.gateway_password)).getText().toString()));
+            await(scene,a->a.isStorageLoaded()&&a.storageError().isEmpty()&&a.findViewById(R.id.gateway_status)!=null);
+            click(scene,R.id.gateway_status);
+            await(scene,a->a.findGatewayHubView(R.id.gateway_password)!=null);
+            scene.recreate();await(scene,a->a.findGatewayHubView(R.id.gateway_password)!=null);
+            scene.onActivity(a->assertEquals("Ordinary recreation keeps the valid draft","old-fixture-password",((EditText)a.findGatewayHubView(R.id.gateway_password)).getText().toString()));
             scene.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
             ConfigStore.intent(()->{}).get(10,TimeUnit.SECONDS);
             files.writeSynced(base,new byte[]{3});
@@ -210,13 +216,15 @@ public class ReviewRegressionTest {
             barrier.get(10,TimeUnit.SECONDS);ConfigStore.intent(()->{}).get(10,TimeUnit.SECONDS);
             // A read admitted before reset may be correctly rejected. Retry from the new UI owner.
             AtomicBoolean retry=new AtomicBoolean();
-            await(scene,a->a.findViewById(R.id.storage_reset)!=null||a.findViewById(R.id.gateway_password)!=null);
+            await(scene,a->a.findViewById(R.id.storage_reset)!=null||(a.isStorageLoaded()&&a.storageError().isEmpty()&&a.findViewById(R.id.gateway_status)!=null));
             scene.onActivity(a->retry.set(a.findViewById(R.id.storage_reset)!=null));
             if(retry.get())clickText(context.getString(R.string.storage_retry));
-            await(scene,a->a.findViewById(R.id.gateway_password)!=null);
+            await(scene,a->a.isStorageLoaded()&&a.storageError().isEmpty()&&a.findViewById(R.id.gateway_status)!=null);
+            scene.onActivity(a->{if(a.findGatewayHubView(R.id.gateway_password)==null)a.findViewById(R.id.gateway_status).performClick();});
+            await(scene,a->a.findGatewayHubView(R.id.gateway_password)!=null);
             scene.onActivity(a->{
-                assertEquals("N3: reset invalidates retained credentials","",((EditText)a.findViewById(R.id.gateway_password)).getText().toString());
-                assertEquals("",((EditText)a.findViewById(R.id.gateway_username)).getText().toString());
+                assertEquals("N3: reset invalidates retained credentials","",((EditText)a.findGatewayHubView(R.id.gateway_password)).getText().toString());
+                assertEquals("",((EditText)a.findGatewayHubView(R.id.gateway_username)).getText().toString());
             });
             scene.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
             ConfigStore.intent(()->{}).get(10,TimeUnit.SECONDS);
