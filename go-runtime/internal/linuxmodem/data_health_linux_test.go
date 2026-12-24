@@ -14,6 +14,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentdata"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentmodem"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentpolicy"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linuxdataguard"
 )
 
 type healthCommandManager struct {
@@ -219,4 +220,297 @@ func TestCoexistenceCleanupRequiresExactVoiceInventoryWhenPathMissing(t *testing
 			}
 		})
 	}
+}
+
+type cleanupGuardStub struct {
+	*linuxdataguard.Guard
+	closedPermits int
+	cleanedRoutes int
+}
+
+func (g *cleanupGuardStub) CloseDataPermit(context.Context, linuxdataguard.DataPermit) error {
+	g.closedPermits++
+	return nil
+}
+
+func (g *cleanupGuardStub) CleanupDataRoute(*linuxdataguard.DataRoute) error {
+	g.cleanedRoutes++
+	return nil
+}
+
+type pathVoiceManager struct {
+	*acquisitionManager
+	voiceByPath map[dbus.ObjectPath]struct {
+		idle bool
+		err  error
+	}
+}
+
+func (m *pathVoiceManager) VoiceIdle(_ context.Context, path dbus.ObjectPath) (bool, error) {
+	if res, ok := m.voiceByPath[path]; ok {
+		return res.idle, res.err
+	}
+	return false, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []interface{}{"No such interface on object " + string(path)}}
+}
+
+func TestDataCleanupRecoversWhenModemManagerReenumeratesObjectPath(t *testing.T) {
+	const (
+		uid          = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-6"
+		equipmentID  = "862547055201716"
+		cardID       = "8985200000000000001"
+		attachmentID = "linux-usb-attachment"
+		oldModemPath = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/597")
+		newModemPath = dbus.ObjectPath("/org/freedesktop/ModemManager1/Modem/606")
+		oldBearer    = dbus.ObjectPath("/org/freedesktop/ModemManager1/Bearer/1139")
+	)
+	target := agentdata.Target{
+		AttachmentID: attachmentID, EquipmentID: equipmentID,
+		CardID: cardID, SIMSessionGeneration: "sim-gen",
+	}
+	oldSnapshot := modemSnapshot{
+		ObjectPath: oldModemPath, UID: uid, EquipmentID: equipmentID,
+		ICCID: cardID, SIMState: agentmodem.SIMReady, ATPorts: []string{"ttyUSB2"},
+	}
+	newSnapshot := modemSnapshot{
+		ObjectPath: newModemPath, UID: uid, EquipmentID: equipmentID,
+		ICCID: cardID, SIMState: agentmodem.SIMReady, ATPorts: []string{"ttyUSB2"},
+	}
+	missingErr := dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []interface{}{"object vanished"}}
+
+	t.Run("active call on replacement modem blocks inhibit", func(t *testing.T) {
+		base := &acquisitionManager{testModemManager: testModemManager{inventory: []modemSnapshot{newSnapshot}}}
+		manager := &pathVoiceManager{
+			acquisitionManager: base,
+			voiceByPath: map[dbus.ObjectPath]struct {
+				idle bool
+				err  error
+			}{
+				oldModemPath: {idle: false, err: missingErr},
+				newModemPath: {idle: false, err: nil},
+			},
+		}
+		prober, err := newProber(manager, false, "/helper", "/sys", func(agentat.Candidate) (agentat.Port, error) {
+			return &acquisitionPort{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prober.at.Close()
+		prober.guard = &cleanupGuardStub{}
+		prober.devices[uid] = &ownedDevice{snapshot: oldSnapshot, usb: usbGeneration{PhysicalID: uid, AttachmentID: attachmentID}}
+		claim := &dataClaim{
+			uid: uid, target: target, commandSnapshot: oldSnapshot,
+			bearer: dataBearer{ObjectPath: oldBearer, Method: 2},
+		}
+		prober.data[equipmentID] = claim
+
+		if err := prober.StopData(context.Background(), target); err == nil {
+			t.Fatal("active call on re-enumerated modem permitted data cleanup")
+		}
+		if len(base.inhibits) != 0 || len(base.disconnected) != 0 || prober.data[equipmentID] != claim {
+			t.Fatalf("unexpected mutation while replacement voice active: inhibits=%v disconnected=%v", base.inhibits, base.disconnected)
+		}
+	})
+
+	t.Run("live original modem VoiceIdle error is not bypassed", func(t *testing.T) {
+		base := &acquisitionManager{testModemManager: testModemManager{inventory: []modemSnapshot{oldSnapshot}}}
+		manager := &pathVoiceManager{
+			acquisitionManager: base,
+			voiceByPath: map[dbus.ObjectPath]struct {
+				idle bool
+				err  error
+			}{
+				oldModemPath: {idle: false, err: errors.New("dbus timeout")},
+			},
+		}
+		prober, err := newProber(manager, false, "/helper", "/sys", func(agentat.Candidate) (agentat.Port, error) {
+			return &acquisitionPort{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prober.at.Close()
+		prober.guard = &cleanupGuardStub{}
+		prober.devices[uid] = &ownedDevice{snapshot: oldSnapshot, usb: usbGeneration{PhysicalID: uid, AttachmentID: attachmentID}}
+		claim := &dataClaim{
+			uid: uid, target: target, commandSnapshot: oldSnapshot, cleanup: true,
+			permitClosed: true, routeCleaned: true,
+			bearer: dataBearer{ObjectPath: oldBearer, Method: 2},
+		}
+		prober.data[equipmentID] = claim
+
+		if err := prober.StopData(context.Background(), target); err == nil {
+			t.Fatal("VoiceIdle error on live original modem was bypassed")
+		}
+		if len(base.inhibits) != 0 || len(base.disconnected) != 0 || prober.data[equipmentID] != claim {
+			t.Fatalf("unexpected mutation on live VoiceIdle error: inhibits=%v disconnected=%v", base.inhibits, base.disconnected)
+		}
+	})
+
+	t.Run("idle replacement modem completes cleanup and recovers exclusive AT", func(t *testing.T) {
+		base := &acquisitionManager{
+			testModemManager: testModemManager{inventory: []modemSnapshot{newSnapshot}},
+			disconnectErr:    errors.New("stale bearer object vanished"),
+		}
+		manager := &pathVoiceManager{
+			acquisitionManager: base,
+			voiceByPath: map[dbus.ObjectPath]struct {
+				idle bool
+				err  error
+			}{
+				oldModemPath: {idle: false, err: missingErr},
+				newModemPath: {idle: true, err: nil},
+			},
+		}
+		guard := &cleanupGuardStub{}
+		prober, err := newProber(manager, false, "/helper", "/sys", func(agentat.Candidate) (agentat.Port, error) {
+			return &acquisitionPort{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prober.at.Close()
+		prober.guard = guard
+		prober.devices[uid] = &ownedDevice{snapshot: oldSnapshot, usb: usbGeneration{PhysicalID: uid, AttachmentID: attachmentID}}
+		claim := &dataClaim{
+			uid: uid, target: target, commandSnapshot: oldSnapshot,
+			bearer: dataBearer{ObjectPath: oldBearer, Method: 2},
+		}
+		prober.data[equipmentID] = claim
+
+		if err := prober.StopData(context.Background(), target); err != nil {
+			t.Fatalf("StopData failed after ModemManager re-enumeration: %v", err)
+		}
+		if guard.closedPermits != 1 || guard.cleanedRoutes != 1 {
+			t.Fatalf("permit/route cleanup not executed once: permits=%d routes=%d", guard.closedPermits, guard.cleanedRoutes)
+		}
+		if len(base.disconnected) != 0 {
+			t.Fatalf("vanished bearer %v should not be disconnected on idle replacement modem", base.disconnected)
+		}
+		if len(base.inhibits) != 1 || !base.inhibits[0] {
+			t.Fatalf("expected single Inhibit(uid,true), got %v", base.inhibits)
+		}
+		if _, exists := prober.data[equipmentID]; exists {
+			t.Fatal("dataClaim remained wedged after replacement cleanup")
+		}
+		if prober.devices[uid].snapshot.ObjectPath != newModemPath {
+			t.Fatalf("device snapshot ObjectPath=%s want %s", prober.devices[uid].snapshot.ObjectPath, newModemPath)
+		}
+	})
+
+	t.Run("same object path with swapped SIM ICCID is rejected", func(t *testing.T) {
+		swapped := oldSnapshot
+		swapped.ICCID = "8985200000000009999"
+		base := &acquisitionManager{testModemManager: testModemManager{inventory: []modemSnapshot{swapped}}}
+		manager := &pathVoiceManager{
+			acquisitionManager: base,
+			voiceByPath: map[dbus.ObjectPath]struct {
+				idle bool
+				err  error
+			}{
+				oldModemPath: {idle: true, err: nil},
+			},
+		}
+		prober, err := newProber(manager, false, "/helper", "/sys", func(agentat.Candidate) (agentat.Port, error) {
+			return &acquisitionPort{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prober.at.Close()
+		prober.guard = &cleanupGuardStub{}
+		prober.devices[uid] = &ownedDevice{snapshot: oldSnapshot, usb: usbGeneration{PhysicalID: uid, AttachmentID: attachmentID}}
+		claim := &dataClaim{
+			uid: uid, target: target, commandSnapshot: oldSnapshot,
+			bearer: dataBearer{ObjectPath: oldBearer, Method: 2},
+		}
+		prober.data[equipmentID] = claim
+
+		if err := prober.StopData(context.Background(), target); err == nil {
+			t.Fatal("SIM swap on same ModemManager object path permitted data cleanup")
+		}
+		if len(base.inhibits) != 0 || len(base.disconnected) != 0 || prober.data[equipmentID] != claim {
+			t.Fatalf("unexpected mutation after SIM swap: inhibits=%v disconnected=%v", base.inhibits, base.disconnected)
+		}
+	})
+
+	t.Run("replacement modem with claimed bearer plus additional active bearer blocks inhibit", func(t *testing.T) {
+		extraBearer := dbus.ObjectPath("/org/freedesktop/ModemManager1/Bearer/1200")
+		multiBearer := newSnapshot
+		multiBearer.Connected = true
+		multiBearer.Bearers = []dbus.ObjectPath{oldBearer, extraBearer}
+		multiBearer.BearerStates = map[dbus.ObjectPath]bool{oldBearer: true, extraBearer: true}
+		base := &acquisitionManager{testModemManager: testModemManager{inventory: []modemSnapshot{multiBearer}}}
+		manager := &pathVoiceManager{
+			acquisitionManager: base,
+			voiceByPath: map[dbus.ObjectPath]struct {
+				idle bool
+				err  error
+			}{
+				oldModemPath: {idle: false, err: missingErr},
+				newModemPath: {idle: true, err: nil},
+			},
+		}
+		prober, err := newProber(manager, false, "/helper", "/sys", func(agentat.Candidate) (agentat.Port, error) {
+			return &acquisitionPort{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prober.at.Close()
+		prober.guard = &cleanupGuardStub{}
+		prober.devices[uid] = &ownedDevice{snapshot: oldSnapshot, usb: usbGeneration{PhysicalID: uid, AttachmentID: attachmentID}}
+		claim := &dataClaim{
+			uid: uid, target: target, commandSnapshot: oldSnapshot, cleanup: true,
+			permitClosed: true, routeCleaned: true,
+			bearer: dataBearer{ObjectPath: oldBearer, Method: 2},
+		}
+		prober.data[equipmentID] = claim
+
+		if err := prober.StopData(context.Background(), target); err == nil {
+			t.Fatal("additional active bearer on replacement modem permitted inhibit")
+		}
+		if len(base.inhibits) != 0 || len(base.disconnected) != 0 || prober.data[equipmentID] != claim {
+			t.Fatalf("unexpected mutation with additional bearer: inhibits=%v disconnected=%v", base.inhibits, base.disconnected)
+		}
+	})
+
+	t.Run("post-disconnect remaining connected bearer blocks inhibit", func(t *testing.T) {
+		stillConnected := oldSnapshot
+		stillConnected.Connected = true
+		stillConnected.Bearers = []dbus.ObjectPath{oldBearer}
+		stillConnected.BearerStates = map[dbus.ObjectPath]bool{oldBearer: true}
+		base := &acquisitionManager{testModemManager: testModemManager{inventory: []modemSnapshot{stillConnected}}}
+		manager := &pathVoiceManager{
+			acquisitionManager: base,
+			voiceByPath: map[dbus.ObjectPath]struct {
+				idle bool
+				err  error
+			}{
+				oldModemPath: {idle: true, err: nil},
+			},
+		}
+		prober, err := newProber(manager, false, "/helper", "/sys", func(agentat.Candidate) (agentat.Port, error) {
+			return &acquisitionPort{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prober.at.Close()
+		prober.guard = &cleanupGuardStub{}
+		prober.devices[uid] = &ownedDevice{snapshot: oldSnapshot, usb: usbGeneration{PhysicalID: uid, AttachmentID: attachmentID}}
+		claim := &dataClaim{
+			uid: uid, target: target, commandSnapshot: oldSnapshot, cleanup: true,
+			permitClosed: true, routeCleaned: true,
+			bearer: dataBearer{ObjectPath: oldBearer, Method: 2},
+		}
+		prober.data[equipmentID] = claim
+
+		if err := prober.StopData(context.Background(), target); err == nil {
+			t.Fatal("still-connected bearer after Disconnect permitted inhibit")
+		}
+		if len(base.disconnected) != 1 || len(base.inhibits) != 0 || prober.data[equipmentID] != claim {
+			t.Fatalf("unexpected inhibit while bearer remained connected: disconnected=%v inhibits=%v", base.disconnected, base.inhibits)
+		}
+	})
 }
