@@ -4,7 +4,9 @@ import {
   desktopLineSelectionKey,
   evaluateDesktopSmsSendGuard,
   extractVerificationCode,
+  findDesktopCallBackfillLine,
   parseDesktopRoute,
+  resolveDesktopCallMode,
 } from '../src/mdd/desktop/desktopBridge.js'
 import {
   deriveLocalModemGuide,
@@ -475,5 +477,52 @@ const disabledStaleReply = evaluateDesktopSmsSendGuard({
 })
 assert.equal(disabledStaleReply.blocked, true)
 assert.ok(disabledStaleReply.reason.includes('旧卡会话已停用'))
+
+// Desktop softphone call mode auto-sync for 4G-only, VoWiFi-only, dual-ready, unready, and local lines.
+assert.equal(
+  resolveDesktopCallMode({ source: 'core', line_id: '6', vowifi_ready: false, cellular_call: true }, 'vowifi'),
+  'cellular',
+)
+assert.equal(
+  resolveDesktopCallMode({ source: 'core', line_id: '7', vowifi_ready: true, cellular_call: false }, 'cellular'),
+  'vowifi',
+)
+assert.equal(
+  resolveDesktopCallMode({ source: 'core', line_id: '8', vowifi_ready: true, cellular_call: true }, 'cellular'),
+  'cellular',
+)
+assert.equal(
+  resolveDesktopCallMode({ source: 'core', line_id: '8', vowifi_ready: true, cellular_call: true }, 'vowifi'),
+  'vowifi',
+)
+assert.equal(
+  resolveDesktopCallMode({ source: 'core', line_id: '9', vowifi_ready: false, cellular_call: false }, 'cellular'),
+  'cellular',
+)
+assert.equal(
+  resolveDesktopCallMode({ source: 'local', line_id: 'local:Reader0', vowifi_ready: true, cellular_call: false }, 'cellular'),
+  'vowifi',
+)
+assert.equal(resolveDesktopCallMode(null, 'cellular'), 'vowifi')
+
+// Call-history backfill MUST match (source, line_id) and never cross Core vs local namespace.
+const collidingLines = [
+  { source: 'core', line_id: 'local:Reader0', vowifi_ready: false, cellular_call: true },
+  { source: 'local', line_id: 'local:Reader0', vowifi_ready: true, cellular_call: false },
+]
+const localBackfill = findDesktopCallBackfillLine(
+  { source: 'local', line_id: 'local:Reader0', transport: 'vowifi' },
+  collidingLines,
+)
+assert.equal(localBackfill?.source, 'local')
+const coreBackfill = findDesktopCallBackfillLine(
+  { source: 'core', line_id: 'local:Reader0', transport: 'cellular' },
+  collidingLines,
+)
+assert.equal(coreBackfill?.source, 'core')
+assert.equal(
+  findDesktopCallBackfillLine({ line_id: 'local:Reader0', transport: 'vowifi' }, collidingLines),
+  null,
+)
 
 console.log('desktopAppContracts.mjs PASS')

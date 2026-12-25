@@ -114,6 +114,77 @@ func TestBrowserCanaryRejectsSilentFrames(t *testing.T) {
 	}
 }
 
+func TestBrowserCanaryAcceptsQuietRoomPhysicalMicAndRejectsIdleDither(t *testing.T) {
+	registry, err := NewRegistry(testToken, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(registry)
+	defer server.Close()
+	options := &websocket.DialOptions{HTTPHeader: map[string][]string{"Authorization": {"Bearer " + testToken}}}
+	socket, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http")+"/v1/media/session-quiet", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.CloseNow()
+	writeText(t, socket, map[string]any{"type": "browser.media.hello", "version": 1, "session_id": "session-quiet", "ticket": "ticket-quiet"})
+	challenge, _ := readText(t, socket)["challenge"].(string)
+	_ = readText(t, socket)
+
+	// 1. +-4 LSB idle codec dither must still be rejected.
+	dither := make([]byte, PCMFrameBytes)
+	for i := 0; i < PCMFrameBytes/2; i++ {
+		sample := int16(4)
+		if i%2 == 1 {
+			sample = -4
+		}
+		binary.LittleEndian.PutUint16(dither[i*2:], uint16(sample))
+	}
+	for range 2 {
+		if err := socket.Write(context.Background(), websocket.MessageBinary, dither); err != nil {
+			t.Fatal(err)
+		}
+		if kind, _, err := socket.Read(context.Background()); err != nil || kind != websocket.MessageBinary {
+			t.Fatalf("dither echo kind=%v err=%v", kind, err)
+		}
+	}
+	writeText(t, socket, map[string]any{
+		"type": "browser.media.evidence", "version": 1, "challenge": challenge,
+		"capture_callbacks": 2, "playback_callbacks": 2, "played_frames": 2,
+	})
+	if session, found := registry.Session("session-quiet"); !found || session.Ready() {
+		t.Fatal("+-4 LSB idle dither incorrectly made browser canary ready")
+	}
+
+	// 2. Quiet-room un-boosted physical mic floor (peak=48 <= 128) must become ready.
+	quietMic := make([]byte, PCMFrameBytes)
+	pattern := []int16{48, -44, 36, -32, 24, -20, 16, -12}
+	for i := 0; i < PCMFrameBytes/2; i++ {
+		binary.LittleEndian.PutUint16(quietMic[i*2:], uint16(pattern[i%len(pattern)]))
+	}
+	for range 2 {
+		if err := socket.Write(context.Background(), websocket.MessageBinary, quietMic); err != nil {
+			t.Fatal(err)
+		}
+		if kind, _, err := socket.Read(context.Background()); err != nil || kind != websocket.MessageBinary {
+			t.Fatalf("quiet mic echo kind=%v err=%v", kind, err)
+		}
+	}
+	writeText(t, socket, map[string]any{
+		"type": "browser.media.evidence", "version": 1, "challenge": challenge,
+		"capture_callbacks": 4, "playback_callbacks": 4, "played_frames": 4,
+	})
+	if status := readText(t, socket); status["type"] != "browser.media.status" || status["ready"] != true {
+		t.Fatalf("status=%v", status)
+	}
+	if ready := readText(t, socket); ready["type"] != "browser.media.ready" {
+		t.Fatalf("ready=%v", ready)
+	}
+	if session, found := registry.Session("session-quiet"); !found || !session.Ready() {
+		t.Fatal("quiet-room physical mic did not make browser canary ready")
+	}
+}
+
 func TestBrowserProviderRejectsDuplicateSession(t *testing.T) {
 	registry, err := NewRegistry(testToken, 1)
 	if err != nil {

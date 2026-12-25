@@ -1340,10 +1340,33 @@ public final class UsbReaderArbiter {
                     closeCardLocked(e);
                 }
 
-                opened = factory.open(e.readerKey, resetFirst);
+                boolean usedReset = resetFirst;
+                if (!resetFirst) {
+                    try {
+                        opened = factory.open(e.readerKey, false);
+                    } catch (Exception firstOpenErr) {
+                        if (!isRecoverableUsbIoFailure(firstOpenErr)) {
+                            throw firstOpenErr;
+                        }
+                        usedReset = true;
+                        try {
+                            opened = factory.open(e.readerKey, true);
+                        } catch (Exception resetErr) {
+                            if ("device_shape".equals(ReaderSnapshot.extractResetStage(resetErr))) {
+                                throw firstOpenErr;
+                            }
+                            throw resetErr;
+                        }
+                    }
+                } else {
+                    opened = factory.open(e.readerKey, true);
+                }
                 byte[] atr = opened == null ? null : opened.getAtr();
-                if (opened == null || atr == null || atr.length == 0) {
-                    if (opened != null) opened.close();
+                if (!usedReset && (opened == null || atr == null || atr.length == 0)) {
+                    if (opened != null) {
+                        opened.close();
+                        opened = null;
+                    }
                     opened = factory.open(e.readerKey, true);
                     atr = opened == null ? null : opened.getAtr();
                 }

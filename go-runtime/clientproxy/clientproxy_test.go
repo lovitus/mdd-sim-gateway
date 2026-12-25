@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	boxadapter "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -590,5 +591,111 @@ func TestPoolConfigMutationsInUseGuardAndRemoveBinding(t *testing.T) {
 	}
 	if err := cfg.DeleteProfile(ukProf.ID); err != nil {
 		t.Fatalf("expected DeleteProfile ukProf to succeed after unbind, got %v", err)
+	}
+}
+
+type brokenThenRealOutbound struct {
+	listenCalls atomic.Int32
+	brokenClose atomic.Int32
+}
+
+func (o *brokenThenRealOutbound) Type() string           { return "test-udp" }
+func (o *brokenThenRealOutbound) Tag() string            { return "test-udp" }
+func (o *brokenThenRealOutbound) Network() []string      { return []string{N.NetworkUDP} }
+func (o *brokenThenRealOutbound) Dependencies() []string { return nil }
+func (o *brokenThenRealOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, errors.New("tcp unsupported")
+}
+func (o *brokenThenRealOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	if o.listenCalls.Add(1) == 1 {
+		return &halfDeadPacketConn{closedCh: make(chan struct{}), onClose: &o.brokenClose}, nil
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	return &socksaddrUDPConn{UDPConn: conn}, nil
+}
+
+type socksaddrUDPConn struct {
+	*net.UDPConn
+}
+
+func (c *socksaddrUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if sa, ok := addr.(M.Socksaddr); ok {
+		addr = sa.UDPAddr()
+	} else if _, ok := addr.(*net.UDPAddr); !ok && addr != nil {
+		resolved, err := net.ResolveUDPAddr("udp", addr.String())
+		if err != nil {
+			return 0, err
+		}
+		addr = resolved
+	}
+	return c.UDPConn.WriteTo(p, addr)
+}
+
+var _ boxadapter.Outbound = (*brokenThenRealOutbound)(nil)
+
+type halfDeadPacketConn struct {
+	closedCh chan struct{}
+	closed   atomic.Bool
+	onClose  *atomic.Int32
+}
+
+func (c *halfDeadPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closedCh
+	return 0, nil, net.ErrClosed
+}
+func (c *halfDeadPacketConn) WriteTo([]byte, net.Addr) (int, error) {
+	return 0, errors.New("broken upstream udp association")
+}
+func (c *halfDeadPacketConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.onClose.Add(1)
+		close(c.closedCh)
+	}
+	return nil
+}
+func (c *halfDeadPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
+func (c *halfDeadPacketConn) SetDeadline(time.Time) error        { return nil }
+func (c *halfDeadPacketConn) SetReadDeadline(time.Time) error    { return nil }
+func (c *halfDeadPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+
+func TestBridgeUDPAssociateReopensUpstreamOnWriteFailure(t *testing.T) {
+	dnsAddr, stopDNS := startLocalMockDNSServer(t)
+	defer stopDNS()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeCtx, cancel := context.WithCancel(context.Background())
+	ob := &brokenThenRealOutbound{}
+	b := &Bridge{
+		user:       "testuser",
+		pass:       "testpass",
+		listener:   ln,
+		proxyURL:   fmt.Sprintf("socks5://testuser:testpass@%s", ln.Addr().String()),
+		runtimeCtx: runtimeCtx,
+		cancel:     cancel,
+		outbounds:  []boxadapter.Outbound{ob},
+		final:      ob,
+		closers:    make(map[io.Closer]struct{}),
+	}
+	b.wg.Add(1)
+	go b.acceptLoop()
+	defer b.Close()
+
+	probeCtx, probeCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer probeCancel()
+	if err := socks5UDPDNSProbe(probeCtx, b.ProxyURL(), dnsAddr, "example.com"); err != nil {
+		t.Fatalf("expected UDP associate to evict broken PacketConn and succeed on reopened upstream, got %v (listenCalls=%d brokenClosed=%d)",
+			err, ob.listenCalls.Load(), ob.brokenClose.Load())
+	}
+	if ob.listenCalls.Load() < 2 {
+		t.Fatalf("expected at least 2 ListenPacket calls after WriteTo failure, got %d", ob.listenCalls.Load())
+	}
+	if ob.brokenClose.Load() != 1 {
+		t.Fatalf("expected broken upstream PacketConn to be closed once, got %d", ob.brokenClose.Load())
 	}
 }

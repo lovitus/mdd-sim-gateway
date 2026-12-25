@@ -6,6 +6,7 @@ package desktopmedia
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,10 @@ const (
 	defaultReconnectDelay   = 250 * time.Millisecond
 	maxControlMessageBytes  = 64 << 10
 )
+
+// ErrReadyTimeout is returned by Client.Start when Core never confirms
+// browser.media.ready before ReadyTimeout elapses.
+var ErrReadyTimeout = errors.New("no bidirectional audio evidence before ready timeout")
 
 // EventKind identifies lifecycle notifications emitted by Client.
 type EventKind string
@@ -142,9 +147,15 @@ type Client struct {
 	uplink     chan []byte
 	uplinkPool chan []byte
 
-	captureCallbacks  atomic.Uint64
-	playbackCallbacks atomic.Uint64
-	playedBytes       atomic.Uint64
+	captureCallbacks     atomic.Uint64
+	playbackCallbacks    atomic.Uint64
+	playedBytes          atomic.Uint64
+	uplinkFrames         atomic.Uint64
+	uplinkSignalFrames   atomic.Uint64
+	downlinkFrames       atomic.Uint64
+	downlinkSignalFrames atomic.Uint64
+	inputPeak            atomic.Uint32
+	outputPeak           atomic.Uint32
 
 	muted              atomic.Bool
 	started            atomic.Bool
@@ -302,7 +313,15 @@ func (c *Client) Start(ctx context.Context) error {
 		}
 		return err
 	case <-readyTimer.C:
-		err := errors.New("no bidirectional audio evidence before ready timeout")
+		stats := c.Stats()
+		err := fmt.Errorf(
+			"%w (capture=%d playback=%d played=%d uplink=%d uplink_signal=%d downlink=%d downlink_signal=%d input_peak=%d output_peak=%d)",
+			ErrReadyTimeout,
+			stats.CaptureCallbacks, stats.PlaybackCallbacks, stats.PlayedFrames,
+			stats.UplinkFrames, stats.UplinkSignalFrames,
+			stats.DownlinkFrames, stats.DownlinkSignalFrames,
+			stats.InputPeak, stats.OutputPeak,
+		)
 		c.fail(err)
 		_ = c.Close()
 		return err
@@ -390,12 +409,47 @@ func (c *Client) SetMuted(muted bool) {
 	c.muted.Store(muted)
 }
 
-// Stats returns the current capture, playback, and played-frame counters.
+// Stats returns the current capture, playback, played-frame, and signal-observation counters.
 func (c *Client) Stats() AudioStats {
 	return AudioStats{
-		CaptureCallbacks:  c.captureCallbacks.Load(),
-		PlaybackCallbacks: c.playbackCallbacks.Load(),
-		PlayedFrames:      c.playedBytes.Load() / FrameBytes,
+		CaptureCallbacks:     c.captureCallbacks.Load(),
+		PlaybackCallbacks:    c.playbackCallbacks.Load(),
+		PlayedFrames:         c.playedBytes.Load() / FrameBytes,
+		UplinkFrames:         c.uplinkFrames.Load(),
+		UplinkSignalFrames:   c.uplinkSignalFrames.Load(),
+		DownlinkFrames:       c.downlinkFrames.Load(),
+		DownlinkSignalFrames: c.downlinkSignalFrames.Load(),
+		InputPeak:            c.inputPeak.Load(),
+		OutputPeak:           c.outputPeak.Load(),
+	}
+}
+
+// measureFrameSignal observes Core's PCM canary signal threshold strictly for
+// read-only diagnostics; it never alters or fabricates PCM audio samples.
+func measureFrameSignal(frame []byte) (bool, uint32) {
+	const (
+		minimumSamples   = 8
+		minimumAmplitude = 8
+	)
+	var peak uint32
+	signalSamples := 0
+	for index := 0; index+1 < len(frame); index += 2 {
+		sample := int32(int16(binary.LittleEndian.Uint16(frame[index:])))
+		if sample < 0 {
+			sample = -sample
+		}
+		if uint32(sample) > peak {
+			peak = uint32(sample)
+		}
+		if sample > minimumAmplitude {
+			signalSamples++
+		}
+	}
+	return signalSamples >= minimumSamples, peak
+}
+
+func updateAtomicMax(target *atomic.Uint32, value uint32) {
+	for prev := target.Load(); value > prev && !target.CompareAndSwap(prev, value); prev = target.Load() {
 	}
 }
 
@@ -623,11 +677,17 @@ func (c *Client) runOnce(ctx context.Context, resume bool) error {
 					c.releaseUplinkSlot(frame)
 					continue
 				}
+				sig, peak := measureFrameSignal(frame)
 				err := writeBinary(frame)
 				c.releaseUplinkSlot(frame)
 				if err != nil {
 					errCh <- err
 					return
+				}
+				c.uplinkFrames.Add(1)
+				updateAtomicMax(&c.inputPeak, peak)
+				if sig {
+					c.uplinkSignalFrames.Add(1)
 				}
 			case <-ticker.C:
 				if err := sendEvidence(); err != nil {
@@ -653,6 +713,12 @@ func (c *Client) runOnce(ctx context.Context, resume bool) error {
 				if len(payload) != FrameBytes {
 					errCh <- fmt.Errorf("server sent invalid %d-byte PCM frame", len(payload))
 					return
+				}
+				c.downlinkFrames.Add(1)
+				sig, peak := measureFrameSignal(payload)
+				updateAtomicMax(&c.outputPeak, peak)
+				if sig {
+					c.downlinkSignalFrames.Add(1)
 				}
 				c.downlink.Write(payload)
 			case websocket.MessageText:

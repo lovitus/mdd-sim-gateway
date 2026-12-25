@@ -22,11 +22,18 @@ const (
 	MaxRingBytes = SampleRate * Channels * BytesPerSample * 2
 )
 
-// AudioStats mirrors the evidence counters sent in browser.media.evidence.
+// AudioStats mirrors the evidence counters sent in browser.media.evidence plus
+// read-only uplink/downlink signal observations used for timeout diagnostics.
 type AudioStats struct {
-	CaptureCallbacks  uint64 `json:"capture_callbacks"`
-	PlaybackCallbacks uint64 `json:"playback_callbacks"`
-	PlayedFrames      uint64 `json:"played_frames"`
+	CaptureCallbacks     uint64 `json:"capture_callbacks"`
+	PlaybackCallbacks    uint64 `json:"playback_callbacks"`
+	PlayedFrames         uint64 `json:"played_frames"`
+	UplinkFrames         uint64 `json:"uplink_frames,omitempty"`
+	UplinkSignalFrames   uint64 `json:"uplink_signal_frames,omitempty"`
+	DownlinkFrames       uint64 `json:"downlink_frames,omitempty"`
+	DownlinkSignalFrames uint64 `json:"downlink_signal_frames,omitempty"`
+	InputPeak            uint32 `json:"input_peak,omitempty"`
+	OutputPeak           uint32 `json:"output_peak,omitempty"`
 }
 
 // AudioDevice abstracts a full-duplex 8 kHz mono S16LE audio endpoint.

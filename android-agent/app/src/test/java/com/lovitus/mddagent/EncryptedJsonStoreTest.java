@@ -118,5 +118,31 @@ public class EncryptedJsonStoreTest {
         peak.set(0);
         assertTrue(NativeAudio.measure(eight, eight.length, peak));
         assertEquals(200L, peak.get());
+
+        // 8 samples at +-4 LSB and exact +-8 boundary -> false
+        for (short amplitude : new short[]{4, -4, 8, -8}) {
+            byte[] belowOrBoundary = new byte[320];
+            for (int i = 0; i < 8; i++) {
+                belowOrBoundary[i * 2] = (byte) (amplitude & 0xff);
+                belowOrBoundary[i * 2 + 1] = (byte) ((amplitude >> 8) & 0xff);
+            }
+            peak.set(0);
+            assertFalse("amplitude " + amplitude + " should stay below >8 threshold",
+                NativeAudio.measure(belowOrBoundary, belowOrBoundary.length, peak));
+            assertEquals(Math.abs((long) amplitude), peak.get());
+        }
+
+        // 8 samples at quiet-room physical mic amplitude +-24 -> true
+        for (short amplitude : new short[]{24, -24}) {
+            byte[] quiet = new byte[320];
+            for (int i = 0; i < 8; i++) {
+                quiet[i * 2] = (byte) (amplitude & 0xff);
+                quiet[i * 2 + 1] = (byte) ((amplitude >> 8) & 0xff);
+            }
+            peak.set(0);
+            assertTrue("amplitude " + amplitude + " should pass >8 threshold",
+                NativeAudio.measure(quiet, quiet.length, peak));
+            assertEquals(Math.abs((long) amplitude), peak.get());
+        }
     }
 }

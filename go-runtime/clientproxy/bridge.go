@@ -511,8 +511,27 @@ func (b *Bridge) handleUDPAssociate(controlConn net.Conn) {
 		if upErr != nil {
 			continue
 		}
-		_, _ = writeOutboundPacket(upstream, payload, target)
+		if _, wErr := writeOutboundPacket(upstream, payload, target); wErr != nil && !isDatagramTooLarge(wErr) {
+			key := target.String()
+			assocMu.Lock()
+			if upstreams[key] == upstream {
+				delete(upstreams, key)
+			}
+			assocMu.Unlock()
+			_ = upstream.Close()
+			if fresh, retryErr := getOrOpenUpstream(target); retryErr == nil {
+				_, _ = writeOutboundPacket(fresh, payload, target)
+			}
+		}
 	}
+}
+
+func isDatagramTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "message too long") || strings.Contains(msg, "emsgsize")
 }
 
 func readSOCKS5Addr(r io.Reader, atyp byte) (M.Socksaddr, error) {

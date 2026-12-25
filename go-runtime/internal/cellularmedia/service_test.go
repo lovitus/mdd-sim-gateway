@@ -3,6 +3,7 @@ package cellularmedia
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1515,4 +1516,146 @@ func (s *stubIncomingStore) MarkCellularEnded(string, time.Time) error {
 	}
 	s.source.State = "idle"
 	return nil
+}
+
+func TestCellularMediaCanaryAcceptsQuietRoomPhysicalMicAndRejectsSilence(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	broker, err := agentmedia.NewBroker(agentlink.TokenResolverFunc(func(context.Context, string) (string, error) {
+		return serviceTestToken, nil
+	}), nil, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &fakeAgentRuntime{hungUp: make(chan struct{})}
+	service, err := New(Config{
+		Context: ctx, Auth: fakeBrowserAuth{}, Agents: runtime, Broker: broker, Now: time.Now,
+		Catalog: fakeCatalog{line: linecatalog.Line{
+			SchemaVersion: 1, ID: "line-1", Enabled: true, CardID: "8985200000000000001",
+			SIM: linecatalog.SIMConfig{IMEI: "862547055201716"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	mux := http.NewServeMux()
+	mux.Handle("/v1/agent/media/ws", broker)
+	mux.Handle("/v1/cellular/media/leases", service)
+	mux.Handle("GET /api/cellular-browser-media/{sessionID}/ws", service)
+	mux.Handle("POST /v1/lines/{lineID}/cellular/calls/{operation}", service)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	runtime.mediaURL = strings.Replace(server.URL, "http://", "ws://", 1) + "/v1/agent/media/ws"
+	runtime.client = server.Client()
+
+	leaseResponse := doJSON(t, server.Client(), http.MethodPost, server.URL+"/v1/cellular/media/leases",
+		map[string]string{"line_id": "line-1", "call_id": "call-quiet-1", "expected_card_id": "8985200000000000001"})
+	if leaseResponse.StatusCode != http.StatusCreated {
+		t.Fatalf("lease status=%d body=%s", leaseResponse.StatusCode, readBody(leaseResponse))
+	}
+	var lease struct {
+		SessionID string `json:"session_id"`
+		WSPath    string `json:"ws_path"`
+	}
+	if json.NewDecoder(leaseResponse.Body).Decode(&lease) != nil || lease.SessionID == "" {
+		t.Fatal("invalid cellular media lease response")
+	}
+	leaseResponse.Body.Close()
+
+	browserURL := strings.Replace(server.URL, "http://", "ws://", 1) + lease.WSPath
+	browser, _, err := websocket.Dial(context.Background(), browserURL, &websocket.DialOptions{HTTPHeader: http.Header{
+		"Origin": {server.URL}, "Cookie": {"test-session=browser-token"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browser.CloseNow()
+
+	writeBrowserJSON(t, browser, map[string]any{
+		"type": "browser.media.hello", "version": 1, "session_id": lease.SessionID, "ticket": "call-quiet-1",
+	})
+	claimed := readBrowserJSON(t, browser)
+	challenge := claimed["challenge"].(string)
+	if started := readBrowserJSON(t, browser); started["type"] != "browser.media.started" || started["purpose"] != "canary" {
+		t.Fatalf("started=%+v", started)
+	}
+
+	// 1. Digital silence (all zeros) and +-4 LSB idle codec dither MUST NOT pass canary.
+	zeroFrame := make([]byte, pcmFrameBytes)
+	ditherFrame := make([]byte, pcmFrameBytes)
+	for i := 0; i < pcmFrameBytes/2; i++ {
+		sample := int16(4)
+		if i%2 == 1 {
+			sample = -4
+		}
+		binary.LittleEndian.PutUint16(ditherFrame[i*2:], uint16(sample))
+	}
+	for range 5 {
+		if err := browser.Write(context.Background(), websocket.MessageBinary, zeroFrame); err != nil {
+			t.Fatal(err)
+		}
+		if err := browser.Write(context.Background(), websocket.MessageBinary, ditherFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBrowserJSON(t, browser, map[string]any{
+		"type": "browser.media.evidence", "version": 1, "challenge": challenge,
+		"capture_callbacks": 4, "playback_callbacks": 4, "played_frames": 4,
+	})
+	// Drain echoed frames briefly and assert session is NOT canaryReady.
+	time.Sleep(50 * time.Millisecond)
+	current := service.lookup(lease.SessionID)
+	if current == nil {
+		t.Fatal("cellular media session disappeared")
+	}
+	current.mu.Lock()
+	silentReady := current.canaryReady
+	current.mu.Unlock()
+	if silentReady {
+		t.Fatal("all-zero silence / +-4 LSB idle dither incorrectly passed cellular canary")
+	}
+
+	// 2. Quiet-room un-boosted physical WASAPI microphone noise floor (peak 48 <= 128)
+	//    MUST satisfy cellular canary and allow dialing.
+	quietMicFrame := make([]byte, pcmFrameBytes)
+	pattern := []int16{48, -44, 36, -32, 24, -20, 16, -12}
+	for i := 0; i < pcmFrameBytes/2; i++ {
+		binary.LittleEndian.PutUint16(quietMicFrame[i*2:], uint16(pattern[i%len(pattern)]))
+	}
+	for range 5 {
+		if err := browser.Write(context.Background(), websocket.MessageBinary, quietMicFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBrowserJSON(t, browser, map[string]any{
+		"type": "browser.media.evidence", "version": 1, "challenge": challenge,
+		"capture_callbacks": 8, "playback_callbacks": 8, "played_frames": 8,
+	})
+
+	ready := false
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRead()
+	for !ready {
+		msgType, payload, err := browser.Read(readCtx)
+		if err != nil {
+			t.Fatalf("quiet-room physical mic (peak=48) did not reach browser.media.ready: %v", err)
+		}
+		if msgType == websocket.MessageText {
+			var msg map[string]any
+			if json.Unmarshal(payload, &msg) == nil && msg["type"] == "browser.media.ready" {
+				ready = true
+			}
+		}
+	}
+
+	startResp := doJSON(t, server.Client(), http.MethodPost,
+		server.URL+"/v1/lines/line-1/cellular/calls/start", map[string]string{
+			"operation_id": "dial-quiet-1", "session_id": lease.SessionID, "callee": "+15550100124",
+			"expected_card_id": "8985200000000000001",
+		})
+	if startResp.StatusCode != http.StatusOK {
+		t.Fatalf("start status=%d body=%s", startResp.StatusCode, readBody(startResp))
+	}
+	startResp.Body.Close()
 }

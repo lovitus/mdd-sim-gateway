@@ -2530,7 +2530,10 @@ public final class LocalVowifiController {
             LocalAudioBridge.AudioRoute route = audioBridge == null
                 ? LocalAudioBridge.AudioRoute.EARPIECE : audioBridge.getAudioRoute();
             boolean reconnecting = desiredRegistered && !shuttingDown
-                && regState != RegistrationState.REGISTERED;
+                && regState != RegistrationState.REGISTERED
+                && (regState == RegistrationState.FAILED
+                    || (regState == RegistrationState.REGISTERING && reconnectAttempt > 0)
+                    || nextRetryAtMs > 0L);
             String effectiveKey = !readerKey.isEmpty() ? readerKey : desiredReaderKey;
             boolean manuallyStopped = isManuallyStoppedLocked(effectiveKey, simIdentity.iccid);
             String activeCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
@@ -2658,6 +2661,54 @@ public final class LocalVowifiController {
     }
 
     /**
+     * Reads SIM EF identity for an already-fenced attemptRegister() without tearing down
+     * prior runtime handles or bumping opGeneration out from under the active attempt.
+     */
+    private SimIdentity readAndCacheSimForAttempt(String key, long expectedGen, long owGen, long insGen) throws Exception {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("USB reader key required");
+        }
+        if (bridge == null) {
+            throw new IOException("Native core bridge unavailable");
+        }
+        UsbReaderArbiter.ReaderSnapshot snapBefore = arbiter == null ? null : arbiter.snapshot(key);
+        if (snapBefore != null) {
+            if (!snapBefore.attached || snapBefore.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                throw new IOException("Reader is not in LOCAL_OWNED mode");
+            }
+            if (snapBefore.hasActiveOrQueuedBarrier()) {
+                throw new UsbReaderArbiter.BusyException("esim_write_in_progress",
+                    "Cannot read SIM identity while eSIM write barrier is active or queued");
+            }
+        }
+        final long effOwGen = owGen > 0L ? owGen : (snapBefore != null ? snapBefore.ownershipGeneration : 0L);
+        final long effInsGen = insGen > 0L ? insGen : (snapBefore != null ? snapBefore.insertionGeneration : 0L);
+        SimIdentity parsed = readSimIdentitySideEffectFree(key, effOwGen, effInsGen);
+        synchronized (stateLock) {
+            if (!shuttingDown && expectedGen == opGeneration) {
+                observedByReader.put(key, new ObservedSimEntry(parsed, effOwGen, effInsGen, scheduler.nowMs()));
+                if (!parsed.iccid.isEmpty() && key.equals(manualStopReaderKey)
+                        && !manualStopCardId.isEmpty() && !parsed.iccid.equals(manualStopCardId)) {
+                    clearManualStopLocked();
+                }
+                boolean sameOrNoSessionCard = sessionIccid.isEmpty() || parsed.iccid.isEmpty()
+                    || sessionIccid.equals(parsed.iccid);
+                if (runtimeHandle <= 0L) {
+                    if (readerKey.isEmpty() || key.equals(readerKey)) {
+                        simIdentity = parsed;
+                        staleCardSwapBlocked = false;
+                    }
+                } else if (key.equals(sessionReaderKey) && sameOrNoSessionCard) {
+                    simIdentity = parsed;
+                }
+                refreshBusySnapshotLocked();
+            }
+        }
+        notifyListeners();
+        return parsed;
+    }
+
+    /**
      * Non-destructive per-reader SIM EF readback using a short-lived fenced READ_INFO
      * handle. Reading Reader B never tears down or relabels Reader A's active VoWiFi
      * session; detecting a SIM swap on the active reader marks stale_runtime_blocked if
@@ -2684,6 +2735,8 @@ public final class LocalVowifiController {
         final long insGen = snapBefore != null ? snapBefore.insertionGeneration : 0L;
         SimIdentity parsed = readSimIdentitySideEffectFree(key, owGen, insGen);
         long staleHandleToTeardown = 0L;
+        boolean clearIntentOnTeardown = false;
+        boolean scheduleRebindAfterTeardown = false;
         synchronized (stateLock) {
             observedByReader.put(key, new ObservedSimEntry(parsed, owGen, insGen, scheduler.nowMs()));
             if (!parsed.iccid.isEmpty() && key.equals(manualStopReaderKey)
@@ -2698,8 +2751,9 @@ public final class LocalVowifiController {
             } else if (key.equals(sessionReaderKey)) {
                 boolean iccidChanged = !parsed.iccid.isEmpty() && !sessionIccid.isEmpty()
                     && !parsed.iccid.equals(sessionIccid);
+                boolean owChanged = owGen > 0L && sessionOwnershipGen > 0L && owGen != sessionOwnershipGen;
                 boolean insChanged = insGen > 0L && sessionInsertionGen > 0L && insGen != sessionInsertionGen;
-                if (iccidChanged || insChanged) {
+                if (iccidChanged) {
                     if (hasBusyPaidOpLocked() || lifecycleTransitionInFlight) {
                         staleCardSwapBlocked = true;
                         failedLayer = "call_lease";
@@ -2707,6 +2761,22 @@ public final class LocalVowifiController {
                         failureDetail = "SIM changed while previous call or SMS session is active/unconfirmed; end call before switching SIM";
                     } else {
                         staleHandleToTeardown = runtimeHandle;
+                        clearIntentOnTeardown = true;
+                        simIdentity = parsed;
+                        staleCardSwapBlocked = false;
+                    }
+                } else if (owChanged || insChanged) {
+                    if (hasBusyPaidOpLocked()) {
+                        staleCardSwapBlocked = true;
+                        failedLayer = "call_lease";
+                        statusCode = "stale_runtime_blocked";
+                        failureDetail = "SIM session generation changed while previous call or SMS session is active/unconfirmed; end call before switching SIM";
+                    } else if (!lifecycleTransitionInFlight && regState != RegistrationState.REGISTERING) {
+                        staleHandleToTeardown = runtimeHandle;
+                        scheduleRebindAfterTeardown = desiredRegistered && key.equals(desiredReaderKey)
+                            && !permanentFailure
+                            && permanentFailureForLocked(parsed.iccid, key) == null
+                            && !isCardPolicyUnverifiedLocked(parsed.iccid, key);
                         simIdentity = parsed;
                         staleCardSwapBlocked = false;
                     }
@@ -2719,8 +2789,28 @@ public final class LocalVowifiController {
         }
         if (staleHandleToTeardown > 0L) {
             try {
-                teardownExactHandle(staleHandleToTeardown, false, false, false, false, true);
+                teardownExactHandle(staleHandleToTeardown, clearIntentOnTeardown, false, false, false, true);
             } catch (Exception ignored) {
+            }
+            if (scheduleRebindAfterTeardown) {
+                boolean readerEligible = isReaderLocallyEligible(key);
+                synchronized (stateLock) {
+                    if (!shuttingDown && desiredRegistered && key.equals(desiredReaderKey)
+                            && regState == RegistrationState.STOPPED
+                            && !hasBusyPaidOpLocked() && !lifecycleTransitionInFlight
+                            && !permanentFailure
+                            && permanentFailureForLocked(parsed.iccid, key) == null
+                            && !isCardPolicyUnverifiedLocked(parsed.iccid, key)) {
+                        desiredCardId = parsed.iccid;
+                        desiredOwnershipGen = owGen;
+                        desiredInsertionGen = insGen;
+                        regState = RegistrationState.FAILED;
+                        statusCode = "reader_session_rebound";
+                        failureDetail = "Reader session generation changed; reconnecting VoWiFi";
+                        long effHoldoff = remainingCarrierHoldoffLocked(parsed.iccid, key);
+                        scheduleReconnectLocked(effHoldoff, readerEligible);
+                    }
+                }
             }
         }
         notifyListeners();
@@ -2764,7 +2854,8 @@ public final class LocalVowifiController {
                     && desiredRegistered && !desiredReaderKey.isEmpty()
                     && readerEligible && !permBlocked
                     && !hasBusyPaidOpLocked() && !lifecycleTransitionInFlight
-                    && regState == RegistrationState.FAILED) {
+                    && (regState == RegistrationState.FAILED
+                        || (regState == RegistrationState.STOPPED && nextRetryAtMs == 0L))) {
                 cancelRetryTimerLocked();
                 reconnectAttempt = 0;
                 long now = scheduler.nowMs();
@@ -2789,10 +2880,12 @@ public final class LocalVowifiController {
 
     public void onLocalReaderAvailable(String key) {
         if (key == null || key.isEmpty()) return;
+        long liveOwGen = 0L;
+        long liveInsGen = 0L;
         try {
             UsbReaderArbiter.ReaderSnapshot liveSnap = arbiter == null ? null : arbiter.snapshot(key);
-            long liveOwGen = liveSnap != null ? liveSnap.ownershipGeneration : 0L;
-            long liveInsGen = liveSnap != null ? liveSnap.insertionGeneration : 0L;
+            liveOwGen = liveSnap != null ? liveSnap.ownershipGeneration : 0L;
+            liveInsGen = liveSnap != null ? liveSnap.insertionGeneration : 0L;
             SimIdentity sim = observeSimIdentity(key);
             boolean poolHealthy = proxyPoolStore.isHealthy();
             boolean shouldStart = false;
@@ -2832,7 +2925,52 @@ public final class LocalVowifiController {
                     // Exponential-backoff / holdoff retry is already armed by attemptRegister when retryable.
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception simErr) {
+            boolean armRetry = false;
+            long gen = 0L;
+            String pinnedCard = "";
+            boolean poolHealthy = proxyPoolStore.isHealthy();
+            synchronized (stateLock) {
+                if (!shuttingDown && overridesHealthy && poolHealthy
+                        && sessionFileHealthy && !carrierPolicyPersistFailed && !globalPolicyUnknown
+                        && !unrecoverableDirtyPolicy
+                        && regState != RegistrationState.REGISTERED && regState != RegistrationState.REGISTERING
+                        && !hasBusyPaidOpLocked() && !lifecycleTransitionInFlight
+                        && !staleCardSwapBlocked && !permanentFailure) {
+                    boolean savedIntent = desiredRegistered
+                        && (desiredReaderKey.isEmpty() || key.equals(desiredReaderKey));
+                    boolean autoStart = !desiredRegistered && overrides.autoRegisterOnLocal
+                        && !isManuallyStoppedLocked(key, "");
+                    String candidateCard = savedIntent ? desiredCardId : "";
+                    if ((savedIntent || autoStart)
+                            && !isCardPolicyUnverifiedLocked(candidateCard, key)
+                            && permanentFailureForLocked(candidateCard, key) == null) {
+                        desiredRegistered = true;
+                        desiredReaderKey = key;
+                        desiredOwnershipGen = liveOwGen;
+                        desiredInsertionGen = liveInsGen;
+                        opGeneration++;
+                        gen = opGeneration;
+                        pinnedCard = candidateCard;
+                        armRetry = true;
+                    }
+                }
+            }
+            if (armRetry) {
+                String msg = simErr.getMessage() == null ? "Failed to read local SIM identity" : simErr.getMessage();
+                boolean usbIoErr = UsbReaderArbiter.isRecoverableUsbIoFailure(simErr);
+                String failCode = usbIoErr ? "usb_reader_io_error" : "sim_read_failed";
+                String failCard = pinnedCard;
+                if (usbIoErr) {
+                    UsbRecoveryOutcome recovery = recoverLocalUsbAfterIoFailure(key, gen, pinnedCard);
+                    if (recovery.kind == UsbRecoveryOutcome.Kind.SIM_MISMATCH) {
+                        failCode = "sim_identity_mismatch";
+                        msg = recovery.detail;
+                        if (!recovery.pinnedIccid.isEmpty()) failCard = recovery.pinnedIccid;
+                    }
+                }
+                handleAttemptFailure(key, gen, 0L, "sim", failCode, msg, 0L, false, 0, failCard);
+            }
         }
     }
 
@@ -3269,18 +3407,6 @@ public final class LocalVowifiController {
                 if (manual) throw new IOException("USB reader is not in LOCAL_OWNED mode");
                 return state();
             }
-            if ((effectiveOwGen > 0L && readerSnap.ownershipGeneration != effectiveOwGen)
-                    || (effectiveInsGen > 0L && readerSnap.insertionGeneration != effectiveInsGen)) {
-                synchronized (stateLock) {
-                    if (gen == opGeneration) {
-                        cancelRetryTimerLocked();
-                        nextRetryAtMs = 0L;
-                    }
-                }
-                notifyListeners();
-                if (manual) throw new IOException("USB reader or SIM card changed before registration started");
-                return state();
-            }
             if (readerSnap.hasActiveOrQueuedBarrier() || readerSnap.transitionPending) {
                 if (!manual) {
                     final long retryOwGen = effectiveOwGen;
@@ -3301,6 +3427,25 @@ public final class LocalVowifiController {
                     readerSnap.transitionPending
                         ? "Reader mode switch or reset is currently in progress"
                         : "Reader is currently locked by an eSIM write operation");
+            }
+            if ((effectiveOwGen > 0L && readerSnap.ownershipGeneration != effectiveOwGen)
+                    || (effectiveInsGen > 0L && readerSnap.insertionGeneration != effectiveInsGen)) {
+                if (!manual && !cleanExpectedCard.isEmpty()) {
+                    // Re-verify pinned SIM ICCID on the live reader generation instead of silently
+                    // dropping auto-reconnect; SIM swaps are caught fail-closed before carrier/runtime setup.
+                    effectiveOwGen = readerSnap.ownershipGeneration;
+                    effectiveInsGen = readerSnap.insertionGeneration;
+                } else {
+                    synchronized (stateLock) {
+                        if (gen == opGeneration) {
+                            cancelRetryTimerLocked();
+                            nextRetryAtMs = 0L;
+                        }
+                    }
+                    notifyListeners();
+                    if (manual) throw new IOException("USB reader or SIM card changed before registration started");
+                    return state();
+                }
             }
         }
 
@@ -3340,7 +3485,7 @@ public final class LocalVowifiController {
             sim = cachedObs.sim;
         } else {
             try {
-                sim = observeSimIdentity(key);
+                sim = readAndCacheSimForAttempt(key, gen, owGen, insGen);
             } catch (Exception simErr) {
                 String msg = simErr.getMessage() == null ? "Failed to read local SIM identity" : simErr.getMessage();
                 boolean usbIoErr = UsbReaderArbiter.isRecoverableUsbIoFailure(simErr);
@@ -3360,6 +3505,16 @@ public final class LocalVowifiController {
             }
         }
         if (!cleanExpectedCard.isEmpty() && !cleanExpectedCard.equals(sim.iccid)) {
+            long staleSwapHandle = 0L;
+            synchronized (stateLock) {
+                if (!shuttingDown && gen == opGeneration && runtimeHandle > 0L
+                        && key.equals(sessionReaderKey) && !hasBusyPaidOpLocked()) {
+                    staleSwapHandle = runtimeHandle;
+                }
+            }
+            if (staleSwapHandle > 0L) {
+                teardownRuntimeOnlyForUsbRecovery(staleSwapHandle, gen);
+            }
             IOException swapErr = new IOException("SIM card changed (" + sim.iccid + " != expected " + cleanExpectedCard + "); aborting registration");
             handleAttemptFailure(key, gen, 0L, "sim", "sim_identity_mismatch", swapErr.getMessage(), 0L, false, 0, sim.iccid);
             if (manual) throw swapErr;
@@ -3477,10 +3632,10 @@ public final class LocalVowifiController {
             if (desiredCardId.isEmpty() && !sim.iccid.isEmpty()) {
                 desiredCardId = sim.iccid;
             }
-            if (desiredOwnershipGen == 0L && owGen > 0L) {
+            if (owGen > 0L) {
                 desiredOwnershipGen = owGen;
             }
-            if (desiredInsertionGen == 0L && insGen > 0L) {
+            if (insGen > 0L) {
                 desiredInsertionGen = insGen;
             }
         }
@@ -5314,16 +5469,38 @@ public final class LocalVowifiController {
                                 scheduleReconnectLocked(effHoldoff, readerEligible);
                             }
                         } else if ("stopped".equalsIgnoreCase(st)) {
-                            cancelHealthTimerLocked();
-                            registeredSinceMs = 0L;
-                            if (!desiredRegistered) {
-                                regState = RegistrationState.STOPPED;
-                                registrationStage = "stopped";
+                            if (registerInFlightAttemptId > 0L && (evAttemptId == 0L || evAttemptId == registerInFlightAttemptId)) {
+                                break;
                             }
+                            cancelHealthTimerLocked();
+                            if (registeredSinceMs > 0L && scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
+                                reconnectAttempt = 0;
+                            }
+                            registeredSinceMs = 0L;
                             imsRegistered = false;
                             tunnelReady = false;
                             voiceAvailable = false;
                             messagingAvailable = false;
+                            if (!desiredRegistered) {
+                                regState = RegistrationState.STOPPED;
+                                registrationStage = "stopped";
+                            } else {
+                                regState = RegistrationState.FAILED;
+                                registrationStage = "stopped";
+                                stageDetail = "";
+                                statusCode = "runtime_stopped";
+                                failedLayer = "tunnel";
+                                if (failureDetail.isEmpty()) {
+                                    failureDetail = "VoWiFi runtime stopped unexpectedly; reconnecting";
+                                }
+                                sipStatusCode = 0;
+                                if (!permanentFailure && nextRetryAtMs == 0L) {
+                                    String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                                    String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
+                                    long effHoldoff = remainingCarrierHoldoffLocked(curCard, curKey);
+                                    scheduleReconnectLocked(effHoldoff, readerEligible);
+                                }
+                            }
                         } else {
                             regState = RegistrationState.REGISTERING;
                             stageDetail = ev.optString("detail", stageDetail);
@@ -5633,10 +5810,33 @@ public final class LocalVowifiController {
                 }
             } else if ("stopped".equalsIgnoreCase(stateStr)) {
                 cancelHealthTimerLocked();
+                if (registeredSinceMs > 0L && scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
+                    reconnectAttempt = 0;
+                }
                 registeredSinceMs = 0L;
+                imsRegistered = false;
+                tunnelReady = false;
+                voiceAvailable = false;
+                messagingAvailable = false;
                 if (!desiredRegistered) {
                     regState = RegistrationState.STOPPED;
                     registrationStage = "stopped";
+                } else {
+                    regState = RegistrationState.FAILED;
+                    registrationStage = "stopped";
+                    stageDetail = "";
+                    statusCode = "runtime_stopped";
+                    failedLayer = "tunnel";
+                    if (failureDetail.isEmpty()) {
+                        failureDetail = "VoWiFi runtime stopped unexpectedly; reconnecting";
+                    }
+                    sipStatusCode = 0;
+                    if (!permanentFailure && nextRetryAtMs == 0L) {
+                        String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
+                        String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
+                        long effHoldoff = remainingCarrierHoldoffLocked(curCard, curKey);
+                        scheduleReconnectLocked(effHoldoff, readerEligible);
+                    }
                 }
             } else {
                 regState = RegistrationState.REGISTERING;

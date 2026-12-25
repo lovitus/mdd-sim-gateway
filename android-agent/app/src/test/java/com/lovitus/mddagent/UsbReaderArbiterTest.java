@@ -516,4 +516,39 @@ public class UsbReaderArbiterTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    public void onAttachedAutoResetsWedgedCcidReaderOnColdStartWriteTimeout() throws Exception {
+        AtomicInteger normalOpenCalls = new AtomicInteger();
+        AtomicInteger resetOpenCalls = new AtomicInteger();
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        UsbReaderArbiter arbiter = new UsbReaderArbiter(
+            (key, reset) -> {
+                if (!reset) {
+                    normalOpenCalls.incrementAndGet();
+                    throw new UsbCard.WriteFailure(0x62, -110, 2000L);
+                }
+                resetOpenCalls.incrementAndGet();
+                return new FakeTransport(key, new byte[]{0x3B, (byte) 0x9F, 0x00});
+            },
+            null,
+            new UsbReaderArbiter.LocalOwnerHooks() {
+                @Override public void onLocalReaderAvailable(String readerKey) {
+                    events.add("local_avail:" + readerKey);
+                }
+                @Override public void onTeardownLocalReader(String readerKey, boolean forceEndCall) {}
+                @Override public boolean isLocalCallActive(String readerKey) { return false; }
+            }
+        );
+
+        UsbReaderArbiter.ReaderSnapshot snap = arbiter.onAttached(
+            KEY, "EMV Smartcard Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+        assertEquals("Cold-start WriteFailure(-110) must auto-escalate to USB port reset and enter LOCAL_OWNED",
+            UsbReaderArbiter.ReaderState.LOCAL_OWNED, snap.state);
+        assertEquals(UsbReaderArbiter.OwnerMode.LOCAL_OWNED, snap.ownerMode);
+        assertEquals(1, normalOpenCalls.get());
+        assertEquals(1, resetOpenCalls.get());
+        assertTrue("Recovered cold-start reader must notify local_avail",
+            events.contains("local_avail:" + KEY));
+    }
 }

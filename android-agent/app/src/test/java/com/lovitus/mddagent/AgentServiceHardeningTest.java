@@ -7,6 +7,7 @@ import android.service.quicksettings.Tile;
 import com.lovitus.mddagent.local.LocalAudioBridge;
 import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.local.UnreadAttentionStore;
+import com.lovitus.mddagent.usb.UsbReaderArbiter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -379,6 +380,46 @@ public class AgentServiceHardeningTest {
             assertFalse(svc.hasPermittedUsbForegroundDevice());
             assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
                 svc.computeForegroundServiceType(34, false));
+        } finally {
+            svc.onDestroy();
+        }
+    }
+
+    @Test
+    public void detachedStoppedReaderDoesNotShowStaleReconnectingNotificationAndKeepaliveSurvivesErrorRecovery() throws Exception {
+        // 1. STOPPED with retained desiredRegistered + prior reconnectAttempt=1 and reconnecting=false
+        //    must NOT display a stale "Local VoWiFi Reconnecting (#1)" notification!
+        LocalVowifiController.State detachedStopped = makeLocalState(
+            LocalVowifiController.RegistrationState.STOPPED, false, true, false, 1,
+            "CTExcel", "card-000000001234", "");
+        AgentService.NotificationSummary detachedSum = AgentService.buildNotificationSummary(
+            true, true, "Gateway online", new JSONArray(), detachedStopped,
+            false, false, false, false, 0, 0);
+        assertEquals("Detached STOPPED reader must report No local reader, not stale Reconnecting (#1)",
+            "No local reader", detachedSum.localPart);
+
+        AgentService.NotificationSummary attachedIdleSum = AgentService.buildNotificationSummary(
+            true, true, "Gateway online", new JSONArray(), detachedStopped,
+            true, false, false, false, 0, 0);
+        assertEquals("Attached idle STOPPED reader must report Local SIM rather than stale Reconnecting (#1)",
+            "Local SIM · CTExcel", attachedIdleSum.localPart);
+
+        // 2. Offline Local Mode foreground keepalive must stay alive while reader is in ERROR_RECOVERY (LOCAL_OWNED intended).
+        AgentService svc = new AgentService();
+        try {
+            UsbReaderArbiter arbiter = new UsbReaderArbiter((k, reset) -> {
+                throw new java.io.IOException("USB write failed (-110); outcome unknown");
+            }, null, null);
+            arbiter.onAttached("2ce3:9563", "EMV Smartcard Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+            assertEquals(UsbReaderArbiter.ReaderState.ERROR_RECOVERY, arbiter.snapshot("2ce3:9563").state);
+            setField(svc, "arbiter", arbiter);
+            ((java.util.concurrent.atomic.AtomicBoolean) getField(svc, "initialUsbSyncCompleted")).set(true);
+
+            LocalVowifiController.State desiredFailed = makeLocalState(
+                LocalVowifiController.RegistrationState.FAILED, false, true, true, 1,
+                "CTExcel", "card-000000001234", "");
+            assertTrue("Offline Local Mode keepalive must survive ERROR_RECOVERY for local reader",
+                svc.shouldKeepLocalVowifiAlive(desiredFailed));
         } finally {
             svc.onDestroy();
         }
