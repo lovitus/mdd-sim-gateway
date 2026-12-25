@@ -8,7 +8,7 @@ See [current decisions](docs/decisions/2026-09-20-current-scope.md) and [scoped 
 
 | Scope | Disposition | Current decision |
 |---|---|---|
-| ANDROID_ENDURANCE | deferred | Implemented keepalive/recovery with incomplete long-duration USB/OEM/battery validation is acceptable for this preview. Retain visible errors and manual remedies; unperformed tests remain unverified. |
+| ANDROID_ENDURANCE | deferred | Implemented keepalive/recovery with incomplete long-duration USB/OEM/battery validation is acceptable for this preview. Retain visible errors and manual remedies; unperformed tests remain unverified. Deferred cold-boot enhancement: UsbReaderArbiter.acquireAndEnterMode(resetFirst=false) can also fall back to open(true) when initial attach open(false) throws a recoverable CCID -110 write timeout on an already-wedged reader (currently handled via visible Recovery Needed + one-tap Reset USB Port, while mid-session LOCAL_OWNED -110 stalls auto-reset via recoverLocalTransport()). |
 | ANDROID_NETWORK_EXTREMES | deferred | Extreme network-switching validation is unverified and non-blocking; no phone data SIM prerequisite for main-flow delivery. Ordinary reconnect/session recovery remains required. |
 | ESIM | accepted | Physical deletion + retained deletion notifications + multiple-confirmation manual replay. No soft-delete implementation backlog. |
 | REMOTE_AGENTS | required | Authenticated remote access for Windows, macOS and Linux; report backend-specific capability and qualification honestly. Desktop follow-up is outside this Android PR and is separately postponed. |
