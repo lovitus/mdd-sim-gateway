@@ -563,6 +563,9 @@ func (transport *Transport) exchangeCandidate(ctx context.Context, remote string
 		if !matchesIKEExchange(request, packet) {
 			continue
 		}
+		if rejErr := preSAInitRejection(packet); rejErr != nil {
+			return nil, rejErr
+		}
 		if err := connection.SetDeadline(time.Time{}); err != nil {
 			return nil, err
 		}
@@ -578,6 +581,44 @@ func (transport *Transport) exchangeCandidate(ctx context.Context, remote string
 		keep = true
 		go transport.readLoop(connection)
 		return packet, nil
+	}
+}
+
+// preSAInitRejection identifies an unauthenticated, pre-SA ePDG admission
+// refusal in IKE_SA_INIT (MessageID 0, ResponderSPI 0, no SA payload) so
+// exchangeInitial can fail over to another resolved ePDG node before any
+// IKE_AUTH or SIM AKA runs. Negotiable notifies (COOKIE, NO_PROPOSAL_CHOSEN,
+// INVALID_KE_PAYLOAD) and AUTHENTICATION_FAILED remain pinned to the responder.
+func preSAInitRejection(packet []byte) error {
+	msg, err := ikev2.ParseMessage(packet)
+	if err != nil {
+		return nil
+	}
+	if msg.Header.ExchangeType != ikev2.ExchangeIKE_SA_INIT ||
+		msg.Header.MessageID != 0 ||
+		msg.Header.ResponderSPI != 0 {
+		return nil
+	}
+	for _, p := range msg.Payloads {
+		if p.Type == ikev2.PayloadSA {
+			return nil
+		}
+	}
+	notifyErr := ikev2.FirstNotifyError(msg.Payloads)
+	if notifyErr == nil {
+		return nil
+	}
+	var ne *ikev2.NotifyError
+	if !errors.As(notifyErr, &ne) || ne == nil {
+		return nil
+	}
+	switch nt := ne.Notify.NotifyType; {
+	case nt == ikev2.NotifyNoAdditionalSAs,
+		nt == ikev2.NotifyInternalAddressFailure,
+		nt >= 8192 && nt < 16384:
+		return fmt.Errorf("%w: %w", ikev2.ErrInvalidInitResponse, notifyErr)
+	default:
+		return nil
 	}
 }
 

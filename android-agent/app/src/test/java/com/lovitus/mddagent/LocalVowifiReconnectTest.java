@@ -152,6 +152,10 @@ public class LocalVowifiReconnectTest {
         final AtomicReference<Runnable> onInitRuntimeHook = new AtomicReference<>(null);
         final AtomicReference<Runnable> onRegisterHook = new AtomicReference<>(null);
         final AtomicReference<Runnable> onSendSmsHook = new AtomicReference<>(null);
+        final java.util.concurrent.ConcurrentHashMap<Long, MddCoreBridge.ApduCallbacks> apduByHandle =
+            new java.util.concurrent.ConcurrentHashMap<>();
+        final AtomicBoolean exerciseApduOnSimRead = new AtomicBoolean(false);
+        final AtomicBoolean exerciseApduOnRegister = new AtomicBoolean(false);
         volatile MddCoreBridge.EventCallbacks events;
 
         static JSONObject registeredStatus(String ip) {
@@ -198,19 +202,36 @@ public class LocalVowifiReconnectTest {
         @Override
         public long initRuntime(MddCoreBridge.ApduCallbacks apdu, MddCoreBridge.AudioCallbacks audio,
                                 MddCoreBridge.EventCallbacks events, MddCoreBridge.DnsCallbacks dns, String dnsServersJson) {
+            long handle = nextHandle.incrementAndGet();
+            if (apdu != null) {
+                apduByHandle.put(handle, apdu);
+            }
             if (events != null) {
                 this.events = events;
                 Runnable hook = onInitRuntimeHook.getAndSet(null);
                 if (hook != null) hook.run();
             }
-            return nextHandle.incrementAndGet();
+            return handle;
         }
 
         @Override public int updateDnsServers(long handle, String dnsServersJson) { return 0; }
-        @Override public void destroyRuntime(long handle) { destroyedHandles.add(handle); }
+        @Override public void destroyRuntime(long handle) {
+            apduByHandle.remove(handle);
+            destroyedHandles.add(handle);
+        }
 
         @Override
         public String simReadIdentity(long handle) {
+            if (exerciseApduOnSimRead.get()) {
+                MddCoreBridge.ApduCallbacks cb = apduByHandle.get(handle);
+                if (cb != null) {
+                    try {
+                        cb.transmit(new byte[]{0x00, (byte) 0xA4, 0x00, 0x04, 0x02, 0x3F, 0x00});
+                    } catch (Exception ex) {
+                        return Json.obj("ok", false, "error", ex.getMessage() == null ? "APDU failed" : ex.getMessage()).toString();
+                    }
+                }
+            }
             JSONObject out = Json.obj(
                 "ok", true,
                 "iccid", nextSimIccid.get(),
@@ -247,6 +268,30 @@ public class LocalVowifiReconnectTest {
             lastRegisterConfigJson.set(configJson);
             Runnable regHook = onRegisterHook.getAndSet(null);
             if (regHook != null) regHook.run();
+            if (exerciseApduOnRegister.get()) {
+                MddCoreBridge.ApduCallbacks cb = apduByHandle.get(handle);
+                if (cb != null) {
+                    try {
+                        cb.transmit(new byte[]{0x00, (byte) 0x88, 0x00, (byte) 0x81, 0x00});
+                    } catch (Exception ex) {
+                        long aid = 0L;
+                        try {
+                            aid = new JSONObject(configJson).optLong("attempt_id", 0L);
+                        } catch (Exception ignored) {
+                        }
+                        String msg = "establish upstream SWu tunnel: EAP-AKA exchange: "
+                            + (ex.getMessage() == null ? "USB I/O failed" : ex.getMessage());
+                        JSONObject fail = failedResponse("tunnel", "swu_open_failed", msg, "");
+                        if (aid > 0L) {
+                            try {
+                                fail.put("attempt_id", aid);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        return fail.toString();
+                    }
+                }
+            }
             String preEv = emitBeforeRegisterReply.get();
             if (preEv != null && !preEv.isEmpty() && events != null) {
                 events.onEvent(preEv);
@@ -3033,5 +3078,197 @@ public class LocalVowifiReconnectTest {
             sessionFile.delete();
             tmpDir.delete();
         }
+    }
+
+    @Test
+    public void usbWriteTimeoutDuringEapAkaResetsLocalReaderAndRecoversOnNextRetry_andClearsStaleSip200() throws Exception {
+        final AtomicBoolean firstCardWedged = new AtomicBoolean(false);
+        final AtomicBoolean secondCardWedged = new AtomicBoolean(false);
+        final AtomicBoolean failNextResetOpen = new AtomicBoolean(false);
+        final AtomicBoolean swapToSimBOnNextReset = new AtomicBoolean(false);
+        final AtomicInteger resetOpenCalls = new AtomicInteger(0);
+        final AtomicInteger freshCardApduCalls = new AtomicInteger(0);
+        final AtomicInteger simBCardApduCalls = new AtomicInteger(0);
+
+        final UsbReaderArbiter.CardTransport initialTransport = new UsbReaderArbiter.CardTransport() {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            @Override public byte[] transmit(byte[] command) throws Exception {
+                if (firstCardWedged.get()) {
+                    throw new IOException("USB write failed (-110); outcome unknown");
+                }
+                return new byte[]{(byte) 0x90, 0x00};
+            }
+            @Override public void select(String application) {}
+            @Override public byte[] getAtr() { return new byte[]{0x3B, 0x00}; }
+            @Override public long getInsertionGeneration() { return 1L; }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void status() {}
+            @Override public void close() { closed.set(true); }
+        };
+
+        final UsbReaderArbiter.CardTransport freshTransport = new UsbReaderArbiter.CardTransport() {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            @Override public byte[] transmit(byte[] command) throws Exception {
+                if (secondCardWedged.get()) {
+                    throw new IOException("USB write failed (-110); outcome unknown");
+                }
+                freshCardApduCalls.incrementAndGet();
+                return new byte[]{(byte) 0x90, 0x00};
+            }
+            @Override public void select(String application) {}
+            @Override public byte[] getAtr() { return new byte[]{0x3B, 0x01}; }
+            @Override public long getInsertionGeneration() { return 2L; }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void status() {}
+            @Override public void close() { closed.set(true); }
+        };
+
+        final UsbReaderArbiter.CardTransport swappedSimBTransport = new UsbReaderArbiter.CardTransport() {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            @Override public byte[] transmit(byte[] command) {
+                simBCardApduCalls.incrementAndGet();
+                return new byte[]{(byte) 0x90, 0x00};
+            }
+            @Override public void select(String application) {}
+            @Override public byte[] getAtr() { return new byte[]{0x3B, 0x02}; }
+            @Override public long getInsertionGeneration() { return 3L; }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void status() {}
+            @Override public void close() { closed.set(true); }
+        };
+
+        ProgrammableBridge bridge = new ProgrammableBridge();
+        bridge.exerciseApduOnSimRead.set(true);
+        bridge.exerciseApduOnRegister.set(true);
+
+        UsbReaderArbiter arbiter = new UsbReaderArbiter((key, reset) -> {
+            if (reset) {
+                resetOpenCalls.incrementAndGet();
+                if (failNextResetOpen.getAndSet(false)) {
+                    throw new IOException("Transient USB reset timeout");
+                }
+                if (swapToSimBOnNextReset.getAndSet(false)) {
+                    bridge.nextSimIccid.set(CARD_FR);
+                    return swappedSimBTransport;
+                }
+                return freshTransport;
+            }
+            return initialTransport;
+        }, null, null);
+        arbiter.onAttached(READER, "EMV Smartcard Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+
+        JSONObject reg200 = ProgrammableBridge.registeredResponse("2001:db8::1");
+        reg200.getJSONObject("status").getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextRegisterResponse.set(reg200);
+
+        DeterministicScheduler scheduler = new DeterministicScheduler();
+        LocalVowifiController ctrl = new LocalVowifiController(
+            null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler);
+
+        // 1. Reader-level register(READER, null) registers SIM A with SIP 200.
+        ctrl.register(READER, null);
+        LocalVowifiController.State initialState = ctrl.state();
+        assertEquals(LocalVowifiController.RegistrationState.REGISTERED, initialState.registrationState);
+        assertEquals(200, initialState.sipStatusCode);
+
+        // 2. Failed status poll carrying stale health.ims_status_code=200 must clear sipStatusCode to 0.
+        bridge.nextStatusResponse.set(Json.obj(
+            "state", "failed",
+            "code", "dpd_timeout",
+            "failed_layer", "tunnel",
+            "failure_detail", "SWu DPD timeout",
+            "tunnel_ready", false,
+            "ims_registered", false,
+            "voice_available", false,
+            "messaging_available", false,
+            "health", Json.obj("dpd_dead", true, "ims_registered", false, "ims_status_code", 200)
+        ));
+        ctrl.refreshStatus();
+        LocalVowifiController.State afterPollDrop = ctrl.state();
+        assertEquals(LocalVowifiController.RegistrationState.FAILED, afterPollDrop.registrationState);
+        assertEquals("Failed status poll with stale health.ims_status_code=200 must clear sipStatusCode",
+            0, afterPollDrop.sipStatusCode);
+        assertTrue("Retry must be armed after DPD drop", afterPollDrop.reconnecting);
+
+        // 3. First retry hits wedged USB (-110) during EAP-AKA while the first USB reset fails transiently
+        //    (putting arbiter into ERROR_RECOVERY). Reconnect must survive ERROR_RECOVERY and self-heal after cooldown.
+        firstCardWedged.set(true);
+        failNextResetOpen.set(true);
+        JSONObject nextOk = ProgrammableBridge.registeredResponse("2001:db8::9");
+        nextOk.getJSONObject("status").getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextRegisterResponse.set(nextOk);
+        JSONObject nextStatusOk = ProgrammableBridge.registeredStatus("2001:db8::9");
+        nextStatusOk.getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextStatusResponse.set(nextStatusOk);
+
+        scheduler.advanceBy(2_000L);
+        LocalVowifiController.State afterUsbFail = ctrl.state();
+        assertEquals(LocalVowifiController.RegistrationState.FAILED, afterUsbFail.registrationState);
+        assertEquals("Stale SIP 200 must stay cleared after USB EAP-AKA failure", 0, afterUsbFail.sipStatusCode);
+        assertEquals("USB write timeout during EAP-AKA must surface on eap_aka layer", "eap_aka", afterUsbFail.failedLayer);
+        assertEquals("usb_reader_io_error", afterUsbFail.statusCode);
+        assertEquals("LOCAL_OWNED arbiter must attempt USB reset on -110 failure", 1, resetOpenCalls.get());
+        assertTrue("Wedged initial USB transport must be closed during reset", initialTransport.isClosed());
+        assertEquals("Transient USB reset failure leaves reader in ERROR_RECOVERY",
+            UsbReaderArbiter.ReaderState.ERROR_RECOVERY, arbiter.snapshot(READER).state);
+        assertTrue("Local VoWiFi must keep retry scheduled across transient ERROR_RECOVERY",
+            afterUsbFail.reconnecting && afterUsbFail.nextRetryAtMs > 0L);
+
+        // Advance past backoff + LOCAL_USB_RESET_COOLDOWN_MS (15s) so scheduled retry recovers ERROR_RECOVERY -> REGISTERED.
+        scheduler.advanceBy(35_000L);
+        LocalVowifiController.State recovered = ctrl.state();
+        assertEquals("Local VoWiFi must recover from ERROR_RECOVERY to REGISTERED after USB cooldown",
+            LocalVowifiController.RegistrationState.REGISTERED, recovered.registrationState);
+        assertTrue(recovered.imsRegistered);
+        assertEquals(200, recovered.sipStatusCode);
+        assertEquals("2001:db8::9", recovered.localIp);
+        assertEquals(2, resetOpenCalls.get());
+        assertTrue("Fresh reset USB transport must serve post-reset SIM read and EAP-AKA APDUs",
+            freshCardApduCalls.get() >= 2);
+
+        // 4. SIM swap during USB recovery after reader-level register(READER, null) must abort auto-retry
+        //    with sim_identity_mismatch and require an explicit fresh start for SIM B.
+        scheduler.advanceBy(LocalVowifiController.STABLE_WINDOW_MS);
+        secondCardWedged.set(true);
+        swapToSimBOnNextReset.set(true);
+        JSONObject simBOk = ProgrammableBridge.registeredResponse("2001:db8::b");
+        simBOk.getJSONObject("status").getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextRegisterResponse.set(simBOk);
+        JSONObject simBStatusOk = ProgrammableBridge.registeredStatus("2001:db8::b");
+        simBStatusOk.getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextStatusResponse.set(simBStatusOk);
+
+        bridge.events.onEvent(Json.obj(
+            "kind", "registration_state",
+            "state", "failed",
+            "code", "tunnel_fault",
+            "detail", "SWu DPD timeout"
+        ).toString());
+        assertEquals(0, ctrl.state().sipStatusCode);
+
+        int regsBeforeSwapAttempt = bridge.registerCalls.get();
+        scheduler.advanceBy(2_000L);
+        LocalVowifiController.State afterSwap = ctrl.state();
+        assertEquals(LocalVowifiController.RegistrationState.FAILED, afterSwap.registrationState);
+        assertEquals("sim", afterSwap.failedLayer);
+        assertEquals("sim_identity_mismatch", afterSwap.statusCode);
+        assertFalse("Swapped SIM must clear desiredRegistered to require explicit start", afterSwap.desiredRegistered);
+        assertFalse("Swapped SIM must cancel automatic reconnect", afterSwap.reconnecting);
+        assertEquals(0L, afterSwap.nextRetryAtMs);
+        assertTrue("Swapped SIM must mark staleCardSwapBlocked", afterSwap.staleCardSwapBlocked);
+        assertEquals(regsBeforeSwapAttempt + 1, bridge.registerCalls.get());
+
+        // Advancing time must never auto-register SIM B.
+        scheduler.advanceBy(60_000L);
+        assertEquals("No automatic registration may run for swapped SIM B",
+            regsBeforeSwapAttempt + 1, bridge.registerCalls.get());
+
+        // Explicit fresh user start registers SIM B cleanly.
+        ctrl.register(READER, null);
+        LocalVowifiController.State simBState = ctrl.state();
+        assertEquals(LocalVowifiController.RegistrationState.REGISTERED, simBState.registrationState);
+        assertEquals(CARD_FR, simBState.simIdentity.iccid);
+        assertEquals("2001:db8::b", simBState.localIp);
+        assertTrue(simBCardApduCalls.get() >= 2);
     }
 }

@@ -2,6 +2,7 @@ package com.lovitus.mddagent;
 import android.hardware.usb.*;
 import android.os.SystemClock;
 import android.system.OsConstants;
+import com.lovitus.mddagent.usb.UsbReaderArbiter;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicLong;
@@ -13,12 +14,13 @@ final class UsbCard implements SimProtocol.Card {
     private UsbRequest eventRequest;
     private Thread eventThread;
     private boolean claimed;
-    static class TransportFailure extends IOException {
+    static class TransportFailure extends IOException implements UsbReaderArbiter.RecoverableUsbIoException {
         final String phase;final int command,transferred;final long elapsedMillis;
         TransportFailure(String phase,int command,int transferred,long elapsedMillis){
             super("USB "+phase+" failed ("+transferred+"); outcome unknown");
             this.phase=phase;this.command=command;this.transferred=transferred;this.elapsedMillis=elapsedMillis;
         }
+        @Override public boolean isRecoverableUsbIo(){return !"native_library".equals(phase);}
     }
     static final class WriteFailure extends TransportFailure {
         WriteFailure(int command,int transferred,long elapsedMillis){super("write",command,transferred,elapsedMillis);}

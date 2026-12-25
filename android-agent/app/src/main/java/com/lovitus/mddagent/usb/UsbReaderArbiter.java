@@ -177,6 +177,41 @@ public final class UsbReaderArbiter {
         }
     }
 
+    /** Marker preserved across R8 minification for recoverable USB CCID transport stalls (e.g. -ETIMEDOUT/-110). */
+    public interface RecoverableUsbIoException {
+        default boolean isRecoverableUsbIo() {
+            return true;
+        }
+    }
+
+    public static boolean isRecoverableUsbIoFailureMessage(String message) {
+        if (message == null || message.isEmpty()) return false;
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("native_library") || lower.contains("device_shape") || lower.contains("permission")) {
+            return false;
+        }
+        return lower.contains("usb write failed")
+            || lower.contains("usb read failed")
+            || lower.contains("usb response timeout")
+            || lower.contains("incomplete ccid response")
+            || lower.contains("ccid stale response")
+            || lower.contains("usb card transport unavailable")
+            || lower.contains("reader closed");
+    }
+
+    public static boolean isRecoverableUsbIoFailure(Throwable t) {
+        Throwable cur = t;
+        for (int depth = 0; cur != null && depth < 16; depth++, cur = cur.getCause()) {
+            if (cur instanceof RecoverableUsbIoException) {
+                return ((RecoverableUsbIoException) cur).isRecoverableUsbIo();
+            }
+            if (isRecoverableUsbIoFailureMessage(cur.getMessage())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static final class ReaderSnapshot {
         public final String readerKey;
         public final String label;
@@ -196,6 +231,7 @@ public final class UsbReaderArbiter {
         public final long insertionGeneration;
         public final boolean barrierQueued;
         public final boolean transitionPending;
+        public final OwnerMode intendedOwnerMode;
 
         ReaderSnapshot(ReaderEntry e) {
             this(
@@ -209,7 +245,8 @@ public final class UsbReaderArbiter {
                 e.generation,
                 e.card != null ? e.card.getInsertionGeneration() : 0L,
                 hasQueuedBarrierLocked(e),
-                isTransitionPendingLocked(e)
+                isTransitionPendingLocked(e),
+                e.intendedOwnerMode
             );
         }
 
@@ -220,7 +257,7 @@ public final class UsbReaderArbiter {
                               long ownershipGeneration, long insertionGeneration, boolean barrierQueued) {
             this(readerKey, label, state, ownerMode, attached, hasPermission, activeApduClass,
                 barrierActive, barrierOwner, atrHex, lastError, queueDepth, transportType, resetStage,
-                ownershipGeneration, insertionGeneration, barrierQueued, false);
+                ownershipGeneration, insertionGeneration, barrierQueued, false, ownerMode);
         }
 
         public ReaderSnapshot(String readerKey, String label, ReaderState state, OwnerMode ownerMode,
@@ -229,6 +266,17 @@ public final class UsbReaderArbiter {
                               int queueDepth, String transportType, String resetStage,
                               long ownershipGeneration, long insertionGeneration, boolean barrierQueued,
                               boolean transitionPending) {
+            this(readerKey, label, state, ownerMode, attached, hasPermission, activeApduClass,
+                barrierActive, barrierOwner, atrHex, lastError, queueDepth, transportType, resetStage,
+                ownershipGeneration, insertionGeneration, barrierQueued, transitionPending, ownerMode);
+        }
+
+        public ReaderSnapshot(String readerKey, String label, ReaderState state, OwnerMode ownerMode,
+                              boolean attached, boolean hasPermission, ApduClass activeApduClass,
+                              boolean barrierActive, String barrierOwner, String atrHex, String lastError,
+                              int queueDepth, String transportType, String resetStage,
+                              long ownershipGeneration, long insertionGeneration, boolean barrierQueued,
+                              boolean transitionPending, OwnerMode intendedOwnerMode) {
             this.readerKey = readerKey == null ? "" : readerKey;
             this.label = label == null ? "" : label;
             this.state = state == null ? ReaderState.DETACHED : state;
@@ -247,13 +295,19 @@ public final class UsbReaderArbiter {
             this.insertionGeneration = insertionGeneration;
             this.barrierQueued = barrierQueued;
             this.transitionPending = transitionPending;
+            this.intendedOwnerMode = intendedOwnerMode == null ? this.ownerMode : intendedOwnerMode;
         }
 
         public boolean hasActiveOrQueuedBarrier() {
             return barrierActive || barrierQueued || activeApduClass == ApduClass.EUICC_WRITE;
         }
 
-        private static String extractResetStage(Exception failure) {
+        public boolean isLocalOwnedOrRecoverable() {
+            return attached && hasPermission && (state == ReaderState.LOCAL_OWNED
+                || (state == ReaderState.ERROR_RECOVERY && intendedOwnerMode == OwnerMode.LOCAL_OWNED));
+        }
+
+        static String extractResetStage(Exception failure) {
             Throwable cur = failure;
             while (cur != null) {
                 if (cur instanceof com.lovitus.mddagent.UsbRecovery.Failure) {
@@ -389,6 +443,7 @@ public final class UsbReaderArbiter {
         String label;
         ReaderState state = ReaderState.DETACHED;
         OwnerMode ownerMode = OwnerMode.NONE;
+        OwnerMode intendedOwnerMode = OwnerMode.NONE;
         boolean attached;
         boolean hasPermission;
         boolean acquiringInFlight;
@@ -526,6 +581,7 @@ public final class UsbReaderArbiter {
                 closeCardLocked(e);
                 e.state = ReaderState.ACQUIRING_USB;
                 e.ownerMode = OwnerMode.NONE;
+                e.intendedOwnerMode = OwnerMode.NONE;
                 e.lastError = "";
             } else if (e.state == ReaderState.SWITCHING || e.acquiringInFlight) {
                 // Do not clobber an active mode switch or start a duplicate acquire.
@@ -533,10 +589,13 @@ public final class UsbReaderArbiter {
             } else if (e.state == ReaderState.DETACHED || e.state == ReaderState.ACQUIRING_USB
                     || e.state == ReaderState.ERROR_RECOVERY || e.card == null || e.card.isClosed()) {
                 e.state = ReaderState.ACQUIRING_USB;
+                e.intendedOwnerMode = desired;
                 e.acquiringInFlight = true;
                 e.lastError = "";
                 expectedGen = ++e.generation;
                 shouldAcquire = true;
+            } else if (e.intendedOwnerMode == OwnerMode.NONE && e.ownerMode != OwnerMode.NONE) {
+                e.intendedOwnerMode = e.ownerMode;
             }
         }
         notifyListeners(e);
@@ -570,6 +629,7 @@ public final class UsbReaderArbiter {
             e.transitionReserveGen = 0L;
             e.state = ReaderState.DETACHED;
             e.ownerMode = OwnerMode.NONE;
+            e.intendedOwnerMode = OwnerMode.NONE;
             e.activeBarrier = null;
             e.activeLease = null;
             e.queue.clear();
@@ -706,6 +766,7 @@ public final class UsbReaderArbiter {
                 previousMode = e.ownerMode;
                 e.state = ReaderState.SWITCHING;
                 e.ownerMode = OwnerMode.NONE;
+                e.intendedOwnerMode = targetMode;
                 e.acquiringInFlight = true;
                 e.transitionReserveId = 0L;
                 e.transitionReserveGen = 0L;
@@ -803,7 +864,9 @@ public final class UsbReaderArbiter {
                     throw new BusyException("remote_aka_or_readback_active", "Remote operation active");
                 }
             }
-            restoreMode = e.ownerMode == OwnerMode.NONE ? OwnerMode.LOCAL_OWNED : e.ownerMode;
+            restoreMode = e.ownerMode != OwnerMode.NONE
+                ? e.ownerMode
+                : (e.intendedOwnerMode == OwnerMode.REMOTE_SHARED ? OwnerMode.REMOTE_SHARED : OwnerMode.LOCAL_OWNED);
             reserveGen = e.generation;
             e.transitionReserveId = reserveId;
             e.transitionReserveGen = reserveGen;
@@ -831,9 +894,12 @@ public final class UsbReaderArbiter {
                         throw new BusyException("remote_aka_or_readback_active", "Remote operation active");
                     }
                 }
-                restoreMode = e.ownerMode == OwnerMode.NONE ? OwnerMode.LOCAL_OWNED : e.ownerMode;
+                restoreMode = e.ownerMode != OwnerMode.NONE
+                    ? e.ownerMode
+                    : (e.intendedOwnerMode == OwnerMode.REMOTE_SHARED ? OwnerMode.REMOTE_SHARED : OwnerMode.LOCAL_OWNED);
                 e.state = ReaderState.SWITCHING;
                 e.ownerMode = OwnerMode.NONE;
+                e.intendedOwnerMode = restoreMode;
                 e.acquiringInFlight = true;
                 e.transitionReserveId = 0L;
                 e.transitionReserveGen = 0L;
@@ -894,6 +960,127 @@ public final class UsbReaderArbiter {
     }
 
     /**
+     * Resets and reopens a wedged LOCAL_OWNED USB reader transport without invoking
+     * LocalOwnerHooks.onTeardownLocalReader or onLocalReaderAvailable (caller keeps
+     * single-owner reconnect scheduling). Refuses if a call/SMS, eSIM write barrier,
+     * active APDU lease, or mode transition is active.
+     */
+    public ReaderSnapshot recoverLocalTransport(String readerKey) throws Exception {
+        ReaderEntry e = getEntry(readerKey);
+        if (e == null) throw new IOException("Reader not attached");
+        final long gen;
+        synchronized (e.lock) {
+            if (!e.attached || !e.hasPermission) throw new IOException("Reader unavailable");
+            if (e.state == ReaderState.SWITCHING || isTransitionPendingLocked(e)) {
+                throw new BusyException("switch_in_progress", "Mode switch in progress");
+            }
+            if (e.activeBarrier != null || hasQueuedBarrierLocked(e)) {
+                throw new BusyException("esim_write_in_progress", "eSIM write active");
+            }
+            if (e.activeLease != null) {
+                throw new BusyException("apdu_active", "Local APDU operation active");
+            }
+            if (e.ownerMode != OwnerMode.LOCAL_OWNED
+                    && !(e.ownerMode == OwnerMode.NONE && e.state == ReaderState.ERROR_RECOVERY
+                        && e.intendedOwnerMode != OwnerMode.REMOTE_SHARED)) {
+                throw new BusyException("reader_not_local_owned", "Reader is not in LOCAL_OWNED mode");
+            }
+            LocalOwnerHooks lh = localHooks;
+            if (lh != null && lh.isLocalCallActive(readerKey)) {
+                throw new BusyException("local_call_active", "Active call on reader");
+            }
+            e.state = ReaderState.SWITCHING;
+            e.ownerMode = OwnerMode.NONE;
+            e.intendedOwnerMode = OwnerMode.LOCAL_OWNED;
+            e.acquiringInFlight = true;
+            e.lastError = "";
+            e.lastFailure = null;
+            gen = ++e.generation;
+            e.lock.notifyAll();
+        }
+        notifyListeners(e);
+
+        UsbTransportFactory factory = transportFactory;
+        CardTransport opened = null;
+        try {
+            if (factory == null) {
+                throw new IOException("USB transport factory unavailable");
+            }
+            synchronized (e.acquireLock) {
+                synchronized (e.lock) {
+                    if (!e.attached || !e.hasPermission || e.generation != gen) {
+                        throw new IOException("Reader detached or superseded during USB recovery");
+                    }
+                    closeCardLocked(e);
+                }
+                try {
+                    opened = factory.open(e.readerKey, true);
+                } catch (Exception resetErr) {
+                    if ("device_shape".equals(ReaderSnapshot.extractResetStage(resetErr))) {
+                        opened = factory.open(e.readerKey, false);
+                    } else {
+                        throw resetErr;
+                    }
+                }
+                byte[] atr = opened == null ? null : opened.getAtr();
+                if (opened == null || atr == null || atr.length == 0) {
+                    if (opened != null) {
+                        try {
+                            opened.close();
+                        } catch (Exception ignored) {
+                        }
+                        opened = null;
+                    }
+                    throw new IOException("Card power-on did not return an ATR");
+                }
+                String atrHex = toHex(atr);
+                ReaderSnapshot recovered;
+                synchronized (e.lock) {
+                    if (!e.attached || !e.hasPermission || e.generation != gen) {
+                        opened.close();
+                        opened = null;
+                        throw new IOException("Reader detached or superseded during USB recovery");
+                    }
+                    closeCardLocked(e);
+                    e.card = opened;
+                    opened = null;
+                    e.atrHex = atrHex;
+                    String tt = e.card.transportType();
+                    e.lastTransportType = (tt == null || tt.isEmpty()) ? "usb" : tt;
+                    e.ownerMode = OwnerMode.LOCAL_OWNED;
+                    e.state = ReaderState.LOCAL_OWNED;
+                    e.acquiringInFlight = false;
+                    e.lastError = "";
+                    e.lastFailure = null;
+                    recovered = new ReaderSnapshot(e);
+                    e.lock.notifyAll();
+                }
+                notifyListeners(e);
+                return recovered;
+            }
+        } catch (Exception failure) {
+            if (opened != null) {
+                try {
+                    opened.close();
+                } catch (Exception ignored) {
+                }
+            }
+            synchronized (e.lock) {
+                if (e.generation == gen) e.acquiringInFlight = false;
+                if (e.attached && e.generation == gen && e.state == ReaderState.SWITCHING) {
+                    e.state = ReaderState.ERROR_RECOVERY;
+                    e.ownerMode = OwnerMode.NONE;
+                    e.lastError = safeMsg(failure);
+                    e.lastFailure = failure;
+                }
+                e.lock.notifyAll();
+            }
+            notifyListeners(e);
+            throw failure;
+        }
+    }
+
+    /**
      * Resets a REMOTE_SHARED USB reader transport synchronously from ReaderHub.scan()
      * without invoking RemoteOwnerHooks.onWithdrawRemoteReader (which would re-enter readerIO
      * and deadlock while scan() already holds readerIO and removed the failed entry).
@@ -910,7 +1097,8 @@ public final class UsbReaderArbiter {
                 throw new BusyException("reader_local_owned", "Reader is locally owned");
             }
             if (e.ownerMode != OwnerMode.REMOTE_SHARED
-                    && !(e.ownerMode == OwnerMode.NONE && e.state == ReaderState.ERROR_RECOVERY)) {
+                    && !(e.ownerMode == OwnerMode.NONE && e.state == ReaderState.ERROR_RECOVERY
+                        && e.intendedOwnerMode != OwnerMode.LOCAL_OWNED)) {
                 throw new BusyException("reader_not_remote_shared", "Reader is not in REMOTE_SHARED mode");
             }
             if (e.activeLease != null) {
@@ -918,6 +1106,7 @@ public final class UsbReaderArbiter {
             }
             e.state = ReaderState.SWITCHING;
             e.ownerMode = OwnerMode.NONE;
+            e.intendedOwnerMode = OwnerMode.REMOTE_SHARED;
             e.acquiringInFlight = true;
             e.lastError = "";
             e.lastFailure = null;
