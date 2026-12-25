@@ -207,8 +207,20 @@ public final class AgentService extends Service {
         syncAttachedUsbWithArbiter(false);
     }
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(storageResetting)return START_NOT_STICKY;
         String action=intent==null?null:intent.getAction();
+        boolean mayBeForegroundStart=intent==null||START.equals(action)||RESTORE.equals(action)||ACTION_LOCAL_VOWIFI_KEEPALIVE.equals(action);
+        boolean micActive=activeForegroundMic||(call!=null&&call.busy())||(localVowifi!=null&&localVowifi.hasActiveCall());
+        if(storageResetting){
+            if(mayBeForegroundStart){
+                promoteInternal(false,true);
+                if(foreground){
+                    if(getBaseContext()!=null)stopForeground(STOP_FOREGROUND_REMOVE);
+                    clearForegroundState();
+                }
+                if(getBaseContext()!=null)stopSelf();
+            }
+            return START_NOT_STICKY;
+        }
         if(PAUSE.equals(action)){pause();return START_NOT_STICKY;}
         if(ACTION_HANGUP.equals(action)){
             if(call!=null){call.hangup();}
@@ -239,13 +251,19 @@ public final class AgentService extends Service {
             LocalVowifiController lv=localVowifi;
             if(lv!=null&&shouldKeepLocalVowifiAlive(lv.state())){
                 localKeepaliveStarted=true;
-                promote(false);
+                promoteInternal(micActive,true);
                 return START_STICKY;
             }
             localKeepaliveStarted=false;
+            // Always invoke Service.startForeground() for this start command before stopping
+            // or returning so Android 8-16 never throws ForegroundServiceDidNotStartInTimeException.
+            promoteInternal(micActive,true);
             if(!available){
-                if(foreground){stopForeground(STOP_FOREGROUND_REMOVE);clearForegroundState();}
-                stopSelf();
+                if(foreground){
+                    if(getBaseContext()!=null)stopForeground(STOP_FOREGROUND_REMOVE);
+                    clearForegroundState();
+                }
+                if(getBaseContext()!=null)stopSelf();
             }
             return available?START_STICKY:START_NOT_STICKY;
         }
@@ -255,13 +273,17 @@ public final class AgentService extends Service {
             return available?START_STICKY:START_NOT_STICKY;
         }
         if(intent==null||START.equals(action)||RESTORE.equals(action)){
+            // Always invoke Service.startForeground() on EVERY startForegroundService() entry
+            // (including re-entrant BootReceiver MY_PACKAGE_REPLACED or busy-call starts) even
+            // when already foreground; steady-state updates still deduplicate via promote(false).
+            promoteInternal(micActive,true);
             try{
                 if(call!=null&&call.busy())return START_STICKY;
                 invalidateCall();
                 // A bound Service may have been recreated while local reset was committing.
                 // Explicit availability admission reads from the current storage owner.
                 store=new ConfigStore(this);
-                final long expected=++configurationEpoch;final boolean explicit=intent!=null&&START.equals(intent.getAction());available=true;intentSaving=true;notice=UiText.EMPTY;promote(false);
+                final long expected=++configurationEpoch;final boolean explicit=intent!=null&&START.equals(intent.getAction());available=true;intentSaving=true;notice=UiText.EMPTY;
                 ConfigStore.intent(()->{try{JSONObject loaded=explicit?store.update(current->current.put("available",true)):store.load();main.post(()->{
                     if(destroyed||expected!=configurationEpoch)return;
                     configurationLoaded=true;intentSaving=false;config=loaded;sharing=loaded.optBoolean("share");
