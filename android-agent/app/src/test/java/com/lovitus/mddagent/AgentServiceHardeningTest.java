@@ -1,6 +1,9 @@
 package com.lovitus.mddagent;
 
 import android.app.Notification;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.service.quicksettings.Tile;
 
@@ -13,7 +16,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 
+import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Queue;
@@ -420,6 +426,75 @@ public class AgentServiceHardeningTest {
                 "CTExcel", "card-000000001234", "");
             assertTrue("Offline Local Mode keepalive must survive ERROR_RECOVERY for local reader",
                 svc.shouldKeepLocalVowifiAlive(desiredFailed));
+        } finally {
+            svc.onDestroy();
+        }
+    }
+
+    @Test
+    public void onStartCommandAlwaysInvokesStartForegroundEvenWhenAlreadyForeground() throws Exception {
+        File tmpDir = Files.createTempDirectory("mdd-fgs-reentrant-test").toFile();
+        AgentService svc = new AgentService();
+        try {
+            Context fakeCtx = new ContextWrapper(null) {
+                @Override public Context getApplicationContext() { return this; }
+                @Override public File getNoBackupFilesDir() { return tmpDir; }
+            };
+            Method attachBase = ContextWrapper.class.getDeclaredMethod("attachBaseContext", Context.class);
+            attachBase.setAccessible(true);
+            attachBase.invoke(svc, fakeCtx);
+
+            setField(svc, "available", true);
+            setField(svc, "online", true);
+            svc.connection = UiText.of(R.string.link_online);
+            svc.setMainDispatcherForTest(r -> true);
+            svc.setTileRefreshHostForTest(ctx -> {});
+
+            AtomicInteger fgStarts = new AtomicInteger();
+            AtomicInteger notifyCalls = new AtomicInteger();
+            svc.setForegroundHostForTest(new AgentService.ForegroundHost() {
+                @Override public boolean hasRecordAudioPermission() { return true; }
+                @Override public boolean hasPostNotificationsPermission() { return true; }
+                @Override public Notification buildAvailabilityNotification() { return null; }
+                @Override public void startAvailabilityForeground(int id, Notification note, int type) {
+                    fgStarts.incrementAndGet();
+                }
+                @Override public void notifyAvailability(int id, Notification note) {
+                    notifyCalls.incrementAndGet();
+                }
+            });
+
+            // 1. Initial foreground promotion (e.g. MainActivity starts AgentService).
+            svc.promote(false);
+            assertEquals(1, fgStarts.get());
+            assertTrue(svc.isForeground());
+
+            // 2. Re-entrant startForegroundService(RESTORE) (e.g. BootReceiver MY_PACKAGE_REPLACED
+            //    arriving right after MainActivity). Android 8-16 system_server requires a fresh
+            //    Service.startForeground() call for EVERY startForegroundService() token; skipping
+            //    via NotificationManager.notify() triggers ForegroundServiceDidNotStartInTimeException!
+            Intent restoreIntent = new Intent() {
+                @Override public String getAction() { return AgentService.RESTORE; }
+            };
+            svc.onStartCommand(restoreIntent, 0, 2);
+            assertEquals("Re-entrant RESTORE start command must invoke Service.startForeground() even when already foreground",
+                2, fgStarts.get());
+
+            // 3. Re-entrant ACTION_LOCAL_VOWIFI_KEEPALIVE when not keeping alive must still
+            //    invoke Service.startForeground() before stopping/returning so BootReceiver's
+            //    startForegroundService(ACTION_LOCAL_VOWIFI_KEEPALIVE) never times out.
+            Intent keepaliveIntent = new Intent() {
+                @Override public String getAction() { return AgentService.ACTION_LOCAL_VOWIFI_KEEPALIVE; }
+            };
+            svc.onStartCommand(keepaliveIntent, 0, 3);
+            assertEquals("ACTION_LOCAL_VOWIFI_KEEPALIVE start command must invoke Service.startForeground()",
+                3, fgStarts.get());
+
+            // 4. Steady-state status refreshes must STILL deduplicate without extra startForeground() calls.
+            svc.updateForegroundNotificationIfChanged();
+            svc.updateForegroundNotificationIfChanged();
+            assertEquals("Steady-state notification checks must not issue redundant startForeground() calls",
+                3, fgStarts.get());
         } finally {
             svc.onDestroy();
         }
