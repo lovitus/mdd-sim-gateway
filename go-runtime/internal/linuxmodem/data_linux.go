@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -340,19 +341,136 @@ func (prober *Prober) stopDataLocked(target agentdata.Target) error {
 		claim.dhcp.stop()
 	}
 	if !claim.cleanup {
-		if observer, ok := prober.manager.(interface {
-			VoiceIdle(context.Context, dbus.ObjectPath) (bool, error)
-		}); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			idle, err := observer.VoiceIdle(ctx, claim.commandSnapshot.ObjectPath)
-			cancel()
-			if err != nil || !idle {
-				return errors.Join(errors.New("modem call state does not permit data ownership recovery"), err)
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, err := prober.verifyDataClaimVoiceIdle(ctx, claim, false, false, "modem call state does not permit data ownership recovery")
+		cancel()
+		if err != nil {
+			return err
 		}
 	}
 	claim.cleanup = true
 	return prober.cleanupDataClaim(claim)
+}
+
+func bearerPresentOnSnapshot(snapshot modemSnapshot, bearer dbus.ObjectPath) bool {
+	if bearer == "" {
+		return false
+	}
+	if slices.Contains(snapshot.Bearers, bearer) {
+		return true
+	}
+	_, exists := snapshot.BearerStates[bearer]
+	return exists
+}
+
+func hasAdditionalBearer(snapshot modemSnapshot, owned dbus.ObjectPath) bool {
+	for _, bearer := range snapshot.Bearers {
+		if bearer == "" || bearer == owned {
+			continue
+		}
+		if snapshot.BearerStates == nil {
+			return true
+		}
+		if connected, known := snapshot.BearerStates[bearer]; !known || connected {
+			return true
+		}
+	}
+	for bearer, connected := range snapshot.BearerStates {
+		if bearer != "" && bearer != owned && connected {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotHasConnectedBearer(snapshot modemSnapshot) bool {
+	if snapshot.Connected {
+		return true
+	}
+	for _, connected := range snapshot.BearerStates {
+		if connected {
+			return true
+		}
+	}
+	return false
+}
+
+func findExactClaimSnapshot(inventory []modemSnapshot, claim *dataClaim) (modemSnapshot, bool) {
+	var selected modemSnapshot
+	matches := 0
+	for _, snapshot := range inventory {
+		if claim.uid != "" && snapshot.UID == claim.uid && snapshot.EquipmentID == claim.target.EquipmentID &&
+			snapshot.ICCID == claim.target.CardID && snapshot.SIMState == agentmodem.SIMReady && snapshot.ObjectPath != "" {
+			selected = snapshot
+			matches++
+		}
+	}
+	if matches != 1 {
+		return modemSnapshot{}, false
+	}
+	return selected, true
+}
+
+func (prober *Prober) verifyDataClaimVoiceIdle(ctx context.Context, claim *dataClaim, requireObserver, mutate bool, busyMessage string) (modemSnapshot, bool, error) {
+	observer, ok := prober.manager.(interface {
+		VoiceIdle(context.Context, dbus.ObjectPath) (bool, error)
+	})
+	if !ok {
+		if requireObserver {
+			return modemSnapshot{}, false, errors.New("data recovery requires authoritative call state")
+		}
+		return modemSnapshot{}, false, nil
+	}
+	inventory, err := prober.manager.Inventory(ctx)
+	if err != nil {
+		return modemSnapshot{}, false, errors.Join(errors.New(busyMessage), err)
+	}
+	selected, exact := findExactClaimSnapshot(inventory, claim)
+	if !exact {
+		return modemSnapshot{}, false, errors.New("data recovery requires an exact current modem")
+	}
+	replaced := claim.commandSnapshot.ObjectPath != "" && claim.commandSnapshot.ObjectPath != selected.ObjectPath
+	if replaced {
+		for _, snapshot := range inventory {
+			if snapshot.ObjectPath == claim.commandSnapshot.ObjectPath {
+				return modemSnapshot{}, false, errors.New("original ModemManager object still present alongside replacement")
+			}
+		}
+	}
+	idle, err := observer.VoiceIdle(ctx, selected.ObjectPath)
+	if err != nil || !idle {
+		return modemSnapshot{}, false, errors.Join(errors.New(busyMessage), err)
+	}
+	if !mutate {
+		return selected, replaced, nil
+	}
+	if hasAdditionalBearer(selected, claim.bearer.ObjectPath) {
+		return modemSnapshot{}, false, errors.New("modem has an additional active or unowned cellular bearer")
+	}
+	if replaced {
+		if !claim.bearerDisconnected && !bearerPresentOnSnapshot(selected, claim.bearer.ObjectPath) {
+			if snapshotHasConnectedBearer(selected) {
+				return modemSnapshot{}, false, errors.New("replacement modem reports an active bearer")
+			}
+			claim.bearerDisconnected = true
+		}
+		claim.commandSnapshot = selected
+		if source, ok := prober.manager.(interface {
+			SIMEpoch(dbus.ObjectPath, dbus.ObjectPath) (string, bool)
+		}); ok {
+			if epoch, available := source.SIMEpoch(selected.ObjectPath, selected.SIMPath); available {
+				claim.commandEpoch = epoch
+			} else {
+				claim.commandEpoch = ""
+			}
+		}
+		if current := prober.devices[claim.uid]; current != nil && current.snapshot.EquipmentID == claim.target.EquipmentID {
+			current.snapshot = selected
+		}
+	} else {
+		claim.commandSnapshot = selected
+	}
+	return selected, replaced, nil
 }
 
 func (prober *Prober) cleanupDataClaim(claim *dataClaim) error {
@@ -383,36 +501,10 @@ func (prober *Prober) cleanupDataClaim(claim *dataClaim) error {
 		}
 	}
 	// Data is already stopped. Static and DHCP claims both require authoritative
-	// voice idle before destructive ownership recovery, including rollback.
+	// voice idle and exact SIM/equipment identity before destructive ownership recovery.
 	if !claim.bearerDisconnected || !claim.inhibited {
-		if claim.commandSnapshot.ObjectPath == "" {
-			inventory, err := prober.manager.Inventory(cleanupContext)
-			if err != nil {
-				return errors.Join(append(failures, err)...)
-			}
-			var selected modemSnapshot
-			matches := 0
-			for _, snapshot := range inventory {
-				if snapshot.UID == claim.uid && snapshot.EquipmentID == claim.target.EquipmentID &&
-					snapshot.ICCID == claim.target.CardID && snapshot.SIMState == agentmodem.SIMReady && snapshot.ObjectPath != "" {
-					selected = snapshot
-					matches++
-				}
-			}
-			if matches != 1 {
-				return errors.Join(append(failures, errors.New("data recovery requires an exact current modem"))...)
-			}
-			claim.commandSnapshot = selected
-		}
-		observer, ok := prober.manager.(interface {
-			VoiceIdle(context.Context, dbus.ObjectPath) (bool, error)
-		})
-		if !ok {
-			return errors.Join(append(failures, errors.New("data recovery requires authoritative call state"))...)
-		}
-		idle, err := observer.VoiceIdle(cleanupContext, claim.commandSnapshot.ObjectPath)
-		if err != nil || !idle {
-			return errors.Join(append(failures, errors.Join(errors.New("data recovery is waiting for idle call state"), err))...)
+		if _, _, err := prober.verifyDataClaimVoiceIdle(cleanupContext, claim, true, true, "data recovery is waiting for idle call state"); err != nil {
+			return errors.Join(append(failures, err)...)
 		}
 	}
 	if !claim.bearerDisconnected {
@@ -423,7 +515,17 @@ func (prober *Prober) cleanupDataClaim(claim *dataClaim) error {
 		}
 	}
 	if !claim.inhibited {
-		if err := prober.manager.Inhibit(cleanupContext, claim.uid, true); err != nil {
+		inventory, err := prober.manager.Inventory(cleanupContext)
+		if err != nil {
+			failures = append(failures, err)
+		} else if postSnap, exact := findExactClaimSnapshot(inventory, claim); !exact || postSnap.ObjectPath != claim.commandSnapshot.ObjectPath {
+			failures = append(failures, errors.New("exact current modem disappeared before inhibit"))
+		} else if snapshotHasConnectedBearer(postSnap) || hasAdditionalBearer(postSnap, claim.bearer.ObjectPath) {
+			if snapshotHasConnectedBearer(postSnap) {
+				claim.bearerDisconnected = false
+			}
+			failures = append(failures, errors.New("cellular bearer remains active before inhibit"))
+		} else if err := prober.manager.Inhibit(cleanupContext, claim.uid, true); err != nil {
 			failures = append(failures, err)
 		} else {
 			claim.inhibited = true
