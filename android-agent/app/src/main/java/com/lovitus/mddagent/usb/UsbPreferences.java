@@ -12,6 +12,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -156,6 +157,176 @@ public final class UsbPreferences {
      * API 29+ safety: calls UsbDevice.getSerialNumber() ONLY when UsbManager.hasPermission(device) == true,
      * wrapped in try/catch SecurityException, and never persists ephemeral /dev/bus/usb/... deviceName.
      */
+    /**
+     * Strips any ephemeral runtime USB port disambiguation suffix ("@usb:...") so
+     * durable preferences are always stored under the stable model/serial key.
+     */
+    public static String normalizePrefKey(String readerKey) {
+        if (readerKey == null) return "";
+        int at = readerKey.indexOf("@usb:");
+        return at > 0 ? readerKey.substring(0, at) : readerKey;
+    }
+
+    /**
+     * Extracts the runtime USB port path suffix (e.g. "usb:001/003") if present on a runtime readerKey.
+     */
+    public static String runtimePortFromReaderKey(String readerKey) {
+        if (readerKey == null) return "";
+        int at = readerKey.indexOf("@usb:");
+        return at >= 0 ? readerKey.substring(at + 1) : "";
+    }
+
+    public static String extractVendorProduct(UsbDevice device) {
+        if (device == null) return "";
+        return String.format(Locale.ROOT, "%04x:%04x",
+            device.getVendorId() & 0xFFFF, device.getProductId() & 0xFFFF);
+    }
+
+    public static String extractUsbPortPath(UsbDevice device) {
+        if (device == null) return "";
+        return formatUsbPortPath(device.getDeviceName(), device.getDeviceId());
+    }
+
+    public static String formatUsbPortPath(String deviceName, int deviceId) {
+        if (deviceName != null) {
+            String trimmed = deviceName.trim();
+            String prefix = "/dev/bus/usb/";
+            if (trimmed.startsWith(prefix) && trimmed.length() > prefix.length()) {
+                return "usb:" + trimmed.substring(prefix.length());
+            }
+            if (!trimmed.isEmpty()) {
+                return "usb:" + sanitizeKeyPart(trimmed);
+            }
+        }
+        return "usb:dev-" + deviceId;
+    }
+
+    public static String extractRawSerial(UsbManager usb, UsbDevice device) {
+        if (usb == null || device == null) return "";
+        boolean permitted;
+        try {
+            permitted = usb.hasPermission(device);
+        } catch (RuntimeException ignored) {
+            permitted = false;
+        }
+        if (!permitted) return "";
+        try {
+            String raw = device.getSerialNumber();
+            return raw == null ? "" : raw.trim();
+        } catch (SecurityException ignored) {
+            return "";
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+
+    /** Mirrors Go agentlink.IsPlausibleHardwareUSBSerial to reject placeholder/synthetic USB serials. */
+    public static boolean isPlausibleHardwareSerial(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        if (s.length() < 4 || s.length() > 128) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c == 0x7f || c == '&') return false;
+        }
+        String lower = s.toLowerCase(Locale.ROOT);
+        switch (lower) {
+            case "none":
+            case "null":
+            case "unknown":
+            case "default":
+            case "serial":
+            case "reader":
+            case "smartcard":
+            case "usb":
+            case "ccid":
+            case "n/a":
+            case "01234567":
+            case "012345678":
+            case "0123456789":
+            case "123456":
+            case "1234567":
+            case "12345678":
+            case "123456789":
+            case "1234567890":
+            case "abcdef":
+            case "abcdef01":
+            case "deadbeef":
+            case "20170818":
+            case "20140828":
+            case "0000:00:00.0":
+                return false;
+            default:
+                break;
+        }
+        char first = lower.charAt(0);
+        boolean allSame = true;
+        for (int i = 1; i < lower.length(); i++) {
+            if (lower.charAt(i) != first) {
+                allSame = false;
+                break;
+            }
+        }
+        return !allSame;
+    }
+
+    /**
+     * Derives a collision-free runtime attachment key for live maps and UsbReaderArbiter.
+     * When hardware lacks a verified unique serial (or two attached readers report the same
+     * serial), appends "@usb:BBB/DDD" so identical OTG readers never overwrite each other,
+     * while normalizePrefKey() strips the runtime suffix before persisting preferences.
+     */
+    public static String resolveRuntimeReaderKey(UsbManager usb, UsbDevice device, Collection<UsbDevice> attachedCcidDevices) {
+        if (device == null) return "usb:unknown";
+        int ccidCount = 0;
+        int firstCcidIdx = 0;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface intf = device.getInterface(i);
+            if (intf != null && intf.getInterfaceClass() == 11) {
+                if (ccidCount == 0) firstCcidIdx = intf.getId();
+                ccidCount++;
+            }
+        }
+        String rawSerial = extractRawSerial(usb, device);
+        boolean plausible = isPlausibleHardwareSerial(rawSerial);
+        boolean collides = false;
+        if (plausible && attachedCcidDevices != null) {
+            String vp = extractVendorProduct(device);
+            int matches = 0;
+            for (UsbDevice other : attachedCcidDevices) {
+                if (other == null) continue;
+                if (vp.equals(extractVendorProduct(other)) && rawSerial.equals(extractRawSerial(usb, other))) {
+                    matches++;
+                }
+            }
+            collides = matches > 1;
+        }
+        return resolveRuntimeReaderKey(
+            device.getVendorId(), device.getProductId(), device.getDeviceId(),
+            device.getDeviceName(), rawSerial, firstCcidIdx, Math.max(1, ccidCount), collides);
+    }
+
+    public static String resolveRuntimeReaderKey(int vendorId, int productId, int deviceId,
+                                                 String deviceName, String rawSerial,
+                                                 int ccidInterfaceIndex, int totalCcidInterfaces,
+                                                 boolean serialCollides) {
+        String vid = String.format(Locale.ROOT, "%04x", vendorId & 0xFFFF);
+        String pid = String.format(Locale.ROOT, "%04x", productId & 0xFFFF);
+        String serial = (!serialCollides && isPlausibleHardwareSerial(rawSerial)) ? sanitizeKeyPart(rawSerial) : "";
+        StringBuilder key = new StringBuilder();
+        key.append(vid).append(':').append(pid);
+        if (!serial.isEmpty()) {
+            key.append(':').append(serial);
+        }
+        if (totalCcidInterfaces > 1) {
+            key.append(":if").append(ccidInterfaceIndex);
+        }
+        if (serial.isEmpty()) {
+            key.append('@').append(formatUsbPortPath(deviceName, deviceId));
+        }
+        return key.toString();
+    }
+
     public static String resolveReaderKey(UsbManager usb, UsbDevice device, int ccidInterfaceIndex, int totalCcidInterfaces) {
         if (device == null) {
             return "usb:unknown";
@@ -262,15 +433,19 @@ public final class UsbPreferences {
     }
 
     public ReaderPref getReaderPref(String readerKey, String fallbackLabel) {
+        String prefKey = normalizePrefKey(readerKey);
         JSONObject root = store.snapshot();
         GlobalDefaults defaults = readDefaults(root);
         JSONObject readers = root.optJSONObject("readers");
-        JSONObject entry = readers == null ? null : readers.optJSONObject(readerKey);
+        JSONObject entry = readers == null ? null : readers.optJSONObject(prefKey);
+        if (entry == null && readerKey != null && !readerKey.equals(prefKey)) {
+            entry = readers == null ? null : readers.optJSONObject(readerKey);
+        }
         if (entry == null) {
-            return new ReaderPref(readerKey, fallbackLabel == null ? readerKey : fallbackLabel,
+            return new ReaderPref(prefKey, fallbackLabel == null ? prefKey : fallbackLabel,
                 defaults.defaultAutoConnect, defaults.defaultPreferredMode, defaults.defaultAutoShareWhenOnline);
         }
-        return ReaderPref.fromJson(readerKey, entry, defaults);
+        return ReaderPref.fromJson(prefKey, entry, defaults);
     }
 
     public Map<String, ReaderPref> allReaderPrefs() {
@@ -288,10 +463,12 @@ public final class UsbPreferences {
 
     public void saveReaderPref(ReaderPref pref) {
         if (pref == null || pref.readerKey.isEmpty()) return;
+        String prefKey = normalizePrefKey(pref.readerKey);
+        ReaderPref normalized = new ReaderPref(prefKey, pref.label, pref.autoConnect, pref.preferredMode, pref.autoShareWhenOnline);
         store.update(copy -> {
             JSONObject readers = copy.optJSONObject("readers");
             if (readers == null) readers = new JSONObject();
-            readers.put(pref.readerKey, pref.toJson());
+            readers.put(prefKey, normalized.toJson());
             copy.put("readers", readers);
             return true;
         });

@@ -74,6 +74,10 @@ type coreDeviceProjection struct {
 	ObservedOnly       bool                     `json:"observed_only,omitempty"`
 	ObservationVersion string                   `json:"observation_version,omitempty"`
 	LastObservedAt     time.Time                `json:"last_observed_at,omitempty"`
+	PresenceState      string                   `json:"presence_state,omitempty"`
+	PreviousAgentID    string                   `json:"previous_agent_id,omitempty"`
+	MigratedAt         *time.Time               `json:"migrated_at,omitempty"`
+	ConfirmedRemoved   bool                     `json:"confirmed_removed,omitempty"`
 	ID                 string                   `json:"id"`
 	Kind               string                   `json:"kind"`
 	Mode               string                   `json:"mode"`
@@ -95,9 +99,10 @@ type browserSnapshot struct {
 	Lines             []browserLineProjection          `json:"lines"`
 	Agents            []agentlink.ConnectionStatus     `json:"agents"`
 	Messages          []providermessages.Record        `json:"messages,omitempty"`
-	Catalog           linecatalog.Snapshot             `json:"catalog"`
-	Devices           []coreDeviceProjection           `json:"devices,omitempty"`
-	CellularCalls     []cellularmedia.IncomingCallView `json:"cellular_calls,omitempty"`
+	Catalog               linecatalog.Snapshot             `json:"catalog"`
+	Devices               []coreDeviceProjection           `json:"devices,omitempty"`
+	ConfirmedRemovedCards []string                         `json:"confirmed_removed_cards,omitempty"`
+	CellularCalls         []cellularmedia.IncomingCallView `json:"cellular_calls,omitempty"`
 	CellularCallError string                           `json:"cellular_call_error,omitempty"`
 }
 
@@ -1286,6 +1291,7 @@ func (e *desktopCommsEngine) linesClearLocked() {
 	e.cellularCalls = nil
 	e.vowifiStatuses = make(map[string]vowifiipc.Snapshot)
 	e.devices = nil
+	e.confirmedRemovedCards = nil
 	e.messages = nil
 	e.serverConversations = nil
 	e.convoNextBefore = make(map[string]string)

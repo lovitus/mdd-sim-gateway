@@ -237,6 +237,10 @@ type ReaderSIMFact struct {
 
 type ReaderFact struct {
 	ReaderName        string            `json:"reader_name"`
+	USBPortPath       string            `json:"usb_port_path,omitempty"`
+	USBVendorProduct  string            `json:"usb_vendor_product,omitempty"`
+	USBSerial         string            `json:"usb_serial,omitempty"`
+	USBSerialVerified bool              `json:"usb_serial_verified,omitempty"`
 	CardPresent       bool              `json:"card_present"`
 	SessionGeneration string            `json:"session_generation,omitempty"`
 	CardID            string            `json:"card_id,omitempty"`
@@ -246,6 +250,43 @@ type ReaderFact struct {
 	IdentityState     CardIdentityState `json:"identity_state"`
 	IdentityDetail    string            `json:"identity_detail,omitempty"`
 	ATRSHA256         string            `json:"atr_sha256,omitempty"`
+}
+
+// IsPlausibleHardwareUSBSerial filters out absent, synthetic OS instance IDs,
+// all-same-digit placeholders, and known non-unique commodity CCID serials.
+// Core additionally verifies cross-fleet uniqueness before setting USBSerialVerified.
+func IsPlausibleHardwareUSBSerial(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 4 || len(s) > 128 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '&' {
+			return false
+		}
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "none", "null", "unknown", "default", "serial", "reader", "smartcard",
+		"usb", "ccid", "n/a", "01234567", "012345678", "0123456789",
+		"123456", "1234567", "12345678", "123456789", "1234567890",
+		"abcdef", "abcdef01", "deadbeef", "20170818", "20140828",
+		"0000:00:00.0":
+		return false
+	}
+	first := rune(0)
+	allSame := true
+	for i, r := range lower {
+		if i == 0 {
+			first = r
+			continue
+		}
+		if r != first {
+			allSame = false
+			break
+		}
+	}
+	return !allSame
 }
 
 type AgentStorageFact struct {
@@ -2279,6 +2320,9 @@ func (topology TopologySnapshot) Validate() error {
 			field   string
 			invalid bool
 		}{
+			{"usb_port_path", reader.USBPortPath != "" && !validSecretText(reader.USBPortPath, 128)},
+			{"usb_vendor_product", reader.USBVendorProduct != "" && !validSecretText(reader.USBVendorProduct, 32)},
+			{"usb_serial", reader.USBSerial != "" && !validSecretText(reader.USBSerial, 128)},
 			{"session_generation", reader.SessionGeneration != "" && !validIdentifier(reader.SessionGeneration)},
 			{"card_id", reader.CardID != "" && !validCardID(reader.CardID)},
 			{"atr_sha256", reader.ATRSHA256 != "" && !validSHA256(reader.ATRSHA256)},

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
@@ -30,13 +31,37 @@ type AgentRuntime interface {
 	ExecuteEUICCNotificationCommand(context.Context, agentlink.EUICCNotificationCommand) (agentlink.EUICCNotificationResponse, error)
 }
 
+type EUICCLifecycleEntry struct {
+	EID              string
+	Label            string
+	AgentID          string
+	PreviousAgentID  string
+	MigratedAt       *time.Time
+	MigrationAcked   bool
+	ReaderName       string
+	USBPortPath      string
+	SlotID           string
+	SlotLabel        string
+	CardID           string
+	LastSeenAt       time.Time
+	ConfirmedRemoved bool
+	EUICC            agentlink.EUICCFact
+}
+
+type LifecycleSource interface {
+	ObserveLiveEUICCs(at time.Time, statuses []agentlink.ConnectionStatus)
+	ListEUICCLifecycles() []EUICCLifecycleEntry
+}
+
 type Service struct {
 	mutationMu       sync.Mutex
 	mutationGuard    func(context.Context, agentlink.ConnectionStatus, []string, string) (func(context.Context) error, error)
 	pendingMutations map[string]*pendingMutation
+	activeOps        atomic.Int32
 	deleteMu         sync.Mutex
 	replayMu         sync.Mutex
 	deletions        *events.BoltStore
+	lifecycle        LifecycleSource
 	agents           AgentRuntime
 	catalog          LineCatalog
 	providers        ProviderStatus
@@ -63,7 +88,20 @@ func WithDownloadSafety(catalog LineCatalog, providers ProviderStatus) Option {
 	}
 }
 
+func WithLifecycleSource(source LifecycleSource) Option {
+	return func(service *Service) error {
+		service.lifecycle = source
+		return nil
+	}
+}
+
 type InventoryEntry struct {
+	ObservedOnly      bool                `json:"observed_only,omitempty"`
+	PresenceState     string              `json:"presence_state,omitempty"`
+	PreviousAgentID   string              `json:"previous_agent_id,omitempty"`
+	MigratedAt        *time.Time          `json:"migrated_at,omitempty"`
+	ChipLabel         string              `json:"chip_label,omitempty"`
+	USBPortPath       string              `json:"usb_port_path,omitempty"`
 	AgentID           string              `json:"agent_id"`
 	ProcessGeneration string              `json:"process_generation"`
 	LastSeen          time.Time           `json:"last_seen"`
@@ -129,6 +167,10 @@ func New(agents AgentRuntime, options ...Option) (*Service, error) {
 
 func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 	response.Header().Set("Cache-Control", "no-store")
+	if request.Method != http.MethodGet {
+		service.activeOps.Add(1)
+		defer service.activeOps.Add(-1)
+	}
 	if strings.HasSuffix(request.URL.Path, "/recovery-codes") {
 		service.recoveryCodes(response, request)
 		return
@@ -489,8 +531,19 @@ func (service *Service) downloadSafe(ctx context.Context, eid string) error {
 }
 
 func (service *Service) inventory(response http.ResponseWriter) {
+	now := service.now().UTC()
+	statuses := service.agents.Statuses()
+	lifecycleByEID := make(map[string]EUICCLifecycleEntry)
+	if service.lifecycle != nil {
+		service.lifecycle.ObserveLiveEUICCs(now, statuses)
+		for _, rec := range service.lifecycle.ListEUICCLifecycles() {
+			lifecycleByEID[rec.EID] = rec
+		}
+	}
+
 	entries := make([]InventoryEntry, 0)
-	for _, status := range service.agents.Statuses() {
+	liveEIDs := make(map[string]struct{})
+	for _, status := range statuses {
 		if status.Topology == nil || status.Topology.ReaderCondition != agentlink.ReaderReady {
 			continue
 		}
@@ -499,16 +552,75 @@ func (service *Service) inventory(response http.ResponseWriter) {
 				continue
 			}
 			for _, slot := range agentlink.ReaderEUICCs(reader) {
-				entries = append(entries, InventoryEntry{
-					AgentID: status.AgentID, ProcessGeneration: status.ProcessGeneration, LastSeen: status.LastSeen,
-					ReaderName: reader.ReaderName, SessionGeneration: reader.SessionGeneration,
-					CardID: reader.CardID, SlotID: slot.SlotID, SlotLabel: slot.Label,
-					EUICC: *cloneEUICC(&slot.EUICC),
-				})
+				liveEIDs[slot.EUICC.EID] = struct{}{}
+				entry := InventoryEntry{
+					PresenceState:     "active",
+					USBPortPath:       reader.USBPortPath,
+					AgentID:           status.AgentID,
+					ProcessGeneration: status.ProcessGeneration,
+					LastSeen:          status.LastSeen,
+					ReaderName:        reader.ReaderName,
+					SessionGeneration: reader.SessionGeneration,
+					CardID:            reader.CardID,
+					SlotID:            slot.SlotID,
+					SlotLabel:         slot.Label,
+					EUICC:             *cloneEUICC(&slot.EUICC),
+				}
+				if meta, ok := lifecycleByEID[slot.EUICC.EID]; ok {
+					entry.ChipLabel = meta.Label
+					entry.PreviousAgentID = meta.PreviousAgentID
+					if meta.MigratedAt != nil {
+						t := *meta.MigratedAt
+						entry.MigratedAt = &t
+					}
+					if meta.PreviousAgentID != "" && !meta.MigrationAcked {
+						entry.PresenceState = "migrated"
+					}
+				}
+				entries = append(entries, entry)
 			}
 		}
 	}
+	for _, meta := range lifecycleByEID {
+		if _, isLive := liveEIDs[meta.EID]; isLive || meta.ConfirmedRemoved {
+			continue
+		}
+		offlineEUICC := *cloneEUICC(&meta.EUICC)
+		// Offline eUICC entries are strictly read-only snapshots.
+		offlineEUICC.ProfileManagement = false
+		offlineEUICC.ProfileDownload = false
+		offlineEUICC.ProfileDiscovery = false
+		offlineEUICC.ProfileDeletion = false
+		offlineEUICC.SoftDelete = false
+		offlineEUICC.InventoryRefresh = false
+		offlineEUICC.NotificationInventory = false
+		offlineEUICC.NotificationDelivery = false
+		offlineEUICC.NotificationRemoval = false
+		var migratedCopy *time.Time
+		if meta.MigratedAt != nil {
+			t := *meta.MigratedAt
+			migratedCopy = &t
+		}
+		entries = append(entries, InventoryEntry{
+			ObservedOnly:    true,
+			PresenceState:   "offline",
+			PreviousAgentID: meta.PreviousAgentID,
+			MigratedAt:      migratedCopy,
+			ChipLabel:       meta.Label,
+			USBPortPath:     meta.USBPortPath,
+			AgentID:         meta.AgentID,
+			LastSeen:        meta.LastSeenAt,
+			ReaderName:      meta.ReaderName,
+			CardID:          meta.CardID,
+			SlotID:          meta.SlotID,
+			SlotLabel:       meta.SlotLabel,
+			EUICC:           offlineEUICC,
+		})
+	}
 	sort.Slice(entries, func(left, right int) bool {
+		if entries[left].ObservedOnly != entries[right].ObservedOnly {
+			return !entries[left].ObservedOnly
+		}
 		if entries[left].EUICC.EID != entries[right].EUICC.EID {
 			return entries[left].EUICC.EID < entries[right].EUICC.EID
 		}
@@ -517,7 +629,7 @@ func (service *Service) inventory(response http.ResponseWriter) {
 		}
 		return entries[left].ReaderName < entries[right].ReaderName
 	})
-	writeJSON(response, http.StatusOK, map[string]any{"at": service.now().UTC(), "euiccs": entries})
+	writeJSON(response, http.StatusOK, map[string]any{"at": now, "euiccs": entries})
 }
 
 func (service *Service) mutate(response http.ResponseWriter, request *http.Request) {

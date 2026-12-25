@@ -91,6 +91,9 @@ export const api = {
     if (device?.present !== false || device?.observed_only !== true || !device.observation_version) throw new Error('device_not_proven_offline')
     return j('POST', `/v1/devices/${encodeURIComponent(device.id)}/hide`, {expected_observation:device.observation_version})
   },
+  resourceLifecycle: () => j('GET', '/v1/resources/lifecycle'),
+  mutateResourceLifecycle: (kind, resourceID, payload) =>
+    j('POST', `/v1/resources/${encodeURIComponent(kind)}/${encodeURIComponent(resourceID)}/lifecycle`, payload),
   authStatus: () => j('GET', '/api/auth/status'),
   authLogin: (username, password) => j('POST', '/api/auth/login', { username, password }),
   authLogout: () => j('POST', '/api/auth/logout', {}),
@@ -110,19 +113,22 @@ async function optionalGet(path, fallback) {
   try { return await j('GET', path) } catch { return fallback }
 }
 
-async function loadGoSnapshot() {
-  const [lines, catalog, devices, agents, egress] = await Promise.all([
+async function loadGoSnapshot({ includeEUICCs = false } = {}) {
+  const [lines, catalog, devices, agents, egress, euiccs] = await Promise.all([
     j('GET', '/v1/lines'),
     j('GET', '/v1/catalog/lines'),
     j('GET', '/v1/devices'),
     j('GET', '/v1/agents'),
     optionalGet('/v1/egress/exits', { schema_version: 1, exits: [] }),
+    includeEUICCs ? optionalGet('/v1/euiccs', { euiccs: [] }) : Promise.resolve({ euiccs: latestGoSnapshot?.go?.euiccs || [] }),
   ])
   if (!Array.isArray(devices.devices)) throw new Error('device_snapshot_unavailable')
   latestGoSnapshot = mapGoSnapshot({
     at: devices.at,
     lines: lines.lines || [], catalog,
     devices: devices.devices || [], agents: agents.agents || [], egress,
+    euiccs: euiccs?.euiccs || [],
+    confirmed_removed_cards: devices.confirmed_removed_cards || [],
   })
   return latestGoSnapshot
 }
@@ -501,9 +507,9 @@ async function queryGoAllowance(lineID, transport, confirmed) {
 // contracts. Legacy methods remain only until their corresponding React view is replaced;
 // none of these overrides recreates the Python aggregate API on the server.
 Object.assign(api, {
-  snapshot: loadGoSnapshot,
+  snapshot: () => loadGoSnapshot(),
   instances: async () => ({ instances: (await loadGoSnapshot()).instances }),
-  cards: async () => ({ cards: (await loadGoSnapshot()).cards }),
+  cards: async () => ({ cards: (await loadGoSnapshot({ includeEUICCs: true })).cards }),
   devices: async () => {
     const snapshot = await loadGoSnapshot()
     return { devices: snapshot.devices, discovering: snapshot.discovering }

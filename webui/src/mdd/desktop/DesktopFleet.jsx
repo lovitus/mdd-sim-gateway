@@ -15,7 +15,37 @@ export default function DesktopFleet({ state, bridge, notify }) {
 
   const [candidates, setCandidates] = useState([])
   const [candRev, setCandRev] = useState(0)
+  const [lifecycle, setLifecycle] = useState(null)
   const [busy, setBusy] = useState(false)
+
+  async function loadLifecycle() {
+    setBusy(true)
+    try {
+      const res = await bridge.request('/fleet/resource/lifecycle/list', { body: {} })
+      setLifecycle(res.lifecycle || null)
+    } catch (err) {
+      notify?.(err.message || '加载资源生命周期归档失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function mutateResourceLifecycle(kind, resourceID, action) {
+    if (action === 'confirm_remove') {
+      const ok = await dialogs.confirm('确认将该离线资源标记为“已确认移除”并隐藏？\n所有配置、代理/IMEI 绑定与历史均完整保留，重新插入任意节点后自动恢复。')
+      if (!ok) return
+    }
+    setBusy(true)
+    try {
+      await bridge.request('/fleet/resource/lifecycle', { body: { kind, resource_id: resourceID, action } })
+      notify?.(action === 'confirm_remove' ? '已确认移除并隐藏（配置保留）' : '已恢复资源显示')
+      if (lifecycle) await loadLifecycle()
+    } catch (err) {
+      notify?.(err.message || '更新资源状态失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function loadCandidates() {
     setBusy(true)
@@ -151,9 +181,14 @@ export default function DesktopFleet({ state, bridge, notify }) {
             <p className="dt-section-sub">控制 Core 端 VoWiFi 启停、重注册、出口恢复、线路改名及新卡候选纳管</p>
           </div>
           {coreAuth && (
-            <button type="button" className="btn btn-ghost" disabled={busy} onClick={loadCandidates}>
-              扫描待纳管新卡
-            </button>
+            <div className="dt-row" style={{ gap: 8 }}>
+              <button type="button" className="btn btn-ghost" disabled={busy} onClick={loadLifecycle}>
+                已确认移除归档
+              </button>
+              <button type="button" className="btn btn-ghost" disabled={busy} onClick={loadCandidates}>
+                扫描待纳管新卡
+              </button>
+            </div>
           )}
         </div>
 
@@ -185,13 +220,33 @@ export default function DesktopFleet({ state, bridge, notify }) {
                     </td>
                     <td>
                       <div className="dt-row" style={{ gap: 5 }}>
-                        <span className={`dt-pill ${l.vowifi_ready ? 'ok' : ''}`}>VoWiFi {l.vowifi_ready ? '就绪' : '未就绪'}</span>
-                        {l.cellular_call && <span className="dt-pill ok">4G 通话</span>}
-                        {l.blocked_summary && <span className="dt-pill warn">{humanizeCoreBlockedSummary(l.blocked_summary)}</span>}
+                        {l.presence_state === 'migrated' && l.previous_agent_id && (
+                          <span className="dt-pill warn">已迁移自 {l.previous_agent_id}</span>
+                        )}
+                        {l.presence_state === 'offline' ? (
+                          <span className="dt-pill">已拔出 · 离线</span>
+                        ) : (
+                          <>
+                            <span className={`dt-pill ${l.vowifi_ready ? 'ok' : ''}`}>VoWiFi {l.vowifi_ready ? '就绪' : '未就绪'}</span>
+                            {l.cellular_call && <span className="dt-pill ok">4G 通话</span>}
+                            {l.blocked_summary && <span className="dt-pill warn">{humanizeCoreBlockedSummary(l.blocked_summary)}</span>}
+                          </>
+                        )}
                       </div>
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 5 }}>
+                        {l.presence_state === 'offline' && l.card_id && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: '4px 8px', fontSize: 12 }}
+                            disabled={busy}
+                            onClick={() => mutateResourceLifecycle('cards', l.card_id, 'confirm_remove')}
+                          >
+                            确认移除
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-ghost"
@@ -217,6 +272,28 @@ export default function DesktopFleet({ state, bridge, notify }) {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {lifecycle && (
+          <div className="dt-local-config-box">
+            <strong>已确认移除的资源归档（保留全部配置与历史）</strong>
+            {[
+              { kind: 'cards', label: 'SIM 卡', items: (lifecycle.cards || []).filter(i => i.confirmed_removed).map(i => ({ id: i.card_id, text: `${i.line_name || formatMiddleEllipsis(i.card_id, 6, 4)} · ${i.card_id}` })) },
+              { kind: 'modems', label: '蜂窝模组', items: (lifecycle.modems || []).filter(i => i.confirmed_removed).map(i => ({ id: i.equipment_id || i.device_id, text: `${i.model || i.equipment_id} (${i.equipment_id})` })) },
+              { kind: 'euiccs', label: 'eUICC 芯片', items: (lifecycle.euiccs || []).filter(i => i.confirmed_removed).map(i => ({ id: i.eid, text: `${i.label || formatMiddleEllipsis(i.eid, 8, 6)} · ${i.profile_count} Profiles` })) },
+              { kind: 'agents', label: 'Agent 节点', items: (lifecycle.agents || []).filter(i => i.confirmed_removed).map(i => ({ id: i.agent_id, text: `${i.label || i.agent_id} (${i.agent_id})` })) },
+            ].flatMap(group => group.items.map(item => (
+              <div key={`${group.kind}:${item.id}`} className="dt-row-between">
+                <div style={{ fontSize: 13 }}><b>[{group.label}]</b> {item.text}</div>
+                <button type="button" className="btn btn-primary" style={{ padding: '4px 10px', fontSize: 12 }} disabled={busy} onClick={() => mutateResourceLifecycle(group.kind, item.id, 'restore')}>
+                  恢复显示
+                </button>
+              </div>
+            )))}
+            {['cards', 'modems', 'euiccs', 'agents'].every(k => !(lifecycle[k] || []).some(i => i.confirmed_removed)) && (
+              <div className="u-note">当前无已确认移除的归档资源。</div>
+            )}
           </div>
         )}
 

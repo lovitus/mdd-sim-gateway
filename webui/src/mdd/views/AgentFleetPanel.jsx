@@ -70,6 +70,7 @@ export default function AgentFleetPanel({
   const isZh = language === 'zh'
 
   const [liveAgents, setLiveAgents] = useState([])
+  const [historicalAgents, setHistoricalAgents] = useState([])
   const [credentials, setCredentials] = useState(null)
   const [runtime, setRuntime] = useState(null)
   const [localMeta, setLocalMeta] = useState(() => loadLocalAgentMeta())
@@ -115,6 +116,7 @@ export default function AgentFleetPanel({
       if (agentsRes.status === 'fulfilled') {
         const list = agentsRes.value.agents || []
         setLiveAgents(list)
+        setHistoricalAgents(agentsRes.value.historical_agents || [])
         setKnownCache(rememberLiveAgents(list))
         setError('')
       } else {
@@ -150,8 +152,8 @@ export default function AgentFleetPanel({
   const fingerprint = runtime?.public?.tls_fingerprint_sha256 || ''
 
   const { rows, summary } = useMemo(
-    () => correlateAgentFleet({ liveAgents, credentials, devices, coreVersion, localMeta, knownCache }),
-    [liveAgents, credentials, devices, coreVersion, localMeta, knownCache],
+    () => correlateAgentFleet({ liveAgents, historicalAgents, credentials, devices, coreVersion, localMeta, knownCache }),
+    [liveAgents, historicalAgents, credentials, devices, coreVersion, localMeta, knownCache],
   )
 
   useEffect(() => {
@@ -162,6 +164,7 @@ export default function AgentFleetPanel({
     const q = search.trim().toLowerCase()
     return rows.filter(row => {
       if (healthFilter !== 'revoked' && row.statusCategory === 'revoked') return false
+      if (healthFilter !== 'confirmed_removed' && row.statusCategory === 'confirmed_removed') return false
       if (regionFilter === '__unassigned' && row.region) return false
       if (regionFilter !== 'all' && regionFilter !== '__unassigned' && row.region !== regionFilter) return false
       if (platformFilter !== 'all') {
@@ -174,6 +177,7 @@ export default function AgentFleetPanel({
       if (healthFilter === 'disk' && !row.storageAlert) return false
       if (healthFilter === 'alerts' && !row.needsAttention && row.statusCategory !== 'offline') return false
       if (healthFilter === 'revoked' && row.statusCategory !== 'revoked') return false
+      if (healthFilter === 'confirmed_removed' && row.statusCategory !== 'confirmed_removed') return false
       if (q) {
         const haystack = [
           row.id,
@@ -294,6 +298,31 @@ export default function AgentFleetPanel({
       setSelectedIds(prev => { const next = new Set(prev); next.delete(row.id); return next })
       await loadFleet()
       showToast?.(t('Saved'))
+    } catch (failure) {
+      showToast?.(`${t('Error')}: ${failure.message}`)
+    } finally {
+      writeBusy.current = false
+      setBusyAction('')
+    }
+  }
+
+  const mutateAgentLifecycle = async (row, action) => {
+    if (writeBusy.current) return
+    if (action === 'confirm_remove') {
+      const msg = isZh
+        ? `确认将离线节点 ${row.displayTitle} (${row.id}) 标记为“已确认移除”？\n该节点将从默认列表与离线告警计数中隐藏，凭据与元数据均完整保留；如该节点再次上线会自动恢复显示。`
+        : `Confirm removal of offline Agent ${row.displayTitle} (${row.id})?\nIt will be hidden from default lists and offline alert counts while retaining metadata and credentials; it auto-restores if it reconnects.`
+      if (!(await dialogs.confirm(msg))) return
+    }
+    writeBusy.current = true
+    setBusyAction(`lifecycle:${row.id}`)
+    try {
+      await api.mutateResourceLifecycle('agents', row.id, { action })
+      setSelectedIds(prev => { const next = new Set(prev); next.delete(row.id); return next })
+      await loadFleet()
+      showToast?.(action === 'confirm_remove'
+        ? (isZh ? '已标记为确认移除并隐藏' : 'Marked as confirmed removed')
+        : (isZh ? '已恢复显示' : 'Restored to offline fleet'))
     } catch (failure) {
       showToast?.(`${t('Error')}: ${failure.message}`)
     } finally {
@@ -505,6 +534,7 @@ export default function AgentFleetPanel({
             <option value="offline">{t('Offline only')}</option>
             <option value="disk">{t('Disk critical / warning')}</option>
             <option value="alerts">{t('Needs attention')}</option>
+            {summary.confirmedRemoved > 0 && <option value="confirmed_removed">{isZh ? '已确认移除' : 'Confirmed removed'} ({summary.confirmedRemoved})</option>}
             {summary.revoked > 0 && <option value="revoked">{t('Revoked credentials')} ({summary.revoked})</option>}
           </select>
         </div>
@@ -570,7 +600,9 @@ export default function AgentFleetPanel({
               ? agentHealthPresentation(row.live, language)
               : row.statusCategory === 'revoked'
                 ? { state: 'off', label: t('Revoked') }
-                : { state: 'error', label: t('Offline') }
+                : row.statusCategory === 'confirmed_removed'
+                  ? { state: 'off', label: isZh ? '已确认移除' : 'Confirmed removed' }
+                  : { state: 'off', label: t('Offline') }
             const storage = row.storage || {}
             const isChecked = selectedIds.has(row.id)
             const isExpanded = expandedIds.has(row.id)
@@ -689,6 +721,26 @@ export default function AgentFleetPanel({
                           onClick={() => restartSingle(row)}
                         >
                           {busyAction === `restart:${row.id}` ? t('Waiting…') : t('Restart')}
+                        </button>
+                      )}
+                      {row.canConfirmRemove && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={!!busyAction}
+                          onClick={() => mutateAgentLifecycle(row, 'confirm_remove')}
+                        >
+                          {isZh ? '确认移除' : 'Confirm removal'}
+                        </button>
+                      )}
+                      {row.canRestoreRemoved && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={!!busyAction}
+                          onClick={() => mutateAgentLifecycle(row, 'restore')}
+                        >
+                          {isZh ? '恢复显示' : 'Restore'}
                         </button>
                       )}
                       {row.canRevokeOffline && (

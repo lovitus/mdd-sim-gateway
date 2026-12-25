@@ -1766,6 +1766,31 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
+	case "/fleet/resource/lifecycle/list":
+		raw, err := b.core.comms.GetCoreResourceLifecycle(ctx)
+		if err != nil {
+			writeBridgeError(w, http.StatusBadGateway, "resource_lifecycle_failed", err.Error())
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "lifecycle": raw})
+
+	case "/fleet/resource/lifecycle":
+		var req struct {
+			Kind       string `json:"kind"`
+			ResourceID string `json:"resource_id"`
+			Action     string `json:"action"`
+			Label      string `json:"label"`
+		}
+		if err := decodeBridgeJSON(r, &req); err != nil {
+			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.core.comms.MutateCoreResourceLifecycle(ctx, req.Kind, req.ResourceID, req.Action, req.Label); err != nil {
+			writeBridgeError(w, http.StatusConflict, "resource_lifecycle_mutate_failed", err.Error())
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
+
 	case "/fleet/data-guard/reconcile":
 		ops := b.core.getLocalOps()
 		if ops == nil {

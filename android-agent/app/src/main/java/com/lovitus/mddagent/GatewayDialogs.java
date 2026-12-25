@@ -52,6 +52,7 @@ final class GatewayDialogs {
         void pauseAvailability();
         void refreshGatewayStatus();
         void openGatewayBrowser();
+        default void openConfirmedRemovedCardsDialog() {}
         void signInAgain();
         void logoutAccount();
         void onGatewayHubDismissedByUser();
@@ -301,6 +302,12 @@ final class GatewayDialogs {
         webUiBtn.setOnClickListener(v -> host.openGatewayBrowser());
         ThemeTokens.addWeighted(row1, webUiBtn, 8);
         gatewayHubBody.addView(row1);
+
+        MaterialButton removedBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.confirmed_removed_cards_btn));
+        removedBtn.setOnClickListener(v -> host.openConfirmedRemovedCardsDialog());
+        LinearLayout.LayoutParams rml = new LinearLayout.LayoutParams(-1, -2);
+        rml.bottomMargin = ThemeTokens.dp(activity, 8);
+        gatewayHubBody.addView(removedBtn, rml);
 
         LinearLayout row2 = ThemeTokens.horizontalRow(activity, 0, 0);
         MaterialButton signInBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.sign_in_again));

@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/operations"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
@@ -26,15 +27,18 @@ type mobileStatus interface {
 	Status(context.Context, string) (vowifiipc.Snapshot, error)
 }
 type mobileLine struct {
-	ID         string                         `json:"id"`
-	Name       string                         `json:"name"`
-	CardID     string                         `json:"card_id"`
-	Enabled    bool                           `json:"enabled"`
-	Operations map[string]state.Readiness     `json:"operations"`
-	Incoming   *vowifiipc.PendingIncomingCall `json:"incoming,omitempty"`
-	Active     *vowifiipc.ActiveCall          `json:"active,omitempty"`
-	IMS        string                         `json:"ims"`
-	Failure    string                         `json:"failure,omitempty"`
+	ID              string                         `json:"id"`
+	Name            string                         `json:"name"`
+	CardID          string                         `json:"card_id"`
+	Enabled         bool                           `json:"enabled"`
+	PresenceState   string                         `json:"presence_state,omitempty"`
+	AgentID         string                         `json:"agent_id,omitempty"`
+	PreviousAgentID string                         `json:"previous_agent_id,omitempty"`
+	Operations      map[string]state.Readiness     `json:"operations"`
+	Incoming        *vowifiipc.PendingIncomingCall `json:"incoming,omitempty"`
+	Active          *vowifiipc.ActiveCall          `json:"active,omitempty"`
+	IMS             string                         `json:"ims"`
+	Failure         string                         `json:"failure,omitempty"`
 }
 type mobileData struct {
 	Lines         []mobileLine                     `json:"lines"`
@@ -100,15 +104,87 @@ func (s *Server) readMobileSnapshot(ctx context.Context) mobileData {
 		result.Incomplete = true
 		return result
 	}
+	now := s.now().UTC()
+	liveCards := map[string]string{}
+	hasLiveTopology := s.agents != nil
+	if s.agents != nil {
+		for _, st := range s.agents.Statuses() {
+			if !isTopologyFresh(st, now) {
+				continue
+			}
+			for _, r := range st.Topology.Readers {
+				if r.CardPresent && r.CardID != "" {
+					liveCards[r.CardID] = st.AgentID
+				}
+				for _, slot := range agentlink.ReaderEUICCs(r) {
+					for _, p := range slot.EUICC.Profiles {
+						if p.State == agentlink.EUICCProfileEnabled && p.ICCID != "" {
+							liveCards[p.ICCID] = st.AgentID
+						}
+					}
+				}
+			}
+			for _, m := range st.Topology.Modems {
+				if m.SIM.ICCID != "" && m.SIM.State != "absent" {
+					liveCards[m.SIM.ICCID] = st.AgentID
+				}
+			}
+			for _, c := range st.Topology.RawUSBRecoveries {
+				if c.State == "capture_reserved" && c.CardID != "" {
+					liveCards[c.CardID] = st.AgentID
+				}
+			}
+		}
+	}
 	for _, line := range catalog.Lines {
 		if line.Deleted {
 			continue
+		}
+		var (
+			presenceState   string
+			agentID         string
+			previousAgentID string
+		)
+		if s.devicePresentation != nil && line.CardID != "" {
+			_, isLive := liveCards[line.CardID]
+			if !isLive && s.devicePresentation.IsCardSuppressedOffline(line.CardID) {
+				continue
+			}
+			if rec, ok := s.devicePresentation.CardLifecycle(line.CardID); ok {
+				agentID = rec.AgentID
+				previousAgentID = rec.PreviousAgentID
+				if isLive {
+					presenceState = presenceStateForLive(rec.PreviousAgentID, rec.MigrationAcked)
+				} else if hasLiveTopology {
+					presenceState = PresenceOffline
+				}
+			}
+		}
+		if hasLiveTopology && presenceState == "" && line.CardID != "" {
+			if liveAgent, isLive := liveCards[line.CardID]; isLive {
+				presenceState = PresenceActive
+				agentID = liveAgent
+			} else {
+				presenceState = PresenceOffline
+			}
+		} else if liveAgent, isLive := liveCards[line.CardID]; isLive && liveAgent != "" {
+			agentID = liveAgent
 		}
 		if len(result.Lines) >= 128 {
 			result.Incomplete = true
 			break
 		}
-		result.Lines = append(result.Lines, mobileLine{ID: line.ID, Name: line.Name, CardID: line.CardID, Enabled: line.Enabled, Operations: ops[line.ID], IMS: "unknown"})
+		ims := "unknown"
+		if !line.Enabled {
+			ims = "disabled"
+		} else if presenceState == PresenceOffline {
+			ims = "offline"
+		}
+		result.Lines = append(result.Lines, mobileLine{
+			ID: line.ID, Name: line.Name, CardID: line.CardID, Enabled: line.Enabled,
+			PresenceState: presenceState, AgentID: agentID, PreviousAgentID: previousAgentID,
+			Operations: ops[line.ID], IMS: ims,
+		})
 	}
 	source, ok := s.control.(mobileStatus)
 	if !ok {
@@ -127,6 +203,10 @@ func (s *Server) readMobileSnapshot(ctx context.Context) mobileData {
 			line := &result.Lines[index]
 			if !line.Enabled {
 				line.IMS = "disabled"
+				return
+			}
+			if line.PresenceState == PresenceOffline {
+				line.IMS = "offline"
 				return
 			}
 			if ims, skip := vowifiStatusSkipIMS(line.Operations); skip {

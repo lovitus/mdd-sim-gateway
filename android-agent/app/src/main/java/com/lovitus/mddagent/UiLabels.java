@@ -42,6 +42,9 @@ public final class UiLabels {
         if(cellIncoming!=null&&(cellIncoming.optBoolean("actionable")
             ||!cellIncoming.optString("incoming_event_id").isEmpty()
             ||!cellIncoming.optString("call_id").isEmpty()))return false;
+        String presence=line.optString("presence_state").trim();
+        if("offline".equals(presence))return true;
+        if("active".equals(presence)||"migrated".equals(presence))return false;
         JSONObject ops=line.optJSONObject("operations");
         if(ops==null)return false;
         int present=0;
@@ -86,6 +89,7 @@ public final class UiLabels {
         if("cellular".equals(mode)&&line.optBoolean("is_local"))return R.string.route_disabled;
         JSONObject readiness=Json.object(Json.object(line,"operations"),mode+(sms?"_sms":"_call"));
         if(!sms&&"vowifi".equals(mode)&&!Json.object(line,"active").optString("call_id").isEmpty())return R.string.route_busy;
+        if("offline".equals(line.optString("presence_state").trim()))return R.string.route_offline;
         if(!readiness.has("ready"))return R.string.route_unknown;
         if(readiness.optBoolean("ready"))return R.string.route_ready;
         JSONArray facts=Json.array(readiness,"facts");

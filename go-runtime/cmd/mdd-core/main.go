@@ -769,7 +769,16 @@ func run(ctx context.Context, settings config) error {
 		return err
 	}
 	defer runtimeReconciler.Close()
-	euiccProfiles, err := euiccprofiles.New(agents, euiccprofiles.WithDownloadSafety(catalog, control), euiccprofiles.WithDeletionStore(store))
+	devicePresentation, err := core.OpenDevicePresentation(filepath.Join(filepath.Dir(settings.EventsPath), "device-presentation.db"))
+	if err != nil {
+		return err
+	}
+	defer devicePresentation.Close()
+	euiccProfiles, err := euiccprofiles.New(agents,
+		euiccprofiles.WithDownloadSafety(catalog, control),
+		euiccprofiles.WithDeletionStore(store),
+		euiccprofiles.WithLifecycleSource(devicePresentation),
+	)
 	if err != nil {
 		return err
 	}
@@ -929,11 +938,6 @@ func run(ctx context.Context, settings config) error {
 	if err != nil {
 		return err
 	}
-	devicePresentation, err := core.OpenDevicePresentation(filepath.Join(filepath.Dir(settings.EventsPath), "device-presentation.db"))
-	if err != nil {
-		return err
-	}
-	defer devicePresentation.Close()
 	backupAPI, err := systembackup.NewHandler([]systembackup.Source{
 		{Name: "events.db", Read: store.Backup}, {Name: "messages.db", Read: messages.Backup},
 		{Name: "calls.db", Read: calls.Backup},
@@ -1027,6 +1031,25 @@ func run(ctx context.Context, settings config) error {
 		core.WithAgentFacts(agents),
 		core.WithAgentMetadata(auth),
 		core.WithAgentRestartBusyCheck(anyActiveLine(baseActiveChecks...)),
+		core.WithResourceLifecycleGuard(core.ResourceLifecycleGuard{
+			LineBusy:  anyActiveLine(baseActiveChecks...),
+			EUICCBusy: func(string) error { return euiccProfiles.UpdateBusy() },
+			ModemBusy: func(string) error {
+				if err := cellularMedia.UpdateBusy(); err != nil {
+					return err
+				}
+				return agents.HostMaintenanceBusy()
+			},
+			AgentBusy: func(string) error {
+				if err := agents.HostMaintenanceBusy(); err != nil {
+					return err
+				}
+				if err := euiccProfiles.UpdateBusy(); err != nil {
+					return err
+				}
+				return cellularMedia.UpdateBusy()
+			},
+		}),
 		core.WithModemPolicies(agents),
 		core.WithProviderFacts(providers),
 		core.WithRuntimeInfo(runtimeInfo),

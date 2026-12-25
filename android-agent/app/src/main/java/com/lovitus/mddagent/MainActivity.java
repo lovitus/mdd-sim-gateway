@@ -231,6 +231,7 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
                 updateState();
             }
             @Override public void openGatewayBrowser() { MainActivity.this.openGatewayBrowser(); }
+            @Override public void openConfirmedRemovedCardsDialog() { MainActivity.this.openConfirmedRemovedCardsDialog(); }
             @Override public void signInAgain() { MainActivity.this.signInAgain(); }
             @Override public void logoutAccount() { MainActivity.this.logoutAccount(); }
             @Override public void onGatewayHubDismissedByUser() { gatewaySheetOpen = false; }
@@ -1180,7 +1181,65 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
         return result;
     }
 
-    @Override public String usbReaderKey(UsbDevice device) { return UsbPreferences.resolveReaderKey(getSystemService(UsbManager.class), device); }
+    @Override
+    public String usbReaderKey(UsbDevice device) {
+        return UsbPreferences.resolveRuntimeReaderKey(getSystemService(UsbManager.class), device, attachedCcidDevices());
+    }
+
+    @Override
+    public void confirmRemoveRemoteCard(String cardId, String displayName) {
+        if (service == null || cardId == null || cardId.trim().isEmpty()) return;
+        String label = (displayName == null || displayName.trim().isEmpty()) ? UiLabels.middleIccid(cardId) : displayName.trim();
+        showConfirm(getString(R.string.confirm_remove_offline_card_msg, label), () ->
+            service.mutateRemoteCardLifecycle(cardId, "confirm_remove", () -> {
+                if (isFinishing() || isDestroyed()) return;
+                Toast.makeText(this, R.string.card_confirmed_removed_toast, Toast.LENGTH_SHORT).show();
+                updateState();
+            }, this::showError)
+        );
+    }
+
+    @Override
+    public void openConfirmedRemovedCardsDialog() {
+        if (service == null || !service.online()) {
+            showError(getString(R.string.directory_offline));
+            return;
+        }
+        service.loadConfirmedRemovedCards(removed -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (removed == null || removed.length() == 0) {
+                new AlertDialog.Builder(this)
+                    .setTitle(R.string.confirmed_removed_cards_title)
+                    .setMessage(R.string.confirmed_removed_cards_empty)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+                return;
+            }
+            String[] labels = new String[removed.length()];
+            for (int i = 0; i < removed.length(); i++) {
+                JSONObject item = removed.optJSONObject(i);
+                String name = item == null ? "" : item.optString("line_name").trim();
+                String cid = item == null ? "" : item.optString("card_id").trim();
+                String num = item == null ? "" : item.optString("msisdn").trim();
+                String head = name.isEmpty() ? UiLabels.middleIccid(cid) : name;
+                labels[i] = head + (num.isEmpty() ? "" : " · " + num) + " (" + UiLabels.middleIccid(cid) + ")";
+            }
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.confirmed_removed_cards_title)
+                .setItems(labels, (dialog, which) -> {
+                    JSONObject chosen = removed.optJSONObject(which);
+                    String cid = chosen == null ? "" : chosen.optString("card_id").trim();
+                    if (cid.isEmpty() || service == null) return;
+                    service.mutateRemoteCardLifecycle(cid, "restore", () -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Toast.makeText(this, R.string.card_restored_toast, Toast.LENGTH_SHORT).show();
+                        updateState();
+                    }, this::showError);
+                })
+                .setNegativeButton(R.string.close, null)
+                .show();
+        }, this::showError);
+    }
     @Override public String usbLegacyAttachmentKey(UsbDevice device) { return ReaderUsbAccess.key(device); }
     @Override public boolean hasUsbPermission(UsbDevice device) { UsbManager m = getSystemService(UsbManager.class); return m != null && m.hasPermission(device); }
     @Override public int readerAccessStatusRes(UsbDevice device) { return service == null ? R.string.reader_usb_wait_permission : service.readerAccessStatus(device); }

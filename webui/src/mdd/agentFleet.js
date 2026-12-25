@@ -126,6 +126,7 @@ export function sanitizeAgentMetadataDraft(draft = {}) {
 
 export function correlateAgentFleet({
   liveAgents = [],
+  historicalAgents = [],
   credentials = null,
   devices = [],
   coreVersion = '',
@@ -137,12 +138,18 @@ export function correlateAgentFleet({
     const id = String(agent?.agent_id || agent?.id || '').trim()
     if (id) liveMap.set(id, agent)
   }
+  const histMap = new Map()
+  for (const agent of historicalAgents || []) {
+    const id = String(agent?.agent_id || agent?.id || '').trim()
+    if (id) histMap.set(id, agent)
+  }
   const activeSet = new Set((credentials?.active || []).map(v => String(v).trim()).filter(Boolean))
   const revokedSet = new Set((credentials?.revoked || []).map(v => String(v).trim()).filter(Boolean))
   const serverMetaMap = credentials?.metadata || {}
 
   const allIds = new Set([
     ...liveMap.keys(),
+    ...histMap.keys(),
     ...activeSet,
     ...revokedSet,
     ...(devices || []).map(d => String(d?.agent_id || '').trim()).filter(Boolean),
@@ -151,25 +158,37 @@ export function correlateAgentFleet({
   const rows = []
   for (const id of allIds) {
     const live = liveMap.get(id) || null
+    const hist = histMap.get(id) || null
     const connected = Boolean(live)
     const isActiveCred = activeSet.has(id)
     const isRevokedCred = revokedSet.has(id) && !isActiveCred
+    const isConfirmedRemoved = !connected && hist?.confirmed_removed === true
     const agentDevices = (devices || []).filter(d => String(d?.agent_id || '') === id)
     const serverMeta = serverMetaMap[id] || {}
     const browserMeta = localMeta[id] || {}
     const cached = knownCache[id] || {}
 
-    const label = String(live?.label || serverMeta.label || browserMeta.label || '').trim()
-    const region = String(live?.region || serverMeta.region || browserMeta.region || '').trim()
-    const notes = String(live?.notes || serverMeta.notes || browserMeta.notes || '').trim()
-    const hasServerMeta = Boolean(live?.label || live?.region || live?.notes || serverMeta.label || serverMeta.region || serverMeta.notes)
+    const label = String(live?.label || hist?.label || serverMeta.label || browserMeta.label || '').trim()
+    const region = String(live?.region || hist?.region || serverMeta.region || browserMeta.region || '').trim()
+    const notes = String(live?.notes || hist?.notes || serverMeta.notes || browserMeta.notes || '').trim()
+    const hasServerMeta = Boolean(live?.label || live?.region || live?.notes || hist?.label || hist?.region || hist?.notes || serverMeta.label || serverMeta.region || serverMeta.notes)
     const hasBrowserMeta = !hasServerMeta && Boolean(browserMeta.label || browserMeta.region || browserMeta.notes)
 
+    const histMeta = hist?.meta ? {
+      platform: hist.meta.platform || '',
+      arch: hist.meta.architecture || hist.meta.arch || '',
+      agent_version: hist.meta.build_version || hist.meta.agent_version || '',
+      hostname: hist.meta.hostname || '',
+      os_name: hist.meta.os_name || '',
+      os_version: hist.meta.os_version || '',
+      manager: hist.meta.manager || '',
+      addresses: Array.isArray(hist.meta.addresses) ? hist.meta.addresses : [],
+    } : null
     const meta = live?.meta?.platform || live?.meta?.hostname || live?.meta?.agent_version
       ? live.meta
-      : (cached.meta || live?.meta || {})
+      : (histMeta && (histMeta.platform || histMeta.hostname || histMeta.agent_version) ? histMeta : (cached.meta || live?.meta || {}))
 
-    const statusCategory = connected ? 'connected' : isRevokedCred ? 'revoked' : 'offline'
+    const statusCategory = connected ? 'connected' : isRevokedCred ? 'revoked' : isConfirmedRemoved ? 'confirmed_removed' : 'offline'
     const credentialState = isActiveCred ? 'scoped' : isRevokedCred ? 'revoked' : 'unenrolled'
 
     const modemsFromDevices = agentDevices.filter(d => d.device_type === 'modem').length
@@ -192,7 +211,7 @@ export function correlateAgentFleet({
     const versionAlignment = compareAgentVersion(meta.agent_version, coreVersion)
     const platformKey = agentPlatformCategory(meta.platform, meta.arch)
     const latestDeviceTs = agentDevices.map(d => d.last_observed_at).filter(Boolean).sort().at(-1) || ''
-    const lastSeenIso = live?.last_seen || cached.last_seen || latestDeviceTs || ''
+    const lastSeenIso = live?.last_seen || hist?.last_seen_at || cached.last_seen || latestDeviceTs || ''
     const seenAtSec = live?.seen_at ?? (lastSeenIso && Number.isFinite(Date.parse(lastSeenIso)) ? Date.parse(lastSeenIso) / 1000 : null)
 
     rows.push({
@@ -223,6 +242,9 @@ export function correlateAgentFleet({
       capabilities: live?.capabilities || [],
       canRestart: connected && Boolean(live?.capabilities?.includes('agent-process-restart-v1')),
       canRevokeOffline: !connected && credentialState === 'scoped',
+      canConfirmRemove: !connected && !isRevokedCred && !isConfirmedRemoved,
+      canRestoreRemoved: !connected && isConfirmedRemoved,
+      confirmedRemoved: isConfirmedRemoved,
       live,
     })
   }
@@ -233,15 +255,17 @@ export function correlateAgentFleet({
     if (row.statusCategory === 'connected' && row.needsAttention) return 3
     if (row.statusCategory === 'connected' && row.versionAlignment === 'outdated') return 4
     if (row.statusCategory === 'connected') return 5
-    return 6
+    if (row.statusCategory === 'confirmed_removed') return 6
+    return 7
   }
 
   rows.sort((a, b) => rank(a) - rank(b) || a.displayTitle.localeCompare(b.displayTitle))
 
-  const activeRows = rows.filter(r => r.statusCategory !== 'revoked')
+  const activeRows = rows.filter(r => r.statusCategory !== 'revoked' && r.statusCategory !== 'confirmed_removed')
   const summary = {
     total: activeRows.length,
-    revoked: rows.length - activeRows.length,
+    revoked: rows.filter(r => r.statusCategory === 'revoked').length,
+    confirmedRemoved: rows.filter(r => r.statusCategory === 'confirmed_removed').length,
     connected: activeRows.filter(r => r.statusCategory === 'connected').length,
     offline: activeRows.filter(r => r.statusCategory === 'offline').length,
     offlineHardware: activeRows.filter(r => r.statusCategory === 'offline' && (r.modemsTotal + r.readersTotal > 0)).length,

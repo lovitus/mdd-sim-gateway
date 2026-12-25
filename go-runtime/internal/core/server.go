@@ -22,6 +22,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/notifications"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systemstatus"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
@@ -79,6 +80,8 @@ type DeviceDeps struct {
 	euiccProfiles      http.Handler
 	agentRestart       http.Handler
 	agentRestartBusy   func(string) (bool, error)
+	cardLifecycleBusy  func(string) (bool, error)
+	lifecycleGuard     *ResourceLifecycleGuard
 	// readerDetachJournal durably records reader-detach drain intent (H12).
 	readerDetachJournal *ReaderDetachJournal
 }
@@ -139,8 +142,11 @@ type Server struct {
 	mux                   *http.ServeMux
 	browserEvery          time.Duration
 	browserHeartbeatEvery time.Duration
-	deviceProjectionMu    sync.Mutex
-	policyCacheMu         sync.RWMutex
+	deviceProjectionMu        sync.Mutex
+	lifecycleMutateMu         sync.Mutex
+	lifecycleBeforeCommitHook func()
+	lifecycleAfterVerifyHook  func()
+	policyCacheMu             sync.RWMutex
 	policyCache           map[string]policyCacheEntry
 	policyVersion         atomic.Uint64
 	agentCredEpoch        atomic.Uint64
@@ -149,6 +155,7 @@ type Server struct {
 	deviceProjRev         uint64
 	deviceProjHash        [sha256.Size]byte
 	deviceProjDevices     []DeviceProjection
+	deviceProjRemoved     []string
 	wake                  *wssWakeHub
 }
 
@@ -191,9 +198,10 @@ type BrowserSnapshot struct {
 	Lines             []events.LineProjection          `json:"lines"`
 	Agents            []agentlink.ConnectionStatus     `json:"agents"`
 	Messages          []providermessages.Record        `json:"messages,omitempty"`
-	Catalog           linecatalog.Snapshot             `json:"catalog"`
-	Devices           []DeviceProjection               `json:"devices,omitempty"`
-	CellularCalls     []cellularmedia.IncomingCallView `json:"cellular_calls,omitempty"`
+	Catalog               linecatalog.Snapshot             `json:"catalog"`
+	Devices               []DeviceProjection               `json:"devices,omitempty"`
+	ConfirmedRemovedCards []string                         `json:"confirmed_removed_cards,omitempty"`
+	CellularCalls         []cellularmedia.IncomingCallView `json:"cellular_calls,omitempty"`
 	CellularCallError string                           `json:"cellular_call_error,omitempty"`
 }
 
@@ -297,6 +305,30 @@ func WithAgentRestart(handler http.Handler) Option {
 
 func WithAgentRestartBusyCheck(check func(string) (bool, error)) Option {
 	return func(server *Server) { server.agentRestartBusy = check }
+}
+
+func WithCardLifecycleBusyCheck(check func(string) (bool, error)) Option {
+	return func(server *Server) { server.cardLifecycleBusy = check }
+}
+
+// ResourceLifecycleGuard verifies that a resource has no active calls, SMS,
+// media leases, eUICC mutations, or host maintenance leases before destructive
+// confirm_remove transitions are allowed.
+type ResourceLifecycleGuard struct {
+	LineBusy  func(lineID string) (bool, error)
+	EUICCBusy func(eid string) error
+	ModemBusy func(equipmentID string) error
+	AgentBusy func(agentID string) error
+}
+
+func WithResourceLifecycleGuard(guard ResourceLifecycleGuard) Option {
+	return func(server *Server) {
+		g := guard
+		server.lifecycleGuard = &g
+		if g.LineBusy != nil {
+			server.cardLifecycleBusy = g.LineBusy
+		}
+	}
 }
 
 func WithSystemUpdate(handler http.Handler) Option {
@@ -587,6 +619,9 @@ func NewServer(replay *events.Replay, now func() time.Time, options ...Option) *
 	server.mux.Handle("GET /v1/agents", server.protect(http.HandlerFunc(server.agentList)))
 	server.mux.Handle("GET /v1/agents/{agentID}", server.protect(http.HandlerFunc(server.agent)))
 	server.mux.Handle("GET /v1/devices", server.protect(http.HandlerFunc(server.devices)))
+	server.mux.Handle("GET /v1/resources/lifecycle", server.protect(http.HandlerFunc(server.resourceLifecycle)))
+	server.mux.Handle("GET /v1/resources/{kind}/{resourceID}/lifecycle", server.protect(http.HandlerFunc(server.resourceLifecycleItem)))
+	server.mux.Handle("POST /v1/resources/{kind}/{resourceID}/lifecycle", server.protect(http.HandlerFunc(server.mutateResourceLifecycle)))
 	if server.catalog != nil {
 		server.mux.Handle("PUT /v1/catalog/defaults", server.protect(linecatalog.NewDefaultsHandler(server.catalog)))
 	}
@@ -930,6 +965,7 @@ func (s *Server) buildBrowserSnapshot() (BrowserSnapshot, error) {
 	lines := s.replay.Projections(at)
 	catalog := linecatalog.Snapshot{SchemaVersion: linecatalog.SchemaVersion, Lines: []linecatalog.Line{}}
 	var devices []DeviceProjection
+	var confirmedRemovedCards []string
 	cellularCalls := []cellularmedia.IncomingCallView{}
 	cellularCallError := ""
 	if s.cellularCalls != nil {
@@ -953,6 +989,7 @@ func (s *Server) buildBrowserSnapshot() (BrowserSnapshot, error) {
 		if rawBindings, rawErr := s.catalog.RawModemBindings(); rawErr == nil {
 			if devSnap, devErr := s.currentDevicesFromSnapshot(at, agents, catalog, lines, rawBindings); devErr == nil {
 				devices = devSnap.Devices
+				confirmedRemovedCards = devSnap.ConfirmedRemovedCards
 			}
 		}
 	} else {
@@ -960,28 +997,64 @@ func (s *Server) buildBrowserSnapshot() (BrowserSnapshot, error) {
 			SchemaVersion: linecatalog.RawModemBindingSchemaVersion, Bindings: []linecatalog.RawModemBinding{},
 		}); devErr == nil {
 			devices = devSnap.Devices
+			confirmedRemovedCards = devSnap.ConfirmedRemovedCards
 		}
 	}
 	return BrowserSnapshot{
 		Type: "browser.snapshot", SchemaVersion: browserSchemaVersion,
 		At: at, Lines: lines, Agents: agents, Messages: messages, Catalog: catalog, Devices: devices,
-		CellularCalls: cellularCalls, CellularCallError: cellularCallError,
+		ConfirmedRemovedCards: confirmedRemovedCards,
+		CellularCalls:         cellularCalls, CellularCallError: cellularCallError,
 	}, nil
 }
 
 func (s *Server) agentList(response http.ResponseWriter, _ *http.Request) {
-	agents := []agentlink.ConnectionStatus{}
+	at := s.now().UTC()
+	allAgents := []agentlink.ConnectionStatus{}
 	if s.agents != nil {
-		agents = s.enrichedAgentStatuses()
+		allAgents = s.enrichedAgentStatuses()
 	}
-	writeJSON(response, http.StatusOK, map[string]any{"at": s.now().UTC(), "agents": agents})
+	if s.devicePresentation != nil {
+		s.devicePresentation.ObserveAgents(at, allAgents)
+	}
+	liveAgents := make([]agentlink.ConnectionStatus, 0, len(allAgents))
+	liveIDs := make(map[string]struct{}, len(allAgents))
+	for _, a := range allAgents {
+		if a.AgentID != "" && isAgentConnectionFresh(a, at) {
+			liveAgents = append(liveAgents, a)
+			liveIDs[a.AgentID] = struct{}{}
+		}
+	}
+	historical := s.devicePresentation.HistoricalAgents(liveIDs, s.agentMetadata)
+	writeJSON(response, http.StatusOK, map[string]any{
+		"at":                at,
+		"agents":            liveAgents,
+		"historical_agents": historical,
+	})
 }
 
 func (s *Server) agent(response http.ResponseWriter, request *http.Request) {
 	if s.agents != nil {
-		if status, found := s.agents.Status(strings.TrimSpace(request.PathValue("agentID"))); found {
-			writeJSON(response, http.StatusOK, s.enrichAgentStatus(status))
-			return
+		targetID := strings.TrimSpace(request.PathValue("agentID"))
+		at := s.now().UTC()
+		enriched := s.enrichedAgentStatuses()
+		for _, status := range enriched {
+			if status.AgentID == targetID {
+				writeJSON(response, http.StatusOK, status)
+				return
+			}
+		}
+		if status, found := s.agents.Status(targetID); found {
+			combined := make([]agentlink.ConnectionStatus, 0, len(enriched)+1)
+			combined = append(combined, enriched...)
+			combined = append(combined, s.enrichAgentStatus(status))
+			verified := applyFleetUSBSerialVerification(at, combined)
+			for _, st := range verified {
+				if st.AgentID == targetID {
+					writeJSON(response, http.StatusOK, st)
+					return
+				}
+			}
 		}
 	}
 	writeJSON(response, http.StatusNotFound, map[string]string{"code": "agent_offline"})
@@ -989,14 +1062,14 @@ func (s *Server) agent(response http.ResponseWriter, request *http.Request) {
 
 func (s *Server) enrichedAgentStatuses() []agentlink.ConnectionStatus {
 	statuses := s.agents.Statuses()
-	if s.agentMetadata == nil || len(statuses) == 0 {
+	if len(statuses) == 0 {
 		return statuses
 	}
 	result := make([]agentlink.ConnectionStatus, len(statuses))
 	for idx, status := range statuses {
 		result[idx] = s.enrichAgentStatus(status)
 	}
-	return result
+	return applyFleetUSBSerialVerification(s.now().UTC(), result)
 }
 
 func (s *Server) enrichAgentStatus(status agentlink.ConnectionStatus) agentlink.ConnectionStatus {
@@ -1027,8 +1100,9 @@ func (s *Server) ServeHTTP(response http.ResponseWriter, request *http.Request) 
 		}
 		if status >= 200 && status < 300 {
 			if strings.HasPrefix(request.URL.Path, "/v1/") {
-				if strings.HasSuffix(request.URL.Path, "/hide") {
+				if strings.HasSuffix(request.URL.Path, "/hide") || strings.HasSuffix(request.URL.Path, "/lifecycle") {
 					s.invalidateBrowserDevices()
+					s.invalidateMobileCache()
 				}
 				if strings.HasSuffix(request.URL.Path, "/policy") ||
 					strings.HasSuffix(request.URL.Path, "/profiles") ||
@@ -1080,34 +1154,35 @@ func writeJSON(response http.ResponseWriter, status int, value any) {
 	httpx.WriteJSON(response, status, value)
 }
 
-func (s *Server) cachedBrowserDevices(raw []DeviceProjection) ([]DeviceProjection, [sha256.Size]byte, bool, error) {
-	hash, err := hashDeviceProjections(raw)
+func (s *Server) cachedBrowserDevices(raw []DeviceProjection, catalogRev uint64, lines []events.LineProjection, statuses []agentlink.ConnectionStatus) ([]DeviceProjection, []string, [sha256.Size]byte, bool, error) {
+	hash, err := hashDeviceProjections(raw, catalogRev, lines, statuses)
 	if err != nil {
-		return nil, [sha256.Size]byte{}, false, err
+		return nil, nil, [sha256.Size]byte{}, false, err
 	}
 	var rev uint64
 	if s.devicePresentation != nil {
 		rev = s.devicePresentation.Revision()
 	}
-	projected, ok := s.cachedBrowserDevicesWithHash(rev, hash)
-	return projected, hash, ok, nil
+	projected, removed, ok := s.cachedBrowserDevicesWithHash(rev, hash)
+	return projected, removed, hash, ok, nil
 }
 
-func (s *Server) cachedBrowserDevicesWithHash(rev uint64, hash [sha256.Size]byte) ([]DeviceProjection, bool) {
+func (s *Server) cachedBrowserDevicesWithHash(rev uint64, hash [sha256.Size]byte) ([]DeviceProjection, []string, bool) {
 	s.deviceProjCacheMu.Lock()
 	defer s.deviceProjCacheMu.Unlock()
 	if !s.deviceProjValid || s.deviceProjRev != rev || hash != s.deviceProjHash {
-		return nil, false
+		return nil, nil, false
 	}
-	return cloneDeviceProjections(s.deviceProjDevices), true
+	return cloneDeviceProjections(s.deviceProjDevices), append([]string(nil), s.deviceProjRemoved...), true
 }
 
-func (s *Server) rememberBrowserDevicesWithHash(rev uint64, hash [sha256.Size]byte, projected []DeviceProjection) {
+func (s *Server) rememberBrowserDevicesWithHash(rev uint64, hash [sha256.Size]byte, projected []DeviceProjection, removed []string) {
 	s.deviceProjCacheMu.Lock()
 	if s.devicePresentation == nil || s.devicePresentation.Revision() == rev {
 		s.deviceProjRev = rev
 		s.deviceProjHash = hash
 		s.deviceProjDevices = cloneDeviceProjections(projected)
+		s.deviceProjRemoved = append([]string(nil), removed...)
 		s.deviceProjValid = true
 	}
 	s.deviceProjCacheMu.Unlock()
@@ -1117,14 +1192,39 @@ func (s *Server) invalidateBrowserDevices() {
 	s.deviceProjCacheMu.Lock()
 	s.deviceProjValid = false
 	s.deviceProjDevices = nil
+	s.deviceProjRemoved = nil
 	s.deviceProjCacheMu.Unlock()
 }
 
-func hashDeviceProjections(devices []DeviceProjection) ([sha256.Size]byte, error) {
-	if len(devices) == 0 {
-		return emptyDeviceProjectionsHash, nil
+func (s *Server) invalidateMobileCache() {
+	s.mobileMu.Lock()
+	s.mobileAt = time.Time{}
+	s.mobileMu.Unlock()
+}
+
+func hashDeviceProjections(devices []DeviceProjection, catalogRev uint64, lines []events.LineProjection, statuses []agentlink.ConnectionStatus) ([sha256.Size]byte, error) {
+	type agentSig struct {
+		ID  string `json:"id"`
+		Gen string `json:"g"`
 	}
-	encoded, err := json.Marshal(devices)
+	agentSigs := make([]agentSig, len(statuses))
+	for i, st := range statuses {
+		agentSigs[i] = agentSig{ID: st.AgentID, Gen: st.ProcessGeneration}
+	}
+	type lineOpSig struct {
+		ID  string                    `json:"id"`
+		Ops map[string]state.Readiness `json:"o,omitempty"`
+	}
+	lineSigs := make([]lineOpSig, len(lines))
+	for i, l := range lines {
+		lineSigs[i] = lineOpSig{ID: l.LineID, Ops: l.Operations}
+	}
+	encoded, err := json.Marshal(struct {
+		CatalogRev uint64             `json:"c"`
+		Agents     []agentSig         `json:"a"`
+		Lines      []lineOpSig        `json:"l"`
+		Devices    []DeviceProjection `json:"d"`
+	}{CatalogRev: catalogRev, Agents: agentSigs, Lines: lineSigs, Devices: devices})
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}

@@ -61,6 +61,8 @@ public interface AppBridge {
 
     // Gateway / onboarding helpers
     void openGatewayHub();
+    default void confirmRemoveRemoteCard(String cardId, String displayName) {}
+    default void openConfirmedRemovedCardsDialog() {}
     void populateLoginSection(LinearLayout container);
     void onHomeDestroyView();
     void startAvailability();

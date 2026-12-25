@@ -771,4 +771,13 @@ Stay available uses a visible foreground notification and network-change callbac
 <string name="home_ready_lines_with_offline">%1$d call-ready · %2$d SMS-ready · %3$d active (%4$d offline)</string>
 <string name="home_show_offline_cards">Show %1$d offline cards</string>
 <string name="home_hide_offline_cards">Hide %1$d offline cards</string>
+<string name="migrated_from_agent">Migrated from %1$s</string>
+<string name="confirm_remove_offline_card">Confirm removal</string>
+<string name="confirm_remove_offline_card_msg">Hide offline SIM %1$s? All configuration, proxy/IMEI bindings, and call/SMS history are preserved; re-inserting it on any Agent automatically restores it.</string>
+<string name="confirmed_removed_cards_btn">Confirmed Removed SIMs</string>
+<string name="confirmed_removed_cards_title">Confirmed Removed SIMs</string>
+<string name="confirmed_removed_cards_empty">No confirmed removed SIM cards.</string>
+<string name="restore_card_action">Restore</string>
+<string name="card_confirmed_removed_toast">Hidden offline SIM (configuration preserved)</string>
+<string name="card_restored_toast">Restored SIM to offline view</string>
 </resources>

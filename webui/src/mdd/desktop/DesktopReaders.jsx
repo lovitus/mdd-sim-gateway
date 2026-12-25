@@ -157,6 +157,8 @@ function LocalReaderCard({
         <div>
           <div className="dt-row" style={{ gap: 8 }}>
             <strong style={{ fontSize: 15.5 }}>{reader.reader_name}</strong>
+            {reader.usb_port_path && <span className="dt-pill mono">{reader.usb_port_path}</span>}
+            {reader.usb_serial_verified && <span className="dt-pill ok">SN ✓</span>}
             <span className={`dt-pill ${reader.card_present ? 'ok' : ''}`}>
               {reader.card_present ? '已插卡' : '未插卡'}
             </span>
