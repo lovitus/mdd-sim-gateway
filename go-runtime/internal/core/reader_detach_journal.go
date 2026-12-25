@@ -91,6 +91,30 @@ func (j *ReaderDetachJournal) get(agentID, operationID string) (readerDetachJour
 	return entry, ok
 }
 
+func (j *ReaderDetachJournal) hasPendingForAgentOrLines(agentID string, lineIDs map[string]struct{}) bool {
+	if j == nil {
+		return false
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, entry := range j.entries {
+		if agentID != "" && entry.AgentID == agentID {
+			return true
+		}
+		for _, id := range entry.CandidateLineIDs {
+			if _, match := lineIDs[id]; match {
+				return true
+			}
+		}
+		for id := range entry.Drained {
+			if _, match := lineIDs[id]; match {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (j *ReaderDetachJournal) put(entry readerDetachJournalEntry) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()

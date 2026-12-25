@@ -84,6 +84,8 @@ type Monitor struct {
 
 	states         map[string]scard.StateFlag
 	cards          map[string]cardState
+	usbMeta        map[string]readerUSBMeta
+	probeUSB       func(pcscContext, string) readerUSBMeta
 	nextGeneration uint64
 	closeOnce      sync.Once
 	closeErr       error
@@ -96,8 +98,10 @@ func newMonitor(pcsc pcscContext, id string) *Monitor {
 func newMonitorWithHooks(pcsc pcscContext, id string, open func() (pcscContext, error), allowIdle func(error) bool) *Monitor {
 	return &Monitor{
 		pcsc: pcsc, open: open, allowIdle: allowIdle, hasUSBCCID: defaultHasUSBCCID, id: id,
-		states: make(map[string]scard.StateFlag),
-		cards:  make(map[string]cardState),
+		states:   make(map[string]scard.StateFlag),
+		cards:    make(map[string]cardState),
+		usbMeta:  make(map[string]readerUSBMeta),
+		probeUSB: defaultProbeReaderUSB,
 	}
 }
 
@@ -178,6 +182,7 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 			if monitor.allowIdle != nil && monitor.allowIdle(err) {
 				monitor.states = make(map[string]scard.StateFlag)
 				monitor.cards = make(map[string]cardState)
+				monitor.usbMeta = make(map[string]readerUSBMeta)
 				monitor.setDiagnostic("")
 				return []agentreader.Reader{}, nil
 			}
@@ -198,6 +203,7 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 	if errors.Is(err, scard.ErrNoReadersAvailable) {
 		monitor.states = make(map[string]scard.StateFlag)
 		monitor.cards = make(map[string]cardState)
+		monitor.usbMeta = make(map[string]readerUSBMeta)
 		monitor.updateEmptyReaderDiagnostic()
 		return []agentreader.Reader{}, nil
 	}
@@ -206,6 +212,7 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 			monitor.dropIdlePCSC(pcsc)
 			monitor.states = make(map[string]scard.StateFlag)
 			monitor.cards = make(map[string]cardState)
+			monitor.usbMeta = make(map[string]readerUSBMeta)
 			monitor.setDiagnostic("")
 			return []agentreader.Reader{}, nil
 		}
@@ -216,6 +223,7 @@ func (monitor *Monitor) scanOnce() ([]agentreader.Reader, error) {
 	if len(names) == 0 {
 		monitor.states = make(map[string]scard.StateFlag)
 		monitor.cards = make(map[string]cardState)
+		monitor.usbMeta = make(map[string]readerUSBMeta)
 		monitor.updateEmptyReaderDiagnostic()
 		return []agentreader.Reader{}, nil
 	}
@@ -364,8 +372,17 @@ func (monitor *Monitor) update(states []scard.ReaderState) []agentreader.Reader 
 		monitor.cards[state.Reader] = cardState{
 			present: present, atrDigest: digest, eventCounter: counter, generation: generation,
 		}
+		meta, ok := monitor.usbMeta[state.Reader]
+		if !ok {
+			if monitor.probeUSB != nil {
+				meta = monitor.probeUSB(monitor.currentPCSC(), state.Reader)
+			}
+			monitor.usbMeta[state.Reader] = meta
+		}
 		readers = append(readers, agentreader.Reader{
-			Name: state.Reader, CardPresent: present, SessionGeneration: generation,
+			Name: state.Reader, USBPortPath: meta.PortPath,
+			USBVendorProduct: meta.VendorProduct, USBSerial: meta.Serial,
+			CardPresent: present, SessionGeneration: generation,
 			ATR: append([]byte(nil), state.Atr...),
 		})
 	}
@@ -373,6 +390,7 @@ func (monitor *Monitor) update(states []scard.ReaderState) []agentreader.Reader 
 		if _, exists := currentNames[name]; !exists {
 			delete(monitor.states, name)
 			delete(monitor.cards, name)
+			delete(monitor.usbMeta, name)
 		}
 	}
 	return readers

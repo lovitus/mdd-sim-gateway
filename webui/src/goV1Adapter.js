@@ -204,13 +204,21 @@ export function mapDevice(device, catalogLines = [], projections = [], egress = 
     observed_only: device?.observed_only === true,
     observation_version: device?.observation_version || '',
     last_observed_at: device?.last_observed_at || '',
+    presence_state: device?.presence_state || (device?.observed_only === true ? 'offline' : 'active'),
+    previous_agent_id: text(device?.previous_agent_id),
+    migrated_at: text(device?.migrated_at),
+    confirmed_removed: device?.confirmed_removed === true,
     remote_modem: device?.kind === 'modem',
     reader: device?.reader?.reader_name || '',
+    usb_port_path: text(device?.reader?.usb_port_path),
+    usb_vendor_product: text(device?.reader?.usb_vendor_product),
+    usb_serial: text(device?.reader?.usb_serial),
+    usb_serial_verified: device?.reader?.usb_serial_verified === true,
     reader_sim_identity_supported: device?.kind === 'reader' && !device?.observed_only &&
       !!device?.process_generation && agent?.agent_id === device?.agent_id &&
       agent?.process_generation === device.process_generation
       ? ['reader-readback-v1','reader-sim-identity-v1'].every(feature => (agent.capabilities || []).includes(feature)) : null,
-    stable_path: modem?.attachment_id || device?.reader?.reader_name || device?.id || '',
+    stable_path: modem?.attachment_id || (device?.reader?.usb_port_path ? `${device.reader.reader_name} (${device.reader.usb_port_path})` : device?.reader?.reader_name) || device?.id || '',
     instance_id: lineID,
     line_configuration: line ? {enabled:line.enabled === true, provisioning_state:line.hardware_provision_state || ''} : null,
     runtime_intent_target: intentLine ? {line_id:text(intentLine.id),card_id:intentLine.card_id} : null,
@@ -307,30 +315,72 @@ export function mapDevice(device, catalogLines = [], projections = [], egress = 
   }
 }
 
-export function mapReaderCards(devices) {
+export function mapReaderCards(devices, euiccs = []) {
   const result = []
+  const seenEIDs = new Set()
   let index = 0
   for (const device of devices || []) {
     if (device?.kind !== 'reader' || !device.reader) continue
     const reader = device.reader
+    const eid = reader.euicc?.eid || reader.secure_elements?.[0]?.euicc?.eid || ''
+    if (eid) seenEIDs.add(eid)
+    for (const slot of reader.secure_elements || []) {
+      if (slot?.euicc?.eid) seenEIDs.add(slot.euicc.eid)
+    }
     result.push({
       index: index++,
       name: reader.reader_name,
       reader: reader.reader_name,
+      usb_port_path: reader.usb_port_path || '',
+      usb_vendor_product: reader.usb_vendor_product || '',
+      usb_serial: reader.usb_serial || '',
+      usb_serial_verified: reader.usb_serial_verified === true,
       present: !device.observed_only && reader.card_present === true,
       remote: device.observed_only === true,
       stale: device.observed_only === true,
+      presence_state: device.presence_state || (device.observed_only ? 'offline' : 'active'),
+      previous_agent_id: device.previous_agent_id || '',
+      migrated_at: device.migrated_at || '',
       card_presence: device.observed_only ? 'unknown' : undefined,
-      eid: reader.euicc?.eid || reader.secure_elements?.[0]?.euicc?.eid || '',
+      eid,
       iccid: reader.card_id || '',
       identity_state: reader.identity_state || '',
-		sim: reader.sim || null,
+      sim: reader.sim || null,
       euicc: reader.euicc || null,
       secure_elements: reader.secure_elements || [],
       agent_id: device.agent_id || '',
       process_generation: device.process_generation || '',
       session_generation: reader.session_generation || '',
       last_observed_at: device.last_observed_at || '',
+    })
+  }
+  for (const entry of euiccs || []) {
+    const eid = entry?.euicc?.eid || ''
+    if (!entry?.observed_only || !eid || seenEIDs.has(eid)) continue
+    seenEIDs.add(eid)
+    result.push({
+      index: index++,
+      name: entry.chip_label || entry.reader_name || `eUICC ${eid.slice(-6)}`,
+      reader: entry.reader_name || `euicc:${eid}`,
+      chip_label: entry.chip_label || '',
+      usb_port_path: entry.usb_port_path || '',
+      present: false,
+      remote: true,
+      stale: true,
+      presence_state: entry.presence_state || 'offline',
+      previous_agent_id: entry.previous_agent_id || '',
+      migrated_at: entry.migrated_at || '',
+      card_presence: 'unknown',
+      eid,
+      iccid: entry.card_id || '',
+      identity_state: 'identified',
+      sim: null,
+      euicc: entry.euicc || null,
+      secure_elements: entry.slot_id ? [{ slot_id: entry.slot_id, label: entry.slot_label || entry.slot_id, euicc: entry.euicc }] : [],
+      agent_id: entry.agent_id || '',
+      process_generation: '',
+      session_generation: '',
+      last_observed_at: entry.last_seen || '',
     })
   }
   return result
@@ -344,13 +394,18 @@ export function mapGoSnapshot(input = {}) {
   const catalogLines = input.catalog?.lines || []
   const projections = input.lines || []
   const liveEgress = egressMap(input.egress)
+  const removedCards = new Set((input.confirmed_removed_cards || []).map(v => text(v)).filter(Boolean))
   return {
     schema_version: 1,
     at: input.at || '',
     devices_available: Array.isArray(input.devices),
-    instances: catalogLines.map(line => mapCatalogLine(line,
-      projections.find(value => text(value?.line_id) === text(line?.id)))),
-    cards: mapReaderCards(input.devices || []),
+    confirmed_removed_cards: [...removedCards],
+    instances: catalogLines.map(line => {
+      const mapped = mapCatalogLine(line, projections.find(value => text(value?.line_id) === text(line?.id)))
+      if (removedCards.has(mapped.card_id)) mapped.confirmed_removed = true
+      return mapped
+    }),
+    cards: mapReaderCards(input.devices || [], input.euiccs || []),
     devices: (input.devices || []).map(device => mapDevice(device, catalogLines, projections, liveEgress,
 		(input.agents || []).find(agent => agent.agent_id === device.agent_id))),
     agents: input.agents || [],
@@ -361,6 +416,7 @@ export function mapGoSnapshot(input = {}) {
       devices: input.devices || [],
       egress: input.egress || { exits: [] },
       euiccs: input.euiccs || [],
+      confirmed_removed_cards: [...removedCards],
     },
   }
 }
@@ -375,6 +431,9 @@ export function mapBrowserSnapshot(snapshot, previous = null) {
     agents: snapshot?.agents,
     egress: previous?.go?.egress,
     euiccs: snapshot?.euiccs || previous?.go?.euiccs,
+    confirmed_removed_cards: Array.isArray(snapshot?.confirmed_removed_cards)
+      ? snapshot.confirmed_removed_cards
+      : (devicesAvailable ? [] : (previous?.go?.confirmed_removed_cards || [])),
   })
   result.devices_available = devicesAvailable
   if (!devicesAvailable) {

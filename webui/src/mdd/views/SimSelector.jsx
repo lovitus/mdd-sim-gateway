@@ -26,6 +26,7 @@ export default function SimSelector({
   // A PC/SC index is only a current transport slot. Match a line by its persisted id/ICCID;
   // reconnecting another card into a reused slot must never borrow this line's label.
   for (const inst of instances) {
+    if (inst?.confirmed_removed) continue
     seenIds.add(String(inst.id))
     options.push(buildRichLineOption(inst, {
       cards,

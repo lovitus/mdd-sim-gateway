@@ -1092,14 +1092,40 @@ export function UnifiedOverview({
   subscribe,
   callCoordinator,
 }) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
+  const isZh = language === 'zh'
   const pending = discovering && !devices.length
   const counts = useMemo(() => ({
     devices: devices.length,
     cellular: devices.filter(d => capability(d, 'connection').actual === 'on').length,
     vowifi: devices.filter(d => capability(d, 'vowifi').actual === 'on').length,
-    attention: devices.filter(d => ['error', 'degraded'].includes(capability(d, 'cellular').actual) || ['error', 'degraded'].includes(capability(d, 'vowifi').actual)).length,
+    attention: devices.filter(d => d.present !== false && (['error', 'degraded'].includes(capability(d, 'cellular').actual) || ['error', 'degraded'].includes(capability(d, 'vowifi').actual))).length,
   }), [devices])
+  const confirmRemoveDevice = async (d) => {
+    const isModem = d.device_type === 'modem'
+    const kind = isModem ? 'modems' : 'cards'
+    const resourceID = isModem ? (d.imei || d.id) : (d.sim?.iccid || '')
+    if (!resourceID) return
+    const msg = isZh
+      ? `确认将离线${isModem ? '蜂窝模组' : 'SIM 卡'}标记为“已确认移除”？\n所有线路配置、IMEI/代理绑定和通话短信历史均完整保留，重新插入任意节点后自动恢复工作。`
+      : `Confirm removal of this offline ${isModem ? 'modem' : 'SIM card'}?\nAll configuration, IMEI/exit bindings, and call/SMS history are preserved; re-inserting it on any Agent automatically restores it.`
+    if (!(await dialogs.confirm(msg))) return
+    try {
+      await api.mutateResourceLifecycle(kind, resourceID, { action: 'confirm_remove' })
+      showToast?.(isZh ? '已标记为确认移除并隐藏（配置与历史完整保留）' : 'Confirmed removed and hidden (configuration & history preserved)')
+      await refreshDevices?.()
+    } catch (e) { showToast?.(`${t('Error')}: ${e.message}`) }
+  }
+  const ackMigration = async (d) => {
+    const isModem = d.device_type === 'modem'
+    const kind = isModem ? 'modems' : 'cards'
+    const resourceID = isModem ? (d.imei || d.id) : (d.sim?.iccid || '')
+    if (!resourceID) return
+    try {
+      await api.mutateResourceLifecycle(kind, resourceID, { action: 'ack_migration' })
+      await refreshDevices?.()
+    } catch (e) { showToast?.(`${t('Error')}: ${e.message}`) }
+  }
   const openCommunication = (device, view) => {
     if (device.instance_id) { setSelected(String(device.instance_id)); setView(view); return }
     setSelected(null); setSelectedDeviceId(device.id); setDeviceTab('sim'); setView('devices')
@@ -1112,12 +1138,12 @@ export function UnifiedOverview({
     {pending ? <Discovering t={t} /> :
       !devices.length ? <Empty title={t('No communication devices found')} detail={t('Connect a modem or smart-card reader. Discovery updates automatically.')} /> :
       <div className="u-device-grid">{devices.map((d, i) => <div className="card u-device-card" key={d.id}>
-        <div className="u-card-head"><div><h2>{deviceTitle(d, i)}</h2><p>{deviceIdentityLine(d, t)}</p></div><Badge state={d.stale ? 'degraded' : d.present === false ? 'error' : 'on'}>{d.stale ? t('Snapshot unavailable') : d.present === false ? t('Offline') : t('Detected')}</Badge></div>
+        <div className="u-card-head"><div><h2>{deviceTitle(d, i)}</h2><p>{deviceIdentityLine(d, t)}{d.usb_port_path && ` · ${d.usb_port_path}`}{d.usb_serial_verified && ' · SN ✓'}</p></div><div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>{d.presence_state === 'migrated' && d.previous_agent_id && <Badge state="starting">{isZh ? `已迁移自 ${d.previous_agent_id}` : `Migrated from ${d.previous_agent_id}`}</Badge>}<Badge state={d.stale ? 'degraded' : d.present === false ? 'off' : 'on'}>{d.stale ? t('Snapshot unavailable') : d.present === false ? t('Offline') : t('Detected')}</Badge></div></div>
         <div className="u-card-body">{supportsCellular(d) && <><CapabilitySwitch device={d} kind="connection" compact onChanged={refreshDevices} showToast={showToast} /><CapabilitySwitch device={d} kind="cellular" compact onChanged={refreshDevices} showToast={showToast} /><CapabilitySwitch device={d} kind="roaming" compact onChanged={refreshDevices} showToast={showToast} /></>}<CapabilitySwitch device={d} kind="vowifi" compact onChanged={refreshDevices} showToast={showToast} onNavigateToHardware={() => { setSelectedDeviceId(d.id); setDeviceTab('hardware'); setView('devices') }} onNavigateToSim={() => { setSelectedDeviceId(d.id); setDeviceTab('sim'); setView('devices') }} /><LineActivity device={d} compact /><BrowserVoiceStatus device={d} instances={instances} callCoordinator={callCoordinator} compact />{capability(d, 'vowifi').desired && <VowifiHistory instanceId={d.instance_id} subscribe={subscribe} compact />}
           <div className="u-details"><div className="u-detail"><span>{t('Carrier')}</span><b>{carrierLabel(d, t)}</b></div><div className="u-detail"><span>{t('Country exit')}</span><b className="u-proxy-node-text"><ProxyNodeName text={exitNodeLabel(d, t) || d.proxy_node || t('Not connected')} /></b></div></div>
           <ImsCapabilityBadges device={d} />
           {d.instance_id && <AllowancePanel instanceId={String(d.instance_id)} cardID={String(d.sim?.iccid || '')} availableTransports={['vowifi','cellular'].filter(transport => instances.find(line => String(line.id) === String(d.instance_id))?.operations?.[`${transport}_sms`]?.ready === true)} showToast={showToast} />}
-        </div><div className="u-card-foot"><button className="btn btn-ghost" onClick={() => openCommunication(d, 'calls')}>{t('Call')}</button><button className="btn btn-ghost" onClick={() => openCommunication(d, 'messages')}>{t('Message')}</button><button className="btn btn-primary" onClick={() => { setSelectedDeviceId(d.id); setView('devices') }}>{t('Details')}</button></div>
+        </div><div className="u-card-foot"><button className="btn btn-ghost" onClick={() => openCommunication(d, 'calls')}>{t('Call')}</button><button className="btn btn-ghost" onClick={() => openCommunication(d, 'messages')}>{t('Message')}</button>{d.presence_state === 'migrated' && d.previous_agent_id && <button className="btn btn-ghost" onClick={() => ackMigration(d)}>{isZh ? '已知迁移' : 'Ack move'}</button>}{d.present === false && (d.device_type === 'modem' || d.sim?.iccid) && <button className="btn btn-ghost" onClick={() => confirmRemoveDevice(d)}>{isZh ? '确认移除' : 'Confirm removal'}</button>}<button className="btn btn-primary" onClick={() => { setSelectedDeviceId(d.id); setView('devices') }}>{t('Details')}</button></div>
       </div>)}</div>}
   </div>
 }
@@ -1162,6 +1188,9 @@ export function DevicesPage({
         {fleetSummary?.total != null ? ` (${fleetSummary.total})` : ''}
         {fleetDot && <i className={`u-nav-dot ${fleetDot}`} aria-hidden="true" />}
       </button>
+      <button type="button" className={sectionMode === 'removed' ? 'is-active' : ''} onClick={() => setSectionMode('removed')}>
+        {isZh ? '已确认移除' : 'Confirmed Removed'}
+      </button>
       {!d && (
         <button type="button" className={sectionMode === 'devices' && tab === 'trash' ? 'is-active' : ''} onClick={() => { setSectionMode('devices'); setTab('trash') }}>
           {isZh ? '回收站' : 'Recycle Bin'}
@@ -1169,6 +1198,14 @@ export function DevicesPage({
       )}
     </div>
   )
+  if (sectionMode === 'removed') {
+    return (
+      <section className="u-page">
+        {topModeBar}
+        <ConfirmedRemovedPanel refresh={refresh} refreshDevices={refreshDevices} showToast={showToast} />
+      </section>
+    )
+  }
   if (sectionMode === 'fleet') {
     return (
       <section className="u-page">
@@ -1191,11 +1228,27 @@ export function DevicesPage({
     {topModeBar}
     {tab === 'trash' ? <RecycleBinPanel refresh={refresh} showToast={showToast}/> : discovering ? <Discovering t={t}/> : <Empty title={t('No communication devices found')} detail={t('Connect a modem or smart-card reader. Discovery updates automatically.')}/>}
   </section>
+  const confirmRemoveSelected = async () => {
+    if (!d || d.present !== false) return
+    const isModem = d.device_type === 'modem'
+    const kind = isModem ? 'modems' : 'cards'
+    const resourceID = isModem ? (d.imei || d.id) : (d.sim?.iccid || '')
+    if (!resourceID) return
+    const msg = isZh
+      ? `确认将离线${isModem ? '蜂窝模组' : 'SIM 卡'}标记为“已确认移除”？\n所有配置与历史均完整保留，重新插入任意节点后自动恢复。`
+      : `Confirm removal of this offline ${isModem ? 'modem' : 'SIM card'}?\nConfiguration and history remain preserved; re-inserting on any Agent auto-restores it.`
+    if (!(await dialogs.confirm(msg))) return
+    try {
+      await api.mutateResourceLifecycle(kind, resourceID, { action: 'confirm_remove' })
+      showToast?.(isZh ? '已标记为确认移除并隐藏' : 'Marked as confirmed removed')
+      await refreshDevices?.()
+    } catch (e) { showToast?.(`${t('Error')}: ${e.message}`) }
+  }
   const tabs = [['status',t('Status')],['sim','SIM'],...(supportsCellular(d) ? [['cellular',t('4G network / APN')]] : []),['vowifi','VoWiFi'],['hardware',t('Hardware')],['imeis', isZh ? 'IMEI 池' : 'IMEI Pool'],['trash', isZh ? '回收站' : 'Recycle Bin']]
   return <div className="u-page">
     {topModeBar}
-    <div className="u-split"><aside className="card u-device-list">{devices.map((x,i)=><button key={x.id} className={`u-device-option ${x.id===active?'active':''}`} onClick={()=>setSelectedDeviceId(x.id)}><b className="u-device-option-name">{deviceTitle(x,i)}</b><span className="u-device-option-sim">{deviceSimLine(x, t, language)}</span><span className="u-device-option-sim" title={x.agent_id || x.go_device?.agent_id}>{x.sim?.iccid && `ICCID ${formatMiddleEllipsis(x.sim.iccid)} · `}{x.agent_id || x.go_device?.agent_id}</span><span className="u-device-option-status"><Badge state={x.stale ? 'degraded' : x.present === false ? 'error' : 'on'}>{x.stale ? t('Snapshot unavailable') : x.present === false ? t('Offline') : t('Device online')}</Badge><RuntimeHealth health={x.vowifi?.health} compact /></span></button>)}</aside>
-    <section className="u-page"><div className="u-page-heading"><div><h2>{deviceTitle(d, devices.indexOf(d))}</h2><p>{deviceTypeName(d, t)} · {stablePathName(d, t)} · {d.agent_id || d.go_device?.agent_id}{d.sim?.iccid && ` · ICCID ${formatMiddleEllipsis(d.sim.iccid)}`}</p></div></div><div className="u-tabs">{tabs.map(([k,l])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{l}</button>)}</div>
+    <div className="u-split"><aside className="card u-device-list">{devices.map((x,i)=><button key={x.id} className={`u-device-option ${x.id===active?'active':''}`} onClick={()=>setSelectedDeviceId(x.id)}><b className="u-device-option-name">{deviceTitle(x,i)}</b><span className="u-device-option-sim">{deviceSimLine(x, t, language)}</span><span className="u-device-option-sim" title={x.agent_id || x.go_device?.agent_id}>{x.sim?.iccid && `ICCID ${formatMiddleEllipsis(x.sim.iccid)} · `}{x.agent_id || x.go_device?.agent_id}{x.usb_port_path && ` · ${x.usb_port_path}`}</span><span className="u-device-option-status">{x.presence_state === 'migrated' && x.previous_agent_id && <Badge state="starting">{isZh ? '已迁移' : 'Migrated'}</Badge>}<Badge state={x.stale ? 'degraded' : x.present === false ? 'off' : 'on'}>{x.stale ? t('Snapshot unavailable') : x.present === false ? t('Offline') : t('Device online')}</Badge><RuntimeHealth health={x.vowifi?.health} compact /></span></button>)}</aside>
+    <section className="u-page"><div className="u-page-heading"><div><h2>{deviceTitle(d, devices.indexOf(d))}</h2><p>{deviceTypeName(d, t)} · {stablePathName(d, t)} · {d.agent_id || d.go_device?.agent_id}{d.sim?.iccid && ` · ICCID ${formatMiddleEllipsis(d.sim.iccid)}`}{d.usb_serial_verified && ' · SN ✓'}{d.presence_state === 'migrated' && d.previous_agent_id && ` · ${isZh ? `已迁移自 ${d.previous_agent_id}` : `Migrated from ${d.previous_agent_id}`}`}</p></div>{d.present === false && (d.device_type === 'modem' || d.sim?.iccid) && <button className="btn btn-ghost" onClick={confirmRemoveSelected}>{isZh ? '确认移除' : 'Confirm removal'}</button>}</div><div className="u-tabs">{tabs.map(([k,l])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{l}</button>)}</div>
       {d.stale && <p role="status" className="u-note">{t('Showing the last device snapshot; hardware actions are unavailable.')}<button className="btn btn-ghost" onClick={refreshDevices}>{t('Refresh')}</button></p>}
       <fieldset disabled={d.stale && !['status','vowifi','imeis','trash'].includes(tab)} style={{border:0,padding:0,minWidth:0}}>
       {tab==='status' && <div className="card u-panel">{supportsCellular(d) ? <><CapabilitySwitch device={d} kind="connection" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="cellular" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="roaming" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="flight" onChanged={refreshDevices} showToast={showToast}/></> : <p className="u-note">{t(unavailableCellularLabel(d))}</p>}<CapabilitySwitch device={d} kind="vowifi" onChanged={refreshDevices} showToast={showToast} onNavigateToHardware={() => setTab('hardware')} onNavigateToSim={() => setTab('sim')} /><LineActivity device={d}/><BrowserVoiceStatus device={d} instances={instances} callCoordinator={callCoordinator}/><ImsCapabilityBadges device={d}/><SmsAdvisory key={`${d.id}:${d.sim?.iccid || ''}:${d.process_generation || ''}`} device={d} refreshDevices={refreshDevices} showToast={showToast}/><FirmwareAdvice advice={d.firmware_advice}/><p className="u-note">{t('Cellular data, flight mode and VoWiFi are independent controls. Flight mode disables modem RF; the 4G switch only connects or disconnects mobile data.')}</p><p className="u-note">{t('Software support means the technical path is implemented. Actual availability still depends on the SIM plan, carrier, region, modem firmware and device-identity policy.')}</p></div>}
@@ -1208,6 +1261,90 @@ export function DevicesPage({
       </fieldset>
     </section>
   </div></div>
+}
+
+function ConfirmedRemovedPanel({ refresh, refreshDevices, showToast }) {
+  const { t, language } = useI18n()
+  const isZh = language === 'zh'
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+
+  const load = useCallback(() => {
+    setLoading(true)
+    api.resourceLifecycle()
+      .then(res => { setData(res); setError('') })
+      .catch(err => setError(err.message))
+      .finally(() => setLoading(false))
+  }, [])
+
+  useEffect(() => { load() }, [load])
+
+  const restore = async (kind, id) => {
+    if (busy) return
+    setBusy(`${kind}:${id}`)
+    try {
+      await api.mutateResourceLifecycle(kind, id, { action: 'restore' })
+      showToast?.(isZh ? '已恢复显示（重新接入任意节点将自动上线）' : 'Restored to offline view')
+      await Promise.all([refreshDevices?.(), refresh?.()])
+      load()
+    } catch (err) {
+      showToast?.(`${t('Error')}: ${err.message}`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (loading) return <div className="card u-panel"><p>{t('Reading…')}</p></div>
+  if (error) return <div className="card u-panel"><p role="alert" className="u-error">{error}</p><button className="btn btn-ghost" onClick={load}>{t('Retry')}</button></div>
+
+  const removedCards = (data?.cards || []).filter(item => item.confirmed_removed)
+  const removedModems = (data?.modems || []).filter(item => item.confirmed_removed)
+  const removedEUICCs = (data?.euiccs || []).filter(item => item.confirmed_removed)
+  const removedAgents = (data?.agents || []).filter(item => item.confirmed_removed)
+  const total = removedCards.length + removedModems.length + removedEUICCs.length + removedAgents.length
+
+  return <div className="card u-panel">
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+      <div>
+        <h3 style={{ margin: 0 }}>{isZh ? '已确认移除的资源 (保留全部配置与历史)' : 'Confirmed Removed Resources (Config & History Retained)'}</h3>
+        <p className="u-note" style={{ marginTop: 4 }}>{isZh
+          ? '这些离线资源被手动隐藏，但所有 SIM 配置、代理/IMEI 绑定、eUICC 备注与通信历史均完整留存；一旦重新插入或上线将自动恢复显示。'
+          : 'Hidden offline assets retain all SIM config, proxy/IMEI bindings, eUICC labels, and history. Re-inserting or reconnecting automatically restores them.'}</p>
+      </div>
+      <button className="btn btn-ghost" disabled={loading || !!busy} onClick={load}>{t('Refresh')}</button>
+    </div>
+    {total === 0 ? (
+      <Empty title={isZh ? '没有已确认移除的资源' : 'No confirmed removed resources'} detail={isZh ? '离线卡片、蜂窝模组、eUICC 芯片或 Agent 确认移除后会归档在此。' : 'Offline SIMs, modems, eUICCs, or Agents marked as confirmed removed appear here.'} />
+    ) : (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}>
+        {[
+          { kind: 'cards', title: isZh ? 'SIM / eSIM 卡' : 'SIM / eSIM Cards', rows: removedCards.map(c => ({ id: c.card_id, primary: c.line_name || formatMiddleEllipsis(c.card_id), secondary: `${c.msisdn ? `${c.msisdn} · ` : ''}ICCID ${formatMiddleEllipsis(c.card_id)}${c.agent_id ? ` · ${c.agent_id}` : ''}` })) },
+          { kind: 'modems', title: isZh ? '蜂窝模组' : 'Cellular Modems', rows: removedModems.map(m => ({ id: m.equipment_id || m.device_id, primary: m.model || m.manufacturer || m.equipment_id, secondary: `IMEI ${formatMiddleEllipsis(m.equipment_id)}${m.agent_id ? ` · ${m.agent_id}` : ''}` })) },
+          { kind: 'euiccs', title: isZh ? 'eUICC 芯片' : 'eUICC Chips', rows: removedEUICCs.map(e => ({ id: e.eid, primary: e.label || formatMiddleEllipsis(e.eid, 8, 6), secondary: `EID ${formatMiddleEllipsis(e.eid, 8, 6)} · ${e.profile_count} profiles${e.agent_id ? ` · ${e.agent_id}` : ''}` })) },
+          { kind: 'agents', title: isZh ? 'Agent 节点' : 'Agent Hosts', rows: removedAgents.map(a => ({ id: a.agent_id, primary: a.label || a.agent_id, secondary: `${a.agent_id}${a.region ? ` · ${a.region}` : ''}` })) },
+        ].filter(group => group.rows.length > 0).map(group => (
+          <div key={group.kind}>
+            <h4 style={{ margin: '0 0 8px' }}>{group.title} ({group.rows.length})</h4>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {group.rows.map(row => (
+                <div key={`${group.kind}:${row.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '10px 12px', border: '1px solid var(--border)', borderRadius: 10 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <b>{row.primary}</b>
+                    <div className="mono" style={{ fontSize: 12, color: 'var(--text-dim)' }}>{row.secondary}</div>
+                  </div>
+                  <button className="btn btn-primary" disabled={!!busy} onClick={() => restore(group.kind, row.id)}>
+                    {busy === `${group.kind}:${row.id}` ? (isZh ? '恢复中…' : 'Restoring…') : (isZh ? '恢复显示' : 'Restore')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    )}
+  </div>
 }
 
 function RecycleBinPanel({ refresh, showToast }) {

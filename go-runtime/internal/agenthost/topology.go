@@ -106,7 +106,13 @@ func (state *topologyState) snapshot(sessions []agentsim.SessionView, staleAfter
 		topology.ReaderDiagnostic = diagnostic
 	}
 	for _, reader := range readers {
-		fact := agentlink.ReaderFact{ReaderName: reader.Name, IdentityState: agentlink.CardAbsent}
+		fact := agentlink.ReaderFact{
+			ReaderName:       reader.Name,
+			USBPortPath:      reader.USBPortPath,
+			USBVendorProduct: reader.USBVendorProduct,
+			USBSerial:        reader.USBSerial,
+			IdentityState:    agentlink.CardAbsent,
+		}
 		if reader.CardPresent {
 			fact.CardPresent = true
 			fact.SessionGeneration = reader.SessionGeneration

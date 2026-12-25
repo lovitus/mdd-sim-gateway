@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -201,6 +202,9 @@ func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIden
 	}
 	if snap.Devices != nil && !sameDevices(e.devices, snap.Devices) {
 		e.devices = append([]coreDeviceProjection(nil), snap.Devices...)
+	}
+	if snap.Devices != nil {
+		e.confirmedRemovedCards = append([]string(nil), snap.ConfirmedRemovedCards...)
 	}
 	if snap.Agents != nil && !sameAgents(e.agents, snap.Agents) {
 		e.agents = append([]agentlink.ConnectionStatus(nil), snap.Agents...)
@@ -508,7 +512,8 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 		Calls []callhistory.Record `json:"calls"`
 	}
 	var devOut struct {
-		Devices []coreDeviceProjection `json:"devices"`
+		Devices               []coreDeviceProjection `json:"devices"`
+		ConfirmedRemovedCards []string               `json:"confirmed_removed_cards"`
 	}
 	var agentsOut struct {
 		Agents []agentlink.ConnectionStatus `json:"agents"`
@@ -588,6 +593,10 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 	}
 	if devOut.Devices != nil && !sameDevices(e.devices, devOut.Devices) {
 		e.devices = append([]coreDeviceProjection(nil), devOut.Devices...)
+		changed = true
+	}
+	if devOut.Devices != nil && !slices.Equal(e.confirmedRemovedCards, devOut.ConfirmedRemovedCards) {
+		e.confirmedRemovedCards = append([]string(nil), devOut.ConfirmedRemovedCards...)
 		changed = true
 	}
 	if agentsOut.Agents != nil && !sameAgents(e.agents, agentsOut.Agents) {

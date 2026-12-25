@@ -15,6 +15,9 @@ import (
 
 type Reader struct {
 	Name              string
+	USBPortPath       string
+	USBVendorProduct  string
+	USBSerial         string
 	CardPresent       bool
 	SessionGeneration string
 	ATR               []byte

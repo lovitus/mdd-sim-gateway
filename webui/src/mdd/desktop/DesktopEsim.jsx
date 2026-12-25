@@ -51,9 +51,14 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
     () =>
       (esim.remote_euiccs || []).map(item => ({
         value: item.euicc?.eid || '',
-        title: `${item.slot_label || item.reader_name || 'eUICC'} (${item.agent_id})`,
+        title: `${item.chip_label || item.slot_label || item.reader_name || 'eUICC'} (${item.agent_id})`,
         secondary: item.euicc?.eid || '',
-        badges: [`${(item.euicc?.profiles || []).length} Profiles`],
+        status: item.observed_only ? '离线快照' : item.presence_state === 'migrated' ? `已迁移自 ${item.previous_agent_id}` : '在线',
+        statusTone: item.observed_only ? 'muted' : item.presence_state === 'migrated' ? 'warning' : 'ready',
+        badges: [
+          `${(item.euicc?.profiles || []).length} Profiles`,
+          item.usb_port_path || '',
+        ].filter(Boolean),
       })),
     [esim.remote_euiccs],
   )

@@ -121,6 +121,10 @@ type localDataGuardStatus struct {
 
 type localReaderStatus struct {
 	ReaderName           string `json:"reader_name"`
+	USBPortPath          string `json:"usb_port_path,omitempty"`
+	USBVendorProduct     string `json:"usb_vendor_product,omitempty"`
+	USBSerial            string `json:"usb_serial,omitempty"`
+	USBSerialVerified    bool   `json:"usb_serial_verified,omitempty"`
 	ATRPresent           bool   `json:"atr_present"`
 	CardPresent          bool   `json:"card_present"`
 	CardID               string `json:"card_id,omitempty"`
@@ -715,14 +719,30 @@ func (handler *localManagementHandler) buildLocalDiagnostics() localDiagnosticsR
 }
 
 func buildLocalReaders(topology agentlink.TopologySnapshot) []localReaderStatus {
+	serialCounts := make(map[string]int, len(topology.Readers))
+	for _, r := range topology.Readers {
+		if agentlink.IsPlausibleHardwareUSBSerial(r.USBSerial) {
+			key := strings.ToLower(r.USBVendorProduct) + "\x00" + r.USBSerial
+			serialCounts[key]++
+		}
+	}
 	readers := make([]localReaderStatus, 0, len(topology.Readers))
 	for _, r := range topology.Readers {
+		verified := false
+		if agentlink.IsPlausibleHardwareUSBSerial(r.USBSerial) {
+			key := strings.ToLower(r.USBVendorProduct) + "\x00" + r.USBSerial
+			verified = serialCounts[key] == 1
+		}
 		readers = append(readers, localReaderStatus{
-			ReaderName:   r.ReaderName,
-			ATRPresent:   r.ATRSHA256 != "",
-			CardPresent:  r.CardPresent,
-			CardID:       r.CardID,
-			SharingState: string(r.IdentityState),
+			ReaderName:        r.ReaderName,
+			USBPortPath:       r.USBPortPath,
+			USBVendorProduct:  r.USBVendorProduct,
+			USBSerial:         r.USBSerial,
+			USBSerialVerified: verified,
+			ATRPresent:        r.ATRSHA256 != "",
+			CardPresent:       r.CardPresent,
+			CardID:            r.CardID,
+			SharingState:      string(r.IdentityState),
 		})
 	}
 	return readers

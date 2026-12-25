@@ -138,8 +138,9 @@ type desktopCommsState struct {
 	ActiveCall       *activeCallSession
 	CoreActiveCall   *activeCallSession
 	LocalActiveCalls []activeCallSession
-	Devices          []coreDeviceProjection
-	Messages         []providermessages.Record
+	Devices               []coreDeviceProjection
+	ConfirmedRemovedCards []string
+	Messages              []providermessages.Record
 	Conversations    []smsConversation
 	ConvoNextBefore  map[string]string
 	PendingSMS       []smsJournalEntry
@@ -210,8 +211,9 @@ type desktopCommsEngine struct {
 	vowifiStatuses      map[string]vowifiipc.Snapshot
 	agents              []agentlink.ConnectionStatus
 	cellularCalls       []cellularmedia.IncomingCallView
-	devices             []coreDeviceProjection
-	messages            []providermessages.Record
+	devices               []coreDeviceProjection
+	confirmedRemovedCards []string
+	messages              []providermessages.Record
 	serverConversations []providermessages.Conversation
 	convoNextBefore     map[string]string
 	calls               []callhistory.Record
@@ -972,8 +974,9 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		IncomingCalls:   e.collectIncomingCallsLocked(),
 		ActiveCall:      callCopy,
 		CoreActiveCall:  callCopy,
-		Devices:         append([]coreDeviceProjection(nil), e.devices...),
-		Messages:        append([]providermessages.Record(nil), e.messages...),
+		Devices:               append([]coreDeviceProjection(nil), e.devices...),
+		ConfirmedRemovedCards: append([]string(nil), e.confirmedRemovedCards...),
+		Messages:              append([]providermessages.Record(nil), e.messages...),
 		Conversations:   convs,
 		ConvoNextBefore: nextBeforeCopy,
 		PendingSMS:      pendingSMS,

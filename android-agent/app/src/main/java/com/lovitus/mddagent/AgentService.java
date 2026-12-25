@@ -95,10 +95,13 @@ public final class AgentService extends Service {
         if(getBaseContext()==null)return Collections.emptyList();
         UsbManager usb=getSystemService(UsbManager.class);
         if(usb==null)return Collections.emptyList();
-        List<AttachedCcidInfo> out=new ArrayList<>();
+        List<UsbDevice> ccidDevices=new ArrayList<>();
         for(UsbDevice dev:usb.getDeviceList().values()){
-            if(!ReaderUsbAccess.isCcidDevice(dev))continue;
-            String key=UsbPreferences.resolveReaderKey(usb,dev);
+            if(ReaderUsbAccess.isCcidDevice(dev))ccidDevices.add(dev);
+        }
+        List<AttachedCcidInfo> out=new ArrayList<>(ccidDevices.size());
+        for(UsbDevice dev:ccidDevices){
+            String key=UsbPreferences.resolveRuntimeReaderKey(usb,dev,ccidDevices);
             String label=UsbPreferences.buildLabel(usb,dev);
             boolean permitted=usb.hasPermission(dev);
             out.add(new AttachedCcidInfo(key,label,permitted,dev));
@@ -343,6 +346,50 @@ public final class AgentService extends Service {
                 changed();
             });
         }catch(Exception failure){main.post(()->{if(api==owner&&numbersRequest==owner)numbersRequest=null;});}});
+    }
+
+    public void mutateRemoteCardLifecycle(String cardId,String action,Runnable onSuccess,java.util.function.Consumer<String> onError){
+        final GatewayApi owner=api;
+        String cleanCard=cardId==null?"":cardId.trim();
+        if(owner==null||!online()||cleanCard.isEmpty()){
+            if(onError!=null)main.post(()->onError.accept(getString(R.string.directory_offline)));
+            return;
+        }
+        io.execute(()->{
+            try{
+                owner.json("POST","/v1/resources/cards/"+CallPlan.encode(cleanCard)+"/lifecycle",Json.obj("action",action));
+                main.post(()->{
+                    if(onSuccess!=null)onSuccess.run();
+                    changed();
+                });
+            }catch(Exception failure){
+                String msg=failure.getMessage()==null?getString(R.string.not_available):failure.getMessage();
+                if(onError!=null)main.post(()->onError.accept(msg));
+            }
+        });
+    }
+
+    public void loadConfirmedRemovedCards(java.util.function.Consumer<JSONArray> onLoaded,java.util.function.Consumer<String> onError){
+        final GatewayApi owner=api;
+        if(owner==null||!online()){
+            if(onError!=null)main.post(()->onError.accept(getString(R.string.directory_offline)));
+            return;
+        }
+        io.execute(()->{
+            try{
+                JSONObject payload=owner.json("GET","/v1/resources/lifecycle",null);
+                JSONArray allCards=Json.array(payload,"cards");
+                JSONArray removed=new JSONArray();
+                for(int i=0;i<allCards.length();i++){
+                    JSONObject item=allCards.optJSONObject(i);
+                    if(item!=null&&item.optBoolean("confirmed_removed"))removed.put(item);
+                }
+                if(onLoaded!=null)main.post(()->onLoaded.accept(removed));
+            }catch(Exception failure){
+                String msg=failure.getMessage()==null?getString(R.string.not_available):failure.getMessage();
+                if(onError!=null)main.post(()->onError.accept(msg));
+            }
+        });
     }
     private void renewSession(GatewayApi owner){
         if(!available||destroyed||api!=owner||owner==null)return;

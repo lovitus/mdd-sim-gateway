@@ -17,6 +17,12 @@ import (
 )
 
 type coreEUICCInventoryEntry struct {
+	ObservedOnly      bool                `json:"observed_only,omitempty"`
+	PresenceState     string              `json:"presence_state,omitempty"`
+	PreviousAgentID   string              `json:"previous_agent_id,omitempty"`
+	MigratedAt        *time.Time          `json:"migrated_at,omitempty"`
+	ChipLabel         string              `json:"chip_label,omitempty"`
+	USBPortPath       string              `json:"usb_port_path,omitempty"`
 	AgentID           string              `json:"agent_id"`
 	ProcessGeneration string              `json:"process_generation"`
 	LastSeen          time.Time           `json:"last_seen"`

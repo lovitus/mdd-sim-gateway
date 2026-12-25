@@ -3,6 +3,7 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -23,11 +24,12 @@ const (
 )
 
 type DeviceSnapshot struct {
-	SchemaVersion      int                `json:"schema_version"`
-	At                 time.Time          `json:"at"`
-	CatalogRevision    uint64             `json:"catalog_revision"`
-	RawBindingRevision uint64             `json:"raw_binding_revision"`
-	Devices            []DeviceProjection `json:"devices"`
+	SchemaVersion         int                `json:"schema_version"`
+	At                    time.Time          `json:"at"`
+	CatalogRevision       uint64             `json:"catalog_revision"`
+	RawBindingRevision    uint64             `json:"raw_binding_revision"`
+	Devices               []DeviceProjection `json:"devices"`
+	ConfirmedRemovedCards []string           `json:"confirmed_removed_cards,omitempty"`
 }
 
 // DeviceProjection is a presentation-only physical attachment. It retains
@@ -37,6 +39,10 @@ type DeviceProjection struct {
 	ObservedOnly       bool                  `json:"observed_only,omitempty"`
 	ObservationVersion string                `json:"observation_version,omitempty"`
 	LastObservedAt     time.Time             `json:"last_observed_at,omitempty"`
+	PresenceState      string                `json:"presence_state,omitempty"`
+	PreviousAgentID    string                `json:"previous_agent_id,omitempty"`
+	MigratedAt         *time.Time            `json:"migrated_at,omitempty"`
+	ConfirmedRemoved   bool                  `json:"confirmed_removed,omitempty"`
 	ID                 string                `json:"id"`
 	Kind               string                `json:"kind"`
 	Mode               string                `json:"mode"`
@@ -117,11 +123,11 @@ func (s *Server) currentDevices() (DeviceSnapshot, error) {
 		var err error
 		catalog, err = s.catalog.Snapshot()
 		if err != nil {
-			return DeviceSnapshot{}, err
+			return DeviceSnapshot{}, errors.Join(ErrCatalogUnavailable, err)
 		}
 		rawBindings, err = s.catalog.RawModemBindings()
 		if err != nil {
-			return DeviceSnapshot{}, err
+			return DeviceSnapshot{}, errors.Join(ErrCatalogUnavailable, err)
 		}
 	}
 	return s.currentDevicesFromSnapshot(at, statuses, catalog, s.replay.Projections(at), rawBindings)
@@ -133,27 +139,29 @@ func (s *Server) currentDevicesFromSnapshot(at time.Time, statuses []agentlink.C
 	if s.devicePresentation == nil {
 		return rawSnapshot, nil
 	}
-	projected, hash, ok, err := s.cachedBrowserDevices(rawSnapshot.Devices)
+	projected, removedCards, hash, ok, err := s.cachedBrowserDevices(rawSnapshot.Devices, catalog.Revision, lines, statuses)
 	if err != nil {
 		return DeviceSnapshot{}, err
 	}
 	if ok {
 		rawSnapshot.Devices = projected
+		rawSnapshot.ConfirmedRemovedCards = removedCards
 		return rawSnapshot, nil
 	}
 	s.deviceProjectionMu.Lock()
 	rev := s.devicePresentation.Revision()
-	if projected, ok := s.cachedBrowserDevicesWithHash(rev, hash); ok {
+	if projected, removedCards, ok := s.cachedBrowserDevicesWithHash(rev, hash); ok {
 		s.deviceProjectionMu.Unlock()
 		rawSnapshot.Devices = projected
+		rawSnapshot.ConfirmedRemovedCards = removedCards
 		return rawSnapshot, nil
 	}
-	result, projErr := s.devicePresentation.project(rawSnapshot)
+	result, postRev, projErr := s.devicePresentation.projectWithCatalog(rawSnapshot, catalog, lines, statuses, true)
 	s.deviceProjectionMu.Unlock()
 	if projErr != nil {
 		return DeviceSnapshot{}, projErr
 	}
-	s.rememberBrowserDevicesWithHash(rev, hash, result.Devices)
+	s.rememberBrowserDevicesWithHash(postRev, hash, result.Devices, result.ConfirmedRemovedCards)
 	return result, nil
 }
 
@@ -232,13 +240,23 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 		}
 	}
 	rawOccurrences := make(map[string]int)
+	rawEquipOccurrences := make(map[string]int)
+	readerSerialOccurrences := make(map[string]int)
 	for _, status := range statuses {
-		if status.Topology == nil {
+		if !isTopologyFresh(status, at) {
 			continue
 		}
 		for _, capture := range status.Topology.RawUSBRecoveries {
 			if capture.State == "capture_reserved" {
 				rawOccurrences[pairKey(capture.EquipmentID, capture.CardID)]++
+				if capture.EquipmentID != "" {
+					rawEquipOccurrences[capture.EquipmentID]++
+				}
+			}
+		}
+		for _, reader := range status.Topology.Readers {
+			if reader.USBSerial != "" && agentlink.IsPlausibleHardwareUSBSerial(reader.USBSerial) {
+				readerSerialOccurrences[strings.ToLower(reader.USBVendorProduct)+"\x00"+reader.USBSerial]++
 			}
 		}
 	}
@@ -247,7 +265,7 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 	representedImporterSessions := make(map[string]struct{})
 	devices := make([]DeviceProjection, 0)
 	for _, status := range statuses {
-		if status.Topology == nil {
+		if !isTopologyFresh(status, at) {
 			continue
 		}
 		for _, capture := range status.Topology.RawUSBRecoveries {
@@ -255,8 +273,12 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 				continue
 			}
 			captureCopy := capture
+			rawDevID := deviceID("raw", "", capture.EquipmentID)
+			if rawEquipOccurrences[capture.EquipmentID] != 1 || capture.EquipmentID == "" {
+				rawDevID = deviceID("raw-conflict", status.AgentID, capture.AttachmentID+"\x00"+capture.EquipmentID)
+			}
 			device := DeviceProjection{
-				ID: deviceID("raw", status.AgentID, capture.EquipmentID), Kind: "modem", Mode: "raw",
+				ID: rawDevID, Kind: "modem", Mode: "raw",
 				AgentID: status.AgentID, ProcessGeneration: status.ProcessGeneration,
 				Condition: "reserved", Code: "raw_capture_unbound",
 				Raw: &RawDeviceProjection{Capture: &captureCopy, SourceSessions: matchingRawSessions(
@@ -304,8 +326,27 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 		}
 	}
 
+	adaptedEquipOccurrences := make(map[string]int)
 	for _, status := range statuses {
-		if status.Topology == nil {
+		if !isTopologyFresh(status, at) {
+			continue
+		}
+		for _, modem := range status.Topology.Modems {
+			if _, consumed := consumedModems[modemAttachmentKey(status.AgentID, modem.AttachmentID)]; consumed {
+				continue
+			}
+			rawSessions := matchingRawSessions(*status.Topology, agentlink.RawUSBImporter, modem.EquipmentID, modem.SIM.ICCID)
+			_, boundImporter := boundImporterPairs[rawPairKey(status.AgentID, modem.EquipmentID, modem.SIM.ICCID)]
+			isRawOrphan := len(rawSessions) != 0 || boundImporter ||
+				(status.Topology.RawUSBImporter && len(status.Topology.Modems) == 1 && len(sessionsForRole(*status.Topology, agentlink.RawUSBImporter)) == 1)
+			if !isRawOrphan && modem.EquipmentID != "" {
+				adaptedEquipOccurrences[modem.EquipmentID]++
+			}
+		}
+	}
+
+	for _, status := range statuses {
+		if !isTopologyFresh(status, at) {
 			continue
 		}
 		for _, modem := range status.Topology.Modems {
@@ -346,8 +387,21 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 			for _, session := range rawSessions {
 				representedImporterSessions[rawSessionKey(status.AgentID, session)] = struct{}{}
 			}
+			var devID string
+			equipmentAmbiguous := false
+			if mode == "raw" {
+				devID = deviceID("raw-importer", status.AgentID, modem.AttachmentID+"\x00"+modem.EquipmentID)
+			} else if modem.EquipmentID == "" || adaptedEquipOccurrences[modem.EquipmentID] > 1 {
+				devID = deviceID("modem-conflict", status.AgentID, modem.AttachmentID+"\x00"+modem.EquipmentID)
+				if modem.EquipmentID != "" && adaptedEquipOccurrences[modem.EquipmentID] > 1 {
+					condition, code = "ambiguous", "equipment_identity_ambiguous"
+					equipmentAmbiguous = true
+				}
+			} else {
+				devID = deviceID("modem", "", modem.EquipmentID)
+			}
 			device := DeviceProjection{
-				ID: deviceID(mode, status.AgentID, modem.EquipmentID), Kind: "modem", Mode: mode,
+				ID: devID, Kind: "modem", Mode: mode,
 				AgentID: status.AgentID, ProcessGeneration: status.ProcessGeneration,
 				Condition: condition, Code: code, Modem: &modemCopy, Raw: raw,
 			}
@@ -355,6 +409,11 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 				ID: endpointID(device.ID, "sim", modem.SIM.ICCID), Kind: "sim",
 				CardIDs: compactIDs([]string{modem.SIM.ICCID}), Association: "unmatched", Code: code,
 				countIdentity: countIdentity,
+			}
+			if equipmentAmbiguous {
+				endpoint.Association = "ambiguous"
+				endpoint.Code = "equipment_identity_ambiguous"
+				endpoint.countIdentity = false
 			}
 			if raw != nil && raw.Binding != nil {
 				endpoint.rawBindingLineID = raw.Binding.LineID
@@ -367,11 +426,17 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 		}
 		for _, reader := range status.Topology.Readers {
 			readerCopy := reader
+			if readerCopy.USBSerial != "" && agentlink.IsPlausibleHardwareUSBSerial(readerCopy.USBSerial) {
+				serialKey := strings.ToLower(readerCopy.USBVendorProduct) + "\x00" + readerCopy.USBSerial
+				readerCopy.USBSerialVerified = readerSerialOccurrences[serialKey] == 1
+			} else {
+				readerCopy.USBSerialVerified = false
+			}
 			device := DeviceProjection{
 				ID: deviceID("reader", status.AgentID, reader.ReaderName), Kind: "reader", Mode: "remote_card",
 				AgentID: status.AgentID, ProcessGeneration: status.ProcessGeneration,
 				Condition: string(reader.IdentityState), Code: reader.IdentityDetail, Reader: &readerCopy,
-				Endpoints: readerEndpoints(status.AgentID, reader),
+				Endpoints: readerEndpoints(status.AgentID, readerCopy),
 			}
 			devices = append(devices, device)
 		}
@@ -391,6 +456,10 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 	}
 	for index := range devices {
 		for endpointIndex := range devices[index].Endpoints {
+			if devices[index].Endpoints[endpointIndex].Association == "ambiguous" &&
+				devices[index].Endpoints[endpointIndex].Code == "equipment_identity_ambiguous" {
+				continue
+			}
 			associateEndpoint(&devices[index].Endpoints[endpointIndex], devices[index].Mode,
 				occurrences, linesByCard, lineByID, projectionByLine)
 		}

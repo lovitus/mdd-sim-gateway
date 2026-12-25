@@ -116,6 +116,9 @@ type desktopLineDTO struct {
 	EgressCountry     string `json:"egress_country,omitempty"`
 	BlockedSummary    string `json:"blocked_summary,omitempty"`
 	Enabled           bool   `json:"enabled"`
+	PresenceState     string `json:"presence_state,omitempty"`
+	AgentID           string `json:"agent_id,omitempty"`
+	PreviousAgentID   string `json:"previous_agent_id,omitempty"`
 	VoWiFiReady       bool   `json:"vowifi_ready"`
 	VoWiFiSMS         bool   `json:"vowifi_sms"`
 	CellularCall      bool   `json:"cellular_call"`
@@ -4070,21 +4073,77 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 	}
 
 	// Merge Core + Local lines
+	type cardPresenceInfo struct {
+		state, agentID, previousAgentID string
+	}
+	cardPresence := make(map[string]cardPresenceInfo, len(commsSnap.Devices))
+	for _, dev := range commsSnap.Devices {
+		state := dev.PresenceState
+		if state == "" {
+			if dev.ObservedOnly {
+				state = "offline"
+			} else {
+				state = "active"
+			}
+		}
+		recordCard := func(cid string) {
+			cid = strings.TrimSpace(cid)
+			if cid == "" {
+				return
+			}
+			// Live device always takes priority over offline projection.
+			if prev, exists := cardPresence[cid]; exists && prev.state != "offline" && state == "offline" {
+				return
+			}
+			cardPresence[cid] = cardPresenceInfo{
+				state:           state,
+				agentID:         dev.AgentID,
+				previousAgentID: dev.PreviousAgentID,
+			}
+		}
+		if dev.Reader != nil && dev.Reader.CardID != "" {
+			recordCard(dev.Reader.CardID)
+		}
+		if dev.Modem != nil && dev.Modem.SIM.ICCID != "" {
+			recordCard(dev.Modem.SIM.ICCID)
+		}
+		for _, ep := range dev.Endpoints {
+			for _, cid := range ep.CardIDs {
+				recordCard(cid)
+			}
+		}
+	}
+
+	removedCards := make(map[string]struct{}, len(commsSnap.ConfirmedRemovedCards))
+	for _, cid := range commsSnap.ConfirmedRemovedCards {
+		if trimmed := strings.TrimSpace(cid); trimmed != "" {
+			removedCards[trimmed] = struct{}{}
+		}
+	}
+
 	lines := make([]desktopLineDTO, 0, len(commsSnap.Lines)+len(localVoWiFiStates))
 	for _, l := range commsSnap.Lines {
+		cid := strings.TrimSpace(l.CardID)
+		if _, removed := removedCards[cid]; removed {
+			continue
+		}
+		pres := cardPresence[cid]
 		lines = append(lines, desktopLineDTO{
-			Source:         "core",
-			LineID:         l.LineID,
-			Name:           l.Name,
-			CardID:         l.CardID,
-			MSISDN:         l.MSISDN,
-			EgressCountry:  l.EgressCountry,
-			BlockedSummary: l.BlockedSummary,
-			Enabled:        l.Enabled,
-			VoWiFiReady:    l.VoWiFiReady,
-			VoWiFiSMS:      l.VoWiFiSMS,
-			CellularCall:   l.CellularCall,
-			CellularSMS:    l.CellularSMS,
+			Source:          "core",
+			LineID:          l.LineID,
+			Name:            l.Name,
+			CardID:          l.CardID,
+			MSISDN:          l.MSISDN,
+			EgressCountry:   l.EgressCountry,
+			BlockedSummary:  l.BlockedSummary,
+			Enabled:         l.Enabled,
+			PresenceState:   pres.state,
+			AgentID:         pres.agentID,
+			PreviousAgentID: pres.previousAgentID,
+			VoWiFiReady:     l.VoWiFiReady,
+			VoWiFiSMS:       l.VoWiFiSMS,
+			CellularCall:    l.CellularCall,
+			CellularSMS:     l.CellularSMS,
 		})
 	}
 	liveReaderByName := make(map[string]localReaderStatus)

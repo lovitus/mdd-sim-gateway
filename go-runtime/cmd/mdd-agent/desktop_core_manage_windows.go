@@ -165,6 +165,33 @@ func (e *desktopCommsEngine) TriggerCoreLineVoWiFiRegister(ctx context.Context, 
 	return nil
 }
 
+func (e *desktopCommsEngine) GetCoreResourceLifecycle(ctx context.Context) (json.RawMessage, error) {
+	var raw json.RawMessage
+	if err := e.doCoreJSON(ctx, http.MethodGet, "/v1/resources/lifecycle", nil, &raw, nil); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (e *desktopCommsEngine) MutateCoreResourceLifecycle(ctx context.Context, kind, resourceID, action, label string) error {
+	kind = strings.TrimSpace(kind)
+	resourceID = strings.TrimSpace(resourceID)
+	action = strings.TrimSpace(action)
+	if kind == "" || resourceID == "" || action == "" {
+		return errors.New("kind, resource_id, and action are required")
+	}
+	body := map[string]any{"action": action}
+	if action == "set_label" {
+		body["label"] = strings.TrimSpace(label)
+	}
+	path := fmt.Sprintf("/v1/resources/%s/%s/lifecycle", url.PathEscape(kind), url.PathEscape(resourceID))
+	if err := e.doCoreJSON(ctx, http.MethodPost, path, body, nil, nil); err != nil {
+		return err
+	}
+	e.triggerDeltaRefresh()
+	return nil
+}
+
 func (e *desktopCommsEngine) RetryCoreLineExitRecovery(ctx context.Context, lineID string) error {
 	path := fmt.Sprintf("/v1/lines/%s/recovery", url.PathEscape(strings.TrimSpace(lineID)))
 	var status struct {

@@ -6,6 +6,7 @@ import { esimReaders, relatedSIMReaders, downloadView, downloadFailureLabel, rem
 import { useI18n } from '../i18n.jsx'
 import { compactReaderName, euiccActiveProfileMeta, formatMiddleEllipsis } from '../linePresentation.js'
 import { mergeReportedProfiles } from '../esimAdapter.js'
+import { mapReaderCards } from '../../goV1Adapter.js'
 import RichSelect from './RichSelect.jsx'
 
 const DOWNLOAD_STEPS = [
@@ -504,8 +505,27 @@ function isLineRunning(inst) {
 }
 
 export default function Esim({ cards, instances, refresh, subscribe, showToast }) {
-  const { t } = useI18n()
-  const readers = useMemo(() => esimReaders(cards), [cards])
+  const { t, language } = useI18n()
+  const isZh = language === 'zh'
+  const [euiccInventory, setEuiccInventory] = useState([])
+  const reloadEuiccInventory = useCallback(() => {
+    api.euiccs().then((r) => setEuiccInventory(r?.euiccs || [])).catch(() => {})
+  }, [])
+  useEffect(() => { reloadEuiccInventory() }, [reloadEuiccInventory, cards])
+  const mergedCards = useMemo(() => {
+    if (!euiccInventory.length) return cards || []
+    const base = [...(cards || [])]
+    const seenEIDs = new Set()
+    for (const c of base) {
+      if (c?.eid) seenEIDs.add(c.eid)
+      for (const s of c?.secure_elements || []) {
+        if (s?.euicc?.eid) seenEIDs.add(s.euicc.eid)
+      }
+    }
+    const extra = mapReaderCards([], euiccInventory).filter(c => c.eid && !seenEIDs.has(c.eid))
+    return extra.length ? [...base, ...extra] : base
+  }, [cards, euiccInventory])
+  const readers = useMemo(() => esimReaders(mergedCards), [mergedCards])
   const [reader, setReader] = useState(() => readers[0]?.name || '')
   const [status, setStatus] = useState(null)
   const [ses, setSes] = useState([])
@@ -819,6 +839,8 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
                 statusTone: online ? 'ready' : 'muted',
                 badges: [
                   slotTag && simAlias ? `${slotTag} ${readerLabel}` : '',
+                  c.usb_port_path || '',
+                  c.presence_state === 'migrated' && c.previous_agent_id ? (isZh ? `已迁移自 ${c.previous_agent_id}` : `Migrated from ${c.previous_agent_id}`) : '',
                   profileMeta.providerName || '',
                   eid ? `EID ${formatMiddleEllipsis(eid, 6, 4)}` : '',
                   c.agent_id || '',
@@ -849,6 +871,26 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
             <button className="btn btn-ghost" onClick={()=>setReader(current.name)}>{t('Open current connection')}</button>
           </div>)}
           {!currentLocations.length && <div>{t('No current connection for this SIM is confirmed.')}</div>}
+          {(selectedCard?.eid || ses[0]?.eid) && (
+            <div style={{ marginTop: 10 }}>
+              <button className="btn btn-ghost" disabled={!!busyOp} onClick={async () => {
+                const targetEID = selectedCard?.eid || ses[0]?.eid
+                if (!targetEID) return
+                const msg = isZh
+                  ? `确认将离线 eUICC 芯片 (${formatMiddleEllipsis(targetEID, 8, 6)}) 标记为“已确认移除”？\n芯片备注、历史快照与删除通知归档均保留，重新插入任意节点后自动恢复显示。`
+                  : `Confirm removal of offline eUICC chip (${formatMiddleEllipsis(targetEID, 8, 6)})?\nIts label, snapshot, and deletion records are preserved; re-inserting it on any Agent automatically restores it.`
+                if (!(await dialogs.confirm(msg))) return
+                try {
+                  await api.mutateResourceLifecycle('euiccs', targetEID, { action: 'confirm_remove' })
+                  showToast?.(isZh ? '已标记离线 eUICC 为确认移除并隐藏' : 'Offline eUICC marked as confirmed removed')
+                  reloadEuiccInventory()
+                  await refresh?.()
+                } catch (e) { showToast?.(`${t('Error')}: ${e.message}`) }
+              }}>
+                {isZh ? '确认移除该离线芯片' : 'Confirm removal of offline chip'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -917,7 +959,30 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
       {downloadHistory}
 
       <div className="card" style={{ padding: 16 }}>
-        <div style={{ fontWeight: 700, marginBottom: 10 }}>{t('Chip')}</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ fontWeight: 700 }}>{t('Chip')}{ses[0]?.chipLabel ? ` · ${ses[0].chipLabel}` : ''}</div>
+            {ses[0]?.presenceState === 'migrated' && ses[0]?.previousAgentId && (
+              <span className="u-badge cap-starting">{isZh ? `已迁移自 ${ses[0].previousAgentId}` : `Migrated from ${ses[0].previousAgentId}`}</span>
+            )}
+          </div>
+          {ses[0]?.eid && (
+            <button className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} disabled={!!busyOp} onClick={async () => {
+              const targetEID = ses[0].eid
+              const next = await dialogs.prompt(isZh ? '设置该 eUICC 芯片的持久备注名称（跨主机拔插保留）：' : 'Set a durable nickname for this eUICC chip (preserved across hosts):', ses[0].chipLabel || '')
+              if (next === null) return
+              try {
+                await api.mutateResourceLifecycle('euiccs', targetEID, { action: 'set_label', label: next.trim() })
+                setSes(prev => prev.map(item => item.eid === targetEID ? { ...item, chipLabel: next.trim() } : item))
+                showToast?.(isZh ? '已保存 eUICC 芯片备注' : 'Saved eUICC chip label')
+                reloadEuiccInventory()
+                await refresh?.()
+              } catch (e) { showToast?.(`${t('Error')}: ${e.message}`) }
+            }}>
+              {isZh ? '备注芯片' : 'Label chip'}
+            </button>
+          )}
+        </div>
         {!hasEuicc ? (
           <div style={{ color: 'var(--text-mute)', fontSize: 13, lineHeight: 1.5 }}>
             {status && !status.available

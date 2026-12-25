@@ -36,6 +36,9 @@ func (s *Service) SetMutationGuard(guard func(context.Context, agentlink.Connect
 // Called after update admission closes. A retained cleanup may own only a
 // Provider lease, so checking Agent host maintenance alone is insufficient.
 func (s *Service) UpdateBusy() error {
+	if s.activeOps.Load() > 0 {
+		return profileUnavailable("euicc_operation_active")
+	}
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
 	if len(s.pendingMutations) != 0 {

@@ -128,13 +128,24 @@ export function downloadFailureLabel(code, t = value => value) {
 
 export function readerEuiccs(entries, key) {
   const [agent, reader] = JSON.parse(key)
-  if (!agent || !reader) throw new Error('euicc_reader_identity_required')
-  return entries.filter(entry => entry.agent_id === agent && entry.reader_name === reader)
+  if (!agent && !reader) throw new Error('euicc_reader_identity_required')
+  const exact = entries.filter(entry => entry.agent_id === agent && entry.reader_name === reader)
+  if (exact.length) return exact
+  if (typeof reader === 'string' && reader.startsWith('euicc:')) {
+    const targetEID = reader.slice('euicc:'.length)
+    return entries.filter(entry => entry.euicc?.eid === targetEID)
+  }
+  return exact
 }
 
 export function secureElementView(entry) {
   const euicc = entry.euicc
   return { id:euicc.eid, eid:euicc.eid, label:entry.slot_label || entry.slot_id,
+    chipLabel: entry.chip_label || '',
+    presenceState: entry.presence_state || (entry.observed_only ? 'offline' : 'active'),
+    previousAgentId: entry.previous_agent_id || '',
+    usbPortPath: entry.usb_port_path || '',
+    observedOnly: entry.observed_only === true,
     defaultDpAddress:euicc.info?.addresses_available ? euicc.info.default_smdp_address || '' : undefined,
     freeSpace:euicc.info?.memory_available ? euicc.info.free_nvm_bytes : undefined,
     capabilities:euicc, download:euicc.download,

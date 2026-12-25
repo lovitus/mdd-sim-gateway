@@ -145,7 +145,14 @@ public final class LineStatusView extends LinearLayout {
         phone.setTextColor(ThemeTokens.isDark(ctx)
             ?(value.isEmpty()?ThemeTokens.neutral(ctx):0xffa4d4cf)
             :(value.isEmpty()?0xff7b8a94:0xff244558));
-        iccid.setText(card.isEmpty()?ctx.getString(R.string.iccid_missing):UiLabels.middleIccid(card));
+        String iccidText=card.isEmpty()?ctx.getString(R.string.iccid_missing):UiLabels.middleIccid(card);
+        if("migrated".equals(line.optString("presence_state").trim())){
+            String prevAgent=line.optString("previous_agent_id").trim();
+            if(!prevAgent.isEmpty()){
+                iccidText=iccidText+" · "+ctx.getString(R.string.migrated_from_agent,prevAgent);
+            }
+        }
+        iccid.setText(iccidText);
         int wifiState=UiLabels.routeState(line,"vowifi",sms,online);
         int cellState=UiLabels.routeState(line,"cellular",sms,online);
         if(cellState!=R.string.route_ready&&cellState!=R.string.route_offline&&UiLabels.isCellularNotApplicable(line)){

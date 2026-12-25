@@ -22,11 +22,25 @@ final class ReaderHub implements AutoCloseable {
         final UsbDevice device;
         final String readerKey;
         final String name;
+        final String usbPortPath;
+        final String usbVendorProduct;
+        final String usbSerial;
+        final boolean usbSerialVerified;
 
         UsbDeviceDescriptor(UsbDevice device, String readerKey, String name) {
+            this(device, readerKey, name, "", "", "", false);
+        }
+
+        UsbDeviceDescriptor(UsbDevice device, String readerKey, String name,
+                            String usbPortPath, String usbVendorProduct,
+                            String usbSerial, boolean usbSerialVerified) {
             this.device = device;
             this.readerKey = readerKey;
             this.name = name;
+            this.usbPortPath = usbPortPath == null ? "" : usbPortPath;
+            this.usbVendorProduct = usbVendorProduct == null ? "" : usbVendorProduct;
+            this.usbSerial = usbSerial == null ? "" : usbSerial;
+            this.usbSerialVerified = usbSerialVerified;
         }
     }
 
@@ -111,7 +125,9 @@ final class ReaderHub implements AutoCloseable {
     synchronized Map<String,UiText> usbFailures(){return new HashMap<>(usbFailures);}
     private final LinkedHashMap<String,Receipt> receipts=new LinkedHashMap<>();
     private static final class Entry{
-        volatile String name,generation=Json.id(),id="",readerKey="";volatile JSONObject sim;final SimProtocol.Card card;
+        volatile String name,generation=Json.id(),id="",readerKey="",usbPortPath="",usbVendorProduct="",usbSerial="";
+        volatile boolean usbSerialVerified;
+        volatile JSONObject sim;final SimProtocol.Card card;
         final java.util.concurrent.atomic.AtomicLong insertionSource;
         volatile boolean valid=true;volatile long insertion;long metadataNext;int metadataAttempts;
         Entry(String name,SimProtocol.Card card){
@@ -129,15 +145,22 @@ final class ReaderHub implements AutoCloseable {
         return new UsbPort(){
             @Override public List<UsbDeviceDescriptor> listPermittedCcidDevices(){
                 if(usb==null)return Collections.emptyList();
-                List<UsbDeviceDescriptor> out=new ArrayList<>();
+                List<UsbDevice> allCcid=new ArrayList<>();
                 for(UsbDevice d:usb.getDeviceList().values()){
-                    if(!usb.hasPermission(d))continue;
                     boolean ccid=false;
                     for(int i=0;i<d.getInterfaceCount();i++)ccid|=d.getInterface(i).getInterfaceClass()==11;
-                    if(!ccid)continue;
-                    String stableKey=UsbPreferences.resolveReaderKey(usb,d);
+                    if(ccid)allCcid.add(d);
+                }
+                List<UsbDeviceDescriptor> out=new ArrayList<>();
+                for(UsbDevice d:allCcid){
+                    if(!usb.hasPermission(d))continue;
+                    String stableKey=UsbPreferences.resolveRuntimeReaderKey(usb,d,allCcid);
+                    String portPath=UsbPreferences.extractUsbPortPath(d);
+                    String vp=UsbPreferences.extractVendorProduct(d);
+                    String rawSerial=UsbPreferences.extractRawSerial(usb,d);
+                    boolean serialVerified=UsbPreferences.isPlausibleHardwareSerial(rawSerial)&&!stableKey.contains("@usb:");
                     String name="USB-"+d.getVendorId()+"-"+d.getProductId()+"-"+d.getDeviceId()+"-slot0";
-                    out.add(new UsbDeviceDescriptor(d,stableKey,name));
+                    out.add(new UsbDeviceDescriptor(d,stableKey,name,portPath,vp,rawSerial,serialVerified));
                 }
                 return out;
             }
@@ -235,7 +258,7 @@ final class ReaderHub implements AutoCloseable {
                         openedCard=usbPort.openCard(d);
                         ins=usbPort.insertionGeneration(openedCard);
                     }
-                    e=new Entry(name,openedCard);e.readerKey=stableKey;entries.put(name,e);discover(e);e.insertion=ins;
+                    e=new Entry(name,openedCard);e.readerKey=stableKey;e.usbPortPath=d.usbPortPath;e.usbVendorProduct=d.usbVendorProduct;e.usbSerial=d.usbSerial;e.usbSerialVerified=d.usbSerialVerified;entries.put(name,e);discover(e);e.insertion=ins;
                 }
                 if(e!=null)recovery.healthy(android.os.SystemClock.elapsedRealtime());
             }catch(Exception failure){remove(name);
@@ -271,7 +294,7 @@ final class ReaderHub implements AutoCloseable {
                             restored=new Entry(name,card);
                             ins=usbPort.insertionGeneration(card);
                         }
-                        restored.readerKey=stableKey;entries.put(name,restored);
+                        restored.readerKey=stableKey;restored.usbPortPath=d.usbPortPath;restored.usbVendorProduct=d.usbVendorProduct;restored.usbSerial=d.usbSerial;restored.usbSerialVerified=d.usbSerialVerified;entries.put(name,restored);
                         discover(restored);restored.insertion=ins;
                         recovery.resetResult=0;recovery.resetStage="";recovery.healthy(android.os.SystemClock.elapsedRealtime());
                         android.util.Log.i("MDDUSB","USB port recovery result=0 stage=identified");
@@ -323,9 +346,20 @@ final class ReaderHub implements AutoCloseable {
     }
     private void invalidate(Entry e){if(e.valid){e.valid=false;topologyRevision++;}}
     private void remove(String n){Entry e=entries.remove(n);if(e!=null){invalidate(e);e.card.close();}}
+    private static JSONObject readerFactJson(Entry e, JSONObject sim) {
+        JSONObject obj = Json.obj("reader_name", e.name, "card_present", true,
+            "session_generation", e.generation, "card_id", e.id, "identity_state", "identified", "sim", sim);
+        try {
+            if (e.usbPortPath != null && !e.usbPortPath.isEmpty()) obj.put("usb_port_path", e.usbPortPath);
+            if (e.usbVendorProduct != null && !e.usbVendorProduct.isEmpty()) obj.put("usb_vendor_product", e.usbVendorProduct);
+            if (e.usbSerial != null && !e.usbSerial.isEmpty()) obj.put("usb_serial", e.usbSerial);
+        } catch (JSONException ignored) {}
+        return obj;
+    }
+
     synchronized JSONObject topology(){JSONArray readers=new JSONArray();for(Entry e:entries.values()){
         if(!e.valid||e.insertionSource.get()!=e.insertion)continue;
-        readers.put(Json.obj("reader_name",e.name,"card_present",true,"session_generation",e.generation,"card_id",e.id,"identity_state","identified","sim",e.sim));}
+        readers.put(readerFactJson(e, e.sim));}
         return Json.obj("reader_condition","ready","readers",readers,"modem_condition","disabled");
     }
     // Cache publication must not wait for card I/O, or resurrect an identity
@@ -436,8 +470,7 @@ final class ReaderHub implements AutoCloseable {
             check.run();
             JSONObject sim=observed.getJSONObject("sim");
             entry.sim=sim;topologyRevision++;
-            result.put("reader",Json.obj("reader_name",entry.name,"card_present",true,"session_generation",entry.generation,
-                "card_id",entry.id,"identity_state","identified","sim",sim));
+            result.put("reader",readerFactJson(entry, sim));
             result.put("state","applied");result.remove("error_code");return result;
         }catch(ReadbackFailure failure){return Json.obj("scope",q.optString("scope"),"operation_id",q.optString("operation_id"),
             "process_generation",q.optString("process_generation"),"reader_name",q.optString("reader_name"),

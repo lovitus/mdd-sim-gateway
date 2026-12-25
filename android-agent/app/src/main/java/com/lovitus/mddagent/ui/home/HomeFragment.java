@@ -825,26 +825,38 @@ public final class HomeFragment extends Fragment {
 
             if (offlineLinesExpanded) {
                 for (JSONObject line : offlineDetachedLines) {
-                    addRemoteSimChip(c, line, getString(R.string.route_offline), StatusBadgeView.Tone.NEUTRAL);
+                    addRemoteSimChip(c, line, getString(R.string.route_offline), StatusBadgeView.Tone.NEUTRAL, true);
                 }
             }
         }
     }
 
     private void addRemoteSimChip(Context c, JSONObject line, String badgeText, StatusBadgeView.Tone tone) {
+        addRemoteSimChip(c, line, badgeText, tone, false);
+    }
+
+    private void addRemoteSimChip(Context c, JSONObject line, String badgeText, StatusBadgeView.Tone tone, boolean offlineRemovable) {
         SimChipView chip = new SimChipView(c);
         String name = line.optString("name", line.optString("id"));
         if (name.isEmpty()) name = line.optString("id");
         String num = line.optString("number").trim();
         String card = line.optString("card_id").trim();
-        chip.bind(
-            name,
-            (num.isEmpty() ? getString(R.string.number_unavailable) : num)
-                + (card.isEmpty() ? "" : " · " + UiLabels.middleIccid(card)),
-            badgeText,
-            tone
-        );
-        chip.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_CALLS));
+        StringBuilder subtitle = new StringBuilder();
+        subtitle.append(num.isEmpty() ? getString(R.string.number_unavailable) : num);
+        if (!card.isEmpty()) subtitle.append(" · ").append(UiLabels.middleIccid(card));
+        if ("migrated".equals(line.optString("presence_state").trim())) {
+            String prevAgent = line.optString("previous_agent_id").trim();
+            if (!prevAgent.isEmpty()) {
+                subtitle.append(" · ").append(getString(R.string.migrated_from_agent, prevAgent));
+            }
+        }
+        chip.bind(name, subtitle.toString(), badgeText, tone);
+        final String displayName = name;
+        if (offlineRemovable && !card.isEmpty()) {
+            chip.setOnClickListener(v -> bridge.confirmRemoveRemoteCard(card, displayName));
+        } else {
+            chip.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_CALLS));
+        }
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
         clp.bottomMargin = ThemeTokens.dp(c, 6);
         quickSimRows.addView(chip, clp);
@@ -906,6 +918,8 @@ public final class HomeFragment extends Fragment {
         h = fnvMixString(h, line.optString("name"));
         h = fnvMixString(h, line.optString("number"));
         h = fnvMixString(h, line.optString("card_id"));
+        h = fnvMixString(h, line.optString("presence_state"));
+        h = fnvMixString(h, line.optString("previous_agent_id"));
         h = fnvMixLong(h, UiLabels.routeState(line, "vowifi", false, online));
         h = fnvMixLong(h, UiLabels.routeState(line, "cellular", false, online));
         h = fnvMixLong(h, UiLabels.routeState(line, "vowifi", true, online));
