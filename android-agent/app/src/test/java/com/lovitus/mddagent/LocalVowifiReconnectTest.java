@@ -3271,4 +3271,188 @@ public class LocalVowifiReconnectTest {
         assertEquals("2001:db8::b", simBState.localIp);
         assertTrue(simBCardApduCalls.get() >= 2);
     }
+
+    @Test
+    public void reconnectSurvivesInsertionDriftErrorRecoveryTransientAttachAndUnexpectedStop() throws Exception {
+        final AtomicLong currentInsGen = new AtomicLong(2L);
+        final AtomicBoolean failNextResetOpen = new AtomicBoolean(false);
+        final AtomicBoolean failNextSimReadWithUsbTimeout = new AtomicBoolean(false);
+        final AtomicInteger resetOpenCalls = new AtomicInteger(0);
+
+        final UsbReaderArbiter.CardTransport initialTransport = new UsbReaderArbiter.CardTransport() {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            @Override public byte[] transmit(byte[] command) throws Exception {
+                if (failNextSimReadWithUsbTimeout.getAndSet(false)) {
+                    throw new UsbCard.WriteFailure(0x62, -110, 2000L);
+                }
+                return new byte[]{(byte) 0x90, 0x00};
+            }
+            @Override public void select(String application) {}
+            @Override public byte[] getAtr() { return new byte[]{0x3B, 0x10}; }
+            @Override public long getInsertionGeneration() { return currentInsGen.get(); }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void status() {}
+            @Override public void close() { closed.set(true); }
+        };
+
+        final AtomicLong resetTransportInsGen = new AtomicLong(1L);
+        final UsbReaderArbiter.CardTransport resetTransport = new UsbReaderArbiter.CardTransport() {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            @Override public byte[] transmit(byte[] command) {
+                return new byte[]{(byte) 0x90, 0x00};
+            }
+            @Override public void select(String application) {}
+            @Override public byte[] getAtr() { return new byte[]{0x3B, 0x11}; }
+            @Override public long getInsertionGeneration() { return resetTransportInsGen.get(); }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void status() {}
+            @Override public void close() { closed.set(true); }
+        };
+
+        ProgrammableBridge bridge = new ProgrammableBridge();
+        bridge.exerciseApduOnSimRead.set(true);
+        bridge.exerciseApduOnRegister.set(true);
+
+        UsbReaderArbiter arbiter = new UsbReaderArbiter((key, reset) -> {
+            if (reset) {
+                resetOpenCalls.incrementAndGet();
+                if (failNextResetOpen.getAndSet(false)) {
+                    throw new IOException("Transient USB reset timeout");
+                }
+                return resetTransport;
+            }
+            return initialTransport;
+        }, null, null);
+        arbiter.onAttached(READER, "EMV Smartcard Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+
+        JSONObject reg200 = ProgrammableBridge.registeredResponse("2001:db8::21");
+        reg200.getJSONObject("status").getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextRegisterResponse.set(reg200);
+        JSONObject statusOk = ProgrammableBridge.registeredStatus("2001:db8::21");
+        statusOk.getJSONObject("health").put("ims_status_code", 200);
+        bridge.nextStatusResponse.set(statusOk);
+
+        DeterministicScheduler scheduler = new DeterministicScheduler();
+        LocalVowifiController ctrl = new LocalVowifiController(
+            null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler);
+
+        // 1. Register SIM A when CCID reader insertionGen is 2 (e.g., post power-up 0x50 0x03).
+        ctrl.register(READER, null);
+        assertEquals(LocalVowifiController.RegistrationState.REGISTERED, ctrl.state().registrationState);
+        assertEquals(2L, ctrl.state().sessionInsertionGen);
+
+        // Put arbiter into ERROR_RECOVERY while old runtimeHandle (>0, sessionInsertionGen=2) is still held,
+        // then trigger DPD drop on health poll so scheduled retry recovers ERROR_RECOVERY -> fresh UsbCard (insGen=1 != 2).
+        // attemptRegister() MUST NOT self-destruct into STOPPED when reading SIM identity!
+        failNextResetOpen.set(true);
+        assertThrows(IOException.class, () -> arbiter.recoverLocalTransport(READER));
+        assertEquals(UsbReaderArbiter.ReaderState.ERROR_RECOVERY, arbiter.snapshot(READER).state);
+
+        bridge.nextStatusResponse.set(Json.obj(
+            "state", "failed",
+            "code", "dpd_timeout",
+            "failed_layer", "tunnel",
+            "failure_detail", "SWu DPD timeout",
+            "tunnel_ready", false,
+            "ims_registered", false,
+            "voice_available", false,
+            "messaging_available", false,
+            "health", Json.obj("dpd_dead", true, "ims_registered", false, "ims_status_code", 200)
+        ));
+        ctrl.refreshStatus();
+        assertEquals(LocalVowifiController.RegistrationState.FAILED, ctrl.state().registrationState);
+        assertTrue(ctrl.state().reconnecting);
+
+        bridge.nextStatusResponse.set(statusOk);
+        scheduler.advanceBy(25_000L);
+        LocalVowifiController.State afterErrRec = ctrl.state();
+        assertEquals("Recovering ERROR_RECOVERY with different fresh insertionGen must NOT self-destruct into STOPPED",
+            LocalVowifiController.RegistrationState.REGISTERED, afterErrRec.registrationState);
+        assertTrue(afterErrRec.imsRegistered);
+        assertEquals(1L, afterErrRec.sessionInsertionGen);
+        scheduler.advanceBy(LocalVowifiController.STABLE_WINDOW_MS);
+
+        // 2. Mid-session CCID interrupt event bumps insertionGen (1 -> 3) on the EXACT SAME SIM A,
+        //    followed by a tunnel drop. Scheduled retry must re-verify CARD_UK and recover to REGISTERED!
+        resetTransportInsGen.set(3L);
+        bridge.events.onEvent(Json.obj(
+            "kind", "registration_state",
+            "state", "failed",
+            "code", "tunnel_fault",
+            "detail", "SWu tunnel dropped after CCID slot event"
+        ).toString());
+        assertEquals(LocalVowifiController.RegistrationState.FAILED, ctrl.state().registrationState);
+
+        scheduler.advanceBy(5_000L);
+        LocalVowifiController.State afterDrift = ctrl.state();
+        assertEquals("Same-SIM insertionGen drift during retry must re-verify ICCID and recover to REGISTERED",
+            LocalVowifiController.RegistrationState.REGISTERED, afterDrift.registrationState);
+        assertTrue(afterDrift.imsRegistered);
+        assertEquals(3L, afterDrift.sessionInsertionGen);
+        scheduler.advanceBy(LocalVowifiController.STABLE_WINDOW_MS);
+
+        // 3. Unexpected "stopped" status poll while desiredRegistered == true must arm reconnect and recover!
+        bridge.nextStatusResponse.set(Json.obj(
+            "state", "stopped",
+            "code", "stopped",
+            "tunnel_ready", false,
+            "ims_registered", false,
+            "voice_available", false,
+            "messaging_available", false
+        ));
+        ctrl.refreshStatus();
+        LocalVowifiController.State afterUnexpectedStop = ctrl.state();
+        assertEquals("Unexpected runtime stop while desiredRegistered must transition to FAILED with retry armed",
+            LocalVowifiController.RegistrationState.FAILED, afterUnexpectedStop.registrationState);
+        assertTrue("Unexpected runtime stop must schedule backoff retry",
+            afterUnexpectedStop.reconnecting && afterUnexpectedStop.nextRetryAtMs > 0L);
+        bridge.nextStatusResponse.set(statusOk);
+        scheduler.advanceBy(5_000L);
+        assertEquals(LocalVowifiController.RegistrationState.REGISTERED, ctrl.state().registrationState);
+        scheduler.advanceBy(LocalVowifiController.STABLE_WINDOW_MS);
+
+        // 4. Mid-session insertionGen drift (3 -> 4) with a SWAPPED SIM B must fail closed with sim_identity_mismatch
+        //    and ZERO vowifiRegister dispatch to SIM B!
+        resetTransportInsGen.set(4L);
+        bridge.nextSimIccid.set(CARD_FR);
+        bridge.events.onEvent(Json.obj(
+            "kind", "registration_state",
+            "state", "failed",
+            "code", "tunnel_fault",
+            "detail", "SWu tunnel dropped after SIM swap"
+        ).toString());
+        int regsBeforeSwap = bridge.registerCalls.get();
+        scheduler.advanceBy(5_000L);
+        LocalVowifiController.State afterSwap = ctrl.state();
+        assertEquals(LocalVowifiController.RegistrationState.FAILED, afterSwap.registrationState);
+        assertEquals("sim_identity_mismatch", afterSwap.statusCode);
+        assertFalse(afterSwap.desiredRegistered);
+        assertFalse(afterSwap.reconnecting);
+        assertEquals("Swapped SIM B must NEVER trigger vowifiRegister", regsBeforeSwap, bridge.registerCalls.get());
+
+        // 5. onLocalReaderAvailable with autoRegisterOnLocal=true hitting a transient USB -110 SIM read timeout
+        //    must arm backoff retry and self-heal instead of stranding in STOPPED!
+        bridge.nextSimIccid.set(CARD_UK);
+        UsbReaderArbiter arbiter2 = new UsbReaderArbiter((key, reset) -> reset ? resetTransport : initialTransport, null, null);
+        arbiter2.onAttached(READER, "EMV Smartcard Reader", true, UsbReaderArbiter.OwnerMode.LOCAL_OWNED);
+        LocalVowifiController ctrl2 = new LocalVowifiController(
+            null, arbiter2, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler);
+        LocalVowifiController.Overrides curOv = ctrl2.getOverrides();
+        ctrl2.saveOverridesChecked(new LocalVowifiController.Overrides(
+            curOv.epdgAddress, curOv.pcscf, curOv.imsApn, curOv.pani, curOv.codec,
+            true, curOv.idrMode, curOv.pdnFamily, curOv.sipNetwork, curOv.userAgent,
+            curOv.userEqualsPhone, curOv.presetId
+        ));
+        failNextSimReadWithUsbTimeout.set(true);
+        ctrl2.onLocalReaderAvailable(READER);
+        LocalVowifiController.State afterTransientAttachErr = ctrl2.state();
+        assertEquals("Transient SIM read timeout on onLocalReaderAvailable must transition to FAILED with retry armed",
+            LocalVowifiController.RegistrationState.FAILED, afterTransientAttachErr.registrationState);
+        assertTrue("Transient SIM read timeout on onLocalReaderAvailable must schedule backoff retry",
+            afterTransientAttachErr.reconnecting && afterTransientAttachErr.nextRetryAtMs > 0L);
+
+        scheduler.advanceBy(5_000L);
+        assertEquals("Armed retry after transient onLocalReaderAvailable failure must register cleanly",
+            LocalVowifiController.RegistrationState.REGISTERED, ctrl2.state().registrationState);
+    }
 }

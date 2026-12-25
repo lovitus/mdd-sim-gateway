@@ -3251,3 +3251,42 @@ func TestGuiWindowsCommsESIMDeleteRetainsNotificationArchive(t *testing.T) {
 		t.Fatalf("archived delete notification missing ESIM_FINAL retention or payload/hash: %+v", archived[0])
 	}
 }
+
+func TestGuiWindowsFormatMediaStartErrorPreservesNonTimeoutHandshakeFailure(t *testing.T) {
+	// 1. Pre-ready WebSocket/handshake failure with zero audio callbacks MUST NOT
+	//    be misclassified as a local audio device callback or silent microphone failure.
+	handshakeErr := errors.New("media WSS rejected handshake: HTTP 403")
+	gotHandshake := formatMediaStartError(handshakeErr, desktopmedia.AudioStats{})
+	if strings.Contains(gotHandshake.Error(), "未产生采集/播放回调") || strings.Contains(gotHandshake.Error(), "未检测到麦克风有效输入信号") {
+		t.Fatalf("handshake failure misclassified as audio timeout: %v", gotHandshake)
+	}
+	if !errors.Is(gotHandshake, handshakeErr) {
+		t.Fatalf("handshake failure did not preserve wrapped cause: %v", gotHandshake)
+	}
+
+	// 2. Context cancellation with callbacks started but zero uplink signal MUST NOT
+	//    be misclassified as a silent microphone.
+	gotCancel := formatMediaStartError(context.Canceled, desktopmedia.AudioStats{
+		CaptureCallbacks:  4,
+		PlaybackCallbacks: 4,
+	})
+	if strings.Contains(gotCancel.Error(), "未检测到麦克风有效输入信号") || !errors.Is(gotCancel, context.Canceled) {
+		t.Fatalf("context cancellation misclassified: %v", gotCancel)
+	}
+
+	// 3. ReadyTimeout with zero callbacks reports missing audio callbacks.
+	timeoutNoCB := formatMediaStartError(fmt.Errorf("%w (capture=0 playback=0)", desktopmedia.ErrReadyTimeout), desktopmedia.AudioStats{})
+	if !strings.Contains(timeoutNoCB.Error(), "未产生采集/播放回调") || !errors.Is(timeoutNoCB, desktopmedia.ErrReadyTimeout) {
+		t.Fatalf("zero-callback timeout not classified: %v", timeoutNoCB)
+	}
+
+	// 4. ReadyTimeout with callbacks present but zero uplink signal reports silent mic & peak.
+	timeoutSilent := formatMediaStartError(fmt.Errorf("%w (capture=20 playback=20 uplink_signal=0 input_peak=3)", desktopmedia.ErrReadyTimeout), desktopmedia.AudioStats{
+		CaptureCallbacks:  20,
+		PlaybackCallbacks: 20,
+		InputPeak:         3,
+	})
+	if !strings.Contains(timeoutSilent.Error(), "未检测到麦克风有效输入信号，峰值 3") || !errors.Is(timeoutSilent, desktopmedia.ErrReadyTimeout) {
+		t.Fatalf("silent-mic timeout not classified: %v", timeoutSilent)
+	}
+}

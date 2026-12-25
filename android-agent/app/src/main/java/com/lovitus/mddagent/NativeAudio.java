@@ -328,7 +328,7 @@ final class NativeAudio implements AutoCloseable {
             int sample = (short) ((frame[i] & 255) | (frame[i + 1] << 8));
             int amplitude = Math.abs(sample);
             maximum = Math.max(maximum, amplitude);
-            if (amplitude > 128) signalSamples++;
+            if (amplitude > 8) signalSamples++;
         }
         peak.accumulateAndGet(maximum, Math::max);
         return signalSamples >= 8;

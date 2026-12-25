@@ -678,3 +678,126 @@ func TestClientUplinkZeroAllocAndNoSlotOverwriteUnderBackpressure(t *testing.T) 
 		}
 	}
 }
+
+func TestClientReadyTimeoutReportsSilentMicrophoneDiagnostic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+		if err != nil {
+			return
+		}
+		defer sock.CloseNow()
+		ctx := r.Context()
+		kind, payload, err := sock.Read(ctx)
+		if err != nil || kind != websocket.MessageText {
+			return
+		}
+		var hello map[string]any
+		if json.Unmarshal(payload, &hello) != nil {
+			return
+		}
+		_ = writeTestJSON(ctx, sock, map[string]any{
+			"type": "browser.media.claimed", "version": 1, "challenge": "chal-silent",
+			"resume_ticket": "resume-silent", "connection_epoch": 1,
+		})
+		_ = writeTestJSON(ctx, sock, map[string]any{
+			"type": "browser.media.started", "version": 1, "purpose": "canary",
+		})
+		for {
+			kind, data, err := sock.Read(ctx)
+			if err != nil {
+				return
+			}
+			if kind == websocket.MessageBinary {
+				_ = sock.Write(ctx, websocket.MessageBinary, data)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	dev := newFakeAudioDevice()
+	client, err := NewClient(Config{
+		BaseURL:          srv.URL,
+		WSPath:           "/api/cellular-browser-media/sess-silent/ws",
+		SessionID:        "sess-silent",
+		Ticket:           "ticket-silent",
+		Device:           dev,
+		EvidenceInterval: 40 * time.Millisecond,
+		ReadyTimeout:     180 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	stopCapture := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		zeros := make([]byte, FrameBytes)
+		for {
+			select {
+			case <-stopCapture:
+				return
+			case <-ticker.C:
+				dev.pushCapture(zeros)
+			}
+		}
+	}()
+	defer close(stopCapture)
+
+	err = client.Start(context.Background())
+	if err == nil {
+		t.Fatal("expected ready timeout when only silent zero frames are captured")
+	}
+	if !errors.Is(err, ErrReadyTimeout) {
+		t.Fatalf("expected ErrReadyTimeout, got: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "no bidirectional audio evidence before ready timeout") {
+		t.Fatalf("unexpected timeout error: %q", msg)
+	}
+	if !strings.Contains(msg, "uplink_signal=0") || !strings.Contains(msg, "input_peak=0") {
+		t.Fatalf("ready timeout error lacks silent-microphone telemetry: %q", msg)
+	}
+}
+
+type noCallbackAudioDevice struct{}
+
+func (noCallbackAudioDevice) Start(func([]byte), func([]byte) int) error { return nil }
+func (noCallbackAudioDevice) Stop() error                                { return nil }
+func (noCallbackAudioDevice) Close() error                               { return nil }
+
+func TestClientPreReadyHandshakeFailureDoesNotMatchErrReadyTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		BaseURL:      srv.URL,
+		WSPath:       "/api/cellular-browser-media/sess-reject/ws",
+		SessionID:    "sess-reject",
+		Ticket:       "ticket-reject",
+		Device:       noCallbackAudioDevice{},
+		ReadyTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	err = client.Start(context.Background())
+	if err == nil {
+		t.Fatal("expected handshake failure error")
+	}
+	if errors.Is(err, ErrReadyTimeout) {
+		t.Fatalf("pre-ready handshake rejection must not match ErrReadyTimeout: %v", err)
+	}
+	if !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected HTTP 403 handshake failure, got: %v", err)
+	}
+	stats := client.Stats()
+	if stats.CaptureCallbacks != 0 || stats.PlaybackCallbacks != 0 {
+		t.Fatalf("expected zero callbacks on noCallbackAudioDevice, got %+v", stats)
+	}
+}

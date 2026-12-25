@@ -678,8 +678,10 @@ public final class AgentService extends Service {
         UsbReaderArbiter current=arbiter;
         if(current==null)return true;
         for(UsbReaderArbiter.ReaderSnapshot snap:current.snapshots()){
-            if(snap.attached&&(snap.state==UsbReaderArbiter.ReaderState.LOCAL_OWNED
-                    ||snap.state==UsbReaderArbiter.ReaderState.ACQUIRING_USB))return true;
+            if(snap.attached&&(snap.isLocalOwnedOrRecoverable()
+                    ||snap.state==UsbReaderArbiter.ReaderState.ACQUIRING_USB
+                    ||(snap.state==UsbReaderArbiter.ReaderState.SWITCHING
+                        &&snap.intendedOwnerMode!=UsbReaderArbiter.OwnerMode.REMOTE_SHARED)))return true;
         }
         if(!initialUsbSyncCompleted.get()){
             return hasPermittedAttachedCcidForLocal();
@@ -1440,12 +1442,14 @@ public final class AgentService extends Service {
             localPart=simTag.isEmpty()?"Local VoWiFi Ready":("Local VoWiFi Ready · "+simTag);
             localTitle="Local VoWiFi Ready";
             localStateKey="reg|"+simTag+"|"+(localState.localIp==null?"":localState.localIp);
-        }else if(localState!=null&&localState.desiredRegistered&&(localState.reconnecting||localState.reconnectAttempt>0)){
+        }else if(localState!=null&&localState.desiredRegistered
+                &&(localState.reconnecting
+                    ||(localState.registrationState==LocalVowifiController.RegistrationState.REGISTERING&&localState.reconnectAttempt>0))){
             int attempt=Math.max(1,localState.reconnectAttempt);
             localPart="Local VoWiFi Reconnecting (#"+attempt+")";
             localTitle="Local VoWiFi Reconnecting";
             localStateKey="recon|"+attempt;
-        }else if(localState!=null&&(localState.registrationState==LocalVowifiController.RegistrationState.REGISTERING||localState.desiredRegistered)){
+        }else if(localState!=null&&localState.registrationState==LocalVowifiController.RegistrationState.REGISTERING){
             localPart="Local VoWiFi Registering";
             localTitle="Local VoWiFi Registering";
             localStateKey="registering";

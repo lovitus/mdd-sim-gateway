@@ -568,12 +568,19 @@ func (session *Session) status() map[string]any {
 	}
 }
 
+// hasSignal rejects all-zero digital silence and low-level (<= 8 LSB) idle
+// codec quantization dither while accepting real un-boosted physical microphone
+// ambient floor in a quiet room (e.g. raw Windows WASAPI HDA capture without
+// WebRTC software AGC).
 func hasSignal(frame []byte) bool {
-	const minimumSamples = 8
+	const (
+		minimumSamples   = 8
+		minimumAmplitude = 8
+	)
 	count := 0
 	for index := 0; index+1 < len(frame); index += 2 {
 		value := int16(binary.LittleEndian.Uint16(frame[index:]))
-		if value > 128 || value < -128 {
+		if value > minimumAmplitude || value < -minimumAmplitude {
 			count++
 			if count >= minimumSamples {
 				return true

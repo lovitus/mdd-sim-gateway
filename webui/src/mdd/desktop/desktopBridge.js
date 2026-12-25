@@ -34,6 +34,42 @@ export function extractVerificationCode(body) {
   return ''
 }
 
+// Resolves the appropriate call transport ('vowifi' | 'cellular') for the
+// selected desktop softphone line. Automatically aligns single-transport Core
+// lines (such as a 4G-only EC20 cellular modem) instead of leaving stale mode
+// selections that would trigger wrong-transport dial attempts.
+export function resolveDesktopCallMode(selectedLine, currentMode = 'vowifi') {
+  const normalized = currentMode === 'cellular' ? 'cellular' : 'vowifi'
+  if (!selectedLine || selectedLine.source === 'local') {
+    return 'vowifi'
+  }
+  const hasVoWiFi = Boolean(selectedLine.vowifi_ready)
+  const hasCellular = Boolean(selectedLine.cellular_call)
+  if (hasCellular && !hasVoWiFi) {
+    return 'cellular'
+  }
+  if (hasVoWiFi && !hasCellular) {
+    return 'vowifi'
+  }
+  return normalized
+}
+
+// Finds the exact softphone line for a call-history backfill button without
+// crossing the Core vs local namespace boundary (since Core line IDs may share
+// a "local:" prefix with local VoWiFi lines).
+export function findDesktopCallBackfillLine(historyItem, lines = []) {
+  if (!historyItem || !historyItem.line_id || !Array.isArray(lines)) {
+    return null
+  }
+  const targetID = String(historyItem.line_id)
+  const source = String(historyItem.source || '').trim().toLowerCase()
+  if (source === 'core' || source === 'local') {
+    return lines.find(l => l && l.source === source && String(l.line_id) === targetID) || null
+  }
+  const matches = lines.filter(l => l && String(l.line_id) === targetID)
+  return matches.length === 1 ? matches[0] : null
+}
+
 // Stable identity key for desktop SMS line selection. Local lines bind to the
 // exact (line_id, card_id, session_generation) tuple so a same-reader SIM swap
 // never lets an open compose draft silently adopt the replacement SIM.

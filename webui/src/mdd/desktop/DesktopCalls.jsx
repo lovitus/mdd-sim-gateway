@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { findDesktopCallBackfillLine, resolveDesktopCallMode } from './desktopBridge.js'
 
 const DIAL_KEYS = [
   { key: '1', sub: '' },
@@ -91,6 +92,10 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
     [lineOptions, selectedLineKey],
   )
 
+  useEffect(() => {
+    setCallMode(prev => resolveDesktopCallMode(selectedLine, prev))
+  }, [selectedLine?.source, selectedLine?.line_id, selectedLine?.vowifi_ready, selectedLine?.cellular_call])
+
   const playbackOptions = useMemo(
     () => [
       { value: '', title: '系统默认扬声器 / 耳机 (WASAPI)' },
@@ -120,7 +125,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
     if (!q) return calls.slice(0, 80)
     return calls
       .filter(c =>
-        [c.peer, c.caller, c.callee, c.line_id, c.transport, c.state, c.outcome]
+        [c.peer, c.caller, c.callee, c.line_id, c.transport, c.status, c.state, c.outcome]
           .filter(Boolean)
           .some(v => String(v).toLowerCase().includes(q)),
       )
@@ -414,6 +419,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
               <div className="dt-call-list">
                 {filteredCalls.map(item => {
                   const peer = item.peer || item.callee || item.caller || '未知号码'
+                  const statusLabel = item.status || item.state || ''
                   return (
                     <div key={item.id || `${item.call_id}-${item.started_at}`} className="dt-call-item">
                       <div style={{ minWidth: 0 }}>
@@ -421,7 +427,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
                           <b>{peer}</b>
                           <span className="dt-pill">{item.direction === 'in' ? '呼入' : '呼出'}</span>
                           <span className="dt-pill">{item.transport || 'vowifi'}</span>
-                          {item.state && <span className="dt-pill">{item.state}</span>}
+                          {statusLabel && <span className="dt-pill">{statusLabel}</span>}
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4 }}>
                           线路：{item.line_id} · {item.started_at ? new Date(item.started_at).toLocaleString() : '—'}
@@ -431,7 +437,15 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
                       <button
                         type="button"
                         className="btn btn-ghost"
-                        onClick={() => setDialValue(peer)}
+                        onClick={() => {
+                          setDialValue(peer)
+                          const matchedLine = findDesktopCallBackfillLine(item, lines)
+                          if (matchedLine) {
+                            setSelectedLineKey(`${matchedLine.source}:${matchedLine.line_id}`)
+                            const preferred = item.transport === 'cellular' ? 'cellular' : 'vowifi'
+                            setCallMode(resolveDesktopCallMode(matchedLine, preferred))
+                          }
+                        }}
                       >
                         回填拨号
                       </button>

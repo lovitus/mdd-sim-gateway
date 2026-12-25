@@ -183,8 +183,9 @@ func (e *desktopCommsEngine) beginCallWithSession(ctx context.Context, session *
 	e.mu.Unlock()
 
 	if err := mediaClient.Start(ctx); err != nil {
+		stats := mediaClient.Stats()
 		e.retireActiveCall(ctx, session)
-		return fmt.Errorf("双向语音探针未就绪：%w", err)
+		return formatMediaStartError(err, stats)
 	}
 
 	e.mu.Lock()
@@ -572,4 +573,16 @@ func (e *desktopCommsEngine) handleMediaEvent(session *activeCallSession, ev des
 	}
 	e.mu.Unlock()
 	e.emitChange()
+}
+
+func formatMediaStartError(err error, stats desktopmedia.AudioStats) error {
+	if errors.Is(err, desktopmedia.ErrReadyTimeout) {
+		if stats.CaptureCallbacks == 0 || stats.PlaybackCallbacks == 0 {
+			return fmt.Errorf("双向语音探针未就绪（本机音频设备未产生采集/播放回调，请检查扬声器与麦克风设备）：%w", err)
+		}
+		if stats.UplinkSignalFrames == 0 {
+			return fmt.Errorf("双向语音探针未就绪（未检测到麦克风有效输入信号，峰值 %d；请检查麦克风静音开关或输入设备）：%w", stats.InputPeak, err)
+		}
+	}
+	return fmt.Errorf("双向语音探针未就绪：%w", err)
 }

@@ -400,6 +400,11 @@ type desktopRuntimeTelemetryDTO struct {
 	LastCallStatus         string   `json:"last_call_status,omitempty"`
 }
 
+type desktopCallHistoryDTO struct {
+	callhistory.Record
+	Source string `json:"source"`
+}
+
 type desktopSnapshotDTO struct {
 	Revision      uint64                     `json:"revision"`
 	GeneratedAt   time.Time                  `json:"generated_at"`
@@ -409,7 +414,7 @@ type desktopSnapshotDTO struct {
 	Lines         []desktopLineDTO           `json:"lines"`
 	IncomingCalls []incomingCallItem         `json:"incoming_calls"`
 	ActiveCalls   []desktopActiveCallDTO     `json:"active_calls"`
-	Calls         []callhistory.Record       `json:"calls"`
+	Calls         []desktopCallHistoryDTO    `json:"calls"`
 	Conversations []desktopConversationDTO   `json:"conversations"`
 	PendingSMS    []smsJournalEntry          `json:"pending_sms"`
 	Audio         desktopAudioDTO            `json:"audio"`
@@ -4192,10 +4197,15 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 		}
 	}
 
-	// Merge Core + Local Messages & Call History
+	// Merge Core + Local Messages & Call History (retaining authoritative source identity)
 	localMsgs, localCalls, _ := c.localJournals.Snapshot()
-	allCalls := append([]callhistory.Record(nil), commsSnap.Calls...)
-	allCalls = append(allCalls, localCalls...)
+	allCalls := make([]desktopCallHistoryDTO, 0, len(commsSnap.Calls)+len(localCalls))
+	for _, rec := range commsSnap.Calls {
+		allCalls = append(allCalls, desktopCallHistoryDTO{Record: rec, Source: "core"})
+	}
+	for _, rec := range localCalls {
+		allCalls = append(allCalls, desktopCallHistoryDTO{Record: rec, Source: "local"})
+	}
 	sort.Slice(allCalls, func(i, j int) bool {
 		return allCalls[i].StartedAt.After(allCalls[j].StartedAt)
 	})
