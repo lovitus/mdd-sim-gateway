@@ -1172,3 +1172,254 @@ func receiveSOCKSDatagram(t *testing.T, channel <-chan observedSOCKSDatagram) ob
 		return observedSOCKSDatagram{}
 	}
 }
+
+func testPreSAInitNotify(notifyType uint16) []byte {
+	return testPreSAInitNotifyCustom(notifyType, 0, 0, false)
+}
+
+func testPreSAInitNotifyCustom(notifyType uint16, messageID uint32, responderSPI uint64, withSA bool) []byte {
+	hdr := ikev2.Header{
+		InitiatorSPI: 0x1122334455667788,
+		ResponderSPI: responderSPI,
+		Version:      0x20,
+		ExchangeType: ikev2.ExchangeIKE_SA_INIT,
+		Flags:        ikev2.FlagResponse,
+		MessageID:    messageID,
+	}
+	payloads := make([]ikev2.Payload, 0, 2)
+	if withSA {
+		payloads = append(payloads, ikev2.Payload{Type: ikev2.PayloadSA, Body: []byte{0, 0, 0, 8, 1, 1, 0, 0}})
+	}
+	payloads = append(payloads, ikev2.NotifyWithZeroSPI(notifyType, nil))
+	packet, err := (ikev2.Message{
+		Header:   hdr,
+		Payloads: payloads,
+	}).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	return packet
+}
+
+func testIKEInitRequestWithMessageID(messageID uint32) []byte {
+	packet, err := (ikev2.Header{
+		InitiatorSPI: 0x1122334455667788,
+		ResponderSPI: 0,
+		Version:      0x20,
+		ExchangeType: ikev2.ExchangeIKE_SA_INIT,
+		Flags:        ikev2.FlagInitiator,
+		MessageID:    messageID,
+	}).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	return packet
+}
+
+func TestTransportFailsOverOnPreSAPrivateNotifyRejection(t *testing.T) {
+	failoverCases := []struct {
+		name       string
+		notifyType uint16
+	}{
+		{name: "fails_over_from_private_notify_8195_to_healthy_candidate", notifyType: 8195},
+		{name: "fails_over_from_no_additional_sas_35_to_healthy_candidate", notifyType: ikev2.NotifyNoAdditionalSAs},
+		{name: "fails_over_from_internal_address_failure_36_to_healthy_candidate", notifyType: ikev2.NotifyInternalAddressFailure},
+	}
+	for _, tc := range failoverCases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn1 := newDatagramConn()
+			conn2 := newDatagramConn()
+			var dialMu sync.Mutex
+			var dialed []string
+			transport, err := New(Config{
+				ResolveContext: func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")}, nil
+				},
+				DialContext: func(_ context.Context, _, remote string, _ time.Duration) (net.Conn, error) {
+					dialMu.Lock()
+					dialed = append(dialed, remote)
+					dialMu.Unlock()
+					switch remote {
+					case "192.0.2.10:4500":
+						return conn1, nil
+					case "192.0.2.11:4500":
+						return conn2, nil
+					default:
+						return nil, fmt.Errorf("unexpected remote %s", remote)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = transport.Close(context.Background()) }()
+			if err := transport.Bind("epdg.example:4500", 2*time.Second); err != nil {
+				t.Fatal(err)
+			}
+
+			go func() {
+				_ = receiveDatagram(t, conn1.outbound)
+				conn1.inbound <- append([]byte{0, 0, 0, 0}, testPreSAInitNotify(tc.notifyType)...)
+			}()
+			go func() {
+				_ = receiveDatagram(t, conn2.outbound)
+				conn2.inbound <- append([]byte{0, 0, 0, 0}, testIKEResponse(0)...)
+			}()
+
+			resp, err := transport.ExchangeIKE(context.Background(), testIKERequest(0))
+			if err != nil {
+				t.Fatalf("ExchangeIKE() error = %v", err)
+			}
+			if !bytes.Equal(resp, testIKEResponse(0)) {
+				t.Fatalf("response = %x, want healthy candidate IKE_SA_INIT response", resp)
+			}
+			if got := transport.SelectedRemote(); got != "192.0.2.11:4500" {
+				t.Fatalf("SelectedRemote() = %q, want 192.0.2.11:4500", got)
+			}
+			if conn1.closeCount.Load() != 1 {
+				t.Fatalf("rejected candidate conn closeCount = %d, want 1", conn1.closeCount.Load())
+			}
+			dialMu.Lock()
+			gotDialed := append([]string(nil), dialed...)
+			dialMu.Unlock()
+			if len(gotDialed) != 2 || gotDialed[0] != "192.0.2.10:4500" || gotDialed[1] != "192.0.2.11:4500" {
+				t.Fatalf("dialed = %v, want [192.0.2.10:4500 192.0.2.11:4500]", gotDialed)
+			}
+		})
+	}
+
+	t.Run("all_candidates_reject_preserves_typed_init_notify_error", func(t *testing.T) {
+		conn1 := newDatagramConn()
+		conn2 := newDatagramConn()
+		transport, err := New(Config{
+			ResolveContext: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")}, nil
+			},
+			DialContext: func(_ context.Context, _, remote string, _ time.Duration) (net.Conn, error) {
+				if remote == "192.0.2.10:4500" {
+					return conn1, nil
+				}
+				return conn2, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = transport.Close(context.Background()) }()
+		if err := transport.Bind("epdg.example:4500", 2*time.Second); err != nil {
+			t.Fatal(err)
+		}
+
+		go func() {
+			_ = receiveDatagram(t, conn1.outbound)
+			conn1.inbound <- append([]byte{0, 0, 0, 0}, testPreSAInitNotify(8195)...)
+		}()
+		go func() {
+			_ = receiveDatagram(t, conn2.outbound)
+			conn2.inbound <- append([]byte{0, 0, 0, 0}, testPreSAInitNotify(8195)...)
+		}()
+
+		_, err = transport.ExchangeIKE(context.Background(), testIKERequest(0))
+		if err == nil {
+			t.Fatal("ExchangeIKE() unexpectedly succeeded when all candidates returned notify 8195")
+		}
+		if !errors.Is(err, ikev2.ErrInvalidInitResponse) || !errors.Is(err, ikev2.ErrIKEv2NotifyError) {
+			t.Fatalf("ExchangeIKE() err = %v, want wrapped ErrInvalidInitResponse and ErrIKEv2NotifyError", err)
+		}
+		if !strings.Contains(err.Error(), "notify 8195") {
+			t.Fatalf("ExchangeIKE() err = %q, want notify 8195 detail", err.Error())
+		}
+	})
+
+	pinnedCases := []struct {
+		name      string
+		messageID uint32
+		packet    []byte
+	}{
+		{
+			name:      "cookie_stays_pinned",
+			messageID: 0,
+			packet:    testPreSAInitNotifyCustom(ikev2.NotifyCookie, 0, 0, false),
+		},
+		{
+			name:      "no_proposal_chosen_stays_pinned_for_legacy_dh_fallback",
+			messageID: 0,
+			packet:    testPreSAInitNotifyCustom(ikev2.NotifyNoProposalChosen, 0, 0, false),
+		},
+		{
+			name:      "invalid_ke_payload_stays_pinned",
+			messageID: 0,
+			packet:    testPreSAInitNotifyCustom(ikev2.NotifyInvalidKEPayload, 0, 0, false),
+		},
+		{
+			name:      "authentication_failed_stays_pinned",
+			messageID: 0,
+			packet:    testPreSAInitNotifyCustom(ikev2.NotifyAuthenticationFailed, 0, 0, false),
+		},
+		{
+			name:      "nonzero_message_id_never_fails_over",
+			messageID: 1,
+			packet:    testPreSAInitNotifyCustom(8195, 1, 0, false),
+		},
+		{
+			name:      "nonzero_responder_spi_never_fails_over",
+			messageID: 0,
+			packet:    testPreSAInitNotifyCustom(8195, 0, 0x1122334455667788, false),
+		},
+		{
+			name:      "sa_payload_present_never_fails_over",
+			messageID: 0,
+			packet:    testPreSAInitNotifyCustom(8195, 0, 0, true),
+		},
+	}
+	for _, tc := range pinnedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn1 := newDatagramConn()
+			conn2 := newDatagramConn()
+			var dials atomic.Int32
+			transport, err := New(Config{
+				ResolveContext: func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")}, nil
+				},
+				DialContext: func(_ context.Context, _, remote string, _ time.Duration) (net.Conn, error) {
+					dials.Add(1)
+					if remote == "192.0.2.10:4500" {
+						return conn1, nil
+					}
+					return conn2, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = transport.Close(context.Background()) }()
+			if err := transport.Bind("epdg.example:4500", 2*time.Second); err != nil {
+				t.Fatal(err)
+			}
+
+			go func() {
+				_ = receiveDatagram(t, conn1.outbound)
+				conn1.inbound <- append([]byte{0, 0, 0, 0}, tc.packet...)
+			}()
+
+			resp, err := transport.ExchangeIKE(context.Background(), testIKEInitRequestWithMessageID(tc.messageID))
+			if err != nil {
+				t.Fatalf("ExchangeIKE() error = %v", err)
+			}
+			if !bytes.Equal(resp, tc.packet) {
+				t.Fatalf("response = %x, want pinned response %x", resp, tc.packet)
+			}
+			if dials.Load() != 1 {
+				t.Fatalf("dial count = %d, want 1 (must stay pinned to first candidate)", dials.Load())
+			}
+			if got := transport.SelectedRemote(); got != "192.0.2.10:4500" {
+				t.Fatalf("SelectedRemote() = %q, want 192.0.2.10:4500", got)
+			}
+			select {
+			case pkt := <-conn2.outbound:
+				t.Fatalf("candidate 2 unexpectedly received packet: %x", pkt)
+			default:
+			}
+		})
+	}
+}

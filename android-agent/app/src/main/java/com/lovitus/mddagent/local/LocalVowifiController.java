@@ -51,6 +51,7 @@ public final class LocalVowifiController {
     public static final long HEALTH_POLL_INTERVAL_MS = 25_000L;
     public static final long STABLE_WINDOW_MS = 60_000L;
     public static final long NETWORK_CHANGE_DEBOUNCE_MS = 1_000L;
+    public static final long LOCAL_USB_RESET_COOLDOWN_MS = 15_000L;
     /** Shared symmetric byte limit enforced on BOTH reading and writing local-vowifi-session-v1.json and .policy-dirty. */
     public static final int MAX_SESSION_FILE_BYTES = 256 * 1024;
     private static final int POLICY_SLOT_BYTES = 4096;
@@ -757,6 +758,8 @@ public final class LocalVowifiController {
     private final List<LocalCallRecord> callHistory = new ArrayList<>();
     private final List<LocalSmsRecord> smsMessages = new ArrayList<>();
     private final Map<String, ObservedSimEntry> observedByReader = new LinkedHashMap<>();
+    private final Map<String, Long> lastLocalUsbResetAtMs = new LinkedHashMap<>();
+    private final Set<String> usbResetFastRetryUsed = new LinkedHashSet<>();
     private final Map<String, Long> carrierHoldoffUntilByCard = new LinkedHashMap<>();
     private final Map<String, PermanentFailureRecord> permanentFailuresByCard = new LinkedHashMap<>();
     private final AtomicReference<ReaderBusyState> busySnapshot = new AtomicReference<>(ReaderBusyState.IDLE);
@@ -827,6 +830,7 @@ public final class LocalVowifiController {
     private int smsInFlightCount;
     private boolean lifecycleTransitionInFlight;
     private long registerInFlightAttemptId;
+    private long lastUsbApduFailureAttemptId;
     private String locallyCanceledDialId = "";
 
     private boolean desiredRegistered;
@@ -2594,7 +2598,7 @@ public final class LocalVowifiController {
     private boolean isReaderLocallyEligible(String key) {
         if (arbiter == null || key == null || key.isEmpty()) return true;
         UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(key);
-        return snap == null || (snap.attached && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED);
+        return snap == null || snap.isLocalOwnedOrRecoverable();
     }
 
     public void updateDnsServers() {
@@ -2860,6 +2864,7 @@ public final class LocalVowifiController {
             desiredRegistered = true;
             desiredReaderKey = targetKey;
             reconnectAttempt = 0;
+            usbResetFastRetryUsed.remove(targetKey);
             opGeneration++;
             expectedGen = opGeneration;
             targetCard = desiredCardId;
@@ -3188,6 +3193,7 @@ public final class LocalVowifiController {
                 desiredOwnershipGen = expectedOwGen;
                 desiredInsertionGen = expectedInsGen;
                 reconnectAttempt = 0;
+                usbResetFastRetryUsed.remove(key);
                 nextRetryAtMs = 0L;
                 registeredSinceMs = 0L;
                 opGeneration++;
@@ -3205,8 +3211,53 @@ public final class LocalVowifiController {
             gen = opGeneration;
         }
 
+        long effectiveOwGen = expectedOwGen;
+        long effectiveInsGen = expectedInsGen;
         UsbReaderArbiter.ReaderSnapshot readerSnap = arbiter != null ? arbiter.snapshot(key) : null;
         if (arbiter != null) {
+            if (readerSnap != null && readerSnap.isLocalOwnedOrRecoverable()
+                    && readerSnap.state == UsbReaderArbiter.ReaderState.ERROR_RECOVERY) {
+                boolean runRecovery = false;
+                synchronized (stateLock) {
+                    if (!shuttingDown && gen == opGeneration && desiredRegistered
+                            && key.equals(desiredReaderKey) && !hasBusyPaidOpLocked()) {
+                        long now = scheduler.nowMs();
+                        Long prev = lastLocalUsbResetAtMs.get(key);
+                        if (manual || prev == null || now - prev >= LOCAL_USB_RESET_COOLDOWN_MS) {
+                            lastLocalUsbResetAtMs.put(key, now);
+                            runRecovery = true;
+                        }
+                    }
+                }
+                if (!runRecovery) {
+                    String waitMsg = readerSnap.lastError.isEmpty()
+                        ? "USB reader recovery awaiting cooldown" : readerSnap.lastError;
+                    handleAttemptFailure(key, gen, 0L, "sim", "usb_reader_io_error",
+                        waitMsg, 0L, false, 0, cleanExpectedCard);
+                    return state();
+                }
+                try {
+                    readerSnap = arbiter.recoverLocalTransport(key);
+                } catch (Exception recErr) {
+                    String recMsg = recErr.getMessage() == null ? "USB reader reset failed" : recErr.getMessage();
+                    handleAttemptFailure(key, gen, 0L, "sim", "usb_reader_io_error",
+                        recMsg, 0L, false, 0, cleanExpectedCard);
+                    if (manual) throw recErr;
+                    return state();
+                }
+                if (readerSnap != null && readerSnap.attached
+                        && readerSnap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                    effectiveOwGen = readerSnap.ownershipGeneration;
+                    effectiveInsGen = readerSnap.insertionGeneration;
+                    synchronized (stateLock) {
+                        if (!shuttingDown && gen == opGeneration && desiredRegistered && key.equals(desiredReaderKey)) {
+                            desiredOwnershipGen = effectiveOwGen;
+                            desiredInsertionGen = effectiveInsGen;
+                            observedByReader.remove(key);
+                        }
+                    }
+                }
+            }
             if (readerSnap == null || !readerSnap.attached || readerSnap.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
                 synchronized (stateLock) {
                     if (gen == opGeneration) {
@@ -3218,8 +3269,8 @@ public final class LocalVowifiController {
                 if (manual) throw new IOException("USB reader is not in LOCAL_OWNED mode");
                 return state();
             }
-            if ((expectedOwGen > 0L && readerSnap.ownershipGeneration != expectedOwGen)
-                    || (expectedInsGen > 0L && readerSnap.insertionGeneration != expectedInsGen)) {
+            if ((effectiveOwGen > 0L && readerSnap.ownershipGeneration != effectiveOwGen)
+                    || (effectiveInsGen > 0L && readerSnap.insertionGeneration != effectiveInsGen)) {
                 synchronized (stateLock) {
                     if (gen == opGeneration) {
                         cancelRetryTimerLocked();
@@ -3232,12 +3283,14 @@ public final class LocalVowifiController {
             }
             if (readerSnap.hasActiveOrQueuedBarrier() || readerSnap.transitionPending) {
                 if (!manual) {
+                    final long retryOwGen = effectiveOwGen;
+                    final long retryInsGen = effectiveInsGen;
                     synchronized (stateLock) {
                         if (gen == opGeneration && desiredRegistered) {
                             long deferMs = computeBackoffDelayMs(Math.max(1, reconnectAttempt), 0L);
                             nextRetryAtMs = scheduler.nowMs() + deferMs;
                             retryTimer = scheduler.schedule(deferMs, () ->
-                                runScheduledRetry(key, gen, cleanExpectedCard, expectedOwGen, expectedInsGen));
+                                runScheduledRetry(key, gen, cleanExpectedCard, retryOwGen, retryInsGen));
                         }
                     }
                     notifyListeners();
@@ -3290,7 +3343,18 @@ public final class LocalVowifiController {
                 sim = observeSimIdentity(key);
             } catch (Exception simErr) {
                 String msg = simErr.getMessage() == null ? "Failed to read local SIM identity" : simErr.getMessage();
-                handleAttemptFailure(key, gen, 0L, "sim", "sim_read_failed", msg, 0L, false, 0, "");
+                boolean usbIoErr = UsbReaderArbiter.isRecoverableUsbIoFailure(simErr);
+                String failCode = usbIoErr ? "usb_reader_io_error" : "sim_read_failed";
+                String failCard = cleanExpectedCard;
+                if (usbIoErr) {
+                    UsbRecoveryOutcome recovery = recoverLocalUsbAfterIoFailure(key, gen, cleanExpectedCard);
+                    if (recovery.kind == UsbRecoveryOutcome.Kind.SIM_MISMATCH) {
+                        failCode = "sim_identity_mismatch";
+                        msg = recovery.detail;
+                        if (!recovery.pinnedIccid.isEmpty()) failCard = recovery.pinnedIccid;
+                    }
+                }
+                handleAttemptFailure(key, gen, 0L, "sim", failCode, msg, 0L, false, 0, failCard);
                 if (manual) throw simErr;
                 return state();
             }
@@ -3410,6 +3474,15 @@ public final class LocalVowifiController {
             activeProxyId = localRoute.proxyId;
             activeProxyName = localRoute.isDirect() ? "" : localRoute.profile.name;
             simIdentity = sim;
+            if (desiredCardId.isEmpty() && !sim.iccid.isEmpty()) {
+                desiredCardId = sim.iccid;
+            }
+            if (desiredOwnershipGen == 0L && owGen > 0L) {
+                desiredOwnershipGen = owGen;
+            }
+            if (desiredInsertionGen == 0L && insGen > 0L) {
+                desiredInsertionGen = insGen;
+            }
         }
         notifyListeners();
 
@@ -3473,6 +3546,7 @@ public final class LocalVowifiController {
             if (walPersistFailure == null) {
                 activeAttemptId = attemptId;
                 registerInFlightAttemptId = attemptId;
+                lastUsbApduFailureAttemptId = 0L;
                 pendingInFlightAttemptId = 0L;
                 pendingInFlightHoldoffMs = 0L;
                 pendingInFlightPermanent = false;
@@ -3582,12 +3656,35 @@ public final class LocalVowifiController {
                 String errCode = stObj.optString("code", "failed");
                 String errLayer = stObj.optString("failed_layer", "");
                 boolean isPerm = stObj.optBoolean("permanent_failure", false);
-                int sipCode = resp.optInt("sip_code", 0);
-                if (sipCode <= 0) {
+                int rawSip = resp.optInt("sip_code", 0);
+                if (rawSip <= 0) {
                     JSONObject health = stObj.optJSONObject("health");
-                    if (health != null) sipCode = health.optInt("ims_status_code", 0);
+                    if (health != null) rawSip = health.optInt("ims_status_code", 0);
                 }
                 long holdoffMs = parseRetryAfterHoldoffMs(stObj);
+                int sipCode = terminalFailureSipCode(rawSip, errLayer, isPerm, holdoffMs);
+                boolean apduUsbIoFailed;
+                synchronized (stateLock) {
+                    apduUsbIoFailed = (lastUsbApduFailureAttemptId == attemptId);
+                    if (apduUsbIoFailed) {
+                        lastUsbApduFailureAttemptId = 0L;
+                    }
+                }
+                boolean usbIoErr = apduUsbIoFailed || UsbReaderArbiter.isRecoverableUsbIoFailureMessage(err);
+                if (usbIoErr) {
+                    UsbRecoveryOutcome recovery = recoverLocalUsbAfterIoFailure(key, gen, sim.iccid);
+                    if (recovery.kind == UsbRecoveryOutcome.Kind.SIM_MISMATCH) {
+                        errLayer = "sim";
+                        errCode = "sim_identity_mismatch";
+                        err = recovery.detail;
+                        holdoffMs = 0L;
+                    } else {
+                        errLayer = "eap_aka";
+                        errCode = "usb_reader_io_error";
+                    }
+                    isPerm = false;
+                    sipCode = 0;
+                }
                 terminalReduced = true;
                 boolean applied = handleAttemptFailure(key, gen, attemptId, errLayer, errCode, err, holdoffMs, isPerm, sipCode, sim.iccid);
                 if (!applied && manual) {
@@ -3771,9 +3868,7 @@ public final class LocalVowifiController {
             statusCode = (code == null || code.isEmpty()) ? "failed" : code;
             failedLayer = layer == null ? "" : layer;
             failureDetail = detail == null ? "" : detail;
-            if (sipCode > 0) {
-                sipStatusCode = sipCode;
-            }
+            sipStatusCode = terminalFailureSipCode(sipCode, failedLayer, permanent, holdoffMs);
             imsRegistered = false;
             tunnelReady = false;
             voiceAvailable = false;
@@ -3782,9 +3877,19 @@ public final class LocalVowifiController {
             if ("proxy_binding_invalid".equals(statusCode) || "proxy_pool_unreadable".equals(statusCode)) {
                 activeProxyName = "";
             }
+            if ("sim_identity_mismatch".equals(statusCode)) {
+                desiredRegistered = false;
+                staleCardSwapBlocked = true;
+                cancelRetryTimerLocked();
+                nextRetryAtMs = 0L;
+            }
             boolean nonRetryable = permanent || isNonRetryableCode(statusCode, simIdentity);
-            commitCarrierOutcomeLocked(cardIccid, key, holdoffMs, permanent, statusCode, failureDetail, sipCode,
+            commitCarrierOutcomeLocked(cardIccid, key, holdoffMs, permanent, statusCode, failureDetail, sipStatusCode,
                 nonRetryable, expectedAttemptId);
+            if ("sim_identity_mismatch".equals(statusCode) && expectedAttemptId == 0L
+                    && sessionFileHealthy && !globalPolicyUnknown && !carrierPolicyPersistFailed) {
+                saveSessionIntentLocked();
+            }
             if (!nonRetryable && desiredRegistered && key.equals(desiredReaderKey)) {
                 long effectiveHoldoff = Math.max(holdoffMs, remainingCarrierHoldoffLocked(cardIccid, key));
                 scheduleReconnectLocked(effectiveHoldoff, readerEligible);
@@ -3896,6 +4001,10 @@ public final class LocalVowifiController {
         synchronized (stateLock) {
             if (key != null && !key.isEmpty()) {
                 observedByReader.remove(key);
+                if (detached) {
+                    lastLocalUsbResetAtMs.remove(key);
+                    usbResetFastRetryUsed.remove(key);
+                }
                 if (detached && key.equals(manualStopReaderKey)) {
                     clearManualStopLocked();
                 }
@@ -4769,6 +4878,179 @@ public final class LocalVowifiController {
         return v;
     }
 
+    private static final class UsbRecoveryOutcome {
+        enum Kind { NOT_RECOVERED, RECOVERED, SIM_MISMATCH }
+
+        final Kind kind;
+        final String pinnedIccid;
+        final String detail;
+
+        private UsbRecoveryOutcome(Kind kind, String pinnedIccid, String detail) {
+            this.kind = kind;
+            this.pinnedIccid = pinnedIccid == null ? "" : pinnedIccid;
+            this.detail = detail == null ? "" : detail;
+        }
+
+        static UsbRecoveryOutcome notRecovered(String pinnedIccid) {
+            return new UsbRecoveryOutcome(Kind.NOT_RECOVERED, pinnedIccid, "");
+        }
+
+        static UsbRecoveryOutcome recovered(String pinnedIccid) {
+            return new UsbRecoveryOutcome(Kind.RECOVERED, pinnedIccid, "");
+        }
+
+        static UsbRecoveryOutcome simMismatch(String pinnedIccid, String detail) {
+            return new UsbRecoveryOutcome(Kind.SIM_MISMATCH, pinnedIccid, detail);
+        }
+    }
+
+    private static int terminalFailureSipCode(int candidateSip, String failedLayer,
+                                              boolean permanentFailure, long holdoffMs) {
+        if (candidateSip < 300) {
+            return 0;
+        }
+        if (permanentFailure || holdoffMs > 0L || "ims_sip".equalsIgnoreCase(failedLayer)
+                || failedLayer == null || failedLayer.isEmpty()) {
+            return candidateSip;
+        }
+        return 0;
+    }
+
+    private UsbRecoveryOutcome recoverLocalUsbAfterIoFailure(String key, long gen, String expectedIccid) {
+        if (key == null || key.isEmpty()) return UsbRecoveryOutcome.notRecovered("");
+        long staleHandle = 0L;
+        boolean attemptReset = false;
+        String pinnedIccid = expectedIccid == null ? "" : expectedIccid.trim();
+        synchronized (stateLock) {
+            if (shuttingDown || gen != opGeneration || !desiredRegistered || !key.equals(desiredReaderKey)
+                    || hasBusyPaidOpLocked()) {
+                return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+            }
+            if (pinnedIccid.isEmpty()) {
+                pinnedIccid = !desiredCardId.isEmpty() ? desiredCardId
+                    : (!sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid);
+            }
+            if (!pinnedIccid.isEmpty() && desiredCardId.isEmpty()) {
+                desiredCardId = pinnedIccid;
+            }
+            observedByReader.remove(key);
+            if (runtimeHandle > 0L && key.equals(sessionReaderKey)) {
+                staleHandle = runtimeHandle;
+            }
+            if (arbiter != null) {
+                long now = scheduler.nowMs();
+                Long prev = lastLocalUsbResetAtMs.get(key);
+                if (prev == null || now - prev >= LOCAL_USB_RESET_COOLDOWN_MS) {
+                    lastLocalUsbResetAtMs.put(key, now);
+                    attemptReset = true;
+                }
+            }
+        }
+        if (staleHandle > 0L) {
+            teardownRuntimeOnlyForUsbRecovery(staleHandle, gen);
+        }
+        if (!attemptReset) {
+            return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+        }
+        UsbReaderArbiter.ReaderSnapshot recovered;
+        try {
+            recovered = arbiter.recoverLocalTransport(key);
+        } catch (Exception ignored) {
+            return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+        }
+        if (recovered == null || !recovered.attached
+                || recovered.state != UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+            return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+        }
+        final long newOwGen = recovered.ownershipGeneration;
+        final long newInsGen = recovered.insertionGeneration;
+        synchronized (stateLock) {
+            if (shuttingDown || gen != opGeneration || !desiredRegistered || !key.equals(desiredReaderKey)) {
+                return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+            }
+            desiredOwnershipGen = newOwGen;
+            desiredInsertionGen = newInsGen;
+            if (!pinnedIccid.isEmpty() && desiredCardId.isEmpty()) {
+                desiredCardId = pinnedIccid;
+            }
+        }
+        if (!pinnedIccid.isEmpty()) {
+            SimIdentity postSim;
+            try {
+                postSim = readSimIdentitySideEffectFree(key, newOwGen, newInsGen);
+            } catch (Exception ignored) {
+                return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+            }
+            if (postSim == null || postSim.iccid.isEmpty()) {
+                return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+            }
+            if (!pinnedIccid.equals(postSim.iccid)) {
+                String mismatchDetail = "SIM card changed during USB recovery ("
+                    + postSim.iccid + " != expected " + pinnedIccid + "); explicit start required";
+                synchronized (stateLock) {
+                    if (!shuttingDown && gen == opGeneration && key.equals(desiredReaderKey)) {
+                        observedByReader.put(key, new ObservedSimEntry(postSim, newOwGen, newInsGen, scheduler.nowMs()));
+                        simIdentity = postSim;
+                        desiredRegistered = false;
+                        staleCardSwapBlocked = true;
+                        cancelRetryTimerLocked();
+                        nextRetryAtMs = 0L;
+                    }
+                }
+                return UsbRecoveryOutcome.simMismatch(pinnedIccid, mismatchDetail);
+            }
+            synchronized (stateLock) {
+                if (!shuttingDown && gen == opGeneration && desiredRegistered && key.equals(desiredReaderKey)) {
+                    observedByReader.put(key, new ObservedSimEntry(postSim, newOwGen, newInsGen, scheduler.nowMs()));
+                    if (usbResetFastRetryUsed.add(key)) {
+                        reconnectAttempt = 0;
+                    }
+                    return UsbRecoveryOutcome.recovered(pinnedIccid);
+                }
+            }
+            return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+        }
+        synchronized (stateLock) {
+            if (!shuttingDown && gen == opGeneration && desiredRegistered && key.equals(desiredReaderKey)) {
+                if (usbResetFastRetryUsed.add(key)) {
+                    reconnectAttempt = 0;
+                }
+                return UsbRecoveryOutcome.recovered(pinnedIccid);
+            }
+        }
+        return UsbRecoveryOutcome.notRecovered(pinnedIccid);
+    }
+
+    private void teardownRuntimeOnlyForUsbRecovery(long expectedHandle, long expectedGen) {
+        if (expectedHandle <= 0L) return;
+        long toDestroy = 0L;
+        synchronized (runtimeOpLock) {
+            synchronized (stateLock) {
+                if (runtimeHandle != expectedHandle || opGeneration != expectedGen || hasBusyPaidOpLocked()) {
+                    return;
+                }
+                toDestroy = runtimeHandle;
+                runtimeHandle = 0L;
+                sessionReaderKey = "";
+                sessionOwnershipGen = 0L;
+                sessionInsertionGen = 0L;
+                sessionIncarnation = "";
+                sessionIccid = "";
+                refreshBusySnapshotLocked();
+            }
+            if (toDestroy > 0L) {
+                try {
+                    bridge.vowifiUnregister(toDestroy);
+                } catch (RuntimeException ignored) {
+                }
+                try {
+                    bridge.destroyRuntime(toDestroy);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+    }
+
     private long ensureRuntime(String key, long expectedGen, long owGen, long insGen, String iccid) throws Exception {
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("USB reader key required");
@@ -4804,7 +5086,9 @@ public final class LocalVowifiController {
             final long boundInsGen = insGen;
             MddCoreBridge.ApduCallbacks apdu = cmd -> {
                 boolean stageAdvanced = false;
+                long curAttempt;
                 synchronized (stateLock) {
+                    curAttempt = registerInFlightAttemptId;
                     if (boundReader.equals(sessionReaderKey) && regState == RegistrationState.REGISTERING
                             && ("sim_check".equals(registrationStage) || "epdg_connecting".equals(registrationStage))) {
                         registrationStage = "aka_auth";
@@ -4815,8 +5099,19 @@ public final class LocalVowifiController {
                     notifyListeners();
                 }
                 if (arbiter == null) throw new IOException("USB arbiter unavailable");
-                return arbiter.transmitLocalApduFenced(
-                    boundReader, boundOwGen, boundInsGen, "local-vowifi", UsbReaderArbiter.ApduClass.VOWIFI_AUTH, cmd);
+                try {
+                    return arbiter.transmitLocalApduFenced(
+                        boundReader, boundOwGen, boundInsGen, "local-vowifi", UsbReaderArbiter.ApduClass.VOWIFI_AUTH, cmd);
+                } catch (Exception ex) {
+                    if (UsbReaderArbiter.isRecoverableUsbIoFailure(ex)) {
+                        synchronized (stateLock) {
+                            if (curAttempt > 0L && curAttempt == registerInFlightAttemptId) {
+                                lastUsbApduFailureAttemptId = curAttempt;
+                            }
+                        }
+                    }
+                    throw ex;
+                }
             };
             MddCoreBridge.AudioCallbacks audioCb = new MddCoreBridge.AudioCallbacks() {
                 @Override
@@ -4941,8 +5236,8 @@ public final class LocalVowifiController {
                         String fam = ev.optString("pdn_family", "");
                         if (!fam.isEmpty()) pdnFamily = fam;
                         int evSip = ev.optInt("sip_code", 0);
-                        if (evSip > 0) sipStatusCode = evSip;
                         if ("registered".equalsIgnoreCase(st) || "ready".equalsIgnoreCase(st)) {
+                            if (evSip > 0) sipStatusCode = evSip;
                             if (registerInFlightAttemptId > 0L && (evAttemptId == 0L || evAttemptId == registerInFlightAttemptId)) {
                                 // Authoritative synchronous VoWiFiRegister response reduces terminal outcome once.
                                 registrationStage = "ready";
@@ -4966,6 +5261,8 @@ public final class LocalVowifiController {
                             failedLayer = "";
                             failureDetail = "";
                             permanentFailure = false;
+                            if (!sessionReaderKey.isEmpty()) usbResetFastRetryUsed.remove(sessionReaderKey);
+                            if (!readerKey.isEmpty()) usbResetFastRetryUsed.remove(readerKey);
                             if (registeredSinceMs <= 0L) {
                                 registeredSinceMs = scheduler.nowMs();
                             }
@@ -4997,17 +5294,20 @@ public final class LocalVowifiController {
                             regState = RegistrationState.FAILED;
                             registrationStage = "stopped";
                             stageDetail = "";
+                            String evLayer = ev.optString("failed_layer", failedLayer);
+                            if (!evLayer.isEmpty()) failedLayer = evLayer;
+                            boolean isPerm = ev.optBoolean("permanent", false);
+                            long holdoffMs = Math.max(0L, ev.optLong("retry_after_ms", 0L));
+                            sipStatusCode = terminalFailureSipCode(evSip, failedLayer, isPerm, holdoffMs);
                             imsRegistered = false;
                             tunnelReady = false;
                             voiceAvailable = false;
                             messagingAvailable = false;
                             failureDetail = ev.optString("detail", statusCode);
-                            boolean isPerm = ev.optBoolean("permanent", false);
-                            long holdoffMs = Math.max(0L, ev.optLong("retry_after_ms", 0L));
                             String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
                             String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
                             boolean nonRetryable = isPerm || isNonRetryableCode(statusCode, simIdentity);
-                            commitCarrierOutcomeLocked(curCard, curKey, holdoffMs, isPerm, statusCode, failureDetail, evSip,
+                            commitCarrierOutcomeLocked(curCard, curKey, holdoffMs, isPerm, statusCode, failureDetail, sipStatusCode,
                                 nonRetryable, 0L);
                             if (!nonRetryable && desiredRegistered) {
                                 long effHoldoff = Math.max(holdoffMs, remainingCarrierHoldoffLocked(curCard, curKey));
@@ -5176,6 +5476,7 @@ public final class LocalVowifiController {
                         regState = RegistrationState.FAILED;
                         registrationStage = "stopped";
                         stageDetail = "";
+                        sipStatusCode = 0;
                         imsRegistered = false;
                         tunnelReady = false;
                         voiceAvailable = false;
@@ -5270,9 +5571,7 @@ public final class LocalVowifiController {
             }
             String stateStr = st.optString("state");
             JSONObject health = st.optJSONObject("health");
-            if (health != null && health.optInt("ims_status_code", 0) > 0) {
-                sipStatusCode = health.optInt("ims_status_code", 0);
-            }
+            int rawHealthSip = health != null ? health.optInt("ims_status_code", 0) : 0;
             boolean isPerm = st.optBoolean("permanent_failure", false);
             boolean dpdDead = health != null && health.optBoolean("dpd_dead", false);
             boolean imsRecovering = health != null && health.optBoolean("ims_recovering", false);
@@ -5283,10 +5582,15 @@ public final class LocalVowifiController {
             boolean finalizedByPolicySave = false;
             if (imsRegistered && tunnelReady && !dpdDead && !pcscfRebindNeeded
                     && !"failed".equalsIgnoreCase(stateStr)) {
+                if (rawHealthSip > 0) {
+                    sipStatusCode = rawHealthSip;
+                }
                 regState = RegistrationState.REGISTERED;
                 registrationStage = "ready";
                 stageDetail = "";
                 permanentFailure = false;
+                if (!sessionReaderKey.isEmpty()) usbResetFastRetryUsed.remove(sessionReaderKey);
+                if (!readerKey.isEmpty()) usbResetFastRetryUsed.remove(readerKey);
                 if (registeredSinceMs <= 0L) {
                     registeredSinceMs = scheduler.nowMs();
                 } else if (scheduler.nowMs() - registeredSinceMs >= STABLE_WINDOW_MS) {
@@ -5304,6 +5608,9 @@ public final class LocalVowifiController {
                 regState = RegistrationState.FAILED;
                 registrationStage = "stopped";
                 stageDetail = "";
+                long holdoffMs = parseRetryAfterHoldoffMs(st);
+                int rawSip = st.optInt("sip_code", rawHealthSip);
+                sipStatusCode = terminalFailureSipCode(rawSip, failedLayer, isPerm, holdoffMs);
                 imsRegistered = false;
                 voiceAvailable = false;
                 messagingAvailable = false;
@@ -5314,7 +5621,6 @@ public final class LocalVowifiController {
                     else if (!tunnelReady) failureDetail = "SWu tunnel disconnected";
                     else failureDetail = "IMS registration lost (" + statusCode + ")";
                 }
-                long holdoffMs = parseRetryAfterHoldoffMs(st);
                 String curCard = !sessionIccid.isEmpty() ? sessionIccid : simIdentity.iccid;
                 String curKey = !sessionReaderKey.isEmpty() ? sessionReaderKey : desiredReaderKey;
                 boolean nonRetryable = isPerm || isNonRetryableCode(statusCode, simIdentity);
