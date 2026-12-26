@@ -14,6 +14,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientcore/hosted"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
+	"github.com/lovitus/mdd-sim-gateway/providers/vowifi-go/mobilevowifi"
 )
 
 type mockBridgeTransport struct {
@@ -348,41 +353,27 @@ func TestRuntimeInitialStatusAndCleanup(t *testing.T) {
 	}
 }
 
-func TestRuntimeCloseClearsDnsBridgeAndGlobalDnsBridge(t *testing.T) {
-	// Ensure clean starting global state even if earlier tests left a bridge installed.
-	globalDnsMu.Lock()
-	globalDnsBridge = nil
-	installedDnsBridges = nil
-	globalDnsMu.Unlock()
+func TestRuntimeCloseClearsDnsBridgeWithoutMutatingDefaultResolver(t *testing.T) {
+	origPreferGo := net.DefaultResolver.PreferGo
+	origDialNil := net.DefaultResolver.Dial == nil
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, acceptErr := ln.Accept()
-			if acceptErr != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
-
-	dnsCalled := 0
+	var dnsCalled atomic.Int32
 	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
 		return []byte{0x6A, 0x82}, nil
 	}}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
-		dnsCalled++
+		dnsCalled.Add(1)
 		return []string{"203.0.113.1"}, nil
 	}, []string{"127.0.0.1:1"})
 
-	globalDnsMu.RLock()
-	activeBefore := globalDnsBridge
-	globalDnsMu.RUnlock()
-	if activeBefore != rt.dns {
-		t.Fatalf("expected globalDnsBridge == rt.dns before Close, got %v", activeBefore)
+	// NewRuntime MUST NOT mutate process-global net.DefaultResolver.
+	if net.DefaultResolver.PreferGo != origPreferGo || (net.DefaultResolver.Dial == nil) != origDialNil {
+		t.Fatalf("NewRuntime unexpectedly mutated net.DefaultResolver (preferGo=%v->%v, dialNil=%v->%v)",
+			origPreferGo, net.DefaultResolver.PreferGo, origDialNil, net.DefaultResolver.Dial == nil)
+	}
+
+	addrs, err := rt.dns.ResolveContext(context.Background(), "ip4", "epdg.example.test")
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.1" {
+		t.Fatalf("expected per-runtime DnsBridge resolution, got addrs=%+v err=%v", addrs, err)
 	}
 
 	rt.Close()
@@ -390,104 +381,87 @@ func TestRuntimeCloseClearsDnsBridgeAndGlobalDnsBridge(t *testing.T) {
 
 	rt.dns.mu.RLock()
 	fnAfter := rt.dns.resolveFn
+	closedAfter := rt.dns.closed
 	rt.dns.mu.RUnlock()
-	if fnAfter != nil {
-		t.Fatal("expected rt.dns.resolveFn to be cleared after Runtime.Close()")
+	if fnAfter != nil || !closedAfter {
+		t.Fatalf("expected rt.dns closed & resolveFn cleared after Runtime.Close(), got fn=%v closed=%v", fnAfter != nil, closedAfter)
 	}
-
-	globalDnsMu.RLock()
-	activeAfter := globalDnsBridge
-	globalDnsMu.RUnlock()
-	if activeAfter != nil {
-		t.Fatalf("expected globalDnsBridge == nil after last Runtime.Close(), got %v", activeAfter)
-	}
-
-	// Calling net.DefaultResolver.Dial when globalDnsBridge == nil must fall back cleanly
-	// to dialer.DialContext(ctx, network, address) without invoking any DnsBridge callback.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	conn, err := net.DefaultResolver.Dial(ctx, "tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatalf("expected DefaultResolver.Dial fallback to succeed, got %v", err)
-	}
-	_ = conn.Close()
-	if dnsCalled != 0 {
-		t.Fatalf("expected 0 DnsResolveFunc invocations after Close, got %d", dnsCalled)
+	if net.DefaultResolver.PreferGo != origPreferGo || (net.DefaultResolver.Dial == nil) != origDialNil {
+		t.Fatal("Runtime.Close unexpectedly mutated net.DefaultResolver")
 	}
 }
 
-func TestOverlappingRuntimesPreserveRemainingGlobalDnsBridge(t *testing.T) {
-	globalDnsMu.Lock()
-	globalDnsBridge = nil
-	installedDnsBridges = nil
-	globalDnsMu.Unlock()
-
+func TestConcurrentMultiRuntimeDnsBridgeIsolationAndProxyTestStaleHandleFailClosed(t *testing.T) {
+	var rt1Calls, rt2Calls atomic.Int32
 	rt1 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		rt1Calls.Add(1)
 		return []string{"203.0.113.11"}, nil
 	}, []string{"8.8.8.8"})
 	rt2 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
+		rt2Calls.Add(1)
 		return []string{"203.0.113.22"}, nil
 	}, []string{"1.1.1.1"})
+	defer rt2.Close()
 
-	globalDnsMu.RLock()
-	got := globalDnsBridge
-	globalDnsMu.RUnlock()
-	if got != rt2.dns {
-		t.Fatalf("expected globalDnsBridge == rt2.dns, got %v", got)
+	// Concurrent resolution across both runtimes must stay strictly isolated.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				addrs, err := rt1.dns.ResolveContext(context.Background(), "ip4", "ims-a.example.test")
+				if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.11" {
+					t.Errorf("rt1 resolved wrong addr: %+v err=%v", addrs, err)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				addrs, err := rt2.dns.ResolveContext(context.Background(), "ip4", "ims-b.example.test")
+				if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.22" {
+					t.Errorf("rt2 resolved wrong addr: %+v err=%v", addrs, err)
+				}
+			}
+		}()
 	}
+	wg.Wait()
 
-	// Close rt1 first: rt1.dns.resolveFn must clear, while globalDnsBridge stays on rt2.dns.
+	// Closing rt1 MUST NOT affect rt2's DnsBridge or fallback servers.
 	rt1.Close()
-
-	rt1.dns.mu.RLock()
-	rt1Fn := rt1.dns.resolveFn
-	rt1.dns.mu.RUnlock()
-	if rt1Fn != nil {
-		t.Fatal("expected rt1.dns.resolveFn to be nil after rt1.Close()")
+	addrs2, err := rt2.dns.ResolveContext(context.Background(), "ip4", "ims-b.example.test")
+	if err != nil || len(addrs2) != 1 || addrs2[0].String() != "203.0.113.22" {
+		t.Fatalf("expected rt2.dns to stay unaffected after rt1.Close(), got addrs=%+v err=%v", addrs2, err)
+	}
+	if servers := rt2.dns.Servers(); len(servers) != 1 || servers[0] != "1.1.1.1:53" {
+		t.Fatalf("unexpected rt2 servers: %v", servers)
 	}
 
-	globalDnsMu.RLock()
-	got = globalDnsBridge
-	globalDnsMu.RUnlock()
-	if got != rt2.dns {
-		t.Fatalf("expected globalDnsBridge to remain rt2.dns after rt1.Close(), got %v", got)
+	// proxyTestWithHandle: stale positive handle & negative handle MUST fail closed (never falling back to standalone).
+	const staleHandle int64 = 888777666
+	staleRes := proxyTestWithHandle(staleHandle, clientproxy.Profile{
+		ID: "p-stale", Type: "socks5", Server: "127.0.0.1", Port: 1,
+	}, false, nil)
+	if staleRes.OK || !strings.Contains(staleRes.Error, "invalid or closing runtime handle") {
+		t.Fatalf("expected stale positive handle to fail closed, got %+v", staleRes)
 	}
-
-	addrs, err := rt2.dns.ResolveContext(context.Background(), "ip4", "ims.example.org")
-	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.22" {
-		t.Fatalf("expected rt2.dns to continue resolving, got addrs=%+v err=%v", addrs, err)
+	negRes := proxyTestWithHandle(-5, clientproxy.Profile{
+		ID: "p-neg", Type: "socks5", Server: "127.0.0.1", Port: 1,
+	}, false, nil)
+	if negRes.OK || !strings.Contains(negRes.Error, "invalid runtime handle") {
+		t.Fatalf("expected negative handle to fail closed, got %+v", negRes)
 	}
-
-	// Close rt2: now globalDnsBridge becomes nil.
-	rt2.Close()
-	globalDnsMu.RLock()
-	got = globalDnsBridge
-	globalDnsMu.RUnlock()
-	if got != nil {
-		t.Fatalf("expected globalDnsBridge == nil after rt2.Close(), got %v", got)
+	// Handle 0 uses standalone Go-only resolver and never invokes rt2's JNI callback.
+	beforeStandalone := rt2Calls.Load()
+	zeroRes := proxyTestWithHandle(0, clientproxy.Profile{
+		ID: "p-zero", Type: "socks5", Server: "127.0.0.1", Port: 1,
+	}, false, []string{"127.0.0.1:1"})
+	if zeroRes.OK {
+		t.Fatalf("expected dead loopback socks5 probe to fail cleanly, got %+v", zeroRes)
 	}
-
-	// Reverse order: open rt3 then rt4, close rt4 first -> globalDnsBridge falls back to rt3.dns.
-	rt3 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
-		return []string{"203.0.113.33"}, nil
-	}, []string{"9.9.9.9"})
-	rt4 := NewRuntime(&mockBridgeTransport{}, noopAudioSink{}, noopEventSink{}, func(host string) ([]string, error) {
-		return []string{"203.0.113.44"}, nil
-	}, []string{"8.8.4.4"})
-
-	rt4.Close()
-	globalDnsMu.RLock()
-	got = globalDnsBridge
-	globalDnsMu.RUnlock()
-	if got != rt3.dns {
-		t.Fatalf("expected globalDnsBridge to fall back to rt3.dns after rt4.Close(), got %v", got)
-	}
-	rt3.Close()
-	globalDnsMu.RLock()
-	got = globalDnsBridge
-	globalDnsMu.RUnlock()
-	if got != nil {
-		t.Fatalf("expected globalDnsBridge == nil after rt3.Close(), got %v", got)
+	if rt2Calls.Load() != beforeStandalone {
+		t.Fatalf("standalone handle 0 borrowed rt2 JNI DNS callback")
 	}
 }
 
@@ -738,11 +712,6 @@ func TestProxyPoolOpStandaloneBatchSubscriptionAndRedaction(t *testing.T) {
 }
 
 func TestDnsBridgeCloseDrainsInFlightLookupAndStandaloneNeverBorrowsRuntimeCallback(t *testing.T) {
-	globalDnsMu.Lock()
-	globalDnsBridge = nil
-	installedDnsBridges = nil
-	globalDnsMu.Unlock()
-
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var runtimeDnsCalls int32
@@ -1041,4 +1010,247 @@ func TestVoWiFiRegisterResponseOmittingAttemptIDAdmitsGeneratedID(t *testing.T) 
 			t.Fatalf("call %d: omitted attempt_id did not proceed into SIM/network I/O", wantID)
 		}
 	}
+}
+
+func TestVoWiFiDialWithOutcomeAndSMSOperationCorrelationRace(t *testing.T) {
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, nil, nil)
+	defer rt.Close()
+
+	// 1. Stopped runtime returns structured DialResult + backward-compatible {ok, call_id, error, outcome}.
+	dialResp := rt.VoWiFiDialResponse("call-precheck-1", "+447700900123")
+	rawDial, err := json.Marshal(dialResp)
+	if err != nil {
+		t.Fatalf("marshal dial response: %v", err)
+	}
+	var decodedDial struct {
+		OK      bool                    `json:"ok"`
+		CallID  string                  `json:"call_id"`
+		Error   string                  `json:"error"`
+		Outcome mobilevowifi.DialResult `json:"outcome"`
+	}
+	if err := json.Unmarshal(rawDial, &decodedDial); err != nil {
+		t.Fatalf("unmarshal dial response: %v", err)
+	}
+	if decodedDial.OK || decodedDial.CallID != "call-precheck-1" || decodedDial.Error == "" {
+		t.Fatalf("unexpected stopped dial response: %+v", decodedDial)
+	}
+	if decodedDial.Outcome.CallID != "call-precheck-1" || decodedDial.Outcome.Outcome != mobilevowifi.DialOutcomeLocalPrecheckFailed {
+		t.Fatalf("expected DialOutcomeLocalPrecheckFailed outcome, got %+v", decodedDial.Outcome)
+	}
+
+	// 2. Real mobilevowifi.Client attached to Runtime exercises client.DialWithOutcome() + SendSMSWithResult().
+	client, err := mobilevowifi.NewClient(mobilevowifi.Config{
+		IMSI:    "001010123456789",
+		MCC:     "001",
+		MNC:     "01",
+		SIMAuth: newLocalSIMAKA(rt.lockedApdu()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	rt.mu.Lock()
+	rt.vowifi = client
+	rt.mu.Unlock()
+
+	emptyCalleeResp := rt.VoWiFiDialResponse("call-empty-callee", "   ")
+	rawEmpty, _ := json.Marshal(emptyCalleeResp)
+	var decodedEmpty struct {
+		OK      bool                    `json:"ok"`
+		CallID  string                  `json:"call_id"`
+		Error   string                  `json:"error"`
+		Outcome mobilevowifi.DialResult `json:"outcome"`
+	}
+	if err := json.Unmarshal(rawEmpty, &decodedEmpty); err != nil {
+		t.Fatalf("unmarshal empty callee dial response: %v", err)
+	}
+	if decodedEmpty.OK || decodedEmpty.Outcome.Outcome != mobilevowifi.DialOutcomeLocalPrecheckFailed ||
+		!strings.Contains(decodedEmpty.Outcome.Reason, "callee is empty") {
+		t.Fatalf("expected client.DialWithOutcome callee precheck reason, got %+v", decodedEmpty)
+	}
+	if id, err := rt.VoWiFiDial("call-compat", "+447700900123"); err == nil || id != "" {
+		t.Fatalf("expected backward-compatible VoWiFiDial to return empty id + error when unregistered, got id=%q err=%v", id, err)
+	}
+
+	// 3. VoWiFiSendSMSResponse preserves nested SMSSendOutcome + operation_id correlation.
+	smsResp := rt.VoWiFiSendSMSResponse("op-sms-corr-42", "+447700900123", "hello world")
+	rawSMS, err := json.Marshal(smsResp)
+	if err != nil {
+		t.Fatalf("marshal sms response: %v", err)
+	}
+	var decodedSMS struct {
+		OK          bool                        `json:"ok"`
+		Error       string                      `json:"error"`
+		MessageID   string                      `json:"message_id"`
+		OperationID string                      `json:"operation_id"`
+		Outcome     mobilevowifi.SMSSendOutcome `json:"outcome"`
+	}
+	if err := json.Unmarshal(rawSMS, &decodedSMS); err != nil {
+		t.Fatalf("unmarshal sms response: %v", err)
+	}
+	if decodedSMS.OK || decodedSMS.Error == "" || decodedSMS.MessageID != "op-sms-corr-42" || decodedSMS.OperationID != "op-sms-corr-42" {
+		t.Fatalf("expected correlated message_id/operation_id on sms response, got %+v", decodedSMS)
+	}
+	if decodedSMS.Outcome.State != "failed" || decodedSMS.Outcome.PartsSubmitted != 0 || decodedSMS.Outcome.PartialFailure || decodedSMS.Outcome.PossiblyDispatched {
+		t.Fatalf("expected explicit clean precheck failure SMSSendOutcome, got %+v", decodedSMS.Outcome)
+	}
+	// Verify JSON contains explicit "parts_submitted":0 and "state":"failed" keys (never empty {}).
+	var rawSMSMap map[string]any
+	if err := json.Unmarshal(rawSMS, &rawSMSMap); err != nil {
+		t.Fatalf("unmarshal raw sms map: %v", err)
+	}
+	outcomeMap, _ := rawSMSMap["outcome"].(map[string]any)
+	if _, hasParts := outcomeMap["parts_submitted"]; !hasParts || outcomeMap["state"] != "failed" {
+		t.Fatalf("expected explicit parts_submitted and state keys in outcome JSON, got %v", outcomeMap)
+	}
+
+	// 4. Nil runtime receiver fails closed cleanly without panicking.
+	var nilRT *Runtime
+	nilDial := nilRT.VoWiFiDialResponse("call-nil", "+447700900123")
+	if ok, _ := nilDial["ok"].(bool); ok {
+		t.Fatalf("expected nil runtime dial to fail, got %+v", nilDial)
+	}
+	nilSMS := nilRT.VoWiFiSendSMSResponse("op-nil", "+447700900123", "hi")
+	if ok, _ := nilSMS["ok"].(bool); ok || nilSMS["operation_id"] != "op-nil" {
+		t.Fatalf("expected nil runtime sms failure with operation_id, got %+v", nilSMS)
+	}
+
+	// 5. Concurrent race check across DialWithOutcome, SendSMSResponse, Status, and Close.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = rt.VoWiFiDialResponse("race-call", "+447700900123")
+				_ = rt.VoWiFiSendSMSResponse("race-op", "+447700900123", "body")
+				_ = rt.VoWiFiStatus()
+			}
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+	rt.Close()
+	wg.Wait()
+}
+
+func TestHostedTelephonySharedContractCompatibility(t *testing.T) {
+	const cardID = "8944110000000002420"
+	if err := telephony.ValidateDecimalICCID(cardID); err != nil {
+		t.Fatalf("ValidateDecimalICCID(%q) = %v", cardID, err)
+	}
+	lineID, err := hosted.CanonicalLineID(cardID)
+	if err != nil || lineID != "hosted-"+cardID {
+		t.Fatalf("CanonicalLineID(%q) = (%q, %v)", cardID, lineID, err)
+	}
+	if telephony.ProviderAndroidLocalVoWiFi.ExecutionKind() != telephony.ExecutionAgentHosted {
+		t.Fatalf("ProviderAndroidLocalVoWiFi execution kind = %q", telephony.ProviderAndroidLocalVoWiFi.ExecutionKind())
+	}
+
+	// Verify exact JSON emitted by Android HostedTelephonyWire.buildSmsResult() decodes with
+	// DisallowUnknownFields() and passes telephony.SMSResult.Validate().
+	androidJSON := `{
+		"operation_id":"op-send-1",
+		"message_id":"msg-out-1",
+		"parts_submitted":2,
+		"parts_total":2,
+		"possibly_dispatched":true,
+		"delivery_state":"submitted",
+		"parts":[
+			{"part_index":0,"submitted":true,"delivery_state":"submitted","possibly_dispatched":true},
+			{"part_index":1,"submitted":true,"delivery_state":"submitted","possibly_dispatched":true}
+		]
+	}`
+	dec := json.NewDecoder(strings.NewReader(androidJSON))
+	dec.DisallowUnknownFields()
+	var parsed telephony.SMSResult
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatalf("strict Decode(SMSResult) = %v", err)
+	}
+	if err := parsed.Validate(); err != nil {
+		t.Fatalf("SMSResult.Validate() = %v", err)
+	}
+	if !parsed.ProhibitsAutomaticRetry() || parsed.PartsSubmitted != 2 || len(parsed.Parts) != 2 {
+		t.Fatalf("unexpected decoded SMSResult: %+v", parsed)
+	}
+}
+
+func TestVoWiFiAnswerWithOutcomeRequiresNonEmptyCallIDAndPreservesTypedOutcome(t *testing.T) {
+	rt := NewRuntime(&mockBridgeTransport{handler: func([]byte) ([]byte, error) {
+		return []byte{0x6A, 0x82}, nil
+	}}, noopAudioSink{}, noopEventSink{}, nil, nil)
+	defer rt.Close()
+
+	// 1. Empty / whitespace callID MUST be rejected fail-closed (disabling PendingCall fallback).
+	for _, badID := range []string{"", "   ", "\t\n"} {
+		out, err := rt.VoWiFiAnswerWithOutcome(badID)
+		if err == nil || out.Outcome != "pre_answer_failed" {
+			t.Fatalf("VoWiFiAnswerWithOutcome(%q) = (%+v, %v), want pre_answer_failed error", badID, out, err)
+		}
+		if err := rt.VoWiFiReject(badID); err == nil {
+			t.Fatalf("VoWiFiReject(%q) expected error for empty call_id", badID)
+		}
+	}
+
+	// 2. Real mobilevowifi.Client attached to Runtime: non-empty callID preserves typed AnswerOutcome JSON.
+	client, err := mobilevowifi.NewClient(mobilevowifi.Config{
+		IMSI:    "001010123456789",
+		MCC:     "001",
+		MNC:     "01",
+		SIMAuth: newLocalSIMAKA(rt.lockedApdu()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	rt.mu.Lock()
+	rt.vowifi = client
+	rt.mu.Unlock()
+
+	resp := rt.VoWiFiAnswerResponse("call-in-42")
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal answer response: %v", err)
+	}
+	var decoded struct {
+		OK      bool                       `json:"ok"`
+		CallID  string                     `json:"call_id"`
+		Error   string                     `json:"error"`
+		Outcome mobilevowifi.AnswerOutcome `json:"outcome"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal answer response: %v", err)
+	}
+	if decoded.OK || decoded.CallID != "call-in-42" || decoded.Error == "" ||
+		decoded.Outcome.CallID != "call-in-42" || decoded.Outcome.Outcome != "pre_answer_failed" {
+		t.Fatalf("unexpected answer response envelope: %+v", decoded)
+	}
+
+	// 3. Empty callID on live client STILL fails closed even before touching client.AnswerWithOutcome.
+	emptyResp := rt.VoWiFiAnswerResponse("  ")
+	if ok, _ := emptyResp["ok"].(bool); ok {
+		t.Fatalf("expected ok=false for whitespace callID, got %+v", emptyResp)
+	}
+
+	// 4. Nil runtime receiver fails closed cleanly without panicking.
+	var nilRT *Runtime
+	nilResp := nilRT.VoWiFiAnswerResponse("call-nil-1")
+	if ok, _ := nilResp["ok"].(bool); ok {
+		t.Fatalf("expected nil runtime answer to fail, got %+v", nilResp)
+	}
+
+	// 5. Concurrent -race stress test on VoWiFiAnswerResponse + Close.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = rt.VoWiFiAnswerResponse("race-ans-1")
+				_ = rt.VoWiFiAnswerResponse("")
+			}
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	rt.Close()
+	wg.Wait()
 }

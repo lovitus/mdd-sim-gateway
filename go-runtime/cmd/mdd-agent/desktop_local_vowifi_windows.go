@@ -19,17 +19,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/buildidentity"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/callsafety"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientcore/hosted"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
 	"golang.org/x/sys/windows"
 )
 
@@ -84,25 +89,29 @@ type helperHelloResult struct {
 }
 
 type helperVoWiFiEvent struct {
-	Kind           string    `json:"kind"`
-	State          string    `json:"state,omitempty"`
-	Code           string    `json:"code,omitempty"`
-	Detail         string    `json:"detail,omitempty"`
-	CallID         string    `json:"call_id,omitempty"`
-	Caller         string    `json:"caller,omitempty"`
-	Callee         string    `json:"callee,omitempty"`
-	MessageID      string    `json:"message_id,omitempty"`
-	Sender         string    `json:"sender,omitempty"`
-	Recipient      string    `json:"recipient,omitempty"`
-	Body           string    `json:"body,omitempty"`
-	SIPCode        int       `json:"sip_code,omitempty"`
-	RPCause        int       `json:"rp_cause,omitempty"`
-	RetryAfterMS   int64     `json:"retry_after_ms,omitempty"`
-	Permanent      bool      `json:"permanent,omitempty"`
-	LocalIP        string    `json:"local_ip,omitempty"`
-	PDNFamily      string    `json:"pdn_family,omitempty"`
-	AssociatedURIs []string  `json:"associated_uris,omitempty"`
-	ObservedAt     time.Time `json:"observed_at"`
+	Kind               string    `json:"kind"`
+	State              string    `json:"state,omitempty"`
+	Code               string    `json:"code,omitempty"`
+	Detail             string    `json:"detail,omitempty"`
+	CallID             string    `json:"call_id,omitempty"`
+	Caller             string    `json:"caller,omitempty"`
+	Callee             string    `json:"callee,omitempty"`
+	MessageID          string    `json:"message_id,omitempty"`
+	Sender             string    `json:"sender,omitempty"`
+	Recipient          string    `json:"recipient,omitempty"`
+	Body               string    `json:"body,omitempty"`
+	SIPCode            int       `json:"sip_code,omitempty"`
+	RPCause            int       `json:"rp_cause,omitempty"`
+	RetryAfterMS       int64     `json:"retry_after_ms,omitempty"`
+	Permanent          bool      `json:"permanent,omitempty"`
+	TunnelReady        *bool     `json:"tunnel_ready,omitempty"`
+	IMSRegistered      *bool     `json:"ims_registered,omitempty"`
+	VoiceAvailable     *bool     `json:"voice_available,omitempty"`
+	MessagingAvailable *bool     `json:"messaging_available,omitempty"`
+	LocalIP            string    `json:"local_ip,omitempty"`
+	PDNFamily          string    `json:"pdn_family,omitempty"`
+	AssociatedURIs     []string  `json:"associated_uris,omitempty"`
+	ObservedAt         time.Time `json:"observed_at"`
 }
 
 type helperDialResult struct {
@@ -134,34 +143,41 @@ type helperSMSResult struct {
 // localVoWiFiSessionState represents the live state of one local-exclusive
 // reader's client-local VoWiFi registration & call engine.
 type localVoWiFiSessionState struct {
-	RuntimeID                 uint64
-	LineID                    string
-	ReaderName                string
-	ICCID                     string
-	IMSI                      string
-	MSISDN                    string
-	IMEI                      string
-	ProxyLabel                string
-	SessionGeneration         string
-	OwnershipGen              uint64
-	State                     string // "stopped" | "starting" | "registered" | "retrying" | "permanent_failed" | "pin_required"
-	Stage                     string // "idle" | "sim_check" | "epdg_connecting" | "aka_auth" | "tunnel_up" | "ims_registering" | "ready" | "backoff" | "blocked"
-	ErrorLayer                string // "sim" | "proxy" | "epdg_ike" | "eap_aka" | "ims_sip" | "call_lease" | "system"
-	TunnelIP                  string
-	PDNFamily                 string
-	SIPCode                   int
-	Code                      string
-	Detail                    string
-	Attempt                   int
-	NextRetryAt               time.Time
-	AssociatedURIs            []string
-	IncomingCall              *incomingCallItem
-	ActiveCall                *activeCallSession
-	EndingUnknown             bool
-	UncertainCallID           string
-	PendingLeaseConfirmInstID uint64
-	PendingLeaseConfirmCallID string
-	PendingLeaseConfirmErr    string
+	RuntimeID                  uint64
+	HostedRuntimeID            string
+	RuntimeGeneration          uint64
+	LineID                     string
+	ReaderName                 string
+	ICCID                      string
+	IMSI                       string
+	MSISDN                     string
+	IMEI                       string
+	ProxyLabel                 string
+	SessionGeneration          string
+	OwnershipGen               uint64
+	State                      string // "stopped" | "starting" | "registered" | "retrying" | "permanent_failed" | "pin_required"
+	Stage                      string // "idle" | "sim_check" | "epdg_connecting" | "aka_auth" | "tunnel_up" | "ims_registering" | "ready" | "backoff" | "blocked"
+	ErrorLayer                 string // "sim" | "proxy" | "epdg_ike" | "eap_aka" | "ims_sip" | "call_lease" | "system"
+	TunnelReady                bool
+	IMSRegistered              bool
+	VoiceAvailable             bool
+	MessagingAvailable         bool
+	StatusCapabilitiesReported bool
+	TunnelIP                   string
+	PDNFamily                  string
+	SIPCode                    int
+	Code                       string
+	Detail                     string
+	Attempt                    int
+	NextRetryAt                time.Time
+	AssociatedURIs             []string
+	IncomingCall               *incomingCallItem
+	ActiveCall                 *activeCallSession
+	EndingUnknown              bool
+	UncertainCallID            string
+	PendingLeaseConfirmInstID  uint64
+	PendingLeaseConfirmCallID  string
+	PendingLeaseConfirmErr     string
 }
 
 func sameRuntimeInstance(a, b localVoWiFiSessionState) bool {
@@ -880,6 +896,23 @@ type localVoWiFiLeaseClearHook interface {
 	onLocalCallLeaseCleared(readerName string)
 }
 
+type localVoWiFiInboundOutboxHost interface {
+	getHostedInboundOutbox() *hostedInboundOutboxStore
+}
+
+type localVoWiFiHostedChangeHook interface {
+	onLocalHostedStateChanged()
+}
+
+func (m *localVoWiFiManager) notifyHostedStateChanged() {
+	if m == nil || m.ws == nil {
+		return
+	}
+	if hook, ok := m.ws.(localVoWiFiHostedChangeHook); ok {
+		hook.onLocalHostedStateChanged()
+	}
+}
+
 // localVoWiFiManager supervises client-local standalone VoWiFi sessions for
 // readers switched into local exclusive mode.
 type localVoWiFiManager struct {
@@ -889,10 +922,30 @@ type localVoWiFiManager struct {
 	sessions                 map[string]*localVoWiFiRuntime // keyed by readerName
 	readerOps                map[string]*sync.Mutex         // per-reader Start/Stop/Pause serialization (H4)
 	holdoffs                 map[string]localCarrierHoldoff // keyed by stable ICCID (M1)
+	voiceCtrl                *hostedVoiceController
 	closed                   bool
 	testAfterSMSJournalWrite func(readerName, opID string)
 	testBeforeSMSTryEnqueue  func(readerName string)
 	testOnSMSQueueFull       func(readerName string)
+}
+
+func (m *localVoWiFiManager) SetHostedVoiceController(vc *hostedVoiceController) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.voiceCtrl = vc
+	m.mu.Unlock()
+}
+
+func (m *localVoWiFiManager) hostedVoiceCtrl() *hostedVoiceController {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	vc := m.voiceCtrl
+	m.mu.Unlock()
+	return vc
 }
 
 type localVoWiFiRuntime struct {
@@ -918,12 +971,34 @@ type localVoWiFiRuntime struct {
 	terminatedCalls        map[string]uint64 // callID -> helperInstanceID (H2/M2)
 	terminatedOrder        []string
 	state                  localVoWiFiSessionState
+	callAudioMode          hostedCallAudioMode
 	audioDev               desktopmedia.AudioDevice
+	hostedAudio            *headlessAudioPump
+	audioCallEpoch         atomic.Uint64
 	playoutRing            *desktopmedia.RingBuffer
 	rechunker              *desktopmedia.Rechunker
 	audioMuted             atomic.Bool
 	txFrames               atomic.Uint64
 	rxFrames               atomic.Uint64
+}
+
+func (rt *localVoWiFiRuntime) detachCallAudioLocked() (desktopmedia.AudioDevice, *headlessAudioPump) {
+	dev := rt.audioDev
+	rt.audioDev = nil
+	hosted := rt.hostedAudio
+	rt.hostedAudio = nil
+	rt.callAudioMode = ""
+	rt.audioCallEpoch.Add(1)
+	return dev, hosted
+}
+
+func closeDetachedCallAudio(dev desktopmedia.AudioDevice, hosted *headlessAudioPump) {
+	if hosted != nil {
+		_ = hosted.Close()
+	}
+	if dev != nil {
+		_ = dev.Close()
+	}
 }
 
 func (rt *localVoWiFiRuntime) markCallTerminatedLocked(instID uint64, callID string) {
@@ -1277,18 +1352,21 @@ func (m *localVoWiFiManager) startReaderLocked(reader localReaderStatus, expecte
 		return errors.New("读卡器 VoWiFi 实例已被其他操作更新")
 	}
 	ctx, cancel := context.WithCancel(m.ws.baseCtx())
+	hostedRuntimeID, runtimeGen := nextHostedRuntimeIdentity()
 	rt := &localVoWiFiRuntime{
 		readerName:         name,
 		lineID:             localVoWiFiLineID(name),
 		expectedCardID:     expectedCardID,
 		expectedSessionGen: strings.TrimSpace(reader.SessionGeneration),
 		ctx:                ctx,
-		cancel:         cancel,
-		done:           make(chan struct{}),
-		restartCh:      make(chan localRestartSignal, 1),
-		retryNowCh:     make(chan struct{}, 1),
+		cancel:             cancel,
+		done:               make(chan struct{}),
+		restartCh:          make(chan localRestartSignal, 1),
+		retryNowCh:         make(chan struct{}, 1),
 		state: localVoWiFiSessionState{
 			RuntimeID:         localVoWiFiRuntimeSeq.Add(1),
+			HostedRuntimeID:   hostedRuntimeID,
+			RuntimeGeneration: runtimeGen,
 			LineID:            localVoWiFiLineID(name),
 			ReaderName:        name,
 			ICCID:             firstNonEmpty(expectedCardID, reader.CardID),
@@ -1356,6 +1434,7 @@ func (m *localVoWiFiManager) stopReaderLocked(name string) error {
 	}
 	releaseTeardown()
 	m.ws.scheduleRender()
+	m.notifyHostedStateChanged()
 	return nil
 }
 
@@ -1589,7 +1668,9 @@ func (m *localVoWiFiManager) WakeLocalBackoffPreservingHoldoff(readerName string
 }
 
 // ReconcileActiveCall queries the live helper process status RPC for lineID to
-// verify whether an active or uncertain local VoWiFi call is still running.
+// verify whether an active, ending, or uncertain local VoWiFi call is still
+// running. It decodes flat mobilevowifi.Status, propagates decode errors, and
+// refuses clearing any call lease while active/ending/uncertain.
 func (m *localVoWiFiManager) ReconcileActiveCall(ctx context.Context, lineID string) (string, error) {
 	if m == nil {
 		return "", errors.New("本机 VoWiFi 管理器不可用")
@@ -1611,22 +1692,37 @@ func (m *localVoWiFiManager) ReconcileActiveCall(ctx context.Context, lineID str
 	if !resp.OK {
 		return "", errors.New(firstNonEmpty(resp.Error, resp.ErrorCode, "status_failed"))
 	}
-	var st struct {
-		Status struct {
-			State      string `json:"state"`
-			Code       string `json:"code"`
-			ActiveCall *struct {
-				CallID string `json:"call_id"`
-				State  string `json:"state"`
-			} `json:"active_call"`
-		} `json:"status"`
+	env, err := decodeHelperStatusResult(resp.Result)
+	if err != nil {
+		return "", fmt.Errorf("解析本机 VoWiFi 状态失败（已保留通话锁）：%w", err)
 	}
-	_ = json.Unmarshal(resp.Result, &st)
-	if st.Status.ActiveCall != nil && st.Status.ActiveCall.CallID != "" {
-		return fmt.Sprintf("已核对本机通话 %s（状态：%s）", st.Status.ActiveCall.CallID, firstNonEmpty(st.Status.ActiveCall.State, "active")), nil
+	recon, err := evaluateHelperCallReconciliation(*env.Status)
+	if err != nil {
+		return "", fmt.Errorf("核对本机 VoWiFi 通话状态失败（已保留通话锁）：%w", err)
+	}
+	rt.mu.Lock()
+	rt.state.TunnelReady = env.Status.TunnelReady
+	rt.state.IMSRegistered = env.Status.IMSRegistered
+	rt.state.VoiceAvailable = env.Status.VoiceAvailable
+	rt.state.MessagingAvailable = env.Status.MessagingAvailable
+	rt.state.StatusCapabilitiesReported = true
+	if recon.EndingUnknown || recon.UncertainCallID != "" {
+		rt.state.EndingUnknown = true
+		if recon.UncertainCallID != "" {
+			rt.state.UncertainCallID = recon.UncertainCallID
+		}
+	}
+	pendingConfirm := rt.state.PendingLeaseConfirmCallID != "" || rt.inFlightCallAdmissions > 0
+	rt.mu.Unlock()
+	m.ws.scheduleRender()
+	if !recon.CanClearLease {
+		return recon.Summary, nil
+	}
+	if pendingConfirm {
+		return recon.Summary + "（存在待确认通话锁或建立中呼叫，请先完成核销）", nil
 	}
 	m.notifyCallLeaseCleared(rt.readerName)
-	return fmt.Sprintf("已核对本机 VoWiFi 状态：%s (%s)，当前无活跃通话", firstNonEmpty(st.Status.State, "unknown"), firstNonEmpty(st.Status.Code, "-")), nil
+	return recon.Summary, nil
 }
 
 // ResolveCarrierCompatViaHelper spawns a short-lived helper process to run the
@@ -1688,6 +1784,44 @@ func (m *localVoWiFiManager) runtimeByLineID(lineID string) *localVoWiFiRuntime 
 	return nil
 }
 
+// runtimeByCanonicalICCID resolves a live local VoWiFi runtime strictly by
+// canonical decimal SIM ICCID (never by transient local:<readerName>), failing
+// closed if the ICCID is invalid or matched by more than one local runtime.
+func (m *localVoWiFiManager) runtimeByCanonicalICCID(rawICCID string) (*localVoWiFiRuntime, error) {
+	if m == nil {
+		return nil, errors.New("local VoWiFi manager unavailable")
+	}
+	iccid, err := canonicalHostedICCID(rawICCID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	rts := make([]*localVoWiFiRuntime, 0, len(m.sessions))
+	for _, rt := range m.sessions {
+		rts = append(rts, rt)
+	}
+	m.mu.Unlock()
+	var matched *localVoWiFiRuntime
+	for _, rt := range rts {
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		rtICCID := strings.TrimSpace(rt.state.ICCID)
+		rt.mu.Unlock()
+		if rtICCID == iccid {
+			if matched != nil {
+				return nil, fmt.Errorf("%w: multiple local runtimes match iccid %s", errHostedSMSConflict, iccid)
+			}
+			matched = rt
+		}
+	}
+	if matched == nil {
+		return nil, errHostedSMSHostOffline
+	}
+	return matched, nil
+}
+
 func jitteredBackoff(attempt int) time.Duration {
 	delay := localBackoffBase
 	for i := 0; i < attempt && delay < localBackoffMax; i++ {
@@ -1743,13 +1877,10 @@ func (rt *localVoWiFiRuntime) shutdownCurrentHelper(finalStop bool) {
 
 	rt.mu.Lock()
 	hp := rt.helper
-	audio := rt.audioDev
-	rt.audioDev = nil
+	audio, hosted := rt.detachCallAudioLocked()
 	rt.mu.Unlock()
 
-	if audio != nil {
-		_ = audio.Close()
-	}
+	closeDetachedCallAudio(audio, hosted)
 	if hp != nil {
 		hp.GracefulShutdown()
 	}
@@ -1764,6 +1895,10 @@ func (rt *localVoWiFiRuntime) shutdownCurrentHelper(finalStop bool) {
 		rt.state.Stage = "idle"
 		rt.state.Code = "stopped"
 	}
+	rt.state.TunnelReady = false
+	rt.state.IMSRegistered = false
+	rt.state.VoiceAvailable = false
+	rt.state.MessagingAvailable = false
 	rt.mu.Unlock()
 }
 
@@ -2058,6 +2193,7 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 
 		if rpcErr == nil && regResp.OK {
 			attempt = 0
+			statusEnv, statusErr := decodeHelperStatusResult(regResp.Result)
 			rt.mu.Lock()
 			if rt.helperInstance == hp.instanceID && rt.state.SessionGeneration == sessGen {
 				rt.state.State = "registered"
@@ -2067,10 +2203,39 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 					rt.state.SIPCode = 200
 				}
 				rt.state.Code = "ready"
+				rt.state.StatusCapabilitiesReported = true
+				if statusErr == nil && statusEnv.Status != nil {
+					rt.state.TunnelReady = statusEnv.Status.TunnelReady
+					rt.state.IMSRegistered = statusEnv.Status.IMSRegistered
+					rt.state.VoiceAvailable = statusEnv.Status.VoiceAvailable
+					rt.state.MessagingAvailable = statusEnv.Status.MessagingAvailable
+					if strings.TrimSpace(statusEnv.Status.LocalIP) != "" {
+						rt.state.TunnelIP = strings.TrimSpace(statusEnv.Status.LocalIP)
+					}
+					if strings.TrimSpace(statusEnv.Status.PDNFamily) != "" {
+						rt.state.PDNFamily = strings.TrimSpace(statusEnv.Status.PDNFamily)
+					}
+					if len(statusEnv.Status.AssociatedURIs) > 0 {
+						rt.state.AssociatedURIs = append([]string(nil), statusEnv.Status.AssociatedURIs...)
+						for _, u := range statusEnv.Status.AssociatedURIs {
+							if strings.HasPrefix(strings.ToLower(u), "tel:") {
+								rt.state.MSISDN = strings.TrimPrefix(strings.TrimPrefix(u, "tel:"), "TEL:")
+								break
+							}
+						}
+					}
+				} else {
+					// Fail closed when helper status capability flags are absent.
+					rt.state.TunnelReady = false
+					rt.state.IMSRegistered = false
+					rt.state.VoiceAvailable = false
+					rt.state.MessagingAvailable = false
+				}
 				rt.state.Detail = fmt.Sprintf("本机 VoWiFi 已注册 (%s · IMEI %s)", proxyLabel, imei)
 			}
 			rt.mu.Unlock()
 			m.ws.scheduleRender()
+			m.notifyHostedStateChanged()
 
 			// Wait until supervisor stops, a serialized restart signal arrives, or helper exits.
 			var restartSig *localRestartSignal
@@ -2098,6 +2263,7 @@ func (m *localVoWiFiManager) superviseReader(rt *localVoWiFiRuntime) {
 			}
 
 			rt.shutdownCurrentHelper(false)
+			m.notifyHostedStateChanged()
 			if releaseAutoTeardown != nil {
 				releaseAutoTeardown()
 			}
@@ -2297,15 +2463,29 @@ func (m *localVoWiFiManager) handleHelperAKA(rt *localVoWiFiRuntime, instID uint
 }
 
 func (m *localVoWiFiManager) handleHelperDownlinkPCM(rt *localVoWiFiRuntime, instID uint64, pcm []byte) {
+	if len(pcm) == 0 {
+		return
+	}
 	rt.mu.Lock()
 	if rt.helperInstance != instID {
 		rt.mu.Unlock()
 		return
 	}
+	hosted := rt.hostedAudio
 	dev := rt.audioDev
 	ring := rt.playoutRing
 	rt.mu.Unlock()
-	if dev == nil || ring == nil || len(pcm) == 0 {
+
+	// Hosted remote_core calls deliver 320B 8 kHz frames non-blockingly into
+	// the headlessAudioPump even when WASAPI audioDev and playoutRing are nil.
+	if hosted != nil {
+		epoch := rt.audioCallEpoch.Load()
+		if hosted.DeliverDownlink(epoch, pcm) {
+			rt.rxFrames.Add(1)
+		}
+		return
+	}
+	if dev == nil || ring == nil {
 		return
 	}
 	rt.rxFrames.Add(1)
@@ -2348,9 +2528,40 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 		if ev.SIPCode > 0 {
 			rt.state.SIPCode = ev.SIPCode
 		}
+		if ev.TunnelReady != nil {
+			rt.state.TunnelReady = *ev.TunnelReady
+			rt.state.StatusCapabilitiesReported = true
+		}
+		if ev.IMSRegistered != nil {
+			rt.state.IMSRegistered = *ev.IMSRegistered
+			rt.state.StatusCapabilitiesReported = true
+		}
+		if ev.VoiceAvailable != nil {
+			rt.state.VoiceAvailable = *ev.VoiceAvailable
+			rt.state.StatusCapabilitiesReported = true
+		}
+		if ev.MessagingAvailable != nil {
+			rt.state.MessagingAvailable = *ev.MessagingAvailable
+			rt.state.StatusCapabilitiesReported = true
+		}
+		if strings.EqualFold(strings.TrimSpace(ev.Code), "inbound_messaging_failed") {
+			rt.state.MessagingAvailable = false
+			rt.state.StatusCapabilitiesReported = true
+		}
+		if strings.EqualFold(strings.TrimSpace(ev.Code), "peer_pcscf_changed") || strings.EqualFold(strings.TrimSpace(ev.Code), "dpd_dead") {
+			rt.state.IMSRegistered = false
+			rt.state.VoiceAvailable = false
+			rt.state.MessagingAvailable = false
+			rt.state.StatusCapabilitiesReported = true
+		}
 		if ev.State == "failed" {
 			rt.state.State = "retrying"
 			rt.state.Stage = "backoff"
+			rt.state.TunnelReady = false
+			rt.state.IMSRegistered = false
+			rt.state.VoiceAvailable = false
+			rt.state.MessagingAvailable = false
+			rt.state.StatusCapabilitiesReported = true
 			rt.state.Code = ev.Code
 			rt.state.Detail = ev.Detail
 			if ev.Permanent {
@@ -2414,7 +2625,13 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 			Actionable:     true,
 		}
 		rt.state.IncomingCall = &inc
+		stSnap := rt.state
 		rt.mu.Unlock()
+		if vc := m.hostedVoiceCtrl(); vc != nil {
+			if hostedLineID, iccid, fence, ok := hostedVoiceFenceForState(stSnap); ok {
+				vc.ObserveIncomingRinging(hostedLineID, iccid, fence, ev.CallID, ev.CallID, inc.Caller)
+			}
+		}
 		m.ws.onLocalIncomingCall(inc)
 
 	case "call_ending_unknown":
@@ -2446,7 +2663,13 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 				Message:        "挂断未确认 — 请重试挂断或核对通话状态",
 			}
 		}
+		stSnap := rt.state
 		rt.mu.Unlock()
+		if vc := m.hostedVoiceCtrl(); vc != nil {
+			if hostedLineID, _, _, ok := hostedVoiceFenceForState(stSnap); ok {
+				vc.enterQuarantineIfEndingUnknown(hostedLineID, ev.CallID, true, time.Now().UTC())
+			}
+		}
 		if ops := m.ws.getLocalOps(); ops != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_, _, _ = ops.UpdateCallLease(ctx, localCallLeaseRequest{
@@ -2477,6 +2700,7 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 			rt.state.IncomingCall = nil
 		}
 		var devToClose desktopmedia.AudioDevice
+		var hostedToClose *headlessAudioPump
 		var callRec *callhistory.Record
 		clearedCallID := strings.TrimSpace(ev.CallID)
 		hadLeaseScope := false
@@ -2499,19 +2723,16 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 			}
 			callRec = &rec
 			rt.state.ActiveCall = nil
-			devToClose = rt.audioDev
-			rt.audioDev = nil
+			devToClose, hostedToClose = rt.detachCallAudioLocked()
 		} else if rt.state.UncertainCallID != "" && (ev.CallID == "" || rt.state.UncertainCallID == ev.CallID) {
 			if clearedCallID == "" {
 				clearedCallID = rt.state.UncertainCallID
 			}
 			hadLeaseScope = true
-			devToClose = rt.audioDev
-			rt.audioDev = nil
+			devToClose, hostedToClose = rt.detachCallAudioLocked()
 		} else if clearedCallID != "" && rt.inFlightCallIDs != nil && rt.inFlightCallIDs[clearedCallID] {
 			hadLeaseScope = true
-			devToClose = rt.audioDev
-			rt.audioDev = nil
+			devToClose, hostedToClose = rt.detachCallAudioLocked()
 		}
 		if clearedCallID != "" {
 			// H2/M2: Mark (instID, clearedCallID) permanently terminal so a racing
@@ -2528,8 +2749,18 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 		if callRec != nil {
 			_ = m.ws.getLocalJournalsStore().UpsertCall(*callRec)
 		}
-		if devToClose != nil {
-			_ = devToClose.Close()
+		closeDetachedCallAudio(devToClose, hostedToClose)
+		if vc := m.hostedVoiceCtrl(); vc != nil {
+			rt.mu.Lock()
+			stSnap := rt.state
+			rt.mu.Unlock()
+			if hostedLineID, _, _, ok := hostedVoiceFenceForState(stSnap); ok {
+				termState := "ended"
+				if wasIncoming {
+					termState = "missed"
+				}
+				vc.ObserveCarrierTerminated(hostedLineID, clearedCallID, clearedCallID, termState, ev.Code)
+			}
 		}
 		// H2 + M2: Synchronously confirm terminal call termination in wire order;
 		// retain visible retryable state if the service confirmation fails!
@@ -2572,8 +2803,51 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 		rt.mu.Lock()
 		smsICCID := rt.state.ICCID
 		smsSessGen := rt.state.SessionGeneration
+		smsOwnGen := rt.state.OwnershipGen
+		smsRuntimeID := rt.state.HostedRuntimeID
+		smsRuntimeGen := rt.state.RuntimeGeneration
 		rt.mu.Unlock()
-		evID := firstNonEmpty(ev.MessageID, newDesktopOpID("local-sms-in"))
+		canonicalICCID, iccidErr := canonicalHostedICCID(smsICCID)
+		hostedLineID := ""
+		if iccidErr == nil {
+			smsICCID = canonicalICCID
+			hostedLineID = hostedLineIDPrefix + canonicalICCID
+		}
+		producerID := firstNonEmpty(smsRuntimeID, "win-local-vowifi")
+		if !telephony.IsValidIdentifier(producerID) {
+			producerID = "win-local-vowifi"
+		}
+		evID := hosted.DeriveOriginEventID(producerID, smsICCID, ev.MessageID, ev.Sender, obs, ev.Body)
+		outboxDuplicate := false
+		if outboxHost, ok := m.ws.(localVoWiFiInboundOutboxHost); ok {
+			if outbox := outboxHost.getHostedInboundOutbox(); outbox != nil {
+				added, outboxErr := outbox.Enqueue(hostedInboundSMSOutboxEntry{
+					OriginEventID:       evID,
+					OriginProducerID:    producerID,
+					CardID:              smsICCID,
+					HostedLineID:        hostedLineID,
+					LocalLineID:         rt.lineID,
+					ReaderName:          rt.readerName,
+					OwnershipGeneration: smsOwnGen,
+					SessionGeneration:   smsSessGen,
+					RuntimeID:           smsRuntimeID,
+					RuntimeGeneration:   smsRuntimeGen,
+					MessageID:           ev.MessageID,
+					Sender:              ev.Sender,
+					Recipient:           ev.Recipient,
+					Body:                ev.Body,
+					Transport:           "vowifi",
+					ObservedAt:          obs,
+				})
+				if outboxErr != nil {
+					m.ws.dispatchLocalFaultAlert(rt.readerName, "inbound_outbox_persist_failed", "本地托管短信待同步队列持久化失败："+outboxErr.Error())
+				} else if !added {
+					outboxDuplicate = true
+				} else {
+					m.notifyHostedStateChanged()
+				}
+			}
+		}
 		rec := providermessages.Record{
 			Event: providermessages.Event{
 				SchemaVersion: 1,
@@ -2594,19 +2868,21 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 			SessionGeneration: smsSessGen,
 		}
 		_ = m.ws.getLocalJournalsStore().UpsertMessage(rec)
-		threadKey := conversationThreadKey("local", rt.lineID, smsICCID, "vowifi", firstNonEmpty(ev.Sender, "unknown"))
-		added, attErr := m.ws.getAttentionStore().RecordIncomingSMS("local", rec.EventID, threadKey)
-		if attErr == nil && added {
-			if comms := m.ws.getComms(); comms != nil {
-				comms.notifyIncomingSMS(rec)
+		if !outboxDuplicate {
+			threadKey := conversationThreadKey("local", rt.lineID, smsICCID, "vowifi", firstNonEmpty(ev.Sender, "unknown"))
+			added, attErr := m.ws.getAttentionStore().RecordIncomingSMS("local", rec.EventID, threadKey)
+			if attErr == nil && added {
+				if comms := m.ws.getComms(); comms != nil {
+					comms.notifyIncomingSMS(rec)
+				}
+				m.ws.dispatchDesktopNotification(desktopNotifyEvent{
+					DedupKey: "local:sms:" + rec.EventID,
+					Source:   "local",
+					Kind:     "incoming_sms",
+					Title:    "[本机 VoWiFi] 新短信 · " + firstNonEmpty(ev.Sender, rt.readerName),
+					Body:     ev.Body,
+				})
 			}
-			m.ws.dispatchDesktopNotification(desktopNotifyEvent{
-				DedupKey: "local:sms:" + rec.EventID,
-				Source:   "local",
-				Kind:     "incoming_sms",
-				Title:    "[本机 VoWiFi] 新短信 · " + firstNonEmpty(ev.Sender, rt.readerName),
-				Body:     ev.Body,
-			})
 		}
 
 	case "sms_delivery":
@@ -2615,14 +2891,51 @@ func (m *localVoWiFiManager) handleHelperEvent(rt *localVoWiFiRuntime, instID ui
 	m.ws.scheduleRender()
 }
 
-func (m *localVoWiFiManager) openLocalAudio(rt *localVoWiFiRuntime) (desktopmedia.AudioDevice, error) {
+// openCallAudio binds the appropriate audio path for a local VoWiFi call:
+//   - callAudioModeRemoteCore binds a headless telephony.AudioEndpoint (ZERO
+//     WASAPI open, NEVER falls back to WASAPI, non-blocking 100ms drop-oldest
+//     downlink queue, call-epoch fenced).
+//   - callAudioModeLocalUser opens local WASAPI duplex audio and keeps muted
+//     zero-filled 320B PCM frames flowing continuously as valid liveness.
+func (m *localVoWiFiManager) openCallAudio(rt *localVoWiFiRuntime, mode hostedCallAudioMode, headlessEndpoint telephony.AudioEndpoint) (desktopmedia.AudioDevice, *headlessAudioPump, error) {
+	if mode == callAudioModeRemoteCore {
+		if headlessEndpoint == nil {
+			return nil, nil, errHostedAudioEndpointRequired
+		}
+		epoch := rt.audioCallEpoch.Add(1)
+		rt.txFrames.Store(0)
+		rt.rxFrames.Store(0)
+		pump, err := newHeadlessAudioPump(rt.ctx, headlessEndpoint, epoch, func(frame []byte) error {
+			rt.mu.Lock()
+			hp := rt.helper
+			rt.mu.Unlock()
+			if hp == nil {
+				return errors.New("helper unavailable")
+			}
+			return hp.sendPCM(frame)
+		}, func() {
+			rt.txFrames.Add(1)
+		}, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		rt.mu.Lock()
+		rt.callAudioMode = callAudioModeRemoteCore
+		rt.audioDev = nil
+		rt.playoutRing = nil
+		rt.rechunker = nil
+		rt.hostedAudio = pump
+		rt.mu.Unlock()
+		return nil, pump, nil
+	}
+
 	comms := m.ws.getComms()
 	if comms == nil {
-		return nil, errors.New("本机音频设备不可用")
+		return nil, nil, errors.New("本机音频设备不可用")
 	}
 	factory := comms.getAudioFactory()
 	if factory == nil {
-		return nil, errors.New("本机音频设备不可用")
+		return nil, nil, errors.New("本机音频设备不可用")
 	}
 	comms.mu.Lock()
 	playID := comms.selectedPlayback
@@ -2630,36 +2943,47 @@ func (m *localVoWiFiManager) openLocalAudio(rt *localVoWiFiRuntime) (desktopmedi
 	comms.mu.Unlock()
 	dev, err := factory.OpenDuplex(playID, capID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	rt.audioCallEpoch.Add(1)
 	rt.txFrames.Store(0)
 	rt.rxFrames.Store(0)
 	playout := desktopmedia.NewRingBuffer(0)
 	rechunk := desktopmedia.NewRechunker()
 	rt.mu.Lock()
+	rt.callAudioMode = callAudioModeLocalUser
+	rt.hostedAudio = nil
 	rt.playoutRing = playout
 	rt.rechunker = rechunk
 	rt.mu.Unlock()
+	zeroFrame := make([]byte, telephony.FrameBytes8kHz)
 	if err := dev.Start(func(pcm []byte) {
-		if rt.audioMuted.Load() {
-			return
-		}
 		rechunk.Push(pcm, func(frame []byte) {
 			rt.mu.Lock()
 			hp := rt.helper
 			rt.mu.Unlock()
-			if hp != nil {
-				rt.txFrames.Add(1)
-				_ = hp.sendPCM(frame)
+			if hp == nil {
+				return
 			}
+			rt.txFrames.Add(1)
+			if rt.audioMuted.Load() {
+				_ = hp.sendPCM(zeroFrame)
+				return
+			}
+			_ = hp.sendPCM(frame)
 		})
 	}, func(out []byte) int {
 		return playout.Read(out)
 	}); err != nil {
 		_ = dev.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return dev, nil
+	return dev, nil, nil
+}
+
+func (m *localVoWiFiManager) openLocalAudio(rt *localVoWiFiRuntime) (desktopmedia.AudioDevice, error) {
+	dev, _, err := m.openCallAudio(rt, callAudioModeLocalUser, nil)
+	return dev, err
 }
 
 func (m *localVoWiFiManager) Dial(ctx context.Context, lineID, rawCallee string) error {
@@ -2955,6 +3279,7 @@ func (m *localVoWiFiManager) Answer(ctx context.Context, incoming incomingCallIt
 	iccid := rt.state.ICCID
 	sessGen := rt.state.SessionGeneration
 	ownGen := fmt.Sprintf("%d", rt.state.OwnershipGen)
+	stSnap := rt.state
 	rt.inFlightCallAdmissions++
 	if rt.inFlightCallIDs == nil {
 		rt.inFlightCallIDs = make(map[string]bool)
@@ -2963,6 +3288,22 @@ func (m *localVoWiFiManager) Answer(ctx context.Context, incoming incomingCallIt
 		rt.inFlightCallIDs[callID] = true
 	}
 	rt.mu.Unlock()
+	if vc := m.hostedVoiceCtrl(); vc != nil && callID != "" {
+		if hostedLineID, canonICCID, fence, ok := hostedVoiceFenceForState(stSnap); ok {
+			if won, code := vc.TryClaimLocalIncoming(hostedLineID, canonICCID, fence, callID, callID); !won {
+				rt.mu.Lock()
+				if rt.inFlightCallAdmissions > 0 {
+					rt.inFlightCallAdmissions--
+				}
+				delete(rt.inFlightCallIDs, callID)
+				rt.mu.Unlock()
+				if code == telephony.AnswerOutcomeAnsweredElsewhere {
+					return errors.New("该来电已在远程设备接听 (answered_elsewhere)")
+				}
+				return errors.New("该来电当前不可接听")
+			}
+		}
+	}
 	defer func() {
 		rt.mu.Lock()
 		if rt.inFlightCallAdmissions > 0 {
@@ -3298,8 +3639,7 @@ func (m *localVoWiFiManager) Hangup(ctx context.Context, lineID, expectedCallID 
 		m.ws.scheduleRender()
 		return nil
 	}
-	dev := rt.audioDev
-	rt.audioDev = nil
+	dev, hosted := rt.detachCallAudioLocked()
 	if rt.state.ActiveCall != nil {
 		now := time.Now().UTC()
 		_ = m.ws.getLocalJournalsStore().UpsertCall(callhistory.Record{
@@ -3321,9 +3661,7 @@ func (m *localVoWiFiManager) Hangup(ctx context.Context, lineID, expectedCallID 
 		rt.state.PendingLeaseConfirmCallID = callID
 	}
 	rt.mu.Unlock()
-	if dev != nil {
-		_ = dev.Close()
-	}
+	closeDetachedCallAudio(dev, hosted)
 	if relErr := m.confirmCallLeaseEnded(context.Background(), rt, hp.instanceID, callID); relErr != nil {
 		return fmt.Errorf("通话已挂断但核销本机租约失败（可点击重试确认）：%w", relErr)
 	}
@@ -3384,22 +3722,636 @@ func (m *localVoWiFiManager) SendSMSWithOptions(ctx context.Context, lineID, exp
 	return m.SendSMSWithConfirmedPrior(ctx, lineID, expectedICCID, expectedSessionGen, rawRecipient, body, "", confirmedPriorOpID)
 }
 
+// HostedRuntimeInputs projects all locally active VoWiFi runtimes that have a
+// canonical decimal ICCID into clientcore/hosted.LocalRuntimeInput entries.
+// Local readers without a validated canonical ICCID are never published.
+func (m *localVoWiFiManager) HostedRuntimeInputs(hostLabel string) []hosted.LocalRuntimeInput {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	runtimes := make([]*localVoWiFiRuntime, 0, len(m.sessions))
+	for _, rt := range m.sessions {
+		if rt != nil {
+			runtimes = append(runtimes, rt)
+		}
+	}
+	m.mu.Unlock()
+
+	out := make([]hosted.LocalRuntimeInput, 0, len(runtimes))
+	for _, rt := range runtimes {
+		rt.mu.Lock()
+		st := rt.state
+		rt.mu.Unlock()
+		cardID, err := canonicalHostedICCID(st.ICCID)
+		if err != nil {
+			continue
+		}
+		if !telephony.IsValidIdentifier(st.HostedRuntimeID) {
+			continue
+		}
+		rtGen := st.RuntimeGeneration
+		if rtGen == 0 {
+			rtGen = 1
+		}
+		smsReady := localVoWiFiMessagingReady(st.State, true, st.MessagingAvailable)
+		voiceReady := localVoWiFiVoiceReady(st.State, true, st.VoiceAvailable, st.StatusCapabilitiesReported)
+		blocking := ""
+		if vc := m.hostedVoiceCtrl(); vc != nil {
+			if hostedLineID, hErr := hosted.CanonicalLineID(cardID); hErr == nil && vc.IsLineQuarantined(hostedLineID) {
+				voiceReady = false
+				blocking = "hosted_line_quarantined"
+			}
+		}
+		if blocking == "" && !smsReady && !voiceReady {
+			blocking = firstNonEmpty(st.Code, st.State, "ims_not_registered")
+		}
+		displayName := firstNonEmpty(st.MSISDN, st.ReaderName, rt.readerName)
+		out = append(out, hosted.LocalRuntimeInput{
+			RuntimeID:                 st.HostedRuntimeID,
+			RuntimeGeneration:         strconv.FormatUint(rtGen, 10),
+			ReaderOwnershipGeneration: st.OwnershipGen,
+			SIMSessionGeneration:      simSessionGenerationUint64(st.SessionGeneration),
+			CardID:                    cardID,
+			ProviderKind:              telephony.ProviderWindowsLocalVoWiFi,
+			DisplayName:               displayName,
+			MSISDN:                    strings.TrimSpace(st.MSISDN),
+			HostLabel:                 strings.TrimSpace(hostLabel),
+			SMSReady:                  smsReady,
+			VoiceReady:                voiceReady,
+			BlockingReason:            blocking,
+		})
+	}
+	return out
+}
+
+// ExecuteHostedSMS runs a strictly fenced hosted-telephony-v1 send_sms request
+// against the exact live local VoWiFi runtime identified by req.Fence.
+func (m *localVoWiFiManager) ExecuteHostedSMS(ctx context.Context, req agentlink.TelephonyRequest) (telephony.SMSResult, error) {
+	if m == nil {
+		return telephony.SMSResult{OperationID: telephony.OperationID(req.OperationID)}, preDispatchRejectionError{err: errors.New("local_vowifi_unavailable")}
+	}
+	cardID, err := canonicalHostedICCID(req.CardID)
+	if err != nil {
+		return telephony.SMSResult{OperationID: telephony.OperationID(req.OperationID)}, preDispatchRejectionError{err: err}
+	}
+
+	m.mu.Lock()
+	var matched *localVoWiFiRuntime
+	for _, rt := range m.sessions {
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		st := rt.state
+		rt.mu.Unlock()
+		if st.HostedRuntimeID == req.Fence.RuntimeID {
+			matched = rt
+			break
+		}
+	}
+	m.mu.Unlock()
+	if matched == nil {
+		return telephony.SMSResult{OperationID: telephony.OperationID(req.OperationID), ErrorCode: "generation_mismatch"}, preDispatchRejectionError{err: hosted.ErrGenerationMismatch}
+	}
+
+	matched.mu.Lock()
+	st := matched.state
+	lineID := matched.lineID
+	matched.mu.Unlock()
+
+	liveCard, cardErr := canonicalHostedICCID(st.ICCID)
+	rtGen := strconv.FormatUint(maxUint64(st.RuntimeGeneration, 1), 10)
+	if cardErr != nil || liveCard != cardID ||
+		rtGen != req.Fence.RuntimeGeneration ||
+		st.OwnershipGen != req.Fence.ReaderOwnershipGeneration ||
+		simSessionGenerationUint64(st.SessionGeneration) != req.Fence.SIMSessionGeneration {
+		return telephony.SMSResult{OperationID: telephony.OperationID(req.OperationID), ErrorCode: "generation_mismatch"}, preDispatchRejectionError{err: hosted.ErrGenerationMismatch}
+	}
+	if !localVoWiFiMessagingReady(st.State, true, st.MessagingAvailable) {
+		return telephony.SMSResult{OperationID: telephony.OperationID(req.OperationID), ErrorCode: "sms_not_ready"}, preDispatchRejectionError{err: errors.New("sms_not_ready")}
+	}
+
+	res, sendErr := m.sendSMSWithOutcome(ctx, lineID, cardID, st.SessionGeneration, req.Recipient, req.Body, req.OperationID, "", req.MessageID)
+	res.OperationID = telephony.OperationID(req.OperationID)
+	if res.MessageID == "" && req.MessageID != "" {
+		res.MessageID = telephony.MessageID(req.MessageID)
+	}
+	return res, sendErr
+}
+
+// --- Hosted Voice Carrier Adapter (hostedVoiceCarrier, ZERO WASAPI on remote_core) ---
+
+func hostedVoiceFenceForState(st localVoWiFiSessionState) (hostedLineID, cardID string, fence agentlink.TelephonyExecutionFence, ok bool) {
+	cardID, err := canonicalHostedICCID(st.ICCID)
+	if err != nil || !telephony.IsValidIdentifier(st.HostedRuntimeID) {
+		return "", "", agentlink.TelephonyExecutionFence{}, false
+	}
+	hostedLineID, err = hosted.CanonicalLineID(cardID)
+	if err != nil {
+		return "", "", agentlink.TelephonyExecutionFence{}, false
+	}
+	fence = agentlink.TelephonyExecutionFence{
+		RuntimeID:                 st.HostedRuntimeID,
+		RuntimeGeneration:         strconv.FormatUint(maxUint64(st.RuntimeGeneration, 1), 10),
+		ReaderOwnershipGeneration: st.OwnershipGen,
+		SIMSessionGeneration:      simSessionGenerationUint64(st.SessionGeneration),
+		CardID:                    cardID,
+		PublicationRevision:       1,
+	}
+	return hostedLineID, cardID, fence, true
+}
+
+func (m *localVoWiFiManager) runtimeByHostedLineID(hostedLineID string) *localVoWiFiRuntime {
+	if m == nil {
+		return nil
+	}
+	clean := strings.TrimSpace(hostedLineID)
+	if rt := m.runtimeByLineID(clean); rt != nil {
+		return rt
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, rt := range m.sessions {
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		iccid := rt.state.ICCID
+		rt.mu.Unlock()
+		if canon, err := hosted.CanonicalLineID(iccid); err == nil && canon == clean {
+			return rt
+		}
+	}
+	return nil
+}
+
+func (m *localVoWiFiManager) runtimeByHostedRequest(req agentlink.TelephonyRequest) (*localVoWiFiRuntime, error) {
+	if m == nil {
+		return nil, errors.New("local_vowifi_unavailable")
+	}
+	cardID, err := canonicalHostedICCID(req.CardID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	var matched *localVoWiFiRuntime
+	for _, rt := range m.sessions {
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		st := rt.state
+		rt.mu.Unlock()
+		if st.HostedRuntimeID == req.Fence.RuntimeID {
+			matched = rt
+			break
+		}
+	}
+	m.mu.Unlock()
+	if matched == nil {
+		return nil, hosted.ErrGenerationMismatch
+	}
+	matched.mu.Lock()
+	st := matched.state
+	matched.mu.Unlock()
+	liveCard, cardErr := canonicalHostedICCID(st.ICCID)
+	rtGen := strconv.FormatUint(maxUint64(st.RuntimeGeneration, 1), 10)
+	if cardErr != nil || liveCard != cardID ||
+		rtGen != req.Fence.RuntimeGeneration ||
+		st.OwnershipGen != req.Fence.ReaderOwnershipGeneration ||
+		simSessionGenerationUint64(st.SessionGeneration) != req.Fence.SIMSessionGeneration {
+		return nil, hosted.ErrGenerationMismatch
+	}
+	return matched, nil
+}
+
+func (m *localVoWiFiManager) DialHosted(ctx context.Context, req agentlink.TelephonyRequest, ep telephony.AudioEndpoint) (telephony.DialResult, error) {
+	out := telephony.DialResult{
+		OperationID:    telephony.OperationID(req.OperationID),
+		CallID:         telephony.CallID(req.CallID),
+		MediaSessionID: telephony.MediaSessionID(req.MediaSessionID),
+		Code:           telephony.DialOutcomeRejected,
+	}
+	if ep == nil {
+		out.Reason = "headless_audio_required"
+		return out, errHostedAudioEndpointRequired
+	}
+	callee, err := normalizeDialTarget(req.Callee)
+	if err != nil {
+		out.Reason = "invalid_callee"
+		return out, err
+	}
+	rt, err := m.runtimeByHostedRequest(req)
+	if err != nil {
+		out.Reason = "generation_mismatch"
+		return out, err
+	}
+	ops := m.ws.getLocalOps()
+	if ops == nil {
+		out.Reason = "local_ops_unavailable"
+		return out, errors.New("local management channel unavailable")
+	}
+
+	rt.mu.Lock()
+	if rt.teardownReservations > 0 || rt.helper == nil || rt.state.State != "registered" {
+		rt.mu.Unlock()
+		out.Reason = "host_voice_offline"
+		return out, errors.New("local VoWiFi runtime is not registered")
+	}
+	if rt.inFlightCallAdmissions > 0 || rt.state.ActiveCall != nil || rt.state.EndingUnknown || rt.state.UncertainCallID != "" {
+		rt.mu.Unlock()
+		out.Reason = "hosted_line_busy"
+		return out, errors.New("local VoWiFi line already has an active or unconfirmed call")
+	}
+	hp := rt.helper
+	instID := rt.helperInstance
+	iccid := rt.state.ICCID
+	sessGen := rt.state.SessionGeneration
+	ownGen := fmt.Sprintf("%d", rt.state.OwnershipGen)
+	callID := strings.TrimSpace(req.CallID)
+	rt.inFlightCallAdmissions++
+	if rt.inFlightCallIDs == nil {
+		rt.inFlightCallIDs = make(map[string]bool)
+	}
+	rt.inFlightCallIDs[callID] = true
+	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		if rt.inFlightCallAdmissions > 0 {
+			rt.inFlightCallAdmissions--
+		}
+		delete(rt.inFlightCallIDs, callID)
+		nowIdle := rt.inFlightCallAdmissions == 0 && rt.inFlightSMSAdmissions == 0
+		rt.mu.Unlock()
+		if nowIdle {
+			m.notifyCallLeaseCleared(rt.readerName)
+		}
+	}()
+
+	if _, ok, leaseErr := ops.UpdateCallLease(ctx, localCallLeaseRequest{
+		Action:              "acquire",
+		ReaderName:          rt.readerName,
+		ICCID:               iccid,
+		SessionGeneration:   sessGen,
+		OwnershipGeneration: ownGen,
+		OperationID:         callID,
+	}); leaseErr != nil || !ok {
+		out.Reason = "call_lease_rejected"
+		if leaseErr != nil {
+			return out, leaseErr
+		}
+		return out, errors.New("failed to acquire local call lease")
+	}
+
+	// Headless remote_core audio path: ZERO WASAPI opens, NEVER fall back to WASAPI.
+	_, pump, audioErr := m.openCallAudio(rt, callAudioModeRemoteCore, ep)
+	if audioErr != nil {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, _ = ops.UpdateCallLease(relCtx, localCallLeaseRequest{Action: "release", ReaderName: rt.readerName, OperationID: callID})
+		relCancel()
+		out.Reason = "headless_audio_failed"
+		return out, audioErr
+	}
+
+	now := time.Now().UTC()
+	rt.mu.Lock()
+	rt.state.ActiveCall = &activeCallSession{
+		Source:         "local",
+		Mode:           "vowifi",
+		LineID:         rt.lineID,
+		ExpectedCardID: iccid,
+		CallID:         callID,
+		Direction:      "out",
+		Peer:           callee,
+		Phase:          "signalling",
+		StartedAt:      now,
+		Message:        "远程托管 VoWiFi 呼出中…",
+	}
+	rt.mu.Unlock()
+	m.ws.scheduleRender()
+
+	resp, rpcErr := hp.callRPC(ctx, "dial", map[string]any{"call_id": callID, "callee": callee})
+	var dRes helperDialResult
+	if len(resp.Result) > 0 {
+		_ = json.Unmarshal(resp.Result, &dRes)
+	}
+	if rpcErr != nil || !resp.OK {
+		if dRes.Outcome != "pre_dial_failed" && dRes.Outcome != "cleaned_up" {
+			rt.mu.Lock()
+			rt.state.EndingUnknown = true
+			rt.state.UncertainCallID = callID
+			rt.mu.Unlock()
+			out.Code = telephony.DialOutcomeDispatchedUncertain
+			out.EndingUnknown = true
+			out.Reason = "dial_uncertain"
+			return out, firstNonNilErr(rpcErr, errors.New(firstNonEmpty(resp.Error, dRes.Reason, "dial_uncertain")))
+		}
+		rt.mu.Lock()
+		dev, hosted := rt.detachCallAudioLocked()
+		if rt.state.ActiveCall != nil && rt.state.ActiveCall.CallID == callID {
+			rt.state.ActiveCall = nil
+		}
+		rt.mu.Unlock()
+		closeDetachedCallAudio(dev, hosted)
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, _ = ops.UpdateCallLease(relCtx, localCallLeaseRequest{Action: "release", ReaderName: rt.readerName, OperationID: callID})
+		relCancel()
+		out.Reason = sanitizeHostedErrCode(firstNonEmpty(resp.Error, dRes.Reason), "dial_failed")
+		return out, errors.New(firstNonEmpty(resp.Error, dRes.Reason, "hosted dial failed"))
+	}
+
+	rt.mu.Lock()
+	if rt.isCallTerminatedLocked(instID, callID) {
+		dev, hosted := rt.detachCallAudioLocked()
+		rt.state.ActiveCall = nil
+		rt.mu.Unlock()
+		closeDetachedCallAudio(dev, hosted)
+		out.Reason = "call_already_ended"
+		return out, errors.New("call ended before dial returned")
+	}
+	rt.hostedAudio = pump
+	rt.state.ActiveCall = &activeCallSession{
+		Source:         "local",
+		Mode:           "vowifi",
+		LineID:         rt.lineID,
+		ExpectedCardID: iccid,
+		CallID:         callID,
+		Direction:      "out",
+		Peer:           callee,
+		Phase:          "active",
+		AdmissionOK:    true,
+		StartedAt:      time.Now(),
+		Message:        "远程托管 VoWiFi 通话中（无本机扬声器占用）",
+	}
+	rt.mu.Unlock()
+	m.ws.scheduleRender()
+	out.Code = telephony.DialOutcomeAdmitted
+	return out, nil
+}
+
+func (m *localVoWiFiManager) AnswerHosted(ctx context.Context, req agentlink.TelephonyRequest, ep telephony.AudioEndpoint) (telephony.AnswerResult, error) {
+	out := telephony.AnswerResult{
+		OperationID:    telephony.OperationID(req.OperationID),
+		CallID:         telephony.CallID(req.CallID),
+		MediaSessionID: telephony.MediaSessionID(req.MediaSessionID),
+		Code:           telephony.AnswerOutcomePreAnswerFailed,
+	}
+	if ep == nil {
+		out.Reason = "headless_audio_required"
+		return out, errHostedAudioEndpointRequired
+	}
+	rt, err := m.runtimeByHostedRequest(req)
+	if err != nil {
+		out.Reason = "generation_mismatch"
+		return out, err
+	}
+	ops := m.ws.getLocalOps()
+	if ops == nil {
+		out.Reason = "local_ops_unavailable"
+		return out, errors.New("local management channel unavailable")
+	}
+	callID := strings.TrimSpace(req.CallID)
+	rt.mu.Lock()
+	if rt.teardownReservations > 0 || rt.helper == nil {
+		rt.mu.Unlock()
+		out.Reason = "host_voice_offline"
+		return out, errors.New("local VoWiFi helper not running")
+	}
+	if rt.state.ActiveCall != nil && rt.state.ActiveCall.CallID == callID {
+		rt.mu.Unlock()
+		out.Code = telephony.AnswerOutcomeAnsweredElsewhere
+		out.Reason = "answered_elsewhere"
+		return out, errors.New("incoming call already answered locally")
+	}
+	if rt.inFlightCallAdmissions > 0 || rt.state.ActiveCall != nil || rt.state.EndingUnknown || rt.state.UncertainCallID != "" {
+		rt.mu.Unlock()
+		out.Reason = "hosted_line_busy"
+		return out, errors.New("line busy")
+	}
+	hp := rt.helper
+	instID := rt.helperInstance
+	iccid := rt.state.ICCID
+	sessGen := rt.state.SessionGeneration
+	ownGen := fmt.Sprintf("%d", rt.state.OwnershipGen)
+	peer := ""
+	if rt.state.IncomingCall != nil {
+		peer = rt.state.IncomingCall.Caller
+	}
+	rt.inFlightCallAdmissions++
+	if rt.inFlightCallIDs == nil {
+		rt.inFlightCallIDs = make(map[string]bool)
+	}
+	rt.inFlightCallIDs[callID] = true
+	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		if rt.inFlightCallAdmissions > 0 {
+			rt.inFlightCallAdmissions--
+		}
+		delete(rt.inFlightCallIDs, callID)
+		nowIdle := rt.inFlightCallAdmissions == 0 && rt.inFlightSMSAdmissions == 0
+		rt.mu.Unlock()
+		if nowIdle {
+			m.notifyCallLeaseCleared(rt.readerName)
+		}
+	}()
+
+	if _, ok, leaseErr := ops.UpdateCallLease(ctx, localCallLeaseRequest{
+		Action:              "acquire",
+		ReaderName:          rt.readerName,
+		ICCID:               iccid,
+		SessionGeneration:   sessGen,
+		OwnershipGeneration: ownGen,
+		OperationID:         callID,
+	}); leaseErr != nil || !ok {
+		out.Reason = "call_lease_rejected"
+		return out, firstNonNilErr(leaseErr, errors.New("call lease rejected"))
+	}
+
+	_, pump, audioErr := m.openCallAudio(rt, callAudioModeRemoteCore, ep)
+	if audioErr != nil {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, _ = ops.UpdateCallLease(relCtx, localCallLeaseRequest{Action: "release", ReaderName: rt.readerName, OperationID: callID})
+		relCancel()
+		out.Reason = "headless_audio_failed"
+		return out, audioErr
+	}
+
+	resp, rpcErr := hp.callRPC(ctx, "answer", map[string]any{"call_id": callID})
+	var aRes helperAnswerResult
+	if len(resp.Result) > 0 {
+		_ = json.Unmarshal(resp.Result, &aRes)
+	}
+	if rpcErr != nil || !resp.OK {
+		if aRes.Outcome != "pre_answer_failed" && aRes.Outcome != "cleaned_up" {
+			rt.mu.Lock()
+			rt.state.EndingUnknown = true
+			rt.state.UncertainCallID = callID
+			rt.mu.Unlock()
+			out.Code = telephony.AnswerOutcomeEndingUnknown
+			out.EndingUnknown = true
+			out.Reason = "ending_unknown"
+			return out, firstNonNilErr(rpcErr, errors.New(firstNonEmpty(resp.Error, aRes.Reason, "ending_unknown")))
+		}
+		rt.mu.Lock()
+		dev, hosted := rt.detachCallAudioLocked()
+		rt.mu.Unlock()
+		closeDetachedCallAudio(dev, hosted)
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, _ = ops.UpdateCallLease(relCtx, localCallLeaseRequest{Action: "release", ReaderName: rt.readerName, OperationID: callID})
+		relCancel()
+		out.Reason = sanitizeHostedErrCode(firstNonEmpty(resp.Error, aRes.Reason), "pre_answer_failed")
+		return out, errors.New(firstNonEmpty(resp.Error, aRes.Reason, "answer failed"))
+	}
+
+	rt.mu.Lock()
+	if rt.isCallTerminatedLocked(instID, callID) {
+		dev, hosted := rt.detachCallAudioLocked()
+		rt.mu.Unlock()
+		closeDetachedCallAudio(dev, hosted)
+		out.Reason = "call_already_ended"
+		return out, errors.New("call ended before answer returned")
+	}
+	rt.hostedAudio = pump
+	rt.state.IncomingCall = nil
+	rt.state.ActiveCall = &activeCallSession{
+		Source:         "local",
+		Mode:           "vowifi",
+		LineID:         rt.lineID,
+		ExpectedCardID: iccid,
+		CallID:         callID,
+		Direction:      "in",
+		Peer:           peer,
+		Phase:          "active",
+		AdmissionOK:    true,
+		StartedAt:      time.Now(),
+		Message:        "远程托管 VoWiFi 通话中（无本机扬声器占用）",
+	}
+	rt.mu.Unlock()
+	m.ws.scheduleRender()
+	out.Code = telephony.AnswerOutcomeAccepted
+	return out, nil
+}
+
+func (m *localVoWiFiManager) RejectHosted(ctx context.Context, req agentlink.TelephonyRequest) error {
+	rt, err := m.runtimeByHostedRequest(req)
+	if err != nil {
+		return err
+	}
+	return m.Reject(ctx, incomingCallItem{
+		LineID: rt.lineID,
+		CallID: firstNonEmpty(req.CallID, req.IncomingEventID),
+	})
+}
+
+func (m *localVoWiFiManager) HangupHosted(ctx context.Context, hostedLineID, callID, _ string) (bool, error) {
+	rt := m.runtimeByHostedLineID(hostedLineID)
+	if rt == nil {
+		return false, nil
+	}
+	err := m.Hangup(ctx, rt.lineID, callID)
+	rt.mu.Lock()
+	endingUnknown := rt.state.EndingUnknown
+	rt.mu.Unlock()
+	return endingUnknown, err
+}
+
+func (m *localVoWiFiManager) DTMFHosted(ctx context.Context, hostedLineID, callID, signal string, _ int) error {
+	rt := m.runtimeByHostedLineID(hostedLineID)
+	if rt == nil {
+		return errors.New("hosted VoWiFi runtime not found")
+	}
+	return m.SendDTMF(ctx, rt.lineID, callID, signal)
+}
+
+func (m *localVoWiFiManager) ProbeCarrierIdle(ctx context.Context, hostedLineID string) (callsafety.CarrierProbeStatus, error) {
+	rt := m.runtimeByHostedLineID(hostedLineID)
+	if rt == nil {
+		return callsafety.CarrierProbeIdle, nil
+	}
+	rt.mu.Lock()
+	hp := rt.helper
+	rt.mu.Unlock()
+	if hp == nil {
+		return callsafety.CarrierProbeIdle, nil
+	}
+	resp, err := hp.callRPC(ctx, "status", map[string]any{})
+	if err != nil || !resp.OK {
+		return callsafety.CarrierProbeIndeterminate, firstNonNilErr(err, errors.New(firstNonEmpty(resp.Error, "status_failed")))
+	}
+	env, decErr := decodeHelperStatusResult(resp.Result)
+	if decErr != nil {
+		return callsafety.CarrierProbeIndeterminate, decErr
+	}
+	rec, evalErr := evaluateHelperCallReconciliation(*env.Status)
+	if evalErr != nil {
+		return callsafety.CarrierProbeIndeterminate, evalErr
+	}
+	if rec.CanClearLease {
+		return callsafety.CarrierProbeIdle, nil
+	}
+	if rec.ActiveCallID != "" || rec.EndingCallID != "" {
+		return callsafety.CarrierProbeStillActive, nil
+	}
+	return callsafety.CarrierProbeIndeterminate, nil
+}
+
+func (m *localVoWiFiManager) ResetScopedCallHandle(ctx context.Context, hostedLineID, callID string) (bool, error) {
+	rt := m.runtimeByHostedLineID(hostedLineID)
+	if rt == nil {
+		return true, nil
+	}
+	// Reset ONLY this single line's wedged helper handle — NEVER restart other
+	// lines or the process!
+	rt.shutdownCurrentHelper(false)
+	rt.mu.Lock()
+	rt.state.EndingUnknown = false
+	rt.state.UncertainCallID = ""
+	rt.state.ActiveCall = nil
+	rt.mu.Unlock()
+	if ops := m.ws.getLocalOps(); ops != nil && callID != "" {
+		relCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _, _ = ops.UpdateCallLease(relCtx, localCallLeaseRequest{Action: "release", ReaderName: rt.readerName, OperationID: callID})
+		cancel()
+	}
+	m.ws.scheduleRender()
+	return true, nil
+}
+
+func firstNonNilErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SendSMSWithConfirmedPrior serializes outbound local SMS under rt.smsMu and
 // requires confirmedPriorOpID to match the exact current uncertain local
 // operation ID (never a boolean wildcard or a Core operation ID) before
 // authorizing a retry (B3).
 func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, lineID, expectedICCID, expectedSessionGen, rawRecipient, body, composeOpID, confirmedPriorOpID string) error {
+	_, err := m.sendSMSWithOutcome(ctx, lineID, expectedICCID, expectedSessionGen, rawRecipient, body, composeOpID, confirmedPriorOpID, "")
+	return err
+}
+
+func (m *localVoWiFiManager) sendSMSWithOutcome(ctx context.Context, lineID, expectedICCID, expectedSessionGen, rawRecipient, body, composeOpID, confirmedPriorOpID, explicitMsgID string) (telephony.SMSResult, error) {
+	preReject := func(code string, err error) (telephony.SMSResult, error) {
+		return telephony.SMSResult{ErrorCode: code, Reason: err.Error()}, preDispatchRejectionError{err: err}
+	}
 	recipient, err := normalizeDialTarget(rawRecipient)
 	if err != nil {
-		return err
+		return preReject("invalid_recipient", err)
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return errors.New("短信内容不能为空")
+		return preReject("empty_body", errors.New("短信内容不能为空"))
 	}
 	rt := m.runtimeByLineID(lineID)
 	if rt == nil {
-		return errors.New("未找到所选本机 VoWiFi 线路")
+		return preReject("line_not_found", errors.New("未找到所选本机 VoWiFi 线路"))
 	}
 
 	// B3: Serialize matching local outbound SMS submissions per reader so rapid
@@ -3426,26 +4378,30 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	installed := m.sessions[rt.readerName] == rt
 	m.mu.Unlock()
 	if !installed {
-		return errors.New("本机 VoWiFi 会话已停止或已切换，请重新选择线路后再发送短信")
+		return preReject("generation_mismatch", errors.New("本机 VoWiFi 会话已停止或已切换，请重新选择线路后再发送短信"))
 	}
 
 	rt.mu.Lock()
 	if rt.teardownReservations > 0 {
 		rt.mu.Unlock()
-		return errors.New("本机 VoWiFi 正在停止或切换，已拒绝发送短信")
+		return preReject("host_offline", errors.New("本机 VoWiFi 正在停止或切换，已拒绝发送短信"))
 	}
 	hp := rt.helper
 	if hp == nil || rt.state.State != "registered" {
 		rt.mu.Unlock()
-		return errors.New("本机 VoWiFi 尚未注册就绪")
+		return preReject("sms_not_ready", errors.New("本机 VoWiFi 尚未注册就绪"))
+	}
+	if rt.state.StatusCapabilitiesReported && !rt.state.MessagingAvailable {
+		rt.mu.Unlock()
+		return preReject("sms_not_ready", errors.New("本机 VoWiFi 短信能力未就绪（MessagingAvailable=false）"))
 	}
 	if strings.TrimSpace(expectedICCID) != "" && rt.state.ICCID != strings.TrimSpace(expectedICCID) {
 		rt.mu.Unlock()
-		return errors.New("所选本机 SIM 卡身份已变更，请重新选择线路后再发送短信")
+		return preReject("generation_mismatch", errors.New("所选本机 SIM 卡身份已变更，请重新选择线路后再发送短信"))
 	}
 	if strings.TrimSpace(expectedSessionGen) != "" && rt.state.SessionGeneration != strings.TrimSpace(expectedSessionGen) {
 		rt.mu.Unlock()
-		return errors.New("所选本机 SIM 会话代次已变更，请重新选择线路后再发送短信")
+		return preReject("generation_mismatch", errors.New("所选本机 SIM 会话代次已变更，请重新选择线路后再发送短信"))
 	}
 	iccid := strings.TrimSpace(rt.state.ICCID)
 	sessGen := strings.TrimSpace(rt.state.SessionGeneration)
@@ -3453,22 +4409,22 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	rt.mu.Unlock()
 
 	if iccid == "" || sessGen == "" {
-		return errors.New("本机 VoWiFi 线路缺少有效的 SIM 身份或会话代次，已拒绝发送短信")
+		return preReject("generation_mismatch", errors.New("本机 VoWiFi 线路缺少有效的 SIM 身份或会话代次，已拒绝发送短信"))
 	}
 	if verifier, ok := m.ws.(localVoWiFiLiveReaderVerifier); ok {
 		if verifyErr := verifier.verifyLiveLocalReaderForRuntime(ctx, rt.readerName, iccid, sessGen, ownGen); verifyErr != nil {
-			return verifyErr
+			return preReject("generation_mismatch", verifyErr)
 		}
 	} else {
 		ops := m.ws.getLocalOps()
 		if ops == nil {
-			return errors.New("本机硬件通道不可用，拒绝发送短信")
+			return preReject("host_offline", errors.New("本机硬件通道不可用，拒绝发送短信"))
 		}
 		verifyCtx, verifyCancel := context.WithTimeout(ctx, 5*time.Second)
 		liveStatus, statusErr := ops.LocalStatus(verifyCtx)
 		if statusErr != nil {
 			verifyCancel()
-			return fmt.Errorf("实时核验读卡器 SIM 状态失败，已拒绝发送短信：%w", statusErr)
+			return preReject("host_offline", fmt.Errorf("实时核验读卡器 SIM 状态失败，已拒绝发送短信：%w", statusErr))
 		}
 		var liveReader localReaderStatus
 		foundLive := false
@@ -3481,16 +4437,16 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		}
 		if !foundLive || strings.ToLower(strings.TrimSpace(liveReader.SharingMode)) != "local" || !liveReader.CardPresent {
 			verifyCancel()
-			return errors.New("本机读卡器当前未处于在位本机独占模式（旧卡会话），已拒绝发送短信")
+			return preReject("generation_mismatch", errors.New("本机读卡器当前未处于在位本机独占模式（旧卡会话），已拒绝发送短信"))
 		}
 		liveSessGen := strings.TrimSpace(liveReader.SessionGeneration)
 		if liveSessGen == "" || liveSessGen != sessGen {
 			verifyCancel()
-			return errors.New("本机读卡器 SIM 会话代次已变更（旧卡会话），已拒绝发送短信")
+			return preReject("generation_mismatch", errors.New("本机读卡器 SIM 会话代次已变更（旧卡会话），已拒绝发送短信"))
 		}
 		if liveReader.OwnershipGeneration != 0 && ownGen != 0 && liveReader.OwnershipGeneration != ownGen {
 			verifyCancel()
-			return errors.New("本机读卡器独占归属代次已变更（旧卡会话），已拒绝发送短信")
+			return preReject("generation_mismatch", errors.New("本机读卡器独占归属代次已变更（旧卡会话），已拒绝发送短信"))
 		}
 		liveCardID := strings.TrimSpace(liveReader.CardID)
 		if liveCardID == "" {
@@ -3500,40 +4456,40 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 			})
 			if idErr != nil {
 				verifyCancel()
-				return fmt.Errorf("无法核验读卡器当前 SIM 卡 ICCID，已拒绝发送短信：%w", idErr)
+				return preReject("generation_mismatch", fmt.Errorf("无法核验读卡器当前 SIM 卡 ICCID，已拒绝发送短信：%w", idErr))
 			}
 			if liveID.PINRequired {
 				verifyCancel()
-				return errors.New("本机 SIM 卡当前需要 PIN 解锁，已拒绝发送短信")
+				return preReject("sim_pin_required", errors.New("本机 SIM 卡当前需要 PIN 解锁，已拒绝发送短信"))
 			}
 			if idSess := strings.TrimSpace(liveID.SessionGeneration); idSess != "" && idSess != liveSessGen {
 				verifyCancel()
-				return errors.New("本机 SIM 会话代次在实时核验期间发生变更，已拒绝发送短信")
+				return preReject("generation_mismatch", errors.New("本机 SIM 会话代次在实时核验期间发生变更，已拒绝发送短信"))
 			}
 			liveCardID = strings.TrimSpace(liveID.ICCID)
 		}
 		verifyCancel()
 		if liveCardID == "" || liveCardID != iccid {
-			return errors.New("本机读卡器当前 SIM 卡与所选 VoWiFi 线路不一致（旧卡会话），已拒绝发送短信")
+			return preReject("generation_mismatch", errors.New("本机读卡器当前 SIM 卡与所选 VoWiFi 线路不一致（旧卡会话），已拒绝发送短信"))
 		}
 	}
 	if strings.TrimSpace(expectedICCID) != "" && iccid != strings.TrimSpace(expectedICCID) {
-		return errors.New("所选本机 SIM 卡身份与当前在位卡不一致，已拒绝发送短信")
+		return preReject("generation_mismatch", errors.New("所选本机 SIM 卡身份与当前在位卡不一致，已拒绝发送短信"))
 	}
 	if strings.TrimSpace(expectedSessionGen) != "" && sessGen != strings.TrimSpace(expectedSessionGen) {
-		return errors.New("所选本机 SIM 会话代次与当前在位卡不一致，已拒绝发送短信")
+		return preReject("generation_mismatch", errors.New("所选本机 SIM 会话代次与当前在位卡不一致，已拒绝发送短信"))
 	}
 
 	m.mu.Lock()
 	stillInstalled := m.sessions[rt.readerName] == rt
 	m.mu.Unlock()
 	if !stillInstalled {
-		return errors.New("本机 VoWiFi 会话已停止或已切换，已拒绝发送短信")
+		return preReject("generation_mismatch", errors.New("本机 VoWiFi 会话已停止或已切换，已拒绝发送短信"))
 	}
 	rt.mu.Lock()
-	if rt.teardownReservations > 0 || rt.helper != hp || rt.state.State != "registered" {
+	if rt.teardownReservations > 0 || rt.helper != hp || rt.state.State != "registered" || (rt.state.StatusCapabilitiesReported && !rt.state.MessagingAvailable) {
 		rt.mu.Unlock()
-		return errors.New("本机 VoWiFi 会话状态已变更，已拒绝发送短信")
+		return preReject("sms_not_ready", errors.New("本机 VoWiFi 会话状态已变更，已拒绝发送短信"))
 	}
 	// Reserve this validated runtime against teardown until the send_sms RPC frame
 	// has been enqueued onto the helper control channel.
@@ -3566,26 +4522,26 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 	if composeOpID != "" {
 		priorCompose, findComposeErr := journal.FindSMSIntentByComposeID(composeOpID)
 		if findComposeErr != nil {
-			return fmt.Errorf("本地短信日志不可读，已拒绝发送以防止重复扣费：%w", findComposeErr)
+			return preReject("journal_unavailable", fmt.Errorf("本地短信日志不可读，已拒绝发送以防止重复扣费：%w", findComposeErr))
 		}
 		if priorCompose != nil {
 			if priorCompose.State == "submitted" {
-				return fmt.Errorf("%w（原操作 ID: %s）", errLocalSMSDuplicateCompose, priorCompose.OperationID)
+				return preReject("duplicate_compose", fmt.Errorf("%w（原操作 ID: %s）", errLocalSMSDuplicateCompose, priorCompose.OperationID))
 			}
 			if priorCompose.State == "dispatched_uncertain" && (confirmedPriorOpID == "" || confirmedPriorOpID != priorCompose.OperationID) {
-				return fmt.Errorf("%w（原操作 ID: %s）", errLocalSMSDuplicateUncertain, priorCompose.OperationID)
+				return preReject("duplicate_uncertain", fmt.Errorf("%w（原操作 ID: %s）", errLocalSMSDuplicateUncertain, priorCompose.OperationID))
 			}
 		}
 	}
 	priorUncertain, findErr := journal.FindUncertainSMSIntent(rt.lineID, iccid, recipient, bodyHash)
 	if findErr != nil {
-		return fmt.Errorf("本地短信日志不可读，已拒绝发送以防止重复扣费：%w", findErr)
+		return preReject("journal_unavailable", fmt.Errorf("本地短信日志不可读，已拒绝发送以防止重复扣费：%w", findErr))
 	}
 	if priorUncertain != nil && (confirmedPriorOpID == "" || confirmedPriorOpID != priorUncertain.OperationID) {
-		return fmt.Errorf("%w（原操作 ID: %s）", errLocalSMSDuplicateUncertain, priorUncertain.OperationID)
+		return preReject("duplicate_uncertain", fmt.Errorf("%w（原操作 ID: %s）", errLocalSMSDuplicateUncertain, priorUncertain.OperationID))
 	}
 
-	msgID := newDesktopOpID("local-sms-out")
+	msgID := firstNonEmpty(strings.TrimSpace(explicitMsgID), newDesktopOpID("local-sms-out"))
 	now := time.Now().UTC()
 
 	// B3: Durably persist dispatched_uncertain intent + message atomically in DPAPI
@@ -3624,7 +4580,7 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		SessionGeneration: sessGen,
 	}
 	if err := journal.UpsertSMSIntentAndMessage(preIntent, preMsg); err != nil {
-		return fmt.Errorf("持久化本机短信发送意图失败（已拒绝发送）：%w", err)
+		return preReject("journal_persist_failed", fmt.Errorf("持久化本机短信发送意图失败（已拒绝发送）：%w", err))
 	}
 
 	m.mu.Lock()
@@ -3704,42 +4660,24 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		rejSaveErr := journal.UpsertSMSIntentAndMessage(preIntent, rejMsg)
 		m.ws.scheduleRender()
 		if rejSaveErr != nil {
-			return errors.Join(rpcErr, fmt.Errorf("持久化本机短信发送前拦截状态失败：%w", rejSaveErr))
+			return preReject("pre_dispatch_rejected", errors.Join(rpcErr, fmt.Errorf("持久化本机短信发送前拦截状态失败：%w", rejSaveErr)))
 		}
-		return rpcErr
+		return preReject("pre_dispatch_rejected", rpcErr)
 	}
 	unlockOp()
 	releaseSMSAdmission()
-	var smsRes helperSMSResult
-	if len(resp.Result) > 0 {
-		_ = json.Unmarshal(resp.Result, &smsRes)
-	}
 	after := time.Now().UTC()
-	msgState := "submitted"
-	intentState := "submitted"
-	errDetail := ""
-	if rpcErr != nil || !resp.OK {
-		if smsRes.PartialFailure || smsRes.PartsSubmitted > 0 {
-			msgState = "uncertain"
-			intentState = "dispatched_uncertain"
-			errDetail = fmt.Sprintf("分片部分提交 (%d/%d)，请勿盲目重发：%s", smsRes.PartsSubmitted, smsRes.PartsTotal, firstNonEmpty(resp.Error, "send_failed"))
-		} else if smsRes.PossiblyDispatched {
-			msgState = "uncertain"
-			intentState = "dispatched_uncertain"
-			errDetail = fmt.Sprintf("运营商响应在发出短信后丢失（状态不确定，请勿盲目重发）：%s", firstNonEmpty(resp.Error, "carrier_response_lost"))
-		} else if rpcErr != nil {
-			msgState = "uncertain"
-			intentState = "dispatched_uncertain"
-			errDetail = fmt.Sprintf("短信发送 RPC 中断（状态不确定，请勿盲目重发）：%v", rpcErr)
-		} else {
-			msgState = "failed"
-			intentState = "failed"
-			errDetail = firstNonEmpty(resp.Error, "sms_send_failed")
-		}
-	}
+	msgState, intentState, errDetail, outcome, unmarshalErr := evaluatePostDispatchHelperSMSOutcome(
+		resp.Result,
+		resp.OK,
+		resp.Error,
+		rpcErr,
+		firstNonEmpty(composeOpID, msgID),
+		msgID,
+	)
 	preIntent.State = intentState
-	preIntent.PartsSubmitted = smsRes.PartsSubmitted
-	preIntent.PartsTotal = smsRes.PartsTotal
+	preIntent.PartsSubmitted = outcome.PartsSubmitted
+	preIntent.PartsTotal = outcome.PartsTotal
 	preIntent.Error = errDetail
 	preIntent.UpdatedAt = after
 	persistErr := journal.UpsertSMSIntentAndMessage(preIntent, providermessages.Record{
@@ -3762,14 +4700,18 @@ func (m *localVoWiFiManager) SendSMSWithConfirmedPrior(ctx context.Context, line
 		SessionGeneration: sessGen,
 	})
 	m.ws.scheduleRender()
+
+	if unmarshalErr != nil {
+		return outcome, errors.Join(unmarshalErr, persistErr)
+	}
 	if rpcErr != nil {
-		return errors.Join(rpcErr, persistErr)
+		return outcome, errors.Join(rpcErr, persistErr)
 	}
 	if !resp.OK {
-		return errors.Join(errors.New(firstNonEmpty(errDetail, resp.Error, "本机短信发送失败")), persistErr)
+		return outcome, errors.Join(errors.New(firstNonEmpty(errDetail, resp.Error, "本机短信发送失败")), persistErr)
 	}
 	if persistErr != nil {
-		return fmt.Errorf("短信已提交但更新本地日志失败：%w", persistErr)
+		return outcome, fmt.Errorf("短信已提交但更新本地日志失败：%w", persistErr)
 	}
-	return nil
+	return outcome, nil
 }

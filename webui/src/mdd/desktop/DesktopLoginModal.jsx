@@ -83,7 +83,7 @@ export default function DesktopLoginModal({ open, onClose, core, bridge, notify 
       return
     }
     if (!username.trim() || !password) {
-      setErrorText('请输入管理员用户名与密码')
+      setErrorText('请输入用户名与密码')
       return
     }
     setBusy(true)
@@ -119,8 +119,8 @@ export default function DesktopLoginModal({ open, onClose, core, bridge, notify 
       <div className="dt-modal">
         <div className="dt-row-between">
           <div>
-            <h3 style={{ margin: 0 }}>登录远程 Core 操作员会话</h3>
-            <p className="dt-section-sub">支持自动探测自签 TLS 指纹 (TOFU) 并读取 Core 实际管理员用户名。</p>
+            <h3 style={{ margin: 0 }}>登录远程 Core 账户</h3>
+            <p className="dt-section-sub">支持所有者与家庭成员账户登录；自动探测自签 TLS 指纹 (TOFU)。</p>
           </div>
           <button type="button" className="btn btn-ghost" onClick={onClose}>关闭</button>
         </div>
@@ -197,13 +197,13 @@ export default function DesktopLoginModal({ open, onClose, core, bridge, notify 
           <div className="dt-form-row">
             <div>
               <label>
-                管理员用户名
-                {probe?.discovered_username ? `（Core 已识别：${probe.discovered_username}）` : ''}
+                用户名（所有者或家庭成员）
+                {probe?.discovered_username ? `（默认管理员：${probe.discovered_username}）` : ''}
               </label>
               <input
                 value={username}
                 onChange={e => setUsername(e.target.value)}
-                placeholder="例如 operator"
+                placeholder="例如 admin 或 alice"
                 autoComplete="username"
                 required
               />
@@ -214,7 +214,7 @@ export default function DesktopLoginModal({ open, onClose, core, bridge, notify 
                 type="password"
                 value={password}
                 onChange={e => setPassword(e.target.value)}
-                placeholder="输入管理员密码"
+                placeholder="输入账户密码"
                 autoComplete="current-password"
                 required
               />

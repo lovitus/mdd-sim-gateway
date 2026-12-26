@@ -150,7 +150,7 @@ func (reconciler *Reconciler) retireSupersededSelection(lineID string, current e
 	if err != nil || snapshot.Revision <= selection.Request.ConfigRevision {
 		return false, err
 	}
-	catalog, err := reconciler.catalog.Snapshot()
+	catalog, err := reconciler.managedCatalogSnapshot()
 	if err != nil {
 		return false, err
 	}

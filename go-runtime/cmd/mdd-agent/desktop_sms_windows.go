@@ -65,6 +65,10 @@ func conversationThreadKey(source, lineID, cardID, transport, peer string) strin
 // --- Idempotent SMS Send Journal & Conversations ---
 
 func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref, rawRecipient, body string) error {
+	return e.SendSMSWithFence(ctx, lineID, transportPref, rawRecipient, body, desktopCoreSMSSendFence{})
+}
+
+func (e *desktopCommsEngine) SendSMSWithFence(ctx context.Context, lineID, transportPref, rawRecipient, body string, fence desktopCoreSMSSendFence) error {
 	recipient, err := normalizeDialTarget(rawRecipient)
 	if err != nil {
 		return err
@@ -84,7 +88,36 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 		e.mu.Unlock()
 		return errors.New("未找到所选线路")
 	}
+	if isCoreMemberRole(e.role) {
+		caps := e.lineCapabilitiesLocked(line.ID)
+		if !caps.SendSMS {
+			e.mu.Unlock()
+			dispatched := false
+			retryable := false
+			return &coreAPIError{
+				Status:              http.StatusForbidden,
+				Code:                "grant_revoked",
+				Layer:               "authorization",
+				DispatchState:       "not_dispatched",
+				Dispatched:          &dispatched,
+				Retryable:           &retryable,
+				LineID:              line.ID,
+				Capability:          "send_sms",
+				Detail:              "send_sms capability not granted for this line",
+				PreDispatchRejected: true,
+			}
+		}
+	}
+	meta := e.hostedLineMetaLocked(line.ID)
+	effectiveCardID, fenceErr := validateCoreSMSSendFence(line.ID, line.CardID, meta, fence)
+	if fenceErr != nil {
+		e.mu.Unlock()
+		return fenceErr
+	}
 	transport := e.resolveSMSTransportLocked(line.ID, transportPref)
+	if meta.isAgentHosted() && transport == "cellular" && !e.isLineOpReadyLocked(line.ID, "cellular_sms") {
+		transport = "vowifi"
+	}
 	if transport == "" {
 		e.mu.Unlock()
 		return errors.New("当前线路没有就绪的短信传输通道")
@@ -92,14 +125,18 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	journalKey := line.ID + "\x00" + transport + "\x00" + recipient + "\x00" + body
 	entry := e.smsJournal[journalKey]
 	if entry == nil || entry.State == "submitted" {
+		opID := strings.TrimSpace(fence.ComposeOpID)
+		if opID == "" {
+			opID = newDesktopOpID("desktop-sms")
+		}
 		entry = &smsJournalEntry{
 			Key:         journalKey,
 			LineID:      line.ID,
 			Transport:   transport,
-			CardID:      line.CardID,
+			CardID:      effectiveCardID,
 			Recipient:   recipient,
 			Body:        body,
-			OperationID: newDesktopOpID("desktop-sms"),
+			OperationID: opID,
 			MessageID:   newDesktopOpID("desktop-msg"),
 			State:       "pending",
 		}
@@ -109,7 +146,12 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	}
 	opID := entry.OperationID
 	msgID := entry.MessageID
-	cardID := entry.CardID
+	cardID := firstNonEmpty(effectiveCardID, entry.CardID)
+	expectedExecRev := fence.ExpectedExecutionRevision
+	if expectedExecRev == 0 && meta.ExecutionRevision > 0 {
+		expectedExecRev = meta.ExecutionRevision
+	}
+	expectedHostAgent := firstNonEmpty(fence.ExpectedHostAgentID, meta.HostAgentID)
 	e.mu.Unlock()
 
 	var path string
@@ -124,6 +166,12 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 		"expected_card_id": cardID,
 		"recipient":        recipient,
 		"body":             body,
+	}
+	if expectedExecRev > 0 {
+		reqBody["expected_execution_revision"] = expectedExecRev
+	}
+	if expectedHostAgent != "" {
+		reqBody["expected_host_agent_id"] = expectedHostAgent
 	}
 	var res map[string]any
 	sendErr := e.doCoreJSON(ctx, http.MethodPost, path, reqBody, &res, nil)
@@ -148,6 +196,15 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	}
 	e.emitChange()
 	return sendErr
+}
+
+func (e *desktopCommsEngine) isLineOpReadyLocked(lineID, opName string) bool {
+	for _, lp := range e.lineProjections {
+		if lp.LineID == lineID {
+			return lp.Operations[opName].Ready
+		}
+	}
+	return false
 }
 
 func (e *desktopCommsEngine) resolveSMSTransportLocked(lineID, pref string) string {

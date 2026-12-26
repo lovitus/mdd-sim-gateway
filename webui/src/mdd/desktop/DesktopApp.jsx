@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import DialogHost from '../../DialogHost.jsx'
-import { createDesktopBridge, parseDesktopRoute } from './desktopBridge.js'
+import { useI18n } from '../i18n.jsx'
+import { createDesktopBridge, formatDesktopPolicyError, parseDesktopRoute } from './desktopBridge.js'
 import DesktopLoginModal from './DesktopLoginModal.jsx'
 import DesktopOverview from './DesktopOverview.jsx'
 import DesktopCalls from './DesktopCalls.jsx'
@@ -24,6 +25,7 @@ const NAV_ITEMS = [
 ]
 
 export default function DesktopApp() {
+  const { t } = useI18n()
   const [route, setRoute] = useState(() => parseDesktopRoute(typeof window !== 'undefined' ? window.location.hash : ''))
   const [state, setState] = useState(null)
   const [connStatus, setConnStatus] = useState('connecting')
@@ -109,8 +111,23 @@ export default function DesktopApp() {
   const bridge = bridgeRef.current
   const gate = state?.gate || { state: 'connecting', message: '正在连接本机 Agent 服务…' }
   const core = state?.core || {}
+  const isCoreMember = String(core?.role || '').trim().toLowerCase() === 'member'
+  const remoteOnlyMember = isCoreMember && Boolean(gate?.remote_only_mode)
+  const visibleNavItems = remoteOnlyMember
+    ? NAV_ITEMS.filter(item => ['overview', 'calls', 'messages', 'system'].includes(item.id))
+    : isCoreMember
+      // Keep local-exclusive readers, proxy pool, and local eSIM intact for member; hide remote Core fleet.
+      ? NAV_ITEMS.filter(item => item.id !== 'fleet')
+      : NAV_ITEMS
   const attention = state?.attention || {}
   const incomingCalls = state?.incoming_calls || []
+
+  useEffect(() => {
+    if (!state || gate.state !== 'ready') return
+    if (!visibleNavItems.some(item => item.id === route)) {
+      navigate('overview')
+    }
+  }, [state, gate.state, route, visibleNavItems, navigate])
 
   // Fail-closed Service Bootstrapper Gate (matches gui_management_windows.go invariants)
   if (!state || gate.state !== 'ready') {
@@ -200,7 +217,7 @@ export default function DesktopApp() {
     )
   }
 
-  const activeNav = NAV_ITEMS.find(n => n.id === route) || NAV_ITEMS[0]
+  const activeNav = visibleNavItems.find(n => n.id === route) || visibleNavItems[0] || NAV_ITEMS[0]
 
   return (
     <div className="dt-shell">
@@ -223,7 +240,7 @@ export default function DesktopApp() {
         </div>
 
         <nav className="dt-nav" aria-label="主导航">
-          {NAV_ITEMS.map(item => {
+          {visibleNavItems.map(item => {
             const badge =
               item.id === 'calls'
                 ? (attention.unread_missed || 0)
@@ -300,7 +317,7 @@ export default function DesktopApp() {
               className={`dt-pill dt-pill-btn ${core.authenticated ? 'ok' : ''}`}
               onClick={() => setLoginOpen(true)}
             >
-              {core.authenticated ? `Core: ${core.username}` : '登录 Core (Local-Only)'}
+              {core.authenticated ? `Core: ${core.username}${isCoreMember ? ' (成员)' : ''}` : '登录 Core (Local-Only)'}
             </button>
           </div>
         </header>
@@ -309,10 +326,12 @@ export default function DesktopApp() {
           <div className="dt-incoming-bar" role="alert">
             <div className="dt-incoming-info">
               <strong>
-                来电响铃（{incomingCalls[0].source === 'local' ? '本机 VoWiFi' : `Core ${incomingCalls[0].mode}`}）· {incomingCalls[0].caller || '未知号码'}
+                来电响铃（{incomingCalls[0].source === 'local' ? '本机 VoWiFi' : (incomingCalls[0].mode === 'hosted' ? `Hosted · ${incomingCalls[0].host_label || incomingCalls[0].host_agent_id || 'Agent'}` : `Core ${incomingCalls[0].mode}`)}）· {incomingCalls[0].caller || '未知号码'}
               </strong>
               <span style={{ fontSize: 12, opacity: 0.92 }}>
                 线路：{incomingCalls[0].line_name || incomingCalls[0].line_id}
+                {incomingCalls[0].can_answer === false ? ' · 仅来电提醒' : ''}
+                {incomingCalls[0].blocked ? ` · ${incomingCalls[0].blocked}` : ''}
                 {incomingCalls.length > 1 ? `（另有 ${incomingCalls.length - 1} 路来电）` : ''}
               </span>
             </div>
@@ -320,14 +339,18 @@ export default function DesktopApp() {
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => bridge.request('/calls/answer', { body: incomingCalls[0] }).then(() => navigate('calls')).catch(e => notify(e.message, 'error'))}
+                disabled={incomingCalls[0].can_answer === false || ((incomingCalls[0].mode === 'cellular' || incomingCalls[0].mode === 'hosted') && incomingCalls[0].actionable === false)}
+                title={incomingCalls[0].can_answer === false ? t('Answering incoming calls is not granted for this line.') : ''}
+                onClick={() => bridge.request('/calls/answer', { body: incomingCalls[0] }).then(() => navigate('calls')).catch(e => notify(formatDesktopPolicyError(e, t), 'error'))}
               >
                 接听
               </button>
               <button
                 type="button"
                 className="btn btn-danger"
-                onClick={() => bridge.request('/calls/reject', { body: incomingCalls[0] }).catch(e => notify(e.message, 'error'))}
+                disabled={incomingCalls[0].can_reject === false}
+                title={incomingCalls[0].can_reject === false ? t('Declining incoming calls is not granted for this line.') : ''}
+                onClick={() => bridge.request('/calls/reject', { body: incomingCalls[0] }).catch(e => notify(formatDesktopPolicyError(e, t), 'error'))}
               >
                 拒接
               </button>

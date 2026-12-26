@@ -1,4 +1,5 @@
 import { api as go } from '../api.js'
+import { isHostOnlyLine } from '../goV1Adapter.js'
 import { simHomeCountry } from '../simCountry.js'
 
 export function simPINIdentity(device, expectedCardID = '') {
@@ -61,8 +62,11 @@ export function modemProvisionIntent(form, device, operation) {
 
 export function lineForm(line, revision) {
   return {id:line.id,name:line.name || '',enabled:line.enabled,iccid:line.card_id,
+    execution_mode:line.execution_mode || (line.management === 'host_only' ? 'agent_hosted' : 'core_managed'),
+    management:line.management || (line.execution_mode === 'agent_hosted' ? 'host_only' : 'core_managed'),
+    provider_kind:line.provider_kind || '',host_agent_id:line.host_agent_id || '',host_label:line.host_label || '',
     imsi:line.sim?.imsi || '',mcc:line.sim?.mcc || '',mnc:line.sim?.mnc || '',
-    imei:line.sim?.imei || '',imeisv:line.sim?.imeisv || '',msisdn:line.sim?.msisdn || '',smsc:line.sim?.smsc || '',
+    imei:line.sim?.imei || '',imeisv:line.sim?.imeisv || '',msisdn:line.sim?.msisdn || line.msisdn || '',smsc:line.sim?.smsc || '',
     proxy_country:line.network?.egress_country || '',apn:line.network?.ims_apn || 'ims',
     idr_mode:line.network?.idr_mode || 'apn',cp_mode:line.network?.cp_mode || 'auto',
     sip:{pani:line.ims?.access_network_info || '',access_type:line.ims?.access_type || '',user_eq_phone:line.ims?.user_equals_phone === true},
@@ -74,6 +78,7 @@ export function lineForm(line, revision) {
 export function editedCatalogLine(form) {
   const base = form.__catalog_line
   if (!base || !form.__catalog_revision || String(base.id) !== String(form.id) || (form.original_id && String(form.original_id) !== String(base.id))) throw new Error('line_catalog_identity_required')
+  if (isHostOnlyLine(base) || isHostOnlyLine(form)) throw new Error('host_only')
   if (form.iccid !== base.card_id) throw new Error('line_card_identity_changed')
   if (form.pin) throw new Error('use_explicit_agent_pin_action')
   const next = structuredClone(base)
@@ -155,7 +160,7 @@ export const lineAPI = {
   },
   async softDeletedInstances() {
     const snapshot = await go.catalogLines(true)
-    return {revision:snapshot.revision,instances:(snapshot.lines || []).filter(line => line.deleted).map(line => lineForm(line,snapshot.revision))}
+    return {revision:snapshot.revision,instances:(snapshot.lines || []).filter(line => line.deleted && !isHostOnlyLine(line)).map(line => lineForm(line,snapshot.revision))}
   },
   restoreInstance: (id,revision) => go.restoreCatalogLine(id,expectedRevision(revision)),
   softDeleteInstance: (id,revision) => go.softDeleteCatalogLine(id,expectedRevision(revision)),

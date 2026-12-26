@@ -458,6 +458,26 @@ func (reconciler *Reconciler) run() {
 	}
 }
 
+func (reconciler *Reconciler) managedCatalogSnapshot() (linecatalog.Snapshot, error) {
+	if managed, ok := reconciler.catalog.(interface {
+		ManagedSnapshot() (linecatalog.Snapshot, error)
+	}); ok {
+		return managed.ManagedSnapshot()
+	}
+	snapshot, err := reconciler.catalog.Snapshot()
+	if err != nil {
+		return snapshot, err
+	}
+	filtered := make([]linecatalog.Line, 0, len(snapshot.Lines))
+	for _, line := range snapshot.Lines {
+		if !line.IsAgentHosted() {
+			filtered = append(filtered, line)
+		}
+	}
+	snapshot.Lines = filtered
+	return snapshot, nil
+}
+
 func (reconciler *Reconciler) reconcile(ctx context.Context) error {
 	if reconciler.admit != nil {
 		done, err := reconciler.admit()
@@ -468,7 +488,7 @@ func (reconciler *Reconciler) reconcile(ctx context.Context) error {
 	}
 	var failures []error
 	reconciler.scheduleDefaultDrafts()
-	catalog, err := reconciler.catalog.Snapshot()
+	catalog, err := reconciler.managedCatalogSnapshot()
 	if err != nil {
 		reconciler.mu.Lock()
 		for _, line := range reconciler.lines {

@@ -43,10 +43,51 @@ var (
 	ErrInvalidEvent = errors.New("invalid notification event")
 )
 
+// EventAuthorizer validates whether a non-owner notification channel owned by
+// ownerPrincipalID is authorized to receive eventType for lineID.
+// System/host/reminder/unrecoverable events MUST be denied for non-owners;
+// incoming_sms requires read_received_sms; incoming_call requires receive_incoming_ring.
+type EventAuthorizer func(ownerPrincipalID, eventType, lineID string) bool
+
 type Store struct {
-	db        *bolt.DB
-	closeOnce sync.Once
-	closeErr  error
+	db         *bolt.DB
+	closeOnce  sync.Once
+	closeErr   error
+	authMu     sync.RWMutex
+	authorizer EventAuthorizer
+}
+
+// SetEventAuthorizer installs per-channel principal authorization evaluated
+// both at intake and right before delivery claim (so revoked grants cancel
+// queued deliveries fail-closed).
+func (store *Store) SetEventAuthorizer(fn EventAuthorizer) {
+	if store == nil {
+		return
+	}
+	store.authMu.Lock()
+	store.authorizer = fn
+	store.authMu.Unlock()
+}
+
+func (store *Store) allowsTarget(config Config, channel string, event Event) bool {
+	if event.Type == EventTest {
+		return true
+	}
+	ownerID := config.ChannelOwnerPrincipalID(channel)
+	if ownerID == "" {
+		// Global channel owned by system owner.
+		return true
+	}
+	// Non-owner scoped channels NEVER receive system/host/reminder/unrecoverable alerts
+	// unless explicitly authorized as owner by the authorizer.
+	store.authMu.RLock()
+	fn := store.authorizer
+	store.authMu.RUnlock()
+	if fn == nil {
+		// Fail closed when a channel has a non-empty owner_principal_id but no authorizer is bound.
+		return false
+	}
+	return fn(ownerID, event.Type, event.LineID)
 }
 
 type sourceReceipt struct {
@@ -254,13 +295,13 @@ func (store *Store) Intake(input Event, now time.Time) (Event, []Delivery, bool,
 			return ErrLinePurged
 		}
 		var err error
-		event, deliveries, created, err = intakeTx(tx, input, now)
+		event, deliveries, created, err = store.intakeTx(tx, input, now)
 		return err
 	})
 	return cloneEvent(event), cloneDeliveries(deliveries), created, err
 }
 
-func intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool, error) {
+func (store *Store) intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool, error) {
 	input.OccurredAt = input.OccurredAt.UTC()
 	fingerprint := eventSourceFingerprint(input)
 	if receiptWire := tx.Bucket(bucketReceipts).Get([]byte(input.SourceID)); receiptWire != nil {
@@ -292,7 +333,14 @@ func intakeTx(tx *bolt.Tx, input Event, now time.Time) (Event, []Delivery, bool,
 	input.EventID = deterministicID("event", input.SourceID)
 	input.Kind = KindEvent
 	input.IntakeRevision = config.Revision
-	input.Targets = sortedTargets(config.TargetsForEvent(input))
+	rawTargets := config.TargetsForEvent(input)
+	filteredTargets := make([]string, 0, len(rawTargets))
+	for _, ch := range rawTargets {
+		if store.allowsTarget(config, ch, input) {
+			filteredTargets = append(filteredTargets, ch)
+		}
+	}
+	input.Targets = sortedTargets(filteredTargets)
 	if err := input.Validate(); err != nil {
 		return Event{}, nil, false, errors.Join(ErrInvalidEvent, err)
 	}
@@ -462,7 +510,7 @@ func (store *Store) ReconcileHostAlerts(alerts []HostAlertInput, authoritativeFa
 				SourceID: "host-alert-" + deterministicID("transition", key+"\x00"+alert.Severity+"\x00"+uintString(state.Occurrence)),
 				Type:     EventHostAlert, Title: alert.Title, Text: alert.Text, Peer: alert.Scope, OccurredAt: now,
 			}
-			stored, _, wasCreated, err := intakeTx(tx, event, now)
+			stored, _, wasCreated, err := store.intakeTx(tx, event, now)
 			if err != nil {
 				return err
 			}
@@ -570,9 +618,14 @@ func (store *Store) Claim(deliveryID string, now time.Time) (Delivery, Event, Co
 		if err != nil {
 			return err
 		}
-		if delivery.ConfigRevision != config.Revision || !config.ChannelEnabledForLine(delivery.Channel, delivery.EventType, delivery.LineID) {
+		if delivery.ConfigRevision != config.Revision || !config.ChannelEnabledForLine(delivery.Channel, delivery.EventType, delivery.LineID) ||
+			!store.allowsTarget(config, delivery.Channel, Event{Type: delivery.EventType, LineID: delivery.LineID}) {
+			cancelCode := "notification_config_changed"
+			if delivery.ConfigRevision == config.Revision && config.ChannelEnabledForLine(delivery.Channel, delivery.EventType, delivery.LineID) {
+				cancelCode = "notification_access_revoked"
+			}
 			delivery.State, delivery.Code, delivery.UpdatedAt, delivery.FinishedAt =
-				DeliveryCanceled, "notification_config_changed", now, now
+				DeliveryCanceled, cancelCode, now, now
 			if err := putJSON(tx.Bucket(bucketDeliveries), []byte(delivery.DeliveryID), delivery); err != nil {
 				return err
 			}

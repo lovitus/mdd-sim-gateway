@@ -33,6 +33,12 @@ func (s *Server) devicePolicy(response http.ResponseWriter, request *http.Reques
 		writeDevicePolicyError(response, err)
 		return
 	}
+	if device.Modem != nil {
+		if status, code := s.hostOnlyStatusForCard(device.Modem.SIM.ICCID); status != 0 {
+			writeJSON(response, status, map[string]string{"code": code})
+			return
+		}
+	}
 	if request.Method == http.MethodGet {
 		response.Header().Set("ETag", httpx.FormatETag(view.Policy.Revision))
 		writeJSON(response, http.StatusOK, view)
@@ -91,6 +97,12 @@ func (s *Server) deviceProfiles(response http.ResponseWriter, request *http.Requ
 	if err != nil {
 		writeDevicePolicyError(response, err)
 		return
+	}
+	if device.Modem != nil {
+		if status, code := s.hostOnlyStatusForCard(device.Modem.SIM.ICCID); status != 0 {
+			writeJSON(response, status, map[string]string{"code": code})
+			return
+		}
 	}
 	if request.Method == http.MethodGet {
 		if s.modemPolicies == nil {

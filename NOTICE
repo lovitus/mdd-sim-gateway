@@ -3,6 +3,9 @@ Copyright (C) 2026 MDD Sim Gateway contributors
 
 This repository continues GPL-3.0-only work from MddIdd/mdd-sim-gateway and is a
 derivative of pagecat/vowifi_gateway (MIT, Copyright (c) 2026 pagecat).
+The optional Android :phonelink-companion APK adapts ADB-delegated instrumentation
+and AudioPolicyRoute concepts from shellus/phonelink (MIT, Copyright (c) 2026 shellus)
+and uses org.lsposed.hiddenapibypass:hiddenapibypass (Apache-2.0).
 The original copyright and permission notices remain in THIRD_PARTY_LICENSES.md.
 Historical SWu-IKEv2, Asterisk integration and other lineage notices are retained
 in docs/archive/2026-09-20/NOTICE and THIRD_PARTY_LICENSES.md; they are historical

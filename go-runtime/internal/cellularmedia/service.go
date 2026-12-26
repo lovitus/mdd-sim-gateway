@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/adminauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/accesscontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
@@ -53,16 +55,17 @@ type AgentRuntime interface {
 }
 
 type Config struct {
-	Context  context.Context
-	Auth     BrowserAuth
-	Catalog  Catalog
-	Agents   AgentRuntime
-	Broker   *agentmedia.Broker
-	Calls    CallRecorder
-	Incoming IncomingCallStore
-	Now      func() time.Time
-	Capacity int
-	Admit    func() (func(), error)
+	Context    context.Context
+	Auth       BrowserAuth
+	Catalog    Catalog
+	Agents     AgentRuntime
+	Broker     *agentmedia.Broker
+	Calls      CallRecorder
+	Incoming   IncomingCallStore
+	PolicyGate *accesscontrol.PolicyGate
+	Now        func() time.Time
+	Capacity   int
+	Admit      func() (func(), error)
 }
 
 type CallRecorder interface {
@@ -125,11 +128,15 @@ func (service *Service) notifyChanged() {
 type session struct {
 	mu sync.Mutex
 
-	id        string
-	subject   string
-	lineID    string
-	callID    string
-	direction string
+	id                 string
+	subject            string
+	durablePrincipalID string
+	grantID            string
+	commitOperationID  string
+	answeredAt         *time.Time
+	lineID             string
+	callID             string
+	direction          string
 	incoming  *incomingFence
 	target    agentlink.ModemTarget
 	peer      *agentmedia.Peer
@@ -248,8 +255,77 @@ func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Re
 	}
 }
 
-func (service *Service) serveLeases(response http.ResponseWriter, request *http.Request) {
+func (service *Service) authorizeMutationPrincipal(request *http.Request) (string, adminauth.PrincipalContext, error) {
+	if pa, ok := service.config.Auth.(interface {
+		AuthorizeBrowserMutationPrincipal(*http.Request) (adminauth.PrincipalContext, error)
+	}); ok {
+		pc, err := pa.AuthorizeBrowserMutationPrincipal(request)
+		if err != nil {
+			return "", adminauth.PrincipalContext{}, err
+		}
+		return pc.Subject, pc, nil
+	}
 	subject, err := service.config.Auth.AuthorizeBrowserMutation(request)
+	if err != nil {
+		return "", adminauth.PrincipalContext{}, err
+	}
+	pc := accesscontrol.PrincipalFromRequest(request)
+	pc.Subject = subject
+	return subject, pc, nil
+}
+
+func (service *Service) verifySessionPrincipal(request *http.Request) (string, adminauth.PrincipalContext, error) {
+	if pa, ok := service.config.Auth.(interface {
+		VerifyBrowserPrincipal(context.Context, *http.Request) (adminauth.PrincipalContext, error)
+	}); ok {
+		pc, err := pa.VerifyBrowserPrincipal(request.Context(), request)
+		if err != nil {
+			return "", adminauth.PrincipalContext{}, err
+		}
+		return pc.Subject, pc, nil
+	}
+	subject, err := service.config.Auth.VerifyBrowserSession(request.Context(), request)
+	if err != nil {
+		return "", adminauth.PrincipalContext{}, err
+	}
+	pc := accesscontrol.PrincipalFromRequest(request)
+	pc.Subject = subject
+	return subject, pc, nil
+}
+
+// RevokePrincipal synchronously closes browser/media sessions owned by
+// principalID (optionally restricted to lineID) and hangs up active cellular
+// calls ONLY if owned by principalID.
+func (service *Service) RevokePrincipal(principalID, lineID string, hangupActive bool) int {
+	principalID = strings.TrimSpace(principalID)
+	lineID = strings.TrimSpace(lineID)
+	if service == nil || principalID == "" {
+		return 0
+	}
+	service.mu.Lock()
+	var matched []*session
+	for _, s := range service.sessions {
+		if (s.durablePrincipalID == principalID || s.subject == principalID) && (lineID == "" || s.lineID == lineID) {
+			matched = append(matched, s)
+		}
+	}
+	service.mu.Unlock()
+	for _, s := range matched {
+		s.mu.Lock()
+		active := s.phase == "active" || s.phase == "starting" || s.phase == "uncertain"
+		s.mu.Unlock()
+		if hangupActive && active {
+			service.terminate(s, "grant_revoked")
+		} else {
+			service.remove(s)
+			service.stopMedia(s)
+		}
+	}
+	return len(matched)
+}
+
+func (service *Service) serveLeases(response http.ResponseWriter, request *http.Request) {
+	subject, pc, err := service.authorizeMutationPrincipal(request)
 	if err != nil {
 		writeJSON(response, http.StatusForbidden, map[string]string{"code": "browser_authorization_failed"})
 		return
@@ -270,6 +346,19 @@ func (service *Service) serveLeases(response http.ResponseWriter, request *http.
 			!validID(input.LineID) || !validID(input.CallID) || !validCardID(input.ExpectedCardID) {
 			writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_cellular_media_lease"})
 			return
+		}
+		var grantID string
+		if service.config.PolicyGate != nil {
+			capNeeded := accesscontrol.CapDialOutbound
+			if input.IncomingEventID != "" {
+				capNeeded = accesscontrol.CapAnswerIncoming
+			}
+			grant, grantErr := service.config.PolicyGate.AuthorizeLineCapability(pc, strings.TrimSpace(input.LineID), capNeeded)
+			if grantErr != nil {
+				accesscontrol.WritePolicyError(response, grantErr)
+				return
+			}
+			grantID = grant.ID
 		}
 		direction := "out"
 		var incoming *incomingFence
@@ -309,6 +398,10 @@ func (service *Service) serveLeases(response http.ResponseWriter, request *http.
 			writeServiceError(response, err)
 			return
 		}
+		lease.mu.Lock()
+		lease.durablePrincipalID = pc.PrincipalID
+		lease.grantID = grantID
+		lease.mu.Unlock()
 		if incoming != nil {
 			service.bindClaimSession(incoming.eventID, incoming.operationID, lease.id)
 		}
@@ -344,6 +437,41 @@ func (service *Service) serveLeases(response http.ResponseWriter, request *http.
 		response.WriteHeader(http.StatusNoContent)
 	default:
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
+	}
+}
+
+func (service *Service) markCellularLedgerActive(current *session, answeredAt time.Time) {
+	if service == nil || service.config.PolicyGate == nil || service.config.PolicyGate.Ledger == nil || current == nil {
+		return
+	}
+	current.mu.Lock()
+	opID := current.commitOperationID
+	callID := current.callID
+	if current.answeredAt == nil {
+		ts := answeredAt.UTC()
+		current.answeredAt = &ts
+	}
+	current.mu.Unlock()
+	if opID != "" {
+		_ = service.config.PolicyGate.Ledger.MarkActive(opID, callID, "core_wss", answeredAt)
+	}
+}
+
+func (service *Service) settleCellularLedger(current *session, state, reason string, endedAt *time.Time) {
+	if service == nil || service.config.PolicyGate == nil || service.config.PolicyGate.Ledger == nil || current == nil {
+		return
+	}
+	current.mu.Lock()
+	opID := current.commitOperationID
+	callID := current.callID
+	var ans *time.Time
+	if current.answeredAt != nil {
+		ts := *current.answeredAt
+		ans = &ts
+	}
+	current.mu.Unlock()
+	if opID != "" {
+		_ = service.config.PolicyGate.Ledger.SettleCall(opID, callID, "core_wss", state, reason, ans, endedAt, service.config.Now().UTC())
 	}
 }
 

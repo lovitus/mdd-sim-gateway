@@ -75,7 +75,7 @@ func (handler *Handler) Maintenance(parent context.Context, input DrainRequest, 
 		}
 		return result, cause
 	}
-	catalog, err := handler.catalog.Snapshot()
+	catalog, err := handler.catalog.ManagedSnapshot()
 	if err != nil || catalog.Revision != input.CatalogRevision {
 		return notDispatched("catalog_revision_changed", errors.New("catalog revision changed"))
 	}
@@ -121,7 +121,7 @@ func (handler *Handler) Maintenance(parent context.Context, input DrainRequest, 
 			failed = failed || line.Code != "resumed"
 		}
 	}
-	latest, revisionErr := handler.catalog.Snapshot()
+	latest, revisionErr := handler.catalog.ManagedSnapshot()
 	if revisionErr != nil || latest.Revision != input.CatalogRevision {
 		failed = true
 		result.Code = "catalog_revision_changed"

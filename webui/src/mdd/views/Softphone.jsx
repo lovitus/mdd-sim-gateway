@@ -3,6 +3,8 @@ import React, { useEffect, useRef, useState, useCallback } from 'react'
 import { api } from '../api.js'
 import { getCallAudioBufferMS } from '../../browserPreferences.js'
 import { originalCallView, historyCallDraft } from '../callView.js'
+import { hostedLineLabel, isHostedLine } from '../../goV1Adapter.js'
+import { formatStructuredPolicyError, isOwnerRole, resolveLineCapabilities } from '../accessControl.js'
 import SimSelector from './SimSelector.jsx'
 import { useI18n } from '../i18n.jsx'
 
@@ -54,8 +56,16 @@ export default function Softphone({
   setSelected,
   showToast,
   callCoordinator,
+  authState,
 }) {
   const { t } = useI18n()
+  const effectiveAuth = authState === undefined
+    ? { role: 'owner', account_id: 'default', principal_id: 'owner' }
+    : authState
+  const owner = isOwnerRole(effectiveAuth)
+  const lineCaps = resolveLineCapabilities(selected, effectiveAuth)
+  const canDialOutbound = owner || lineCaps.dial_outbound === true
+  const relayOnly = !owner && lineCaps.media_privacy_policy !== 'direct_allowed'
   const id = selected?.id
   const coordinatorLine = callCoordinator?.line?.(id) || {}
   const reg = coordinatorLine.reg || 'unavailable'
@@ -80,12 +90,17 @@ export default function Softphone({
   const call = owned && String(owned.line_id) === String(id) ? originalCallView(owned) : null
   const muted = Boolean(call?.muted)
   const cellularBusy = Boolean(owned)
-  const vowifiReady = selected?.operations?.vowifi_call?.ready === true
-  const cellularReady = selected?.operations?.cellular_call?.ready === true
-  const cellularAvailable = cellularReady || devices.some(device => device.present === true &&
-    device.device_type === 'modem' && String(device.instance_id) === String(id))
+  const hostedLine = isHostedLine(selected)
+  const vowifiReady = hostedLine
+    ? (selected?.voice_ready === true && selected?.quarantined !== true)
+    : selected?.operations?.vowifi_call?.ready === true
+  const cellularReady = !hostedLine && selected?.operations?.cellular_call?.ready === true
+  const cellularAvailable = !hostedLine && (cellularReady || devices.some(device => device.present === true &&
+    device.device_type === 'modem' && String(device.instance_id) === String(id)))
   const browserMediaAvailable = vowifiReady
-  const vowifiReason = t(vowifiReady ? 'Ready' : selected?.operations?.vowifi_call?.code || 'Voice unavailable')
+  const vowifiReason = t(vowifiReady
+    ? (hostedLine ? `Hosted · ${hostedLineLabel(selected, agents)}` : 'Ready')
+    : (selected?.blocking_reason || selected?.operations?.vowifi_call?.code || 'Voice unavailable'))
   const vowifiDetail = ''
   const toast = message => showToast?.(message)
   const historyLineID = historyScope === 'all' ? '' : String(id || '')
@@ -215,6 +230,7 @@ export default function Softphone({
     setNum(draft.number)
   }
   const placeCall = async (number = num) => {
+    if (!canDialOutbound) { toast(t('Outbound calling is not granted for this line.')); return }
     if (owned) { toast(t('This line is already in use')); return }
     const target = normalizeDialTarget(number)
     if (!target) { toast(t('Use a service short code or international format, for example +8613800138000.')); return }
@@ -222,7 +238,7 @@ export default function Softphone({
     if (callTransport === 'cellular' && !(await dialogs.confirm(t('Place this call through the cellular modem? Normal call charges may apply.')))) return
     try {
       await callCoordinator.startOutgoing(id, callTransport, target, getCallAudioBufferMS())
-    } catch (error) { toast(error.message) }
+    } catch (error) { toast(formatStructuredPolicyError(error, t)) }
   }
   const hangup = () => callCoordinator.hangup()
   const toggleMute = () => callCoordinator.toggleMute()
@@ -252,7 +268,7 @@ export default function Softphone({
               <option value="vowifi">VoWiFi</option>
               <option value="cellular" disabled={!cellularReady}>{t('Cellular modem')}{!cellularReady ? ` — ${t('Voice unavailable')}` : ''}</option>
             </select>
-          </label> : <div style={{ fontSize: 13, color: 'var(--text-dim)' }}>{t('Softphone')}</div>}
+          </label> : <div style={{ fontSize: 13, color: 'var(--text-dim)' }}>{hostedLine ? `${t('Softphone')} · Hosted · ${hostedLineLabel(selected, agents)}` : t('Softphone')}</div>}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: callTransport === 'cellular' ? (cellularReady ? GREEN : RED) : vowifiColor }}>
             <span style={{ width: 8, height: 8, borderRadius: 999, background: callTransport === 'cellular' ? (cellularReady ? GREEN : RED) : vowifiColor }} />
             {callTransport === 'cellular' ? t(cellularReady ? 'Modem voice hardware ready' : 'Voice unavailable') : vowifiReason}
@@ -272,7 +288,17 @@ export default function Softphone({
             </div>
           </div>
         )}
-        {callTransport === 'vowifi' && (browserMediaAvailable || mediaTest==='running' || mediaTest==='failed') && <div className="u-note" style={{ margin: '8px 0 12px' }}>
+        {!canDialOutbound && selected && (
+          <div role="status" className="u-note" data-banner="dial-not-granted" style={{ margin: '8px 0 12px' }}>
+            {t('Outbound calling is not granted for this line.')}
+          </div>
+        )}
+        {relayOnly && selected && (
+          <div className="u-note" style={{ margin: '8px 0 12px' }}>
+            {t('Media privacy: TURN relay only')}
+          </div>
+        )}
+        {callTransport === 'vowifi' && (browserMediaAvailable || mediaTest==='running' || mediaTest==='failed') && canDialOutbound && <div className="u-note" style={{ margin: '8px 0 12px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
             <span>{t(mediaTest === 'passed' ? 'Browser media route verified without placing a carrier call.' : mediaTest === 'failed' ? 'The last browser media test failed.' : 'Verify microphone and bidirectional audio through the same-origin WebSocket without placing a carrier call.')}{mediaTestError && <span role="alert" className="u-error" style={{display:'block'}}>{mediaTestError}</span>}</span>
             <button className="btn btn-ghost" disabled={mediaTest!=='running' && (!browserMediaAvailable || Boolean(call))} onClick={mediaTest==='running'?cancelMediaVerification:verifyMedia}>{t(mediaTest === 'running' ? 'Cancel' : 'Test media')}</button>
@@ -370,9 +396,9 @@ export default function Softphone({
             </div>
             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 24, marginTop: 16 }}>
               <button className="btn btn-ghost" aria-label={t('International prefix')} title={t('International prefix')} onClick={() => dialKey('+')} style={{ width:58, height:58, fontSize:26 }}>+</button>
-              <button aria-label={t('Call')} onClick={() => placeCall()} disabled={cellularBusy || !normalizeDialTarget(num) || (callTransport === 'vowifi' ? !vowifiReady : !cellularReady)} style={{
+              <button aria-label={t('Call')} onClick={() => placeCall()} disabled={!canDialOutbound || cellularBusy || !normalizeDialTarget(num) || (callTransport === 'vowifi' ? !vowifiReady : !cellularReady)} style={{
                 width: 64, height: 64, borderRadius: '50%', border: 'none', cursor: 'pointer', fontSize: 26,
-                background: (num && (callTransport === 'cellular' ? cellularReady : vowifiReady)) ? GREEN : 'var(--border-strong)', color: '#fff',
+                background: (canDialOutbound && num && (callTransport === 'cellular' ? cellularReady : vowifiReady)) ? GREEN : 'var(--border-strong)', color: '#fff',
               }}>✆</button>
               <button onClick={() => setNum((n) => n.slice(0, -1))} style={{
                 width: 58, height: 58, borderRadius: '50%', border: 'none', background: 'transparent',
@@ -390,7 +416,7 @@ export default function Softphone({
           <select aria-label={t('Call history scope')} value={historyScope} onChange={event => setHistoryScope(event.target.value)} style={{ width:'auto' }}>
             <option value="all">{t('All lines')}</option><option value="line">{t('Selected line')}</option>
           </select>
-          {calls.length > 0 && historyScope === 'line' && (
+          {owner && calls.length > 0 && historyScope === 'line' && (
             callSelMode ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 12, color: 'var(--text-mute)' }}>{t('{count} selected', { count: callSel.size })}</span>
@@ -431,11 +457,11 @@ export default function Softphone({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <span style={{ color, fontWeight: 600, textTransform: 'capitalize' }}>{t(c.status || 'ringing')}</span>
                   {!callSelMode && <>
-                    <button className="btn btn-ghost" style={{ padding: '5px 10px' }}
+                    {canDialOutbound && <button className="btn btn-ghost" style={{ padding: '5px 10px' }}
                       disabled={Boolean(owned) || !historyCallDraft(c, instances)}
-                      onClick={(e) => { e.stopPropagation(); prepareHistoryCall(c) }}>{t('Prepare call')}</button>
-                    <button className="row-del" title={t('Delete this call')} aria-label={t('Delete this call')}
-                      onClick={(e) => deleteOneCall(c, e)}>🗑</button>
+                      onClick={(e) => { e.stopPropagation(); prepareHistoryCall(c) }}>{t('Prepare call')}</button>}
+                    {owner && <button className="row-del" title={t('Delete this call')} aria-label={t('Delete this call')}
+                      onClick={(e) => deleteOneCall(c, e)}>🗑</button>}
                   </>}
                 </div>
               </div>

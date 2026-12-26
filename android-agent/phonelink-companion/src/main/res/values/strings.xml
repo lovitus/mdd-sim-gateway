@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="companion_app_name">MDD PhoneLink Companion</string>
+    <string name="companion_title">MDD PhoneLink Companion (Optional)</string>
+    <string name="companion_subtitle">Local-only privileged telephony helper for MDD Android Agent. No network access, no gateway credentials.</string>
+    <string name="companion_status_activated">Privilege bridge active (ready for MDD Agent)</string>
+    <string name="companion_status_not_activated">Not activated yet (ADB shell activation required after each reboot)</string>
+    <string name="companion_adb_hint">Run over ADB on this spare hosting phone:\nadb shell am startservice -n %1$s/.PrivilegeAnchor\nadb shell am instrument --no-restart -w %1$s/.HostInstrumentation</string>
+    <string name="companion_notification_channel">Companion Availability</string>
+    <string name="companion_notification_running">Internal-SIM bridge active for MDD Agent</string>
+</resources>

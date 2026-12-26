@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { formatMiddleEllipsis } from '../linePresentation.js'
+import { desktopHostedBadge, isDesktopHostOnlyLine } from './desktopBridge.js'
 import { deriveLocalReaderGuide } from './cardLifecycle.js'
 import { LocalModemGuide, LocalReaderGuide } from './DesktopCardGuide.jsx'
 
@@ -15,7 +16,10 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
   const attention = state?.attention || {}
   const [busy, setBusy] = useState(false)
 
-  const readyLines = lines.filter(l => l.vowifi_ready || l.cellular_call)
+  const hostedLines = lines.filter(isDesktopHostOnlyLine)
+  const coreManagedLines = lines.filter(l => l.source === 'core' && !isDesktopHostOnlyLine(l))
+  const localLines = lines.filter(l => l.source === 'local')
+  const readyLines = lines.filter(l => l.vowifi_ready || l.cellular_call || (isDesktopHostOnlyLine(l) && l.presence_state !== 'offline' && l.presence_state !== 'conflict' && (l.sms_ready || l.vowifi_sms)))
   const localReaders = readers.filter(r => String(r.sharing_mode || '').toLowerCase() === 'local')
 
   async function handleGuideAction(actionId, reader) {
@@ -80,7 +84,7 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
           <span>可用通话/短信线路</span>
           <strong>{readyLines.length} / {lines.length}</strong>
           <small style={{ color: 'var(--text-dim)', fontSize: 12 }}>
-            Core {lines.filter(l => l.source === 'core').length} · 本机 {lines.filter(l => l.source === 'local').length}
+            Core {coreManagedLines.length}{hostedLines.length > 0 ? ` · Hosted ${hostedLines.length}` : ''} · 本机 {localLines.length}
           </small>
         </div>
         <div className="u-metric">
@@ -105,6 +109,75 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
           </small>
         </div>
       </div>
+
+      {hostedLines.length > 0 && (
+        <div className="dt-section dt-stack">
+          <div className="dt-section-head">
+            <div>
+              <h2>远程托管线路 (Hosted Lines)</h2>
+              <p className="dt-section-sub">由远端 Agent 在宿主机本地执行的电话线路，仅支持收发短信，硬件/代理/eSIM 仅限宿主机管理 (host_only)</p>
+            </div>
+            <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('messages')}>
+              查看短信
+            </button>
+          </div>
+          <div className="dt-table-wrap">
+            <table className="dt-table">
+              <thead>
+                <tr>
+                  <th>线路 / 号码</th>
+                  <th>宿主机</th>
+                  <th>ICCID</th>
+                  <th>短信状态</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hostedLines.map(l => {
+                  const presence = String(l.presence_state || '').trim().toLowerCase()
+                  const isConflict = presence === 'conflict'
+                  const isOffline = presence === 'offline'
+                  const ready = !isConflict && !isOffline && Boolean(l.sms_ready || l.vowifi_sms)
+                  return (
+                    <tr key={`hosted:${l.line_id}`}>
+                      <td>
+                        <b>{l.name || l.line_id}</b>
+                        <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>{l.msisdn || l.line_id}</div>
+                      </td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 5 }}>
+                          <span className="dt-pill ok">{desktopHostedBadge(l)}</span>
+                          <span className="dt-pill">host_only</span>
+                        </div>
+                      </td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        {l.card_id ? formatMiddleEllipsis(l.card_id, 6, 4) : '—'}
+                      </td>
+                      <td>
+                        <span className={`dt-pill ${ready ? 'ok' : isConflict ? 'err' : 'warn'}`}>
+                          {isConflict ? '重复卡冲突' : isOffline ? '宿主机离线' : ready ? '短信就绪' : (l.blocking_reason || '未就绪')}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                          {l.vowifi_ready && (
+                            <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('calls')}>
+                              拨号
+                            </button>
+                          )}
+                          <button type="button" className="btn btn-primary" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('messages')}>
+                            收发短信
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {(readers.length > 0 || modems.length > 0) && (
         <div className="dt-section dt-stack">
@@ -156,7 +229,9 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
               <p className="dt-section-sub">管理多台远端 Agent 的 VoWiFi/4G 线路、通话、短信与远程 eSIM</p>
             </div>
             <span className={`dt-pill ${core.authenticated ? 'ok' : 'warn'}`}>
-              {core.authenticated ? `已登录 · ${core.username}` : '未登录 (仅本机模式)'}
+              {core.authenticated
+                ? `已登录 · ${core.username}${core.role === 'member' ? ' (成员)' : ''}`
+                : '未登录 (仅本机模式)'}
             </span>
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-soft)' }}>

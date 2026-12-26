@@ -18,7 +18,7 @@ import org.json.JSONObject;
 public final class LineStatusView extends LinearLayout {
     private final ImageView icon,chevron;
     private final RadioButton radio;
-    private final TextView name,phone,summary,iccid,wifi,cell;
+    private final TextView name,phone,summary,hosted,iccid,wifi,cell;
     public LineStatusView(Context context){
         super(context);
         setOrientation(HORIZONTAL);
@@ -67,6 +67,18 @@ public final class LineStatusView extends LinearLayout {
         summaryParams.setMarginStart(dp(5));
         line1.addView(summary,summaryParams);
         stack.addView(line1,new LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.WRAP_CONTENT));
+
+        hosted=label(11f);
+        hosted.setId(R.id.line_hosted_badge);
+        hosted.setTypeface(null,Typeface.BOLD);
+        hosted.setSingleLine(true);
+        hosted.setTextColor(ThemeTokens.tonalTealText(context));
+        hosted.setBackground(ThemeTokens.rounded(context,ThemeTokens.tonalTealBg(context),ThemeTokens.tonalTealStroke(context),999,1));
+        hosted.setPadding(dp(7),dp(1),dp(7),dp(1));
+        hosted.setVisibility(View.GONE);
+        LayoutParams hostedParams=new LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT);
+        hostedParams.topMargin=dp(3);
+        stack.addView(hosted,hostedParams);
 
         LinearLayout line2=new LinearLayout(context);
         line2.setOrientation(HORIZONTAL);
@@ -145,6 +157,14 @@ public final class LineStatusView extends LinearLayout {
         phone.setTextColor(ThemeTokens.isDark(ctx)
             ?(value.isEmpty()?ThemeTokens.neutral(ctx):0xffa4d4cf)
             :(value.isEmpty()?0xff7b8a94:0xff244558));
+        String hostedText=UiLabels.hostedBadgeLabel(ctx,line);
+        if(!hostedText.isEmpty()){
+            hosted.setText(hostedText);
+            hosted.setVisibility(View.VISIBLE);
+        }else{
+            hosted.setText("");
+            hosted.setVisibility(View.GONE);
+        }
         String iccidText=card.isEmpty()?ctx.getString(R.string.iccid_missing):UiLabels.middleIccid(card);
         if("migrated".equals(line.optString("presence_state").trim())){
             String prevAgent=line.optString("previous_agent_id").trim();

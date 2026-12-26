@@ -9,13 +9,34 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 )
 
-type Handler struct{ store *Store }
+type AccessResolver func(*http.Request) (*AccessFilter, bool)
+
+type Handler struct {
+	store          *Store
+	accessResolver AccessResolver
+}
 
 func NewHandler(store *Store) (*Handler, error) {
 	if store == nil {
 		return nil, errors.New("call history store is required")
 	}
 	return &Handler{store: store}, nil
+}
+
+// SetAccessResolver attaches per-request pre-LIMIT call history scoping for members.
+func (handler *Handler) SetAccessResolver(fn AccessResolver) {
+	if handler == nil {
+		return
+	}
+	handler.accessResolver = fn
+}
+
+// ActorForCall delegates an O(1) durable call-actor lookup to the underlying store.
+func (handler *Handler) ActorForCall(lineID, transport, callID string) (string, string, bool) {
+	if handler == nil || handler.store == nil {
+		return "", "", false
+	}
+	return handler.store.ActorForCall(lineID, transport, callID)
 }
 
 func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
@@ -42,7 +63,13 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 			writeHTTP(response, http.StatusBadRequest, map[string]string{"code": "invalid_call_history_query"})
 			return
 		}
-		records, err := handler.store.ListTransport(strings.TrimSpace(request.URL.Query().Get("line_id")), transport, limit)
+		var filter *AccessFilter
+		if handler.accessResolver != nil {
+			if resolved, scoped := handler.accessResolver(request); scoped {
+				filter = resolved
+			}
+		}
+		records, err := handler.store.ListTransportFiltered(strings.TrimSpace(request.URL.Query().Get("line_id")), transport, limit, filter)
 		if err != nil {
 			writeHTTP(response, http.StatusInternalServerError, map[string]string{"code": "call_history_read_failed"})
 			return

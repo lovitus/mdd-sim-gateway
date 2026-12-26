@@ -2400,6 +2400,21 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	}
 	core.mu.Unlock()
 
+	waitSimReadIdle := func(readerName string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			core.mu.Lock()
+			inFlight := core.simReadInFlight[readerName]
+			core.mu.Unlock()
+			if !inFlight {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for background ReadLocalSIMIdentity idle on %q", readerName)
+	}
+
 	// Refresh sees SIM B replacing SIM A -> queues reconcileMismatchedRuntime targeting rtA.
 	ops.mu.Lock()
 	ops.cardIDOnMode = otherICCID
@@ -2412,6 +2427,7 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("delayed reconcileMismatchedRuntime did not pause as expected")
 	}
+	waitSimReadIdle("Test Reader 0")
 
 	// Now SIM C replaces SIM B and starts a brand-new runtime rtC while B's cleanup of rtA is paused.
 	rtCDone := make(chan struct{})
@@ -2436,10 +2452,11 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	ops.sessGen = "sess-c-r4"
 	ops.simIdentity = agentsim.LocalSIMIdentity{ICCID: simCICCID, IMSI: "234308888888888", SessionGeneration: "sess-c-r4"}
 	ops.mu.Unlock()
+	core.RefreshLocalStatus(context.Background())
+	waitSimReadIdle("Test Reader 0")
 	core.localVoWiFi.mu.Lock()
 	core.localVoWiFi.sessions["Test Reader 0"] = rtC
 	core.localVoWiFi.mu.Unlock()
-	core.RefreshLocalStatus(context.Background())
 
 	// Release delayed B-cleanup targeting rtA and wait for ACTUAL worker completion: MUST leave rtC untouched!
 	close(reconcileRelease)
@@ -2459,16 +2476,25 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	core.localVoWiFi.mu.Lock()
 	delete(core.localVoWiFi.sessions, "Test Reader 0")
 	core.localVoWiFi.mu.Unlock()
+	waitSimReadIdle("Test Reader 0")
 
 	// 14. Round-4 Finding #2: Delayed verifyLiveLocalReader for SIM A finishing AFTER a newer
 	// RefreshLocalStatus published SIM B MUST fail closed and MUST NOT overwrite SIM B.
 	verifyEntered := make(chan struct{}, 1)
 	verifyRelease := make(chan struct{})
 	ops.mu.Lock()
+	prevOwnGen := ops.ownGen
+	ops.ownGen = 14
 	ops.cardIDOnMode = testICCID
 	ops.sessGen = "sess-a-verify"
 	ops.simIdentity = agentsim.LocalSIMIdentity{ICCID: testICCID, IMSI: "234301234567890", SessionGeneration: "sess-a-verify"}
 	ops.readIDFn = func(req localSIMIdentityRequest) (agentsim.LocalSIMIdentity, error) {
+		if req.OwnershipGeneration != 14 {
+			ops.mu.Lock()
+			id := ops.simIdentity
+			ops.mu.Unlock()
+			return id, nil
+		}
 		select {
 		case verifyEntered <- struct{}{}:
 		default:
@@ -2502,6 +2528,10 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	if startErr := <-verifyStartErrCh; startErr == nil {
 		t.Fatal("delayed verifyLiveLocalReader for SIM A unexpectedly succeeded after SIM B published")
 	}
+	ops.mu.Lock()
+	ops.ownGen = prevOwnGen
+	ops.mu.Unlock()
+	waitSimReadIdle("Test Reader 0")
 	if gotCard := core.BuildSnapshot().LocalHardware.Readers[0].EffectiveCardID; gotCard != otherICCID {
 		t.Fatalf("delayed verifyLiveLocalReader overwrote SIM B with %q", gotCard)
 	}

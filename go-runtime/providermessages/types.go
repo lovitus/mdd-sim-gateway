@@ -46,25 +46,35 @@ const (
 )
 
 type Event struct {
-	SchemaVersion     int       `json:"schema_version"`
-	EventID           string    `json:"event_id"`
-	LineID            string    `json:"line_id"`
-	ProviderID        string    `json:"provider_id"`
-	ProcessGeneration string    `json:"process_generation"`
-	Kind              Kind      `json:"kind"`
-	ObservedAt        time.Time `json:"observed_at"`
-	MessageID         string    `json:"message_id,omitempty"`
-	Part              int       `json:"part,omitempty"`
-	Sender            string    `json:"sender,omitempty"`
-	Recipient         string    `json:"recipient,omitempty"`
-	Body              string    `json:"body,omitempty"`
-	CallID            string    `json:"call_id,omitempty"`
-	InReplyTo         string    `json:"in_reply_to,omitempty"`
-	RPMR              int       `json:"rp_mr,omitempty"`
-	State             string    `json:"state,omitempty"`
-	SIPCode           int       `json:"sip_code,omitempty"`
-	RPCause           int       `json:"rp_cause,omitempty"`
-	Error             string    `json:"error,omitempty"`
+	SchemaVersion      int       `json:"schema_version"`
+	EventID            string    `json:"event_id"`
+	LineID             string    `json:"line_id"`
+	ProviderID         string    `json:"provider_id"`
+	ProcessGeneration  string    `json:"process_generation,omitempty"`
+	Kind               Kind      `json:"kind"`
+	ObservedAt         time.Time `json:"observed_at"`
+	MessageID          string    `json:"message_id,omitempty"`
+	Part               int       `json:"part,omitempty"`
+	Sender             string    `json:"sender,omitempty"`
+	Recipient          string    `json:"recipient,omitempty"`
+	Body               string    `json:"body,omitempty"`
+	CallID             string    `json:"call_id,omitempty"`
+	InReplyTo          string    `json:"in_reply_to,omitempty"`
+	RPMR               int       `json:"rp_mr,omitempty"`
+	State              string    `json:"state,omitempty"`
+	SIPCode            int       `json:"sip_code,omitempty"`
+	RPCause            int       `json:"rp_cause,omitempty"`
+	Error              string    `json:"error,omitempty"`
+	OriginEventID      string    `json:"origin_event_id,omitempty"`
+	OriginProducerID   string    `json:"origin_producer_id,omitempty"`
+	PrincipalID        string    `json:"principal_id,omitempty"`
+	GrantID            string    `json:"grant_id,omitempty"`
+	OperationID        string    `json:"operation_id,omitempty"`
+	PartsSubmitted     int       `json:"parts_submitted,omitempty"`
+	PartsTotal         int       `json:"parts_total,omitempty"`
+	PartialFailure     bool      `json:"partial_failure,omitempty"`
+	PossiblyDispatched bool      `json:"possibly_dispatched,omitempty"`
+	DeliveryState      string    `json:"delivery_state,omitempty"`
 }
 
 type Record struct {
@@ -110,8 +120,15 @@ func (event Event) Validate() error {
 		return errors.New("invalid provider message identity")
 	}
 	if len(event.Body) > 16<<10 || len(event.Error) > 4096 || event.Part < 0 ||
-		event.SIPCode < 0 || event.SIPCode > 699 || event.RPMR < 0 || event.RPMR > 255 {
+		event.SIPCode < 0 || event.SIPCode > 699 || event.RPMR < 0 || event.RPMR > 255 ||
+		event.PartsSubmitted < 0 || event.PartsTotal < 0 ||
+		(event.PartsTotal > 0 && event.PartsSubmitted > event.PartsTotal) {
 		return errors.New("invalid provider message fields")
+	}
+	for _, optionalID := range []string{event.OriginEventID, event.OriginProducerID, event.PrincipalID, event.GrantID, event.OperationID} {
+		if optionalID != "" && !identifier(optionalID) {
+			return errors.New("invalid provider message correlation identity")
+		}
 	}
 	switch event.Kind {
 	case KindReceived:

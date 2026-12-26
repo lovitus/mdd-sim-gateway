@@ -331,8 +331,10 @@ public final class CallsFragment extends Fragment {
         }
 
         LinearLayout activeCard = ThemeTokens.card(c, ThemeTokens.bgCard(c), ThemeTokens.tonalTealStroke(c), 16, 16, 12);
+        boolean remoteHosted = call.isRemoteCoreHosted();
         StatusBadgeView badge = new StatusBadgeView(c);
-        badge.setBadge(getString(R.string.local_vowifi_label) + " · " + call.phase, StatusBadgeView.Tone.OK);
+        badge.setBadge((remoteHosted ? getString(R.string.hosted_line_badge_generic) : getString(R.string.local_vowifi_label))
+            + " · " + call.phase, StatusBadgeView.Tone.OK);
         activeCard.addView(badge, new LinearLayout.LayoutParams(-2, -2));
 
         TextView peer = ThemeTokens.text(c, call.peer.isEmpty() ? getString(R.string.unknown) : call.peer, 22f);
@@ -348,36 +350,39 @@ public final class CallsFragment extends Fragment {
         activeCard.addView(localTimerView);
         updateLocalCallTimer();
 
-        callAudioDetails = ThemeTokens.text(c, audioRouteLabel(lvState.audioRoute, lvState.audioMuted), 13f);
+        callAudioDetails = ThemeTokens.text(c,
+            remoteHosted ? getString(R.string.hosted_line_badge_generic) : audioRouteLabel(lvState.audioRoute, lvState.audioMuted), 13f);
         callAudioDetails.setId(R.id.call_audio_state);
         callAudioDetails.setTextColor(ThemeTokens.textSecondary(c));
         activeCard.addView(callAudioDetails);
 
-        LinearLayout media = ThemeTokens.horizontalRow(c, 12, 4);
-        MaterialButton mute = ThemeTokens.outlinedButton(c, getString(lvState.audioMuted ? R.string.unmute : R.string.mute));
-        mute.setId(R.id.call_mute);
-        mute.setIconResource(lvState.audioMuted ? R.drawable.ic_mdd_mic_off : R.drawable.ic_mdd_mic);
-        styleMediaButton(c, mute);
-        mute.setOnClickListener(v -> lv.toggleMute());
-        ThemeTokens.addWeighted(media, mute, 0);
+        if (!remoteHosted) {
+            LinearLayout media = ThemeTokens.horizontalRow(c, 12, 4);
+            MaterialButton mute = ThemeTokens.outlinedButton(c, getString(lvState.audioMuted ? R.string.unmute : R.string.mute));
+            mute.setId(R.id.call_mute);
+            mute.setIconResource(lvState.audioMuted ? R.drawable.ic_mdd_mic_off : R.drawable.ic_mdd_mic);
+            styleMediaButton(c, mute);
+            mute.setOnClickListener(v -> lv.toggleMute());
+            ThemeTokens.addWeighted(media, mute, 0);
 
-        MaterialButton speaker = ThemeTokens.outlinedButton(c, audioRouteName(lvState.audioRoute));
-        speaker.setId(R.id.call_speaker);
-        speaker.setIconResource(lvState.audioRoute == LocalAudioBridge.AudioRoute.BLUETOOTH
-            ? R.drawable.ic_mdd_bluetooth
-            : lvState.audioRoute == LocalAudioBridge.AudioRoute.SPEAKER
-                ? R.drawable.ic_mdd_volume_up : R.drawable.ic_mdd_hearing);
-        styleMediaButton(c, speaker);
-        speaker.setOnClickListener(v -> lv.cycleAudioRoute());
-        ThemeTokens.addWeighted(media, speaker, 8);
+            MaterialButton speaker = ThemeTokens.outlinedButton(c, audioRouteName(lvState.audioRoute));
+            speaker.setId(R.id.call_speaker);
+            speaker.setIconResource(lvState.audioRoute == LocalAudioBridge.AudioRoute.BLUETOOTH
+                ? R.drawable.ic_mdd_bluetooth
+                : lvState.audioRoute == LocalAudioBridge.AudioRoute.SPEAKER
+                    ? R.drawable.ic_mdd_volume_up : R.drawable.ic_mdd_hearing);
+            styleMediaButton(c, speaker);
+            speaker.setOnClickListener(v -> lv.cycleAudioRoute());
+            ThemeTokens.addWeighted(media, speaker, 8);
 
-        MaterialButton dtmf = ThemeTokens.outlinedButton(c, getString(R.string.call_keypad));
-        dtmf.setId(R.id.call_dtmf);
-        dtmf.setIconResource(R.drawable.ic_mdd_dialpad);
-        styleMediaButton(c, dtmf);
-        dtmf.setOnClickListener(v -> openLocalDtmfDialog(c, lv));
-        ThemeTokens.addWeighted(media, dtmf, 8);
-        activeCard.addView(media);
+            MaterialButton dtmf = ThemeTokens.outlinedButton(c, getString(R.string.call_keypad));
+            dtmf.setId(R.id.call_dtmf);
+            dtmf.setIconResource(R.drawable.ic_mdd_dialpad);
+            styleMediaButton(c, dtmf);
+            dtmf.setOnClickListener(v -> openLocalDtmfDialog(c, lv));
+            ThemeTokens.addWeighted(media, dtmf, 8);
+            activeCard.addView(media);
+        }
         content.addView(activeCard);
     }
 
@@ -638,6 +643,10 @@ public final class CallsFragment extends Fragment {
             return;
         }
 
+        if (!UiLabels.canDialOutbound(line)) {
+            bridge.showError(getString(R.string.capability_dial_not_granted));
+            return;
+        }
         String mode = lineSelector.selectedMode();
         bridge.showConfirm(getString(R.string.call_confirm) + "\n\n" + UiLabels.line(c, line)
                 + " · " + UiLabels.transport(c, mode) + "\n" + target,
@@ -680,8 +689,11 @@ public final class CallsFragment extends Fragment {
         LocalVowifiController lv = bridge.localVowifi();
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
         if (lvState != null && lvState.activeCall != null) {
+            boolean remoteHosted = lvState.activeCall.isRemoteCoreHosted();
             if (callAudioDetails != null) {
-                callAudioDetails.setText(audioRouteLabel(lvState.audioRoute, lvState.audioMuted));
+                callAudioDetails.setText(remoteHosted
+                    ? getString(R.string.hosted_line_badge_generic)
+                    : audioRouteLabel(lvState.audioRoute, lvState.audioMuted));
             }
             MaterialButton mute = binding.getRoot().findViewById(R.id.call_mute);
             MaterialButton spk = binding.getRoot().findViewById(R.id.call_speaker);

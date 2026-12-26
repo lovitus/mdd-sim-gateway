@@ -78,13 +78,43 @@ type Server struct {
 	modemFlaps             atomic.Uint64
 	modemAdmission         ModemRouteAdmission
 	events                 ModemEventSink
+	hostedAcceptor         HostedLineAcceptor
+	telephonyEvents        TelephonyEventSink
+	mediaSignals           MediaSignalSink
+	now                    func() time.Time
+	hostedTTL              time.Duration
 	nextID                 atomic.Uint64
+	nextConnEpoch          atomic.Uint64
 	pingEvery              time.Duration
 	pingWait               time.Duration
 	onChange               atomic.Pointer[func()]
+	onAgentDisconnect      atomic.Pointer[func(agentID, processGeneration string, connectionEpoch uint64)]
 	detachMu               sync.Mutex
 	detachRecords          map[string]*pendingDetachRecord
 	detachInFlight         map[string]chan struct{}
+}
+
+// SetOnAgentDisconnect registers a callback invoked whenever an authenticated
+// Agent control WebSocket disconnects, carrying the exact authenticated
+// connectionEpoch so stale disconnect callbacks cannot evict a newer reconnect.
+func (server *Server) SetOnAgentDisconnect(fn func(agentID, processGeneration string, connectionEpoch uint64)) {
+	if server == nil {
+		return
+	}
+	if fn == nil {
+		server.onAgentDisconnect.Store(nil)
+		return
+	}
+	server.onAgentDisconnect.Store(&fn)
+}
+
+func (server *Server) notifyAgentDisconnect(agentID, processGeneration string, connectionEpoch uint64) {
+	if server == nil {
+		return
+	}
+	if fn := server.onAgentDisconnect.Load(); fn != nil && *fn != nil {
+		(*fn)(agentID, processGeneration, connectionEpoch)
+	}
 }
 
 func (server *Server) SetOnChange(fn func()) {
@@ -110,6 +140,7 @@ func (server *Server) notifyChanged() {
 type serverConnection struct {
 	defaultsSent     bool
 	revoked          bool
+	connectionEpoch  uint64
 	modemFlaps       *atomic.Uint64
 	lastDefaults     *DeviceDefaults
 	hello            Hello
@@ -128,6 +159,8 @@ type serverConnection struct {
 	topologyRev      string
 	topology         *TopologySnapshot
 	detachedSessions map[string]bool
+	hostedRev        uint64
+	hostedLines      map[string]storedHostedLine
 }
 
 type ConnectionStatus struct {
@@ -136,6 +169,7 @@ type ConnectionStatus struct {
 	Region            string            `json:"region,omitempty"`
 	Notes             string            `json:"notes,omitempty"`
 	ProcessGeneration string            `json:"process_generation"`
+	ConnectionEpoch   uint64            `json:"connection_epoch,omitempty"`
 	ConnectedAt       time.Time         `json:"connected_at"`
 	LastSeen          time.Time         `json:"last_seen"`
 	LastReport        time.Time         `json:"last_report,omitempty"`
@@ -365,6 +399,12 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	if featureEnabled(request.Header.Get(agentCapabilitiesHeader), AgentRestartFeature) {
 		features = append(features, AgentRestartFeature)
 	}
+	if featureEnabled(request.Header.Get(agentCapabilitiesHeader), HostedTelephonyFeature) {
+		features = append(features, HostedTelephonyFeature)
+	}
+	if featureEnabled(request.Header.Get(agentCapabilitiesHeader), WebRTCMediaFeature) {
+		features = append(features, WebRTCMediaFeature)
+	}
 	wireFeatures := append(append([]string(nil), features...), readerDiagnosticFeature)
 	response.Header().Set(agentFeaturesHeader, strings.Join(wireFeatures, ","))
 	socket, err := websocket.Accept(response, request, &websocket.AcceptOptions{
@@ -385,7 +425,8 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	}
 	connection := &serverConnection{
 		hello: *first.Hello, socket: socket, closed: make(chan struct{}),
-		pending: make(map[string]chan envelope), connectedAt: time.Now(),
+		connectionEpoch: server.nextConnEpoch.Add(1),
+		pending:         make(map[string]chan envelope), connectedAt: time.Now(),
 		modemFlaps: &server.modemFlaps,
 	}
 	connection.capabilities = append([]string(nil), features...)
@@ -443,7 +484,8 @@ func (server *Server) Status(agentID string) (ConnectionStatus, bool) {
 	connection.healthMu.RUnlock()
 	return ConnectionStatus{
 		AgentID: connection.hello.AgentID, ProcessGeneration: connection.hello.ProcessGeneration,
-		ConnectedAt: connection.connectedAt, LastSeen: time.Unix(0, connection.lastSeen.Load()),
+		ConnectionEpoch: connection.connectionEpoch,
+		ConnectedAt:     connection.connectedAt, LastSeen: time.Unix(0, connection.lastSeen.Load()),
 		LastReport: lastReport, TopologyRevision: topologyRevision, Topology: topology,
 		Capabilities: append([]string(nil), connection.capabilities...),
 	}, true
@@ -1236,6 +1278,12 @@ func (server *Server) resolveModemTarget(equipmentID, cardID string, action Mode
 	if !validModemAction(action) {
 		return ModemTarget{}, errors.New("invalid modem target action")
 	}
+	if err := server.checkHostedCardConflictOrHostOnly(cardID); err != nil {
+		if errors.Is(err, ErrCardAmbiguous) {
+			return ModemTarget{}, ErrModemAmbiguous
+		}
+		return ModemTarget{}, err
+	}
 	requiresSMS := action == ModemSMSList || action == ModemSMSSend
 	statuses := server.Statuses()
 	var requiredAgent string
@@ -1362,6 +1410,12 @@ func (server *Server) ResolveRenewableModemDataTargetForCard(cardID string) (Mod
 func (server *Server) resolveModemDataTarget(equipmentID, cardID string, exactEquipment, renewable bool) (ModemTarget, error) {
 	if (exactEquipment && !validEquipmentID(equipmentID)) || !validCardID(cardID) {
 		return ModemTarget{}, errors.New("invalid modem data target identity")
+	}
+	if err := server.checkHostedCardConflictOrHostOnly(cardID); err != nil {
+		if errors.Is(err, ErrCardAmbiguous) {
+			return ModemTarget{}, ErrModemAmbiguous
+		}
+		return ModemTarget{}, err
 	}
 	statuses := server.Statuses()
 	var requiredAgent string
@@ -1670,6 +1724,9 @@ func (server *Server) ResolveCardRoute(cardID string) (CardRouteTarget, error) {
 	if !validCardID(cardID) {
 		return CardRouteTarget{}, errors.New("invalid card route identity")
 	}
+	if err := server.checkHostedCardConflictOrHostOnly(cardID); err != nil {
+		return CardRouteTarget{}, err
+	}
 	statuses := server.Statuses()
 	requiredAgent, constrained, err := server.requiredCardAgent(cardID, statuses)
 	if err != nil {
@@ -1749,6 +1806,7 @@ func (server *Server) remove(connection *serverConnection) {
 	}
 	connection.mu.Unlock()
 	if removed {
+		server.notifyAgentDisconnect(connection.hello.AgentID, connection.hello.ProcessGeneration, connection.connectionEpoch)
 		server.notifyChanged()
 	}
 }
@@ -1849,11 +1907,98 @@ func (server *Server) readLoop(ctx context.Context, connection *serverConnection
 			connection.lastSeen.Store(time.Now().UnixNano())
 			continue
 		}
+		if message.Kind == kindHostedLineReport {
+			if !featureEnabled(strings.Join(connection.capabilities, ","), HostedTelephonyFeature) {
+				_ = connection.socket.Close(websocket.StatusPolicyViolation, "hosted telephony not negotiated")
+				return
+			}
+			ack, changed := server.applyHostedLineReport(connection, *message.HostedLineReport)
+			if ack.Validate() != nil {
+				_ = connection.socket.Close(websocket.StatusInternalError, "invalid hosted line ack")
+				return
+			}
+			ackContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+			connection.writeMu.Lock()
+			err = writeEnvelope(ackContext, connection.socket, envelope{Kind: kindHostedLineAck, HostedLineAck: &ack})
+			connection.writeMu.Unlock()
+			cancel()
+			if err != nil {
+				return
+			}
+			connection.lastSeen.Store(time.Now().UnixNano())
+			if changed {
+				server.notifyChanged()
+			}
+			continue
+		}
+		if message.Kind == kindTelephonyEvent {
+			server.mu.RLock()
+			sink := server.telephonyEvents
+			server.mu.RUnlock()
+			if sink == nil || !featureEnabled(strings.Join(connection.capabilities, ","), HostedTelephonyFeature) {
+				_ = connection.socket.Close(websocket.StatusPolicyViolation, "telephony events unavailable")
+				return
+			}
+			event := *message.TelephonyEvent
+			if event.Fence.AgentID != connection.hello.AgentID || event.Fence.ProcessGeneration != connection.hello.ProcessGeneration {
+				_ = connection.socket.Close(websocket.StatusPolicyViolation, "telephony event agent mismatch")
+				return
+			}
+			disposition := sink.AcceptTelephonyEvent(ctx, AgentEventContext{
+				AgentID: connection.hello.AgentID, ProcessGeneration: connection.hello.ProcessGeneration,
+				ConnectionEpoch: connection.connectionEpoch,
+			}, event)
+			ack := TelephonyEventAck{
+				SchemaVersion: SchemaVersion,
+				OriginEventID: event.OriginEventID,
+				Accepted:      disposition.Accepted,
+				Duplicate:     disposition.Duplicate,
+				Retryable:     disposition.Retryable,
+				Code:          disposition.Code,
+				CoreMessageID: disposition.CoreMessageID,
+			}
+			if ack.Validate() != nil {
+				_ = connection.socket.Close(websocket.StatusInternalError, "invalid telephony event disposition")
+				return
+			}
+			ackContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+			connection.writeMu.Lock()
+			err = writeEnvelope(ackContext, connection.socket, envelope{Kind: kindTelephonyEventAck, TelephonyEventAck: &ack})
+			connection.writeMu.Unlock()
+			cancel()
+			if err != nil {
+				return
+			}
+			connection.lastSeen.Store(time.Now().UnixNano())
+			continue
+		}
+		if message.Kind == kindMediaSignal {
+			server.mu.RLock()
+			sink := server.mediaSignals
+			server.mu.RUnlock()
+			if !featureEnabled(strings.Join(connection.capabilities, ","), WebRTCMediaFeature) {
+				_ = connection.socket.Close(websocket.StatusPolicyViolation, "webrtc media signaling not negotiated")
+				return
+			}
+			sig := *message.MediaSignal
+			if sig.Fence.AgentID != connection.hello.AgentID || sig.Fence.ProcessGeneration != connection.hello.ProcessGeneration {
+				_ = connection.socket.Close(websocket.StatusPolicyViolation, "media signal agent mismatch")
+				return
+			}
+			connection.lastSeen.Store(time.Now().UnixNano())
+			if sink != nil {
+				sink.AcceptAgentSignal(ctx, AgentEventContext{
+					AgentID: connection.hello.AgentID, ProcessGeneration: connection.hello.ProcessGeneration,
+					ConnectionEpoch: connection.connectionEpoch,
+				}, sig)
+			}
+			continue
+		}
 		if message.Kind != kindAgentRestartResponse && message.Kind != kindReaderReadbackResponse && message.Kind != kindProvisionResponse && message.Kind != kindModemRecoveryResponse &&
 			message.Kind != kindAKAResponse && message.Kind != kindModemResponse && message.Kind != kindSIMPINResponse && message.Kind != kindMediaResponse &&
 			message.Kind != kindDataResponse && message.Kind != kindPolicyResponse && message.Kind != kindRawUSBResponse &&
 			message.Kind != kindEUICCResponse && message.Kind != kindDownloadResponse && message.Kind != kindDiscoveryResponse &&
-			message.Kind != kindNotificationResponse {
+			message.Kind != kindNotificationResponse && message.Kind != kindTelephonyResponse {
 			_ = connection.socket.Close(websocket.StatusPolicyViolation, "invalid response")
 			return
 		}

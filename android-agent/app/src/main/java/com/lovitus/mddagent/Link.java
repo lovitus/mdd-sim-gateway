@@ -5,26 +5,46 @@ import java.util.concurrent.*;
 import android.os.SystemClock;
 /** Serialized connection ownership. Old callbacks cannot resurrect a replaced socket. */
 final class Link implements AutoCloseable {
+    static final String CAP_READER_READBACK = "reader-readback-v1";
+    static final String CAP_READER_SIM_IDENTITY = "reader-sim-identity-v1";
+    static final String CAP_HOSTED_TELEPHONY = "hosted-telephony-v1";
+    static final String CAP_WEBRTC_MEDIA = "webrtc-media-v1";
+    static final String DEFAULT_AGENT_CAPABILITIES = CAP_READER_READBACK + "," + CAP_READER_SIM_IDENTITY;
+
     interface Events {void message(JSONObject o);void state(int label,boolean connected);default void authenticationRequired(){}}
-    private final GatewayApi api;private final ScheduledExecutorService loop;private final Events events;private final String path,agentID,agentToken,process;
+    private final GatewayApi api;private final ScheduledExecutorService loop;private final Events events;private final String path,agentID,agentToken,process,capabilities;
     private final Retry retry=new Retry();private volatile WebSocket socket;private volatile long epoch,opened,lastMessage;private volatile boolean stopped,terminal,acknowledged;private int retryState;
     private ScheduledFuture<?> pending,deadline;private long sequence;private String revision="";
     private volatile String diagnostic="";
     private volatile boolean simReadback;
-    Link(GatewayApi api,ScheduledExecutorService loop,String path,String agentID,String agentToken,String process,Events events){this.api=api;this.loop=loop;this.path=path;this.agentID=agentID;this.agentToken=agentToken;this.process=process;this.events=events;}
+    private volatile boolean hostedTelephony;
+    private volatile boolean webrtcMedia;
+    Link(GatewayApi api,ScheduledExecutorService loop,String path,String agentID,String agentToken,String process,Events events){
+        this(api,loop,path,agentID,agentToken,process,agentID==null||agentID.isEmpty()?"":DEFAULT_AGENT_CAPABILITIES,events);
+    }
+    Link(GatewayApi api,ScheduledExecutorService loop,String path,String agentID,String agentToken,String process,String capabilities,Events events){
+        this.api=api;this.loop=loop;this.path=path;this.agentID=agentID==null?"":agentID;this.agentToken=agentToken==null?"":agentToken;
+        this.process=process;this.capabilities=capabilities==null?"":capabilities;this.events=events;
+    }
     void connect(){loop.execute(this::open);}
     private void open(){
         if(stopped||terminal||socket!=null)return;if(pending!=null)pending.cancel(false);pending=null;final long mine=++epoch;
         Request.Builder request=api.request(path);
-        if(!agentID.isEmpty())request.removeHeader("X-MDD-Session").removeHeader("Cookie").header("Authorization","Bearer "+agentToken).header("X-MDD-Agent-ID",agentID)
-            .header("X-MDD-Agent-Capabilities","reader-readback-v1,reader-sim-identity-v1");
+        if(!agentID.isEmpty()){
+            request.removeHeader("X-MDD-Session").removeHeader("Cookie").header("Authorization","Bearer "+agentToken).header("X-MDD-Agent-ID",agentID);
+            if(!capabilities.isEmpty())request.header("X-MDD-Agent-Capabilities",capabilities);
+        }
         simReadback=false;
+        hostedTelephony=false;
+        webrtcMedia=false;
         opened=lastMessage=SystemClock.elapsedRealtime();acknowledged=false;sequence=0;revision="";if(retryState==0)events.state(R.string.link_connecting,false);else events.state(retryState,false);
         socket=api.http.newWebSocket(request.build(),new WebSocketListener(){
             public void onOpen(WebSocket ws,Response response){if(stopped){ws.cancel();return;}post(()->{if(!current(mine,ws)){ws.cancel();return;}if(!agentID.isEmpty()){
                 java.util.Set<String> features=new java.util.HashSet<>();
                 for(String feature:response.header("X-MDD-Agent-Features","").split(","))features.add(feature.trim());
-                simReadback=features.contains("reader-readback-v1")&&features.contains("reader-sim-identity-v1");
+                simReadback=features.contains(CAP_READER_READBACK)&&features.contains(CAP_READER_SIM_IDENTITY);
+                hostedTelephony=features.contains(CAP_HOSTED_TELEPHONY);
+                webrtcMedia=features.contains(CAP_WEBRTC_MEDIA);
                 ws.send(Json.obj("kind","hello","hello",Json.obj("schema_version",1,"agent_id",agentID,"process_generation",process)).toString());
             }});}
             public void onMessage(WebSocket ws,String text){post(()->{if(!current(mine,ws))return;try{
@@ -34,7 +54,7 @@ final class Link implements AutoCloseable {
                 if(lastMessage-opened>30000)retry.healthy();events.message(o);
             }catch(Exception invalid){diagnostic="invalid_protocol_message";failed(mine,R.string.link_schema,true);}});}
             public void onClosing(WebSocket ws,int code,String reason){ws.close(code,null);}
-            public void onClosed(WebSocket ws,int code,String reason){post(()->{if(!current(mine,ws))return;diagnostic="ws_close_"+code;switch(reason){case "invalid hello":case "invalid health":case "invalid response":case "Agent admission changed":diagnostic+="_"+reason.replace(' ','_');break;default:break;}if(code==4401||code==1008)terminal=true;failed(mine,terminal?R.string.link_auth_required:R.string.link_interrupted,!terminal);if(code==4401&&agentID.isEmpty())events.authenticationRequired();});}
+            public void onClosed(WebSocket ws,int code,String reason){post(()->{if(!current(mine,ws))return;diagnostic="ws_close_"+code;switch(reason){case "invalid hello":case "invalid health":case "invalid response":case "Agent admission changed":case "hosted telephony not negotiated":case "telephony events unavailable":case "telephony event agent mismatch":diagnostic+="_"+reason.replace(' ','_');break;default:break;}if(code==4401||code==1008)terminal=true;failed(mine,terminal?R.string.link_auth_required:R.string.link_interrupted,!terminal);if(code==4401&&agentID.isEmpty())events.authenticationRequired();});}
             public void onFailure(WebSocket ws,Throwable error,Response response){post(()->{if(!current(mine,ws))return;int code=response==null?0:response.code();boolean identityFailure=identityFailure(error);diagnostic="http_"+code+"_"+error.getClass().getSimpleName();terminal=code==401||code==403||identityFailure;failed(mine,code==404?R.string.link_upgrade:terminal?R.string.link_auth_tls:R.string.link_wait_network,!terminal);if(code==401&&agentID.isEmpty())events.authenticationRequired();});}
         });
         if(stopped){socket.cancel();socket=null;return;}
@@ -70,9 +90,34 @@ final class Link implements AutoCloseable {
     long generation(){return epoch;}
     boolean readerCurrent(long expected){return !stopped&&epoch==expected&&acknowledged&&socket!=null;}
     boolean readerSIMIdentity(){return simReadback;}
+    boolean hostedTelephony(){return hostedTelephony;}
+    boolean webrtcMedia(){return webrtcMedia;}
+    String capabilities(){return capabilities;}
     String diagnostic(){return diagnostic;}
     void sessionRenewed(){post(()->{if(stopped)return;terminal=false;retryState=0;open();});}
-    void respond(long expected,String requestID,JSONObject result){post(()->{if(epoch==expected&&acknowledged&&socket!=null)socket.send(Json.obj("kind","aka_response","request_id",requestID,"aka_response",result).toString());});}
+    void sendEnvelope(long expected,JSONObject envelope){post(()->{if(epoch==expected&&acknowledged&&socket!=null&&envelope!=null)socket.send(envelope.toString());});}
+    void sendEnvelopeAndClose(long expected,JSONObject envelope){
+        stopped=true;
+        post(()->{
+            WebSocket active=socket;
+            if(epoch==expected&&acknowledged&&active!=null&&envelope!=null){
+                try{active.send(envelope.toString());}catch(RuntimeException ignored){}
+                try{active.close(1000,"withdrawn");}catch(RuntimeException ignored){active.cancel();}
+            }else if(active!=null){
+                active.cancel();
+            }
+            epoch++;
+            if(pending!=null)pending.cancel(false);
+            if(deadline!=null)deadline.cancel(false);
+            socket=null;
+            acknowledged=false;
+        });
+    }
+    void respondEnvelope(long expected,String kind,String requestID,String payloadField,JSONObject result){post(()->{
+        if(epoch==expected&&acknowledged&&socket!=null&&result!=null)
+            socket.send(Json.obj("kind",kind,"request_id",requestID,payloadField,result).toString());
+    });}
+    void respond(long expected,String requestID,JSONObject result){respondEnvelope(expected,"aka_response",requestID,"aka_response",result);}
     void respondReadback(long expected,String requestID,java.util.function.Supplier<JSONObject> response){post(()->{
         if(!readerCurrent(expected))return;
         JSONObject result=response.get();

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/accesscontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 )
 
@@ -18,6 +19,19 @@ func (server *Server) lineAvailability(response http.ResponseWriter, request *ht
 		return
 	}
 	lineID := request.PathValue("lineID")
+	pc := accesscontrol.PrincipalFromRequest(request)
+	if !pc.IsOwner() {
+		if server.accessControl == nil {
+			accesscontrol.WritePolicyError(response, &accesscontrol.GrantRevokedError{
+				Code: "grant_revoked", Layer: "authorization", LineID: lineID, Capability: accesscontrol.CapViewAvailability,
+			})
+			return
+		}
+		if _, err := server.accessControl.AuthorizeLineCapability(pc, lineID, accesscontrol.CapViewAvailability); err != nil {
+			accesscontrol.WritePolicyError(response, err)
+			return
+		}
+	}
 	if _, err := server.catalog.Get(lineID); errors.Is(err, linecatalog.ErrNotFound) {
 		writeJSON(response, http.StatusNotFound, map[string]string{"code": "line_not_found"})
 		return

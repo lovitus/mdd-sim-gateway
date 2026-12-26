@@ -119,6 +119,30 @@ final class ReaderHub implements AutoCloseable {
     volatile boolean closed;volatile UiText diagnostic=UiText.of(R.string.reader_permission_missing);
     private volatile long topologyRevision;
     private volatile RemoteCardPolicy remotePolicy;
+    interface OmapiSlotExclusionPolicy { boolean isOmapiSlotExcluded(String readerName); }
+    private volatile OmapiSlotExclusionPolicy omapiSlotExclusion;
+    void setOmapiSlotExclusionPolicy(OmapiSlotExclusionPolicy policy){this.omapiSlotExclusion=policy;}
+    long topologyRevision(){return topologyRevision;}
+    synchronized boolean drainExcludedOmapiSlots(){
+        OmapiSlotExclusionPolicy policy=omapiSlotExclusion;
+        if(policy==null)return false;
+        boolean drained=false;
+        for(String name:new ArrayList<>(entries.keySet())){
+            if(name!=null&&name.startsWith("OMAPI-")&&policy.isOmapiSlotExcluded(name)){
+                remove(name);
+                drained=true;
+            }
+        }
+        return drained;
+    }
+    synchronized String registerOmapiEntryForTest(String name,String cardId,SimProtocol.Card card){
+        Entry e=new Entry(name,card);
+        e.id=cardId;
+        e.sim=Json.obj("identity_state","ready");
+        entries.put(name,e);
+        topologyRevision++;
+        return e.generation;
+    }
     private volatile boolean operationBusy;
     private Map<String,UiText> usbFailures=Collections.emptyMap();
     private final Map<String,UsbRecovery> usbRecovery=new HashMap<>();
@@ -319,7 +343,13 @@ final class ReaderHub implements AutoCloseable {
         }
         usbRecovery.keySet().retainAll(seen);
         if(se!=null&&se.isConnected())for(Reader reader:se.getReaders()){
-            String name="OMAPI-"+reader.getName();seen.add(name);
+            String name="OMAPI-"+reader.getName();
+            OmapiSlotExclusionPolicy exclusion=omapiSlotExclusion;
+            if(exclusion!=null&&exclusion.isOmapiSlotExcluded(name)){
+                remove(name);
+                continue;
+            }
+            seen.add(name);
             try{Entry e=entries.get(name);if(e!=null&&!e.valid){remove(name);e=null;}if(!reader.isSecureElementPresent()){remove(name);continue;}
                 if(e==null&&entries.size()<8){e=new Entry(name,new OmapiCard(reader));entries.put(name,e);discover(e);}else if(e!=null)repairMetadata(e,explicitMetadata);
             }catch(Exception failure){remove(name);omapiFailed=true;}

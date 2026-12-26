@@ -1,8 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
+import { isMemberRole, resolveLineCapabilities } from '../accessControl.js'
 import { dialogs } from '../../dialogs.js'
-import { findDesktopCallBackfillLine, resolveDesktopCallMode } from './desktopBridge.js'
+import {
+  desktopHostedBadge,
+  findDesktopCallBackfillLine,
+  formatDesktopPolicyError,
+  isDesktopHostOnlyLine,
+  resolveDesktopCallMode,
+} from './desktopBridge.js'
 
 const DIAL_KEYS = [
   { key: '1', sub: '' },
@@ -33,8 +40,12 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
   const calls = state?.calls || []
   const audio = state?.audio || {}
   const attention = state?.attention || {}
+  const coreRole = state?.core?.role || ''
+  const isMember = isMemberRole(coreRole)
 
   const [selectedLineKey, setSelectedLineKey] = useState('')
+  const [revokedLineBanner, setRevokedLineBanner] = useState('')
+  const hadExplicitSelectionRef = useRef(false)
   const [callMode, setCallMode] = useState('vowifi')
   const [dialValue, setDialValue] = useState('')
   const [busy, setBusy] = useState(false)
@@ -59,12 +70,14 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
   const lineOptions = useMemo(() => {
     return lines.map(l => {
       const key = `${l.source}:${l.line_id}`
+      const isHosted = isDesktopHostOnlyLine(l)
       const ready = l.vowifi_ready || l.cellular_call
       const badges = [
-        l.source === 'local' ? '本机独占' : 'Core 托管',
-        l.egress_country ? l.egress_country.toUpperCase() : '',
+        isHosted ? desktopHostedBadge(l) : (l.source === 'local' ? '本机独占' : 'Core 托管'),
+        isHosted ? 'Host-only' : '',
+        !isHosted && l.egress_country ? l.egress_country.toUpperCase() : '',
         l.vowifi_ready ? 'VoWiFi' : '',
-        l.cellular_call ? '4G' : '',
+        !isHosted && l.cellular_call ? '4G' : '',
         l.proxy_label || '',
       ].filter(Boolean)
       return {
@@ -72,7 +85,8 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
         title: l.name || l.line_id,
         phone: l.msisdn || '',
         iccid: l.card_id || '',
-        status: ready ? '就绪' : (l.local_state || l.blocked_summary || (l.enabled ? '未就绪' : '已停用')),
+        keywords: [l.host_label, l.host_agent_id, l.execution_mode, l.management].filter(Boolean),
+        status: ready ? '就绪' : (l.blocking_reason || l.local_state || l.blocked_summary || (l.enabled ? '未就绪' : '已停用')),
         statusTone: ready ? 'ready' : (l.enabled ? 'warning' : 'muted'),
         badges,
         raw: l,
@@ -81,16 +95,40 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
   }, [lines])
 
   useEffect(() => {
-    if (!lineOptions.length) return
-    if (selectedLineKey && lineOptions.some(o => o.value === selectedLineKey)) return
+    if (!lineOptions.length) {
+      if (selectedLineKey.startsWith('core:')) {
+        setSelectedLineKey('')
+        setRevokedLineBanner('当前 Core 线路授权已被撤销或已离线，请重新明确选择可用线路')
+      }
+      return
+    }
+    if (selectedLineKey) {
+      if (lineOptions.some(o => o.value === selectedLineKey)) {
+        hadExplicitSelectionRef.current = true
+        return
+      }
+      // Mid-session revocation / line disappearance: NEVER silently auto-switch to another Core line!
+      if (selectedLineKey.startsWith('core:')) {
+        setSelectedLineKey('')
+        setRevokedLineBanner('原选定线路授权已变更或被撤销，已清除选择；请手动选择其他已授权线路')
+        return
+      }
+    }
+    if (hadExplicitSelectionRef.current && revokedLineBanner) return
     const best = lineOptions.find(o => o.raw.vowifi_ready || o.raw.cellular_call) || lineOptions[0]
     if (best) setSelectedLineKey(best.value)
-  }, [lineOptions, selectedLineKey])
+  }, [lineOptions, selectedLineKey, revokedLineBanner])
 
   const selectedLine = useMemo(
     () => lineOptions.find(o => o.value === selectedLineKey)?.raw || null,
     [lineOptions, selectedLineKey],
   )
+  const selectedCaps = useMemo(
+    () => (selectedLine && selectedLine.source !== 'local' ? resolveLineCapabilities(selectedLine, coreRole) : null),
+    [selectedLine, coreRole],
+  )
+  const canDialSelected = !selectedLine || selectedLine.source === 'local' || !isMember || Boolean(selectedCaps?.dial_outbound)
+  const selectedRelayOnly = Boolean(isMember && selectedLine && selectedLine.source !== 'local' && selectedCaps?.media_privacy_policy !== 'direct_allowed')
 
   useEffect(() => {
     setCallMode(prev => resolveDesktopCallMode(selectedLine, prev))
@@ -137,13 +175,19 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
       notify?.('请先选择一条可用线路', 'error')
       return
     }
+    if (!canDialSelected) {
+      notify?.('当前账户未被授予在此线路拨出电话的权限', 'error')
+      return
+    }
     const target = dialValue.trim()
     if (!target) {
       notify?.('请输入国际 E.164 号码（如 +44...）或服务短码', 'error')
       return
     }
+    const isHosted = isDesktopHostOnlyLine(selectedLine)
+    const effectiveMode = selectedLine.source === 'local' ? 'vowifi' : (isHosted ? 'hosted' : callMode)
     const confirmed = await dialogs.confirm(
-      `确认通过 ${selectedLine.name} (${selectedLine.source === 'local' ? '本机 VoWiFi' : callMode.toUpperCase()}) 呼出至 ${target}？通话可能产生运营商资费。`,
+      `确认通过 ${selectedLine.name} (${selectedLine.source === 'local' ? '本机 VoWiFi' : (isHosted ? desktopHostedBadge(selectedLine) : callMode.toUpperCase())}) 呼出至 ${target}？通话可能产生运营商资费。`,
     )
     if (!confirmed) return
     setBusy(true)
@@ -152,15 +196,17 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
         body: {
           source: selectedLine.source,
           line_id: selectedLine.line_id,
-          mode: selectedLine.source === 'local' ? 'vowifi' : callMode,
+          mode: effectiveMode,
           callee: target,
           expected_card_id: selectedLine.card_id || '',
           expected_session_generation: selectedLine.session_generation || '',
+          expected_execution_revision: Number(selectedLine.execution_revision || 0) || 0,
+          provider_kind: selectedLine.provider_kind || '',
         },
       })
       notify?.(`正在呼叫 ${target}…`)
     } catch (err) {
-      notify?.(err.message || '拨号失败', 'error')
+      notify?.(formatDesktopPolicyError(err) || '拨号失败', 'error')
     } finally {
       setBusy(false)
     }
@@ -204,7 +250,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
               <h2>软电话拨号盘</h2>
               <p className="dt-section-sub">支持 Core 远程 VoWiFi/4G 与本机独占 VoWiFi 统一拨号</p>
             </div>
-            {selectedLine?.source === 'core' && (
+            {selectedLine?.source === 'core' && !isDesktopHostOnlyLine(selectedLine) && (
               <div className="dt-segmented">
                 <button type="button" className={callMode === 'vowifi' ? 'active' : ''} onClick={() => setCallMode('vowifi')}>
                   VoWiFi
@@ -221,11 +267,29 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
             <RichSelect
               options={lineOptions}
               value={selectedLineKey}
-              onChange={setSelectedLineKey}
+              onChange={val => {
+                setRevokedLineBanner('')
+                setSelectedLineKey(val)
+              }}
               placeholder="选择可用线路…"
               searchPlaceholder="搜索线路名称、号码或 ICCID 后四位…"
             />
           </div>
+          {revokedLineBanner && (
+            <div className="dt-pill err" data-banner="desktop-line-revoked" style={{ borderRadius: 10, whiteSpace: 'normal' }}>
+              {revokedLineBanner}
+            </div>
+          )}
+          {selectedLine && !canDialSelected && (
+            <div className="dt-pill warn" data-banner="desktop-dial-not-granted" style={{ borderRadius: 10, whiteSpace: 'normal' }}>
+              当前账户未被授予在此线路拨出电话的权限
+            </div>
+          )}
+          {selectedRelayOnly && (
+            <div className="u-note" style={{ margin: 0 }}>
+              媒体隐私策略：仅使用 TURN 中继（隐藏双方公网 IP）
+            </div>
+          )}
 
           <div className="dt-row">
             <input
@@ -277,7 +341,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
               type="button"
               className="btn btn-primary"
               style={{ flex: 1 }}
-              disabled={busy || !selectedLine || !dialValue.trim()}
+              disabled={busy || !selectedLine || !canDialSelected || !dialValue.trim()}
               onClick={handleDial}
             >
               {busy ? '拨号中…' : '立即呼出'}

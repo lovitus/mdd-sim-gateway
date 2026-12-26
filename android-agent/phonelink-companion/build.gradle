@@ -1,0 +1,76 @@
+plugins { id 'com.android.application' }
+
+// Optional MDD-signed PhoneLink Companion APK for dedicated internal-SIM hosting.
+// - Intentionally targets targetSdk 32 for Android 14-16 privileged instrumentation FGS/boot
+//   compatibility while :app remains strictly on targetSdk 36.
+// - ZERO android.permission.INTERNET, ZERO okhttp3, ZERO webrtc-sdk: OS-enforced zero-network
+//   isolation guarantees MDD Core credentials and TLS pins stay exclusively in :app.
+android {
+    namespace 'com.lovitus.mddagent.phonelink'
+    compileSdk 36
+    buildFeatures {
+        aidl true
+        buildConfig true
+    }
+    defaultConfig {
+        applicationId 'com.lovitus.mddagent.phonelink'
+        minSdk 31
+        targetSdk 32
+        versionCode Integer.parseInt(System.getenv('MDD_ANDROID_VERSION_CODE') ?: '1')
+        versionName(rootProject.file('../VERSION').text.trim() + '-companion')
+        def revision = System.getenv('GITHUB_SHA') ?: ''
+        resValue 'string', 'source_revision', (revision ==~ /[0-9a-fA-F]{40}/ ? revision.toLowerCase() : 'unknown')
+    }
+    signingConfigs {
+        preview {
+            if (System.getenv('MDD_ANDROID_KEYSTORE')) storeFile file(System.getenv('MDD_ANDROID_KEYSTORE'))
+            storeType System.getenv('MDD_ANDROID_STORE_TYPE') ?: 'PKCS12'
+            storePassword System.getenv('MDD_ANDROID_STORE_PASSWORD')
+            keyAlias System.getenv('MDD_ANDROID_KEY_ALIAS')
+            keyPassword System.getenv('MDD_ANDROID_KEY_PASSWORD')
+        }
+    }
+    buildTypes {
+        debug {
+            applicationIdSuffix '.qa'
+        }
+        release {
+            minifyEnabled true
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            debuggable false
+            signingConfig signingConfigs.preview
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint {
+        abortOnError true
+        checkReleaseBuilds true
+        // Companion intentionally targets SDK 32 for sideloaded ADB-activated instrumentation
+        // isolation while :app stays on targetSdk 36 (Owner Ruling 3 / Phase 5 spec).
+        disable 'ExpiredTargetSdkVersion', 'OldTargetApi'
+    }
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+}
+
+def verifyPreviewSigning = tasks.register('verifyPreviewSigning') {
+    doLast {
+        ['MDD_ANDROID_KEYSTORE', 'MDD_ANDROID_STORE_PASSWORD', 'MDD_ANDROID_KEY_ALIAS', 'MDD_ANDROID_KEY_PASSWORD'].each {
+            if (!System.getenv(it)) throw new GradleException('Companion release requires the configured stable preview signing identity')
+        }
+    }
+}
+tasks.configureEach {
+    if (name in ['validateSigningRelease', 'packageRelease', 'assembleRelease', 'bundleRelease']) dependsOn(verifyPreviewSigning)
+}
+
+dependencies {
+    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:5.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

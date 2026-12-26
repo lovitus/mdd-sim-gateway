@@ -78,6 +78,36 @@ func defaultDPAPILocalJournalsStore() *dpapiLocalJournalsStore {
 	)
 }
 
+func defaultDPAPIHostedInboundOutboxStore() *hostedInboundOutboxStore {
+	baseDir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(baseDir) == "" {
+		return &hostedInboundOutboxStore{
+			loaded:        true,
+			unreadableErr: fmt.Errorf("hosted inbound outbox config directory unavailable: %v", err),
+		}
+	}
+	return newHostedInboundOutboxStore(
+		filepath.Join(baseDir, "MDD", "hosted-inbound-outbox.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+}
+
+func defaultDPAPIHostedOperationStore() *hostedOperationJournalStore {
+	baseDir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(baseDir) == "" {
+		return &hostedOperationJournalStore{
+			loaded:        true,
+			unreadableErr: fmt.Errorf("hosted operation store config directory unavailable: %v", err),
+		}
+	}
+	return newHostedOperationJournalStore(
+		filepath.Join(baseDir, "MDD", "hosted-sms-ops.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+}
+
 func newDPAPILocalJournalsStore(path string, protect, unprotect func([]byte) ([]byte, error)) *dpapiLocalJournalsStore {
 	return &dpapiLocalJournalsStore{
 		path:      strings.TrimSpace(path),

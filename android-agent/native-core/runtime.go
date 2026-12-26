@@ -75,6 +75,8 @@ type Runtime struct {
 	apduMu          sync.Mutex
 	regMu           sync.Mutex
 	mu              sync.Mutex
+	hostedAudioMu   sync.RWMutex
+	hostedAudio     AudioSink
 	vowifi          *mobilevowifi.Client
 	lastSimID       *SIMIdentity
 	activeAttemptID int64
@@ -90,7 +92,6 @@ type taggedEvent struct {
 
 func NewRuntime(apdu ApduTransport, audio AudioSink, events EventSink, dnsFn DnsResolveFunc, dnsServers []string) *Runtime {
 	dns := NewDnsBridge(dnsFn, dnsServers)
-	InstallGlobalDnsBridge(dns)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Runtime{
 		apdu:   apdu,
@@ -131,7 +132,6 @@ func (r *Runtime) Close() {
 	r.mu.Unlock()
 	if dns != nil {
 		dns.Close()
-		UninstallGlobalDnsBridge(dns)
 	}
 	if regCancel != nil {
 		regCancel()
@@ -537,6 +537,9 @@ func (r *Runtime) VoWiFiStatus() mobilevowifi.Status {
 }
 
 func (r *Runtime) getVoWiFi() (*mobilevowifi.Client, error) {
+	if r == nil {
+		return nil, mobilevowifi.ErrNotRegistered
+	}
 	r.mu.Lock()
 	client := r.vowifi
 	r.mu.Unlock()
@@ -546,32 +549,113 @@ func (r *Runtime) getVoWiFi() (*mobilevowifi.Client, error) {
 	return client, nil
 }
 
-func (r *Runtime) VoWiFiDial(callID, callee string) (string, error) {
+func (r *Runtime) VoWiFiDialWithOutcome(callID, callee string) (mobilevowifi.DialResult, error) {
+	cleanID := strings.TrimSpace(callID)
 	client, err := r.getVoWiFi()
 	if err != nil {
-		return "", err
+		return mobilevowifi.DialResult{
+			CallID:  cleanID,
+			Outcome: mobilevowifi.DialOutcomeLocalPrecheckFailed,
+			Reason:  err.Error(),
+		}, err
 	}
 	ctx, cancel := r.opCtx(30 * time.Second)
 	defer cancel()
-	return client.Dial(ctx, callID, callee)
+	return client.DialWithOutcome(ctx, callID, callee)
 }
 
-func (r *Runtime) VoWiFiAnswer(callID string) error {
+func (r *Runtime) VoWiFiDial(callID, callee string) (string, error) {
+	res, err := r.VoWiFiDialWithOutcome(callID, callee)
+	if err != nil {
+		return "", err
+	}
+	return res.CallID, nil
+}
+
+func (r *Runtime) VoWiFiDialResponse(callID, callee string) map[string]any {
+	res, err := r.VoWiFiDialWithOutcome(callID, callee)
+	id := strings.TrimSpace(res.CallID)
+	if id == "" {
+		id = strings.TrimSpace(callID)
+		res.CallID = id
+	}
+	if err != nil {
+		return map[string]any{
+			"ok":      false,
+			"call_id": id,
+			"error":   err.Error(),
+			"outcome": res,
+		}
+	}
+	return map[string]any{
+		"ok":      true,
+		"call_id": id,
+		"outcome": res,
+	}
+}
+
+func (r *Runtime) VoWiFiAnswerWithOutcome(callID string) (mobilevowifi.AnswerOutcome, error) {
+	cleanID := strings.TrimSpace(callID)
+	if cleanID == "" {
+		return mobilevowifi.AnswerOutcome{Outcome: "pre_answer_failed"}, errors.New("call_id is required")
+	}
 	client, err := r.getVoWiFi()
 	if err != nil {
-		return err
+		return mobilevowifi.AnswerOutcome{CallID: cleanID, Outcome: "pre_answer_failed"}, err
 	}
 	ctx, cancel := r.opCtx(15 * time.Second)
 	defer cancel()
-	return client.Answer(ctx, callID)
+	out, ansErr := client.AnswerWithOutcome(ctx, cleanID)
+	if strings.TrimSpace(out.CallID) == "" {
+		out.CallID = cleanID
+	}
+	if strings.TrimSpace(out.Outcome) == "" {
+		if ansErr != nil {
+			out.Outcome = "pre_answer_failed"
+		} else {
+			out.Outcome = "accepted"
+		}
+	}
+	return out, ansErr
+}
+
+func (r *Runtime) VoWiFiAnswer(callID string) error {
+	_, err := r.VoWiFiAnswerWithOutcome(callID)
+	return err
+}
+
+func (r *Runtime) VoWiFiAnswerResponse(callID string) map[string]any {
+	out, err := r.VoWiFiAnswerWithOutcome(callID)
+	id := strings.TrimSpace(out.CallID)
+	if id == "" {
+		id = strings.TrimSpace(callID)
+		out.CallID = id
+	}
+	if err != nil {
+		return map[string]any{
+			"ok":      false,
+			"call_id": id,
+			"error":   err.Error(),
+			"outcome": out,
+		}
+	}
+	return map[string]any{
+		"ok":      true,
+		"call_id": id,
+		"outcome": out,
+	}
 }
 
 func (r *Runtime) VoWiFiReject(callID string) error {
+	cleanID := strings.TrimSpace(callID)
+	if cleanID == "" {
+		return errors.New("call_id is required")
+	}
 	client, err := r.getVoWiFi()
 	if err != nil {
 		return err
 	}
-	return client.Reject(callID)
+	return client.Reject(cleanID)
 }
 
 func (r *Runtime) VoWiFiHangup(callID string) (mobilevowifi.Status, error) {
@@ -627,18 +711,81 @@ func (r *Runtime) VoWiFiSendSMS(messageID, recipient, body string) error {
 
 func (r *Runtime) VoWiFiSendSMSResponse(messageID, recipient, body string) map[string]any {
 	out, err := r.VoWiFiSendSMSWithResult(messageID, recipient, body)
+	msgID := strings.TrimSpace(out.MessageID)
+	if msgID == "" {
+		msgID = strings.TrimSpace(messageID)
+		out.MessageID = msgID
+	}
 	if err != nil {
 		return map[string]any{
-			"ok":         false,
-			"error":      err.Error(),
-			"message_id": out.MessageID,
-			"outcome":    out,
+			"ok":           false,
+			"error":        err.Error(),
+			"message_id":   msgID,
+			"operation_id": msgID,
+			"outcome":      out,
 		}
 	}
 	return map[string]any{
-		"ok":         true,
-		"message_id": out.MessageID,
-		"outcome":    out,
+		"ok":           true,
+		"message_id":   msgID,
+		"operation_id": msgID,
+		"outcome":      out,
+	}
+}
+
+func (r *Runtime) AttachHostedWebRTCAudio(sink AudioSink) {
+	if r == nil {
+		return
+	}
+	r.hostedAudioMu.Lock()
+	r.hostedAudio = sink
+	r.hostedAudioMu.Unlock()
+}
+
+func (r *Runtime) DetachHostedWebRTCAudio(sink AudioSink) {
+	if r == nil {
+		return
+	}
+	r.hostedAudioMu.Lock()
+	if sink == nil || r.hostedAudio == sink {
+		r.hostedAudio = nil
+	}
+	r.hostedAudioMu.Unlock()
+}
+
+type runtimeAudioRouter struct {
+	r *Runtime
+}
+
+func (rt runtimeAudioRouter) OnAudioFormat(sampleRate int, channels int) {
+	if rt.r == nil {
+		return
+	}
+	rt.r.hostedAudioMu.RLock()
+	h := rt.r.hostedAudio
+	rt.r.hostedAudioMu.RUnlock()
+	if h != nil {
+		h.OnAudioFormat(sampleRate, channels)
+		return
+	}
+	if rt.r.audio != nil {
+		rt.r.audio.OnAudioFormat(sampleRate, channels)
+	}
+}
+
+func (rt runtimeAudioRouter) OnDownlinkPCM(pcm []byte) {
+	if rt.r == nil {
+		return
+	}
+	rt.r.hostedAudioMu.RLock()
+	h := rt.r.hostedAudio
+	rt.r.hostedAudioMu.RUnlock()
+	if h != nil {
+		h.OnDownlinkPCM(pcm)
+		return
+	}
+	if rt.r.audio != nil {
+		rt.r.audio.OnDownlinkPCM(pcm)
 	}
 }
 
@@ -719,7 +866,7 @@ func toMobileConfigWithAttempt(cfg VoWiFiRegisterConfig, r *Runtime, attemptID i
 			raw, _ := json.Marshal(taggedEvent{Event: ev, AttemptID: attemptID})
 			r.emitEvent(string(ev.Kind), string(raw))
 		}
-		out.Audio = r.audio
+		out.Audio = runtimeAudioRouter{r: r}
 	}
 	return out
 }
@@ -743,20 +890,35 @@ func (r *Runtime) TestProxyProfile(profile clientproxy.Profile, checkExit bool) 
 }
 
 // resolveStandaloneHostResolver builds a request-owned Go-only DNS resolver with
-// zero borrowed runtime JNI callbacks so standalone operations (proxy probes,
-// subscription fetches, notifications) can never UAF a runtime's freed C context.
+// zero borrowed runtime JNI callbacks and zero process-global net.DefaultResolver state.
 func resolveStandaloneHostResolver(dnsServers []string) clientproxy.HostResolveFunc {
-	servers := dnsServers
-	if len(servers) == 0 {
-		globalDnsMu.RLock()
-		active := globalDnsBridge
-		globalDnsMu.RUnlock()
-		if active != nil {
-			servers = active.Servers()
+	tmpBridge := NewDnsBridge(nil, dnsServers)
+	return tmpBridge.ResolveContext
+}
+
+// proxyTestWithHandle enforces strict runtime handle scoping:
+// - handle == 0: standalone Go-only DNS probe (never borrows a runtime's JNI callback).
+// - handle > 0: executes strictly on the acquired live runtime, failing closed on stale/closed handles.
+// - handle < 0: fails closed.
+func proxyTestWithHandle(handle int64, profile clientproxy.Profile, checkExit bool, dnsServers []string) clientproxy.TestResult {
+	if handle == 0 {
+		return TestProxyProfileStandalone(profile, checkExit, dnsServers)
+	}
+	if handle < 0 {
+		return clientproxy.TestResult{
+			OK:    false,
+			Error: "invalid runtime handle",
 		}
 	}
-	tmpBridge := NewDnsBridge(nil, servers)
-	return tmpBridge.ResolveContext
+	entry, rt, ok := acquireRuntime(handle)
+	if !ok {
+		return clientproxy.TestResult{
+			OK:    false,
+			Error: "invalid or closing runtime handle",
+		}
+	}
+	defer releaseRuntime(entry)
+	return rt.TestProxyProfile(profile, checkExit)
 }
 
 var embeddedHTTPURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)

@@ -62,4 +62,9 @@
   <item type="id" name="home_permission_card" />
   <item type="id" name="message_mark_all_read" />
   <item type="id" name="outbound_notify_card" />
+  <item type="id" name="publish_local_lines_switch" />
+  <item type="id" name="line_hosted_badge" />
+  <item type="id" name="my_usage_btn" />
+  <item type="id" name="send_only_sms_banner" />
+  <item type="id" name="member_role_badge" />
 </resources>

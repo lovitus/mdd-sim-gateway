@@ -2,6 +2,16 @@
 // Enforces zero background polling timers: uses one AbortController-scoped
 // EventSource plus explicit CSRF-protected REST calls, and tears down cleanly
 // on pagehide or React unmount.
+import { formatStructuredPolicyError, isMemberRole, resolveLineCapabilities } from '../accessControl.js'
+
+export function formatDesktopPolicyError(err, t = value => value) {
+  if (!err) return ''
+  const code = String(err.code || err.data?.code || '').trim().toLowerCase()
+  if (['destination_rejected', 'quota_exceeded', 'grant_revoked', 'media_privacy_policy_required', 'owner_required'].includes(code)) {
+    return formatStructuredPolicyError(err, t)
+  }
+  return String(err.message || err.data?.detail || code || '请求失败')
+}
 
 export const DESKTOP_ROUTES = [
   'overview',
@@ -70,9 +80,24 @@ export function findDesktopCallBackfillLine(historyItem, lines = []) {
   return matches.length === 1 ? matches[0] : null
 }
 
+export function isDesktopHostOnlyLine(line) {
+  if (!line || typeof line !== 'object') return false
+  const management = String(line.management || '').trim().toLowerCase()
+  const executionMode = String(line.execution_mode || '').trim().toLowerCase()
+  return management === 'host_only' || executionMode === 'agent_hosted'
+}
+
+export function desktopHostedBadge(line) {
+  if (!isDesktopHostOnlyLine(line)) return ''
+  const host = String(line.host_label || line.host_agent_id || 'Agent').trim()
+  return `Hosted · ${host || 'Agent'}`
+}
+
 // Stable identity key for desktop SMS line selection. Local lines bind to the
 // exact (line_id, card_id, session_generation) tuple so a same-reader SIM swap
 // never lets an open compose draft silently adopt the replacement SIM.
+// Hosted lines bind to execution_mode + host_agent_id + execution_revision so
+// an open compose draft cannot silently cross execution owners.
 export function desktopLineSelectionKey(line) {
   if (!line) return ''
   const src = String(line.source || 'core')
@@ -82,15 +107,21 @@ export function desktopLineSelectionKey(line) {
     const sessGen = String(line.session_generation || '')
     return `local:${lineID}:${cardID}:${sessGen}`
   }
+  if (isDesktopHostOnlyLine(line)) {
+    const hostID = String(line.host_agent_id || '')
+    const execRev = String(line.execution_revision || '')
+    return `${src}:${lineID}:${cardID}:agent_hosted:${hostID}:${execRev}`
+  }
   return `${src}:${lineID}:${cardID}`
 }
 
 // Evaluates whether sending an SMS is permitted for the active compose draft or
 // selected conversation thread. Rejects stale/disabled local sessions, changed
-// SIM identities on an open compose draft, and legacy local threads lacking an
-// explicit original ICCID binding.
-export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, activeConvo, lines = [] } = {}) {
+// SIM identities on an open compose draft, missing/offline/conflicting Core or
+// hosted lines, and legacy local threads lacking an explicit original ICCID binding.
+export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, activeConvo, lines = [], coreRole = '' } = {}) {
   const list = Array.isArray(lines) ? lines : []
+  const memberRole = isMemberRole(coreRole)
   if (composeNew) {
     if (!composeLineKey) {
       return { blocked: true, reason: '请先选择发送线路', line: null }
@@ -104,7 +135,7 @@ export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, active
           line: null,
         }
       }
-      return { blocked: true, reason: '原选定的发送线路当前不可用，请重新选择发送线路', line: null }
+      return { blocked: true, reason: '原选定的发送线路当前不可用或归属已变化，请重新选择发送线路', line: null }
     }
     if (picked.source === 'local') {
       if (picked.enabled === false) {
@@ -114,9 +145,41 @@ export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, active
           line: picked,
         }
       }
-      if (!picked.vowifi_sms && !picked.vowifi_ready) {
-        return { blocked: true, reason: '所选本机 VoWiFi 线路尚未注册就绪，暂不可发送短信', line: picked }
+      if (!picked.vowifi_sms) {
+        return { blocked: true, reason: '所选本机 VoWiFi 线路短信尚未就绪，暂不可发送短信', line: picked }
       }
+      return { blocked: false, reason: '', line: picked }
+    }
+    if (memberRole && !resolveLineCapabilities(picked, coreRole).send_sms) {
+      return { blocked: true, reason: '当前账户未被授予在此线路发送短信的权限', line: picked }
+    }
+    if (picked.enabled === false) {
+      return { blocked: true, reason: '所选线路已停用，暂不可发送短信', line: picked }
+    }
+    const presence = String(picked.presence_state || '').trim().toLowerCase()
+    if (isDesktopHostOnlyLine(picked)) {
+      if (presence === 'conflict') {
+        return { blocked: true, reason: '该托管线路存在重复卡冲突，已禁止发送短信', line: picked }
+      }
+      if (presence === 'offline') {
+        return { blocked: true, reason: '该托管线路所属宿主机当前离线，暂不可发送短信', line: picked }
+      }
+      if (!picked.sms_ready && !picked.vowifi_sms) {
+        return {
+          blocked: true,
+          reason: picked.blocking_reason
+            ? `该托管线路短信暂不可用（${picked.blocking_reason}）`
+            : '该托管线路短信尚未就绪，暂不可发送短信',
+          line: picked,
+        }
+      }
+      return { blocked: false, reason: '', line: picked }
+    }
+    if (presence === 'offline') {
+      return { blocked: true, reason: '所选 Core 线路当前离线，暂不可发送短信', line: picked }
+    }
+    if (!picked.vowifi_sms && !picked.cellular_sms) {
+      return { blocked: true, reason: '所选 Core 线路短信通道尚未就绪，暂不可发送短信', line: picked }
     }
     return { blocked: false, reason: '', line: picked }
   }
@@ -125,7 +188,61 @@ export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, active
     return { blocked: false, reason: '', line: null }
   }
   if (activeConvo.source !== 'local') {
-    const coreLine = list.find(l => l.source === activeConvo.source && l.line_id === activeConvo.line_id) || null
+    const coreLine = list.find(l => l.source === activeConvo.source && String(l.line_id) === String(activeConvo.line_id)) || null
+    if (!coreLine) {
+      return {
+        blocked: true,
+        reason: '原发送线路当前不可用或已离线，无法直接回复；请点击“+ 新短信”并明确选择可用线路',
+        line: null,
+      }
+    }
+    const convoCardID = String(activeConvo.card_id || '').trim()
+    const lineCardID = String(coreLine.card_id || '').trim()
+    if (convoCardID && convoCardID !== lineCardID) {
+      return {
+        blocked: true,
+        reason: '该线路当前在位 SIM ICCID 与历史会话不一致，已禁止直接回复；请新建短信并明确选择当前线路',
+        line: coreLine,
+      }
+    }
+    if (coreLine.enabled === false) {
+      return { blocked: true, reason: '该线路已停用，无法直接回复短信', line: coreLine }
+    }
+    if (memberRole && !resolveLineCapabilities(coreLine, coreRole).send_sms) {
+      return { blocked: true, reason: '当前账户未被授予在此线路发送短信的权限', line: coreLine }
+    }
+    const presence = String(coreLine.presence_state || '').trim().toLowerCase()
+    if (isDesktopHostOnlyLine(coreLine)) {
+      if (presence === 'conflict') {
+        return { blocked: true, reason: '该托管线路存在重复卡冲突，已禁止直接回复短信', line: coreLine }
+      }
+      if (presence === 'offline') {
+        return { blocked: true, reason: '该托管线路所属宿主机当前离线，暂不可直接回复短信', line: coreLine }
+      }
+      if (!coreLine.sms_ready && !coreLine.vowifi_sms) {
+        return {
+          blocked: true,
+          reason: coreLine.blocking_reason
+            ? `该托管线路短信暂不可用（${coreLine.blocking_reason}）`
+            : '该托管线路短信尚未就绪，暂不可直接回复短信',
+          line: coreLine,
+        }
+      }
+      return { blocked: false, reason: '', line: coreLine }
+    }
+    if (presence === 'offline') {
+      return { blocked: true, reason: '该 Core 线路当前离线，暂不可直接回复短信', line: coreLine }
+    }
+    const transport = String(activeConvo.transport || '').trim().toLowerCase()
+    if (transport === 'cellular' && !coreLine.cellular_sms) {
+      return { blocked: true, reason: '该 Core 线路的 4G 蜂窝短信通道当前未就绪，暂不可直接回复', line: coreLine }
+    }
+    if (transport === 'vowifi' && !coreLine.vowifi_sms) {
+      return { blocked: true, reason: '该 Core 线路的 VoWiFi 短信通道当前未就绪，暂不可直接回复', line: coreLine }
+    }
+    if (!coreLine.vowifi_sms && !coreLine.cellular_sms) {
+      return { blocked: true, reason: '该 Core 线路短信通道尚未就绪，暂不可直接回复', line: coreLine }
+    }
     return { blocked: false, reason: '', line: coreLine }
   }
   const convoCardID = String(activeConvo.card_id || '').trim()
@@ -154,8 +271,8 @@ export function evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, active
       line: matchedLine,
     }
   }
-  if (!matchedLine.vowifi_sms && !matchedLine.vowifi_ready) {
-    return { blocked: true, reason: '该本机 VoWiFi 线路尚未注册就绪，暂不可发送短信', line: matchedLine }
+  if (!matchedLine.vowifi_sms) {
+    return { blocked: true, reason: '该本机 VoWiFi 线路短信尚未就绪，暂不可发送短信', line: matchedLine }
   }
   return { blocked: false, reason: '', line: matchedLine }
 }
@@ -226,6 +343,21 @@ export function createDesktopBridge({
       err.status = resp.status
       err.code = data?.code || ''
       err.data = data
+      if (data && typeof data === 'object') {
+        for (const field of [
+          'layer', 'reason', 'dispatch_state', 'dispatched', 'retryable',
+          'normalized_e164', 'dest_country', 'number_class', 'window',
+          'metric', 'limit', 'used', 'reserved', 'requested', 'resets_at',
+          'capability', 'line_id', 'pre_dispatch_rejected',
+        ]) {
+          if (data[field] !== undefined) err[field] = data[field]
+        }
+        if (data.dispatch_state === 'not_dispatched' || data.dispatched === false || data.pre_dispatch_rejected === true) {
+          err.not_dispatched = true
+        }
+      }
+      const formatted = formatDesktopPolicyError(err)
+      if (formatted) err.message = formatted
       throw err
     }
     if (data?.state) {

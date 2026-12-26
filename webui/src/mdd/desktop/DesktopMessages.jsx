@@ -1,13 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
-import { desktopLineSelectionKey, evaluateDesktopSmsSendGuard, extractVerificationCode } from './desktopBridge.js'
+import {
+  desktopHostedBadge,
+  desktopLineSelectionKey,
+  evaluateDesktopSmsSendGuard,
+  extractVerificationCode,
+  formatDesktopPolicyError,
+  isDesktopHostOnlyLine,
+} from './desktopBridge.js'
+import { isMemberRole, isSendOnlySMSLine, resolveLineCapabilities } from '../accessControl.js'
+import { useI18n } from '../i18n.jsx'
 import { dialogs } from '../../dialogs.js'
 
 export default function DesktopMessages({ state, bridge, notify, onBusyChange }) {
+  const { t } = useI18n()
   const conversations = state?.conversations || []
   const lines = state?.lines || []
   const attention = state?.attention || {}
+  const coreRole = state?.core?.role || ''
+  const isMember = isMemberRole(coreRole)
 
   const [search, setSearch] = useState('')
   const [selectedKey, setSelectedKey] = useState('')
@@ -50,18 +62,33 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
     () =>
       lines.map(l => {
         const staleLocal = l.source === 'local' && l.enabled === false
+        const isHosted = isDesktopHostOnlyLine(l)
+        const presence = String(l.presence_state || '').trim().toLowerCase()
+        const isConflict = isHosted && presence === 'conflict'
+        const isOffline = presence === 'offline'
+        const smsReady = isHosted
+          ? (!isConflict && !isOffline && Boolean(l.sms_ready || l.vowifi_sms))
+          : (!isOffline && Boolean(l.vowifi_sms || l.cellular_sms))
         return {
           value: desktopLineSelectionKey(l),
           title: l.name || l.line_id,
           phone: l.msisdn || '',
           iccid: l.card_id || '',
-          status: staleLocal ? '旧卡会话（已停用）' : (l.vowifi_sms || l.cellular_sms ? '短信就绪' : '未就绪'),
-          statusTone: staleLocal ? 'error' : (l.vowifi_sms || l.cellular_sms ? 'ready' : 'warning'),
+          keywords: [l.host_label, l.host_agent_id, l.execution_mode, l.management].filter(Boolean),
+          status: staleLocal
+            ? '旧卡会话（已停用）'
+            : isConflict
+              ? '重复卡冲突'
+              : isOffline
+                ? (isHosted ? '宿主机离线' : '离线')
+                : (smsReady ? '短信就绪' : (l.blocking_reason || '未就绪')),
+          statusTone: (staleLocal || isConflict) ? 'error' : (smsReady ? 'ready' : 'warning'),
           badges: [
-            l.source === 'local' ? '本机' : 'Core',
+            isHosted ? desktopHostedBadge(l) : (l.source === 'local' ? '本机' : 'Core'),
+            isHosted ? 'Host-only' : '',
             staleLocal ? '已停用' : '',
-            !staleLocal && l.vowifi_sms ? 'VoWiFi' : '',
-            l.cellular_sms ? '4G' : '',
+            !staleLocal && (l.vowifi_sms || (isHosted && l.sms_ready)) ? 'VoWiFi' : '',
+            !isHosted && l.cellular_sms ? '4G' : '',
           ].filter(Boolean),
           raw: l,
         }
@@ -69,32 +96,54 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
     [lines],
   )
 
+  const lineLookup = useMemo(() => {
+    const map = new Map()
+    for (const l of lines) {
+      map.set(`${l.source}:${l.line_id}`, l)
+    }
+    return map
+  }, [lines])
+
   useEffect(() => {
     if (!lineOptions.length) return
     // Never silently adopt a replacement SIM once a compose draft already holds a
     // bound line selection key; only auto-pick when no line has been chosen yet.
     if (composeLineKey) return
     const best =
-      lineOptions.find(o => o.raw.enabled !== false && (o.raw.vowifi_sms || o.raw.cellular_sms))
+      lineOptions.find(o => o.raw.enabled !== false && o.statusTone === 'ready')
       || lineOptions.find(o => o.raw.enabled !== false)
       || lineOptions[0]
     if (best) setComposeLineKey(best.value)
   }, [lineOptions, composeLineKey])
 
   const sendGuard = useMemo(
-    () => evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, activeConvo, lines }),
-    [composeNew, composeLineKey, activeConvo, lines],
+    () => evaluateDesktopSmsSendGuard({ composeNew, composeLineKey, activeConvo, lines, coreRole }),
+    [composeNew, composeLineKey, activeConvo, lines, coreRole],
   )
   const sendBlockReason = sendGuard.reason
+  const activeCoreLine = useMemo(() => {
+    if (composeNew) return sendGuard.line?.source !== 'local' ? sendGuard.line : null
+    if (activeConvo?.source === 'core') return lineLookup.get(`core:${activeConvo.line_id}`) || null
+    return null
+  }, [composeNew, sendGuard.line, activeConvo, lineLookup])
+  const sendOnlyBanner = Boolean(isMember && activeCoreLine && isSendOnlySMSLine(activeCoreLine, coreRole))
+  const canReadActiveInbound = useMemo(() => {
+    if (!isMember || !activeConvo || activeConvo.source === 'local') return true
+    const matched = lineLookup.get(`core:${activeConvo.line_id}`)
+    return resolveLineCapabilities(matched, coreRole).read_received_sms === true
+  }, [isMember, activeConvo, lineLookup, coreRole])
 
   const activeMessages = useMemo(() => {
-    const list = activeConvo?.messages || []
+    const raw = activeConvo?.messages || []
+    const list = canReadActiveInbound
+      ? raw
+      : raw.filter(m => m.kind === 'submitted' || m.direction === 'out')
     return [...list].sort((a, b) => {
       const ta = new Date(a.observed_at || a.received_at || 0).getTime()
       const tb = new Date(b.observed_at || b.received_at || 0).getTime()
       return ta - tb
     })
-  }, [activeConvo])
+  }, [activeConvo, canReadActiveInbound])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView?.({ behavior: 'smooth' })
@@ -135,6 +184,9 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
     let recipient = ''
     let expectedCardID = ''
     let expectedSessGen = ''
+    let expectedExecutionMode = ''
+    let expectedExecutionRevision = 0
+    let expectedHostAgentID = ''
 
     if (composeNew || !activeConvo) {
       const picked = sendGuard.line
@@ -146,8 +198,13 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
       lineID = picked.line_id
       expectedCardID = picked.card_id || ''
       expectedSessGen = picked.session_generation || ''
+      if (source !== 'local') {
+        expectedExecutionMode = picked.execution_mode || (isDesktopHostOnlyLine(picked) ? 'agent_hosted' : 'core_managed')
+        expectedExecutionRevision = Number(picked.execution_revision || 0) || 0
+        expectedHostAgentID = picked.host_agent_id || ''
+      }
       recipient = composeRecipient.trim()
-      if (source === 'local') transport = 'vowifi'
+      if (source === 'local' || isDesktopHostOnlyLine(picked)) transport = 'vowifi'
     } else {
       source = activeConvo.source
       lineID = activeConvo.line_id
@@ -164,6 +221,10 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
       } else if (matchedLine) {
         expectedCardID = expectedCardID || matchedLine.card_id || ''
         expectedSessGen = matchedLine.session_generation || ''
+        expectedExecutionMode = matchedLine.execution_mode || (isDesktopHostOnlyLine(matchedLine) ? 'agent_hosted' : 'core_managed')
+        expectedExecutionRevision = Number(matchedLine.execution_revision || 0) || 0
+        expectedHostAgentID = matchedLine.host_agent_id || ''
+        if (isDesktopHostOnlyLine(matchedLine)) transport = 'vowifi'
       }
     }
 
@@ -185,13 +246,16 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
           body,
           expected_card_id: expectedCardID,
           expected_session_generation: expectedSessGen,
+          expected_execution_mode: expectedExecutionMode,
+          expected_execution_revision: expectedExecutionRevision,
+          expected_host_agent_id: expectedHostAgentID,
         },
       })
       setDraftBody('')
       if (composeNew) setComposeNew(false)
       notify?.(`短信已提交发送至 ${recipient}`)
     } catch (err) {
-      notify?.(err.message || '短信发送失败', 'error')
+      notify?.(formatDesktopPolicyError(err, t) || '短信发送失败', 'error')
     } finally {
       setSending(false)
     }
@@ -241,7 +305,7 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
                 onClick={() => {
                   if (!draftBody.trim() && !composeRecipient.trim() && !lineOptions.some(o => o.value === composeLineKey)) {
                     const best =
-                      lineOptions.find(o => o.raw.enabled !== false && (o.raw.vowifi_sms || o.raw.cellular_sms))
+                      lineOptions.find(o => o.raw.enabled !== false && o.statusTone === 'ready')
                       || lineOptions.find(o => o.raw.enabled !== false)
                       || lineOptions[0]
                     setComposeLineKey(best ? best.value : '')
@@ -277,7 +341,11 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
                 </div>
                 <div className="dt-row" style={{ gap: 5 }}>
                   <span className="dt-pill" style={{ padding: '1px 6px', fontSize: 10.5 }}>
-                    {cv.source === 'local' ? '本机' : 'Core'}
+                    {(() => {
+                      const matched = lineLookup.get(`${cv.source}:${cv.line_id}`)
+                      if (isDesktopHostOnlyLine(matched)) return desktopHostedBadge(matched)
+                      return cv.source === 'local' ? '本机' : 'Core'
+                    })()}
                   </span>
                   <span className="dt-pill" style={{ padding: '1px 6px', fontSize: 10.5 }}>{cv.transport || 'vowifi'}</span>
                   <span style={{ fontSize: 11, color: 'var(--text-mute)', marginLeft: 'auto' }}>
@@ -335,7 +403,13 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
               <div style={{ minWidth: 0 }}>
                 <div className="dt-row" style={{ gap: 8 }}>
                   <strong style={{ fontSize: 15 }}>{activeConvo.peer}</strong>
-                  <span className="dt-pill">{activeConvo.source === 'local' ? '本机 VoWiFi' : 'Core 托管'}</span>
+                  <span className="dt-pill">
+                    {(() => {
+                      const matched = lineLookup.get(`${activeConvo.source}:${activeConvo.line_id}`)
+                      if (isDesktopHostOnlyLine(matched)) return desktopHostedBadge(matched)
+                      return activeConvo.source === 'local' ? '本机 VoWiFi' : 'Core 托管'
+                    })()}
+                  </span>
                   <span className="dt-pill">{activeConvo.transport}</span>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 2 }}>
@@ -360,7 +434,7 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
                     加载更早消息
                   </button>
                 )}
-                {activeConvo.source === 'core' && (
+                {!isMember && activeConvo.source === 'core' && (
                   <button type="button" className="btn btn-danger-outline" onClick={handleDeleteThread}>
                     删除会话
                   </button>
@@ -369,12 +443,17 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
             </div>
 
             <div className="dt-chat-scroll">
+              {sendOnlyBanner && (
+                <div className="dt-pill warn" data-banner="desktop-send-only-sms" style={{ borderRadius: 10, marginBottom: 10, whiteSpace: 'normal' }}>
+                  {t('Send-only SMS: inbound SMS reading is not granted by the line owner.')}
+                </div>
+              )}
               {activeMessages.length === 0 ? (
                 <div className="u-note">暂无消息正文。</div>
               ) : (
                 activeMessages.map(msg => {
                   const isOut = msg.kind === 'submitted' || msg.direction === 'out'
-                  const otp = !isOut ? extractVerificationCode(msg.body) : ''
+                  const otp = (!isOut && canReadActiveInbound) ? extractVerificationCode(msg.body) : ''
                   const ts = msg.observed_at || msg.received_at
                   return (
                     <div key={msg.event_id || `${msg.message_id}-${ts}`} className={`dt-bubble-row ${isOut ? 'out' : 'in'}`}>
@@ -406,6 +485,11 @@ export default function DesktopMessages({ state, bridge, notify, onBusyChange })
         )}
 
         <div className="dt-chat-composer">
+          {composeNew && sendOnlyBanner && (
+            <div className="dt-pill warn" data-banner="desktop-send-only-sms" style={{ borderRadius: 10, marginBottom: 8, whiteSpace: 'normal' }}>
+              {t('Send-only SMS: inbound SMS reading is not granted by the line owner.')}
+            </div>
+          )}
           {sendBlockReason && (
             <div className="dt-pill err" style={{ borderRadius: 10, marginBottom: 8, whiteSpace: 'normal' }}>
               {sendBlockReason}

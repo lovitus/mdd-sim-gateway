@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/adminauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/accesscontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentdata"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentusbip"
@@ -44,6 +46,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/egressstatus"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/euiccprofiles"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/events"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/hostedmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linebootstrap"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linedeletion"
@@ -52,11 +55,14 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/recovery"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/runtimereconcile"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/scopedtoken"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/signaling"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systembackup"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systempreferences"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systemstatus"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/systemupdate"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/turnrelay"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/updatenetwork"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/usageledger"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/webui"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaproxy"
@@ -99,6 +105,8 @@ type config struct {
 	AllowancePath     string `json:"allowance_path,omitempty"`
 	NotificationsPath string `json:"notifications_path,omitempty"`
 	PreferencesPath   string `json:"preferences_path,omitempty"`
+	AccessControlPath string `json:"access_control_path,omitempty"`
+	UsageLedgerPath   string `json:"usage_ledger_path,omitempty"`
 	SingBoxPath       string `json:"sing_box_path,omitempty"`
 	XrayPath          string `json:"xray_path,omitempty"`
 	EgressTestPath    string `json:"egress_test_path,omitempty"`
@@ -115,6 +123,17 @@ type config struct {
 		ProviderUser      string `json:"provider_user,omitempty"`
 		SystemctlPath     string `json:"systemctl_path,omitempty"`
 	} `json:"provider_apply,omitempty"`
+	TURN *struct {
+		SharedSecret  string   `json:"shared_secret,omitempty"`
+		Realm         string   `json:"realm,omitempty"`
+		URLs          []string `json:"urls,omitempty"`
+		RelayAddress  string   `json:"relay_address,omitempty"`
+		ListenAddress string   `json:"listen_address,omitempty"`
+		UDPListen     string   `json:"udp_listen,omitempty"`
+		TCPListen     string   `json:"tcp_listen,omitempty"`
+		TLSListen     string   `json:"tls_listen,omitempty"`
+		DeniedIPs     []string `json:"denied_ips,omitempty"`
+	} `json:"turn,omitempty"`
 	TTLSeconds int `json:"ttl_seconds"`
 }
 
@@ -265,6 +284,12 @@ func loadConfig(path string) (config, error) {
 	if filepath.Clean(settings.PreferencesPath) == filepath.Clean(path) {
 		return settings, errors.New("preference path must not be the Core configuration file")
 	}
+	if filepath.Clean(settings.AccessControlPath) == filepath.Clean(path) {
+		return settings, errors.New("access control path must not be the Core configuration file")
+	}
+	if filepath.Clean(settings.UsageLedgerPath) == filepath.Clean(path) {
+		return settings, errors.New("usage ledger path must not be the Core configuration file")
+	}
 	return settings, nil
 }
 
@@ -327,6 +352,20 @@ func (settings *config) validate() error {
 	if !filepath.IsAbs(settings.PreferencesPath) {
 		return errors.New("preference path must be absolute")
 	}
+	settings.AccessControlPath = strings.TrimSpace(settings.AccessControlPath)
+	if settings.AccessControlPath == "" {
+		settings.AccessControlPath = filepath.Join(filepath.Dir(settings.EventsPath), "access-control.db")
+	}
+	if !filepath.IsAbs(settings.AccessControlPath) {
+		return errors.New("access control path must be absolute")
+	}
+	settings.UsageLedgerPath = strings.TrimSpace(settings.UsageLedgerPath)
+	if settings.UsageLedgerPath == "" {
+		settings.UsageLedgerPath = filepath.Join(filepath.Dir(settings.EventsPath), "usage-ledger.db")
+	}
+	if !filepath.IsAbs(settings.UsageLedgerPath) {
+		return errors.New("usage ledger path must be absolute")
+	}
 	settings.SingBoxPath = filepath.Clean(strings.TrimSpace(settings.SingBoxPath))
 	if settings.SingBoxPath == "." {
 		settings.SingBoxPath = "/usr/local/bin/sing-box"
@@ -349,6 +388,8 @@ func (settings *config) validate() error {
 	allowancePath := filepath.Clean(settings.AllowancePath)
 	notificationPath := filepath.Clean(settings.NotificationsPath)
 	preferencePath := filepath.Clean(settings.PreferencesPath)
+	accessControlPath := filepath.Clean(settings.AccessControlPath)
+	usageLedgerPath := filepath.Clean(settings.UsageLedgerPath)
 	for _, other := range []string{settings.EventsPath, settings.MessagesPath, settings.CallsPath,
 		settings.CatalogPath, settings.EgressPath, settings.MessagesPath + ".cellular-operations",
 		settings.AuthPath, settings.Public.TLSCert, settings.Public.TLSKey} {
@@ -360,6 +401,12 @@ func (settings *config) validate() error {
 		}
 		if preferencePath == filepath.Clean(other) || preferencePath == allowancePath || preferencePath == notificationPath {
 			return errors.New("preference path must not share another state or credential file")
+		}
+		if accessControlPath == filepath.Clean(other) || accessControlPath == allowancePath || accessControlPath == notificationPath || accessControlPath == preferencePath {
+			return errors.New("access control path must not share another state or credential file")
+		}
+		if usageLedgerPath == filepath.Clean(other) || usageLedgerPath == allowancePath || usageLedgerPath == notificationPath || usageLedgerPath == preferencePath || usageLedgerPath == accessControlPath {
+			return errors.New("usage ledger path must not share another state or credential file")
 		}
 	}
 	if settings.ProviderApply.Enabled {
@@ -431,6 +478,39 @@ func run(ctx context.Context, settings config) error {
 	if len(auth.AgentToken()) < 32 {
 		return errors.New("administrator authentication file has no valid Agent token")
 	}
+	accessControl, err := accesscontrol.Open(settings.AccessControlPath, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("open access control store: %w", err)
+	}
+	defer accessControl.Close()
+	if _, err := accessControl.EnsureBootstrapOwner(auth.Username()); err != nil {
+		return fmt.Errorf("bootstrap owner principal: %w", err)
+	}
+	auth.SetPrincipalDirectory(accessControl)
+	usageLedger, err := usageledger.Open(settings.UsageLedgerPath, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("open usage ledger store: %w", err)
+	}
+	defer usageLedger.Close()
+	policyGate := accesscontrol.NewPolicyGate(accessControl, usageLedger, time.Now)
+	accessAPI, err := accesscontrol.NewHandler(accessControl)
+	if err != nil {
+		return err
+	}
+	usageAPI, err := usageledger.NewHandler(usageLedger, func(principalID string) map[string]usageledger.QuotaLimits {
+		out := map[string]usageledger.QuotaLimits{}
+		grants, _, active, gErr := accessControl.EffectiveGrants(principalID)
+		if gErr != nil || !active {
+			return out
+		}
+		for lid, g := range grants {
+			out[lid] = g.UsageQuota
+		}
+		return out
+	}, time.Now)
+	if err != nil {
+		return err
+	}
 	replay, err := events.NewReplay(time.Duration(settings.TTLSeconds) * time.Second)
 	if err != nil {
 		return fmt.Errorf("create state replay: %w", err)
@@ -461,6 +541,24 @@ func run(ctx context.Context, settings config) error {
 	if err != nil {
 		return err
 	}
+	callAPI.SetAccessResolver(func(r *http.Request) (*callhistory.AccessFilter, bool) {
+		pc, ok := adminauth.PrincipalFromContext(r.Context())
+		if !ok || pc.IsOwner() {
+			return nil, false
+		}
+		grants, _, active, gErr := accessControl.EffectiveGrants(pc.PrincipalID)
+		if gErr != nil || !active {
+			return &callhistory.AccessFilter{PrincipalID: pc.PrincipalID, Lines: map[string]callhistory.LineAccess{}}, true
+		}
+		lines := make(map[string]callhistory.LineAccess, len(grants))
+		for lid, g := range grants {
+			lines[lid] = callhistory.LineAccess{
+				ViewHistory:         g.Capabilities.ViewHistory,
+				ReceiveIncomingRing: g.Capabilities.Has(accesscontrol.CapReceiveIncomingRing),
+			}
+		}
+		return &callhistory.AccessFilter{PrincipalID: pc.PrincipalID, Lines: lines}, true
+	})
 	cellularSMSOperations, err := cellularmessages.OpenOperationStore(settings.MessagesPath+".cellular-operations", 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("open cellular SMS operation store: %w", err)
@@ -511,6 +609,33 @@ func run(ctx context.Context, settings config) error {
 		return fmt.Errorf("open notification store: %w", err)
 	}
 	defer notificationStore.Close()
+	notificationStore.SetEventAuthorizer(func(ownerPrincipalID, eventType, lineID string) bool {
+		p, err := accessControl.GetPrincipal(ownerPrincipalID)
+		if err != nil || p.Disabled {
+			return false
+		}
+		if p.Role == adminauth.RoleOwner {
+			return true
+		}
+		pc := adminauth.PrincipalContext{
+			AccountID:     p.AccountID,
+			PrincipalID:   p.ID,
+			Username:      p.Username,
+			Role:          p.Role,
+			GrantRevision: p.GrantRevision,
+		}
+		switch eventType {
+		case notifications.EventIncomingSMS:
+			_, authErr := accessControl.AuthorizeLineCapability(pc, lineID, accesscontrol.CapReadReceivedSMS)
+			return authErr == nil
+		case notifications.EventIncomingCall:
+			_, authErr := accessControl.AuthorizeLineCapability(pc, lineID, accesscontrol.CapReceiveIncomingRing)
+			return authErr == nil
+		default:
+			// System/host/reminder/unrecoverable events are strictly owner-only.
+			return false
+		}
+	})
 	egressRouteSource := func() (egressconfig.Snapshot, egressstatus.Snapshot, string, error) {
 		exits, err := egressStore.Snapshot()
 		if err != nil {
@@ -661,11 +786,91 @@ func run(ctx context.Context, settings config) error {
 	cellularMedia, err := cellularmedia.New(cellularmedia.Config{
 		Admit:   updateAdmission.Enter,
 		Context: ctx, Auth: auth, Catalog: catalog, Agents: agents, Broker: agentMedia, Calls: calls, Incoming: calls,
+		PolicyGate: policyGate,
 	})
 	if err != nil {
 		return err
 	}
 	defer cellularMedia.Close()
+	var turnMinter *turnrelay.CredentialMinter
+	var turnServer *turnrelay.Server
+	if settings.TURN != nil && len(settings.TURN.SharedSecret) >= 32 {
+		turnMinter, err = turnrelay.NewCredentialMinter(settings.TURN.SharedSecret, settings.TURN.Realm, settings.TURN.URLs, time.Now)
+		if err != nil {
+			return fmt.Errorf("configure TURN credential minter: %w", err)
+		}
+		if settings.TURN.UDPListen != "" || settings.TURN.TCPListen != "" || settings.TURN.TLSListen != "" {
+			relayIP := net.ParseIP(strings.TrimSpace(settings.TURN.RelayAddress))
+			deniedIPs, deniedPrefixes, denyErr := parseTURNDeniedTargets(settings.Public.Listen, settings.TURN.DeniedIPs)
+			if denyErr != nil {
+				return denyErr
+			}
+			var turnTLS *tls.Config
+			if settings.TURN.TLSListen != "" {
+				turnTLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+			}
+			turnServer, err = turnrelay.Start(turnrelay.ServerConfig{
+				Minter:        turnMinter,
+				RelayAddress:  relayIP,
+				ListenAddress: settings.TURN.ListenAddress,
+				UDPListenAddr: settings.TURN.UDPListen,
+				TCPListenAddr: settings.TURN.TCPListen,
+				TLSListenAddr: settings.TURN.TLSListen,
+				TLSConfig:     turnTLS,
+				Permission:    turnrelay.PermissionConfig{DeniedIPs: deniedIPs, DeniedPrefixes: deniedPrefixes, AllowLoopbackForTest: false},
+			})
+			if err != nil {
+				return fmt.Errorf("start embedded TURN relay: %w", err)
+			}
+			defer turnServer.Close()
+		}
+	}
+	var turnCtrl signaling.TURNController
+	if turnServer != nil {
+		turnCtrl = turnServer
+	}
+	var hostedMedia *hostedmedia.Service
+	signalingSvc, err := signaling.New(signaling.Config{
+		Auth:   auth,
+		Agents: agents,
+		TURN:   turnCtrl,
+		Now:    time.Now,
+		OnHostPreflightReady: func(callID, mediaSessionID, _ string) {
+			if hostedMedia != nil {
+				hostedMedia.MarkWebRTCPreflightReady(callID, mediaSessionID)
+			}
+		},
+		OnHostMediaLiveness: func(callID, mediaSessionID, transportTier string, at time.Time) {
+			if hostedMedia != nil {
+				hostedMedia.RecordWebRTCPeerLiveness(callID, mediaSessionID, transportTier, at)
+			}
+		},
+		OnFallbackWSS: func(fbCtx context.Context, callID, mediaSessionID, principalID, reason string) (string, uint64, error) {
+			if hostedMedia == nil {
+				return "", 0, errors.New("hosted media unavailable")
+			}
+			return hostedMedia.FallbackToCoreWSSByCallID(fbCtx, callID, mediaSessionID, principalID, reason)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	agents.SetMediaSignalSink(signalingSvc)
+
+	var hostedTURN hostedmedia.TURNCredentialMinter
+	if turnMinter != nil {
+		hostedTURN = turnMinter
+	}
+	hostedMedia, err = hostedmedia.New(hostedmedia.Config{
+		Admit:   updateAdmission.Enter,
+		Context: ctx, Auth: auth, Catalog: catalog, Agents: agents, Broker: agentMedia, Calls: calls,
+		Signaling: signalingSvc, TURN: hostedTURN, PolicyGate: policyGate,
+	})
+	if err != nil {
+		return err
+	}
+	defer hostedMedia.Close()
+	agents.SetOnAgentDisconnect(hostedMedia.OnAgentDisconnect)
 	broker, err := agentlink.NewBrokerAPI(agents, settings.Local.Token, 30*time.Second)
 	if err != nil {
 		return err
@@ -690,13 +895,33 @@ func run(ctx context.Context, settings config) error {
 	if err != nil {
 		return err
 	}
+	messageAPI.SetAccessResolver(func(r *http.Request) (*providermessages.AccessFilter, bool) {
+		pc, ok := adminauth.PrincipalFromContext(r.Context())
+		if !ok || pc.IsOwner() {
+			return nil, false
+		}
+		grants, _, active, gErr := accessControl.EffectiveGrants(pc.PrincipalID)
+		if gErr != nil || !active {
+			return &providermessages.AccessFilter{PrincipalID: pc.PrincipalID, Lines: map[string]providermessages.LineAccess{}}, true
+		}
+		lines := make(map[string]providermessages.LineAccess, len(grants))
+		for lid, g := range grants {
+			lines[lid] = providermessages.LineAccess{
+				ReadReceivedSMS: g.Capabilities.ReadReceivedSMS,
+				ViewHistory:     g.Capabilities.ViewHistory,
+			}
+		}
+		return &providermessages.AccessFilter{PrincipalID: pc.PrincipalID, Lines: lines}, true
+	})
 	cellularSMS, err := cellularmessages.New(catalog, agents, messages, cellularSMSOperations)
 	if err != nil {
 		return err
 	}
+	cellularSMS.SetPolicyGate(policyGate)
 	control, err := providercontrol.NewHandler(providers, catalog, nil,
 		providercontrol.WithAdmission(updateAdmission.Enter),
 		providercontrol.WithCallRecorder(calls), providercontrol.WithCardRouteResolver(agents),
+		providercontrol.WithPolicyGate(policyGate),
 		providercontrol.WithOutboundCallTimeout(func() (time.Duration, error) {
 			snapshot, err := preferenceStore.Snapshot()
 			return time.Duration(snapshot.Preferences.RingTimeoutSeconds) * time.Second, err
@@ -704,6 +929,22 @@ func run(ctx context.Context, settings config) error {
 	if err != nil {
 		return err
 	}
+	hostedCoordinator := core.NewHostedCoordinator(agents, catalog, messages, time.Now)
+	hostedCoordinator.SetCallEventObserver(hostedMedia)
+	agents.SetHostedLineAcceptor(hostedCoordinator)
+	agents.SetTelephonyEventSink(hostedCoordinator)
+	if err := control.BindHostedSMSDispatcher(hostedCoordinator); err != nil {
+		return err
+	}
+	egressConfigAPI.SetHostOnlyCardChecker(func(cardID string) bool {
+		if line, found, err := catalog.FindByCardID(cardID); err == nil && found && line.IsHostOnly() {
+			return true
+		}
+		if summary, ok := agents.LiveCardClaims()[cardID]; ok && len(summary.HostedClaims) > 0 {
+			return true
+		}
+		return false
+	})
 	allowanceService, err := allowance.New(allowanceStore, catalog, messages,
 		allowance.RouteVerifierFunc(func(ctx context.Context, transport, lineID, cardID string) error {
 			switch transport {
@@ -792,6 +1033,7 @@ func run(ctx context.Context, settings config) error {
 		rawModemAPI.ActiveLine,
 		calls.ActiveLine,
 		router.ActiveLine,
+		hostedMedia.ActiveLine,
 		allowanceStore.ActiveLine,
 		cellularData.ActiveLine,
 	}
@@ -804,6 +1046,7 @@ func run(ctx context.Context, settings config) error {
 		rawModemAPI.ActiveLine,
 		calls.ActiveLine,
 		router.ActiveLine,
+		hostedMedia.ActiveLine,
 		allowanceStore.ActiveLine,
 		notificationStore.ActiveLine,
 		cellularData.ActiveLine,
@@ -823,6 +1066,22 @@ func run(ctx context.Context, settings config) error {
 		return err
 	}
 	leases, err := mediaauth.NewLeaseHandler(router, providers, auth, mediaLeaseTTL)
+	if err != nil {
+		return err
+	}
+	leases.SetPolicyGate(policyGate)
+	leases.SetCallActorLookup(func(lineID, callID string) (string, string, bool) {
+		return calls.ActorForCall(lineID, "vowifi", callID)
+	})
+	callAdmissions, err := core.NewCallAdmissionsHandler(core.CallAdmissionsConfig{
+		Auth:          auth,
+		Catalog:       catalog,
+		Hosted:        hostedMedia,
+		MediaLeases:   leases,
+		VoWiFiControl: control,
+		CellularMedia: cellularMedia,
+		Now:           time.Now,
+	})
 	if err != nil {
 		return err
 	}
@@ -941,6 +1200,8 @@ func run(ctx context.Context, settings config) error {
 	backupAPI, err := systembackup.NewHandler([]systembackup.Source{
 		{Name: "events.db", Read: store.Backup}, {Name: "messages.db", Read: messages.Backup},
 		{Name: "calls.db", Read: calls.Backup},
+		{Name: "usage-ledger.db", Read: usageLedger.Backup, Recovery: "append_only_v1; authoritative billing/quota ledger preserved across history deletions"},
+		{Name: "access-control.json", Read: accessControl.BackupRedacted, Recovery: "redacted_v1; accounts, principals (password salts and hashes excluded), and line grants"},
 		{Name: "catalog.json", Read: catalog.Backup, Recovery: "export_v2; lines including archived, defaults, IMEI pool/pending, runtime intent, raw bindings, lifecycle receipts; derived indexes must be rebuilt; APN passwords omitted; operation digest key excluded, receipts are reconciliation evidence only"},
 		{Name: "cellular-sms-operations.db", Read: cellularSMSOperations.Backup, Recovery: "transactional operation records and deletion barriers; preserve unresolved receipts and tombstones; never an automatic send queue"},
 		{Name: "egress.db", Read: egressStore.Backup}, {Name: "allowance.db", Read: allowanceStore.Backup},
@@ -996,7 +1257,13 @@ func run(ctx context.Context, settings config) error {
 		return err
 	}
 	updateMaintenance, err := systemupdate.NewMaintenanceOwner(updateStore, updateAdmission, core.UpdateMaintenanceRuntime{
-		Catalog: catalog, Providers: providers, Agents: agents, EUICC: euiccProfiles, CheckMedia: cellularMedia.UpdateBusy,
+		Catalog: catalog, Providers: providers, Agents: agents, EUICC: euiccProfiles,
+		CheckMedia: func() error {
+			if err := cellularMedia.UpdateBusy(); err != nil {
+				return err
+			}
+			return hostedMedia.UpdateBusy()
+		},
 		Checks: baseActiveChecks,
 	}, fmt.Sprintf("core-%x", instanceBytes), coreDigest)
 	if err != nil {
@@ -1009,6 +1276,9 @@ func run(ctx context.Context, settings config) error {
 		core.WithWebUI(ui),
 		core.WithAdminAuth(authHandler),
 		core.WithManagementAuth(auth.Middleware),
+		core.WithOwnerManagementAuth(auth.OwnerMiddleware),
+		core.WithAccessControl(accessControl, accessAPI),
+		core.WithUsageLedger(usageLedger, usageAPI),
 		core.WithBrowserControl(auth),
 		core.WithAgentLink(agents),
 		core.WithSIMPIN(simPINAPI),
@@ -1028,6 +1298,9 @@ func run(ctx context.Context, settings config) error {
 		core.WithCellularData(cellularData),
 		core.WithRawModem(rawModemAPI),
 		core.WithCellularMedia(cellularMedia),
+		core.WithHostedMedia(hostedMedia),
+		core.WithCallAdmissions(callAdmissions),
+		core.WithSignaling(signalingSvc),
 		core.WithAgentFacts(agents),
 		core.WithAgentMetadata(auth),
 		core.WithAgentRestartBusyCheck(anyActiveLine(baseActiveChecks...)),
@@ -1038,6 +1311,9 @@ func run(ctx context.Context, settings config) error {
 				if err := cellularMedia.UpdateBusy(); err != nil {
 					return err
 				}
+				if err := hostedMedia.UpdateBusy(); err != nil {
+					return err
+				}
 				return agents.HostMaintenanceBusy()
 			},
 			AgentBusy: func(string) error {
@@ -1045,6 +1321,9 @@ func run(ctx context.Context, settings config) error {
 					return err
 				}
 				if err := euiccProfiles.UpdateBusy(); err != nil {
+					return err
+				}
+				if err := hostedMedia.UpdateBusy(); err != nil {
 					return err
 				}
 				return cellularMedia.UpdateBusy()
@@ -1135,6 +1414,31 @@ func run(ctx context.Context, settings config) error {
 		core.WithSystemStatusSource(statusSampler.Snapshot),
 	)
 	calls.SetOnChange(publicHandler.NotifyStateChanged)
+	calls.SetOnCallFinished(func(rec callhistory.Record) {
+		if rec.EndedAt == nil {
+			return
+		}
+		termState := usageledger.StateCompleted
+		switch rec.Status {
+		case "failed", "rejected", "missed":
+			termState = usageledger.StateUnanswered
+		case "ending_unknown":
+			termState = usageledger.StateUncertain
+		}
+		_, _ = usageLedger.SettleCallByCarrierID(rec.LineID, rec.CallID, termState, "", rec.AnsweredAt, rec.EndedAt, *rec.EndedAt)
+	})
+	accessControl.OnRevocation(func(ev accesscontrol.RevocationEvent) {
+		if ev.PrincipalDisabled {
+			auth.RevokePrincipalSessions(ev.PrincipalID)
+		}
+		if ev.RevokeMedia {
+			signalingSvc.RevokePrincipalLine(ev.PrincipalID, ev.LineID)
+			router.RevokePrincipal(ev.PrincipalID, ev.LineID)
+			hostedMedia.RevokePrincipal(ev.PrincipalID, ev.LineID, ev.HangupActiveCalls)
+			cellularMedia.RevokePrincipal(ev.PrincipalID, ev.LineID, ev.HangupActiveCalls)
+		}
+		publicHandler.NotifyStateChanged()
+	})
 	localMux := http.NewServeMux()
 	updateMaintenanceIPC, err := provideradmin.Authenticate(updateMaintenance, settings.Local.Token)
 	if err != nil {
@@ -1143,7 +1447,7 @@ func run(ctx context.Context, settings config) error {
 	localMux.Handle(systemupdate.MaintenancePath, updateMaintenanceIPC)
 	if settings.HostModem != nil {
 		hostIdle, err := provideradmin.Authenticate(core.HostModemIdleHandler(settings.HostModem.AgentID, catalog, agents.Statuses,
-			calls.ActiveLine, router.ActiveLine, cellularData.ActiveLine, rawModemAPI.ActiveLine), settings.Local.Token)
+			calls.ActiveLine, router.ActiveLine, hostedMedia.ActiveLine, cellularData.ActiveLine, rawModemAPI.ActiveLine), settings.Local.Token)
 		if err != nil {
 			return err
 		}
@@ -1162,12 +1466,12 @@ func run(ctx context.Context, settings config) error {
 	localMux.Handle(linecatalog.SnapshotIPCPath, catalogSnapshot)
 	localMux.Handle(egressconfig.SnapshotIPCPath, egressSnapshot)
 	localMux.Handle(cellulardata.InternalPath, cellularDataIPC)
-	localMux.Handle("/v1/agent/aka", broker)
+	localMux.Handle("/v1/agent/aka", core.GuardLocalHostOnly(catalog, agents, broker))
 	localMux.Handle(providerapply.Path, applyPreflight)
 	localMux.Handle(providerapply.DrainPath, applyPreflight)
 	localMux.Handle(providerapply.ResumePath, applyPreflight)
-	localMux.Handle("/v1/media/providers", registration)
-	localMux.Handle("/v1/provider/facts", facts)
+	localMux.Handle("/v1/media/providers", core.GuardLocalHostOnly(catalog, agents, registration))
+	localMux.Handle("/v1/provider/facts", core.GuardLocalHostOnly(catalog, agents, facts))
 	localMux.Handle("/v1/provider/messages", messageIngress)
 
 	publicListener, err := net.Listen("tcp", settings.Public.Listen)
@@ -1317,6 +1621,30 @@ func runNotificationsImport(arguments []string, output io.Writer) error {
 			"webhook": config.Webhook.Enabled, "telegram": config.Telegram.Enabled, "pushplus": config.PushPlus.Enabled,
 		},
 	})
+}
+
+func parseTURNDeniedTargets(publicListen string, rawDenied []string) ([]net.IP, []netip.Prefix, error) {
+	var deniedIPs []net.IP
+	var deniedPrefixes []netip.Prefix
+	if pubHost, _, splitErr := net.SplitHostPort(strings.TrimSpace(publicListen)); splitErr == nil {
+		if ip := net.ParseIP(strings.Trim(pubHost, "[]")); ip != nil && !ip.IsUnspecified() {
+			deniedIPs = append(deniedIPs, ip)
+		}
+	}
+	for _, raw := range rawDenied {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if ip := net.ParseIP(trimmed); ip != nil {
+			deniedIPs = append(deniedIPs, ip)
+		} else if prefix, pErr := netip.ParsePrefix(trimmed); pErr == nil {
+			deniedPrefixes = append(deniedPrefixes, prefix)
+		} else {
+			return nil, nil, fmt.Errorf("invalid turn.denied_ips entry %q: must be IP or CIDR", raw)
+		}
+	}
+	return deniedIPs, deniedPrefixes, nil
 }
 
 func anyActiveLine(checks ...func(string) (bool, error)) func(string) (bool, error) {

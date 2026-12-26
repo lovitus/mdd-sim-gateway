@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import {
   createDesktopBridge,
+  desktopHostedBadge,
   desktopLineSelectionKey,
   evaluateDesktopSmsSendGuard,
   extractVerificationCode,
   findDesktopCallBackfillLine,
+  isDesktopHostOnlyLine,
   parseDesktopRoute,
   resolveDesktopCallMode,
 } from '../src/mdd/desktop/desktopBridge.js'
@@ -524,5 +526,98 @@ assert.equal(
   findDesktopCallBackfillLine({ line_id: 'local:Reader0', transport: 'vowifi' }, collidingLines),
   null,
 )
+
+// Phase 1A: evaluateDesktopSmsSendGuard fail-closed Core & HostedLine contracts.
+// Regression: missing coreLine MUST return blocked:true (never blocked:false!).
+const missingCoreReply = evaluateDesktopSmsSendGuard({
+  composeNew: false,
+  activeConvo: { source: 'core', line_id: 'gone-line', card_id: '8944100000000000009', transport: 'vowifi', peer: '+447700900123' },
+  lines: [],
+})
+assert.equal(missingCoreReply.blocked, true)
+assert.equal(missingCoreReply.line, null)
+
+// Local line with voice ready but MessagingAvailable=false (vowifi_sms=false) MUST block SMS.
+const voiceOnlyLocal = { ...localLineA, vowifi_ready: true, vowifi_sms: false }
+assert.equal(
+  evaluateDesktopSmsSendGuard({ composeNew: true, composeLineKey: desktopLineSelectionKey(voiceOnlyLocal), lines: [voiceOnlyLocal] }).blocked,
+  true,
+)
+assert.equal(
+  evaluateDesktopSmsSendGuard({
+    composeNew: false,
+    activeConvo: { source: 'local', line_id: voiceOnlyLocal.line_id, card_id: voiceOnlyLocal.card_id, peer: '+447700900123' },
+    lines: [voiceOnlyLocal],
+  }).blocked,
+  true,
+)
+
+// HostedLine badge, fencing key, compose & reply guards
+const hostedOnline = {
+  source: 'core',
+  line_id: 'hosted-win-1',
+  name: 'London Desk SIM',
+  card_id: '8944100000000000088',
+  enabled: true,
+  execution_mode: 'agent_hosted',
+  management: 'host_only',
+  provider_kind: 'windows_local_vowifi',
+  host_agent_id: 'win-office',
+  host_label: 'Office Win11',
+  presence_state: 'online',
+  sms_ready: true,
+  vowifi_sms: true,
+  execution_revision: 12,
+}
+assert.equal(isDesktopHostOnlyLine(hostedOnline), true)
+assert.equal(desktopHostedBadge(hostedOnline), 'Hosted · Office Win11')
+assert.equal(isDesktopHostOnlyLine(localLineA), false)
+assert.equal(desktopHostedBadge(localLineA), '')
+
+const hostedKey = desktopLineSelectionKey(hostedOnline)
+assert.equal(
+  evaluateDesktopSmsSendGuard({ composeNew: true, composeLineKey: hostedKey, lines: [hostedOnline] }).blocked,
+  false,
+)
+// Execution revision / host fence change blocks open compose draft silently adopting new owner
+assert.equal(
+  evaluateDesktopSmsSendGuard({
+    composeNew: true,
+    composeLineKey: hostedKey,
+    lines: [{ ...hostedOnline, execution_revision: 13 }],
+  }).blocked,
+  true,
+)
+// Hosted reply checks card_id mismatch, conflict, offline, and !sms_ready
+assert.equal(
+  evaluateDesktopSmsSendGuard({
+    composeNew: false,
+    activeConvo: { source: 'core', line_id: 'hosted-win-1', card_id: '8944100000000000088', transport: 'vowifi', peer: '+447700900123' },
+    lines: [hostedOnline],
+  }).blocked,
+  false,
+)
+assert.equal(
+  evaluateDesktopSmsSendGuard({
+    composeNew: false,
+    activeConvo: { source: 'core', line_id: 'hosted-win-1', card_id: '8944100000000000099', transport: 'vowifi', peer: '+447700900123' },
+    lines: [hostedOnline],
+  }).blocked,
+  true,
+)
+for (const badHosted of [
+  { ...hostedOnline, presence_state: 'conflict', sms_ready: false, vowifi_sms: false },
+  { ...hostedOnline, presence_state: 'offline', sms_ready: false, vowifi_sms: false },
+  { ...hostedOnline, presence_state: 'online', sms_ready: false, vowifi_sms: false, blocking_reason: 'ims_not_registered' },
+]) {
+  assert.equal(
+    evaluateDesktopSmsSendGuard({
+      composeNew: false,
+      activeConvo: { source: 'core', line_id: 'hosted-win-1', card_id: '8944100000000000088', transport: 'vowifi', peer: '+447700900123' },
+      lines: [badHosted],
+    }).blocked,
+    true,
+  )
+}
 
 console.log('desktopAppContracts.mjs PASS')

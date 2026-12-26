@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api.js'
+import { isHostOnlyLine } from '../../goV1Adapter.js'
 import { useI18n } from '../i18n.jsx'
 import DonorBudget from './DonorBudget.jsx'
 import { simHomeCountry } from '../../simCountry.js'
@@ -12,6 +13,11 @@ export function CountryExitControl({ device, refresh, showToast, onConfigure }) 
   const { t, language } = useI18n()
   const [saving, setSaving] = useState(false)
   const busy = useRef(false)
+  if (isHostOnlyLine(device)) {
+    return <div className="u-note" role="status" style={{ marginBottom: 16 }}>
+      {t('This line is managed exclusively by its hosting Agent (host_only). Proxy exit settings are configured on the hosting Agent.')}
+    </div>
+  }
   const route = device.egress || {}
   const home = simHomeCountry(device.sim?.mcc)
   const countries = [...new Set([...COUNTRY_CODES, ...(route.available_countries || []), home, route.country].filter(Boolean))]
@@ -98,8 +104,14 @@ function buildModemSimOption(modem, t) {
   }
 }
 
-export function EgressPage({ showToast }) {
+export function EgressPage({ showToast, instances = [] }) {
   const { t, language } = useI18n()
+  const hostOnlyIccids = useMemo(() => new Set(
+    (instances || [])
+      .filter(inst => isHostOnlyLine(inst))
+      .map(inst => String(inst.iccid || inst.card_id || '').trim())
+      .filter(Boolean),
+  ), [instances])
   const [s, setS] = useState(null)
   const [live, setLive] = useState(null)
   const [newCountry, setNewCountry] = useState('')
@@ -138,6 +150,10 @@ export function EgressPage({ showToast }) {
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [profileDraft])
+  const selectableModems = useMemo(
+    () => (remoteModems || []).filter(modem => !hostOnlyIccids.has(String(modem?.iccid || '').trim())),
+    [remoteModems, hostOnlyIccids],
+  )
   if (!s) return settingsError ? <div role="alert" className="u-error">{settingsError}<button className="btn btn-ghost" onClick={retrySettings}>{t('Retry')}</button></div> : <p>{t('Loading')}…</p>
   const proxy = s.proxy || { profiles: {}, exits: {} }
   const patch = p => setS(x => ({ ...x, proxy: { ...x.proxy, ...p } }))
@@ -149,6 +165,10 @@ export function EgressPage({ showToast }) {
   const openAddProfile = () => setProfileDraft({ type: 'subscription', name: '', url: '', refresh_minutes: 30, value: '', server: '', port: 1080, username: '', password: '', iccid: '' })
   const confirmAddProfile = () => {
     if (!profileDraft) return
+    if (profileDraft.type === 'cellular_sim' && hostOnlyIccids.has(String(profileDraft.iccid || '').trim())) {
+      showToast?.(t('This SIM is managed exclusively by its hosting Agent (host_only) and cannot be used as a Core data exit.'))
+      return
+    }
     const id = `proxy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
     const name = profileDraft.name.trim() || t(profileDraft.type === 'subscription' ? 'New subscription' : profileDraft.type === 'node' ? 'New node' : profileDraft.type === 'cellular_sim' ? 'Data SIM' : 'New SOCKS5 proxy')
     const detail = profileDraft.type === 'subscription'
@@ -163,7 +183,7 @@ export function EgressPage({ showToast }) {
     patch({ profiles: { ...profiles, [id]: { name, type: profileDraft.type, ...detail } } })
     setProfileDraft(null)
   }
-  const draftReady = !!profileDraft && (profileDraft.type === 'subscription' ? !!profileDraft.url.trim() : profileDraft.type === 'node' ? !!profileDraft.value.trim() : profileDraft.type === 'existing' ? !!(profileDraft.outbound_tag || '').trim() : profileDraft.type === 'cellular_sim' ? /^\d{18,22}$/.test(profileDraft.iccid) : !!profileDraft.server.trim() && +profileDraft.port > 0 && +profileDraft.port <= 65535)
+  const draftReady = !!profileDraft && (profileDraft.type === 'subscription' ? !!profileDraft.url.trim() : profileDraft.type === 'node' ? !!profileDraft.value.trim() : profileDraft.type === 'existing' ? !!(profileDraft.outbound_tag || '').trim() : profileDraft.type === 'cellular_sim' ? (/^\d{18,22}$/.test(profileDraft.iccid) && !hostOnlyIccids.has(String(profileDraft.iccid || '').trim())) : !!profileDraft.server.trim() && +profileDraft.port > 0 && +profileDraft.port <= 65535)
   const removeProfile = id => {
     const countries = Object.entries(proxy.exits || {}).filter(([, ex]) => ex.profile_id === id).map(([country]) => country.toUpperCase())
     if (countries.length) { showToast(t('This proxy is used by: {countries}', { countries: countries.join(', ') })); return }
@@ -266,17 +286,20 @@ export function EgressPage({ showToast }) {
             placeholder={t('Select a SIM…')}
             options={[
               { value: '', title: t('Select a SIM…') },
-              ...(profile.sim_iccid && !remoteModems.some(modem => modem.iccid === profile.sim_iccid)
+              ...(profile.sim_iccid && !selectableModems.some(modem => modem.iccid === profile.sim_iccid)
                 ? [{
                   value: profile.sim_iccid,
-                  title: t('Saved SIM (not in current inventory)'),
+                  title: hostOnlyIccids.has(String(profile.sim_iccid).trim())
+                    ? t('Host-only SIM (cannot be managed by Core)')
+                    : t('Saved SIM (not in current inventory)'),
                   iccid: profile.sim_iccid,
-                  status: t('Offline'),
+                  status: hostOnlyIccids.has(String(profile.sim_iccid).trim()) ? t('Host-only') : t('Offline'),
                   statusTone: 'warning',
+                  disabled: hostOnlyIccids.has(String(profile.sim_iccid).trim()),
                   keywords: [profile.sim_iccid, t('Saved SIM (not in current inventory)')],
                 }]
                 : []),
-              ...remoteModems.map(modem => buildModemSimOption(modem, t)),
+              ...selectableModems.map(modem => buildModemSimOption(modem, t)),
             ]}
             onChange={val => patchProfile(id, { sim_iccid: val })}
           /></>}
@@ -403,7 +426,7 @@ export function EgressPage({ showToast }) {
             placeholder={t('Select a SIM…')}
             options={[
               { value: '', title: t('Select a SIM…') },
-              ...remoteModems.map(modem => buildModemSimOption(modem, t)),
+              ...selectableModems.map(modem => buildModemSimOption(modem, t)),
             ]}
             onChange={val => setProfileDraft({ ...profileDraft, iccid: val })}
           /><p className="u-note">{t('If the SIM is unplugged, the exit fails closed. Reinsert the same ICCID anywhere and it can recover without editing this profile.')}</p></>}

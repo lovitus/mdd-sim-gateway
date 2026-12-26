@@ -115,20 +115,34 @@ func (worker *Worker) coreTopology(source agentlink.TopologySnapshot) agentlink.
 	return source
 }
 
-func (worker *Worker) coreShareAllowedForGeneration(manager *agentsim.Manager, generation string) bool {
+func (worker *Worker) coreShareCheck(manager *agentsim.Manager, generation, readerName string) (allowed, hostOnly bool) {
 	policy := worker.config.ReaderSharePolicy
 	if policy == nil {
-		return true
+		return true, false
+	}
+	if readerName != "" && !policy.AllowCoreShare(readerName) {
+		return false, true
 	}
 	if manager == nil || generation == "" {
-		return false
+		return false, false
 	}
 	for _, s := range manager.Sessions() {
 		if s.SessionGeneration == generation {
-			return policy.AllowCoreShare(s.ReaderName)
+			if !policy.AllowCoreShare(s.ReaderName) {
+				return false, true
+			}
+			if readerName != "" && s.ReaderName != readerName {
+				return false, false
+			}
+			return true, false
 		}
 	}
-	return false
+	return false, false
+}
+
+func (worker *Worker) coreShareAllowedForGeneration(manager *agentsim.Manager, generation string) bool {
+	allowed, _ := worker.coreShareCheck(manager, generation, "")
+	return allowed
 }
 
 // coreSharedSIMGate wraps *agentsim.Manager on the Core-facing agentlink.Client
@@ -138,54 +152,82 @@ type coreSharedSIMGate struct {
 	manager *agentsim.Manager
 }
 
+func (g coreSharedSIMGate) deniedError(generation string) *agentlink.RemoteError {
+	_, hostOnly := g.worker.coreShareCheck(g.manager, generation, "")
+	if hostOnly {
+		return &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+	}
+	return &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"}
+}
+
 func (g coreSharedSIMGate) ExecuteEUICCProfile(ctx context.Context, req agentlink.EUICCProfileRequest) agentlink.EUICCProfileResponse {
-	if !g.worker.coreShareAllowedForGeneration(g.manager, req.SessionGeneration) {
+	if allowed, hostOnly := g.worker.coreShareCheck(g.manager, req.SessionGeneration, ""); !allowed {
+		failure := &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"}
+		if hostOnly {
+			failure = &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+		}
 		return agentlink.EUICCProfileResponse{
 			OperationID: req.OperationID, SessionGeneration: req.SessionGeneration,
 			EID: req.EID, ICCID: req.ICCID, Action: req.Action,
-			Failure: &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"},
+			Failure: failure,
 		}
 	}
 	return g.manager.ExecuteEUICCProfile(ctx, req)
 }
 
 func (g coreSharedSIMGate) ExecuteEUICCDownload(ctx context.Context, req agentlink.EUICCDownloadRequest) agentlink.EUICCDownloadResponse {
-	if !g.worker.coreShareAllowedForGeneration(g.manager, req.SessionGeneration) {
+	if allowed, hostOnly := g.worker.coreShareCheck(g.manager, req.SessionGeneration, ""); !allowed {
+		failure := &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"}
+		if hostOnly {
+			failure = &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+		}
 		return agentlink.EUICCDownloadResponse{
 			OperationID: req.OperationID, SessionGeneration: req.SessionGeneration,
 			EID: req.EID, Action: req.Action,
-			Failure: &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"},
+			Failure: failure,
 		}
 	}
 	return g.manager.ExecuteEUICCDownload(ctx, req)
 }
 
 func (g coreSharedSIMGate) ExecuteEUICCDiscovery(ctx context.Context, req agentlink.EUICCDiscoveryRequest) agentlink.EUICCDiscoveryResponse {
-	if !g.worker.coreShareAllowedForGeneration(g.manager, req.SessionGeneration) {
+	if allowed, hostOnly := g.worker.coreShareCheck(g.manager, req.SessionGeneration, ""); !allowed {
+		failure := &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"}
+		if hostOnly {
+			failure = &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+		}
 		return agentlink.EUICCDiscoveryResponse{
 			OperationID: req.OperationID, SessionGeneration: req.SessionGeneration, EID: req.EID,
-			Failure: &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"},
+			Failure: failure,
 		}
 	}
 	return g.manager.ExecuteEUICCDiscovery(ctx, req)
 }
 
 func (g coreSharedSIMGate) ExecuteEUICCNotification(ctx context.Context, req agentlink.EUICCNotificationRequest) agentlink.EUICCNotificationResponse {
-	if !g.worker.coreShareAllowedForGeneration(g.manager, req.SessionGeneration) {
+	if allowed, hostOnly := g.worker.coreShareCheck(g.manager, req.SessionGeneration, ""); !allowed {
+		failure := &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"}
+		if hostOnly {
+			failure = &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+		}
 		return agentlink.EUICCNotificationResponse{
 			OperationID: req.OperationID, SessionGeneration: req.SessionGeneration, EID: req.EID,
-			Failure: &agentlink.RemoteError{Kind: "conflict", Code: "card_session_replaced"},
+			Failure: failure,
 		}
 	}
 	return g.manager.ExecuteEUICCNotification(ctx, req)
 }
 
 func (g coreSharedSIMGate) ReadReader(ctx context.Context, req agentlink.ReaderReadbackRequest) agentlink.ReaderReadbackResponse {
-	if !g.worker.coreShareAllowedForGeneration(g.manager, req.SIMSessionGeneration) {
+	if allowed, hostOnly := g.worker.coreShareCheck(g.manager, req.SIMSessionGeneration, req.ReaderName); !allowed {
+		code := "reader_readback_identity_stale"
+		if hostOnly {
+			code = "host_only"
+		}
 		return agentlink.ReaderReadbackResponse{
 			Scope: req.Scope, OperationID: req.OperationID, ProcessGeneration: req.ProcessGeneration,
 			ReaderName: req.ReaderName, CardID: req.CardID, SIMSessionGeneration: req.SIMSessionGeneration,
-			State: "failed", ErrorCode: "reader_readback_identity_stale",
+			State: "failed", ErrorCode: code,
 		}
 	}
 	return g.manager.ReadReader(ctx, req)

@@ -249,6 +249,7 @@ func TestReaderDetachReleaseFailureRejectsAcceptanceAndRetainsFence(t *testing.T
 	// releaseAfter closure across connections and return Accepted=true with the
 	// original release token!
 	closeClient1()
+	waitAgentDisconnected(t, server, "agent-detach-2")
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
@@ -418,6 +419,7 @@ func TestReaderDetachPriorGenerationCleanupWaitsForAdmissionAndRetriesOnFailure(
 
 	// Disconnect client1 so replacement process can be admitted cleanly.
 	closeClient1()
+	waitAgentDisconnected(t, server, "agent-detach-h12")
 
 	// Case 2: Admit a replacement connection with a new ProcessGeneration
 	// while provider release STILL fails -> record MUST stay retryable in server.detachRecords!
@@ -724,4 +726,16 @@ func TestReaderDetachPostCommitReleaseFailureAlwaysReportsRetryableCode(t *testi
 	if err != nil || !resp.Accepted || resp.ReleaseToken != "tok-postcommit" || authCalls.Load() != 1 {
 		t.Fatalf("retry of original op = (%+v, %v, auth=%d), want Accepted tok-postcommit with one authorization", resp, err, authCalls.Load())
 	}
+}
+
+func waitAgentDisconnected(t *testing.T, server *Server, agentID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, connected := server.Status(agentID); !connected && len(server.Statuses()) == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("agent %s did not finish server disconnect cleanup within 5s", agentID)
 }

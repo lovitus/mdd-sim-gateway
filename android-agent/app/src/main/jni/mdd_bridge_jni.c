@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ANDROID__)
+#include <android/multinetwork.h>
+#endif
 
 #include "libmddmobile.h"
 
@@ -697,6 +700,50 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeNotifyDeliver(JNIEnv 
     return take_go_string(env, res);
 }
 
+static jstring invoke_utf8_json_fn(JNIEnv *env, jbyteArray reqUtf8, char *(*fn)(char *)) {
+    if (reqUtf8 == NULL) {
+        return take_go_string(env, fn("{}"));
+    }
+    jsize len = (*env)->GetArrayLength(env, reqUtf8);
+    if (len < 0) {
+        return take_go_string(env, fn("{}"));
+    }
+    char *buf = (char *)malloc((size_t)len + 1);
+    if (buf == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        (*env)->GetByteArrayRegion(env, reqUtf8, 0, len, (jbyte *)buf);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            free(buf);
+            return NULL;
+        }
+    }
+    buf[len] = '\0';
+    char *res = fn(buf);
+    free(buf);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeClientcoreVowifiReduce(JNIEnv *env, jclass clazz, jbyteArray reqUtf8) {
+    (void)clazz;
+    return invoke_utf8_json_fn(env, reqUtf8, mdd_clientcore_vowifi_reduce);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeClientcoreCallReduce(JNIEnv *env, jclass clazz, jbyteArray reqUtf8) {
+    (void)clazz;
+    return invoke_utf8_json_fn(env, reqUtf8, mdd_clientcore_call_reduce);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeClientcoreMessagingOp(JNIEnv *env, jclass clazz, jbyteArray reqUtf8) {
+    (void)clazz;
+    return invoke_utf8_json_fn(env, reqUtf8, mdd_clientcore_messaging_op);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeVowifiStatus(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
@@ -792,6 +839,366 @@ Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativePushUplinkPcm(JNIEnv 
         return -1;
     }
     int rc = mdd_push_uplink_pcm((int64_t)handle, (int)sampleRate, buf, (int)length);
+    free(heap_buf);
+    return (jint)rc;
+}
+
+typedef struct mdd_webrtc_jni_ctx_t {
+    jobject audio;
+    jobject events;
+    jobject dns;
+    jmethodID mid_audio_pcm;
+    jmethodID mid_on_event;
+    jmethodID mid_dns_resolve;
+    int64_t network_handle;
+    pthread_mutex_t audio_buf_mu;
+    jbyteArray downlink_buf;
+    jsize downlink_buf_cap;
+} mdd_webrtc_jni_ctx_t;
+
+static void jni_webrtc_audio_pcm(void *ctx_ptr, const uint8_t *pcm, int pcm_len) {
+    mdd_webrtc_jni_ctx_t *ctx = (mdd_webrtc_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->audio == NULL || ctx->mid_audio_pcm == NULL || pcm == NULL || pcm_len <= 0) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->audio_buf_mu);
+    if (ctx->downlink_buf == NULL || ctx->downlink_buf_cap < (jsize)pcm_len) {
+        if (ctx->downlink_buf != NULL) {
+            (*env)->DeleteGlobalRef(env, ctx->downlink_buf);
+            ctx->downlink_buf = NULL;
+            ctx->downlink_buf_cap = 0;
+        }
+        jbyteArray local = (*env)->NewByteArray(env, (jsize)pcm_len);
+        if (local != NULL) {
+            ctx->downlink_buf = (jbyteArray)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            if (ctx->downlink_buf != NULL) {
+                ctx->downlink_buf_cap = (jsize)pcm_len;
+            }
+        }
+    }
+    if (ctx->downlink_buf != NULL) {
+        jbyteArray exact = ctx->downlink_buf;
+        jbyteArray tmp = NULL;
+        if (ctx->downlink_buf_cap != (jsize)pcm_len) {
+            tmp = (*env)->NewByteArray(env, (jsize)pcm_len);
+            exact = tmp;
+        }
+        if (exact != NULL) {
+            (*env)->SetByteArrayRegion(env, exact, 0, (jsize)pcm_len, (const jbyte *)pcm);
+            (*env)->CallVoidMethod(env, ctx->audio, ctx->mid_audio_pcm, exact);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+        }
+        if (tmp != NULL) {
+            (*env)->DeleteLocalRef(env, tmp);
+        }
+    }
+    pthread_mutex_unlock(&ctx->audio_buf_mu);
+}
+
+static void jni_webrtc_on_event(void *ctx_ptr, const char *event_json) {
+    mdd_webrtc_jni_ctx_t *ctx = (mdd_webrtc_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->events == NULL || ctx->mid_on_event == NULL || event_json == NULL) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        return;
+    }
+    if ((*env)->PushLocalFrame(env, 8) < 0) {
+        return;
+    }
+    jstring jstr = utf8_to_jstring(env, event_json);
+    if (jstr != NULL) {
+        (*env)->CallVoidMethod(env, ctx->events, ctx->mid_on_event, jstr);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+static int jni_webrtc_dns_resolve(void *ctx_ptr, const char *host, char **ips_json_out) {
+    mdd_webrtc_jni_ctx_t *ctx = (mdd_webrtc_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->dns == NULL || ctx->mid_dns_resolve == NULL || host == NULL) {
+        if (ips_json_out) *ips_json_out = strdup("WebRTC DNS callback unavailable");
+        return -1;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env == NULL) {
+        if (ips_json_out) *ips_json_out = strdup("failed to acquire JNIEnv");
+        return -1;
+    }
+    if ((*env)->PushLocalFrame(env, 32) < 0) {
+        if (ips_json_out) *ips_json_out = strdup("JNI local frame exhausted");
+        return -1;
+    }
+    jstring jhost = utf8_to_jstring(env, host);
+    jobjectArray arr = jhost ? (jobjectArray)(*env)->CallObjectMethod(env, ctx->dns, ctx->mid_dns_resolve, jhost) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        if (ips_json_out) *ips_json_out = extract_java_exception(env);
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    if (arr == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        if (ips_json_out) *ips_json_out = strdup("[]");
+        return 0;
+    }
+    jsize count = (*env)->GetArrayLength(env, arr);
+    size_t cap = 256;
+    size_t len = 0;
+    char *json = (char *)malloc(cap);
+    if (json == NULL) {
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    json[len++] = '[';
+    for (jsize i = 0; i < count; i++) {
+        jstring item = (jstring)(*env)->GetObjectArrayElement(env, arr, i);
+        if (item == NULL) continue;
+        const char *utf = (*env)->GetStringUTFChars(env, item, NULL);
+        if (utf != NULL) {
+            if (len > 1) {
+                if (ensure_json_cap(&json, &cap, len + 4) != 0) {
+                    (*env)->ReleaseStringUTFChars(env, item, utf);
+                    (*env)->DeleteLocalRef(env, item);
+                    free(json);
+                    (*env)->PopLocalFrame(env, NULL);
+                    return -1;
+                }
+                json[len++] = ',';
+            }
+            if (ensure_json_cap(&json, &cap, len + 4) != 0) {
+                (*env)->ReleaseStringUTFChars(env, item, utf);
+                (*env)->DeleteLocalRef(env, item);
+                free(json);
+                (*env)->PopLocalFrame(env, NULL);
+                return -1;
+            }
+            json[len++] = '"';
+            if (append_json_escaped(&json, &cap, &len, utf) != 0) {
+                (*env)->ReleaseStringUTFChars(env, item, utf);
+                (*env)->DeleteLocalRef(env, item);
+                free(json);
+                (*env)->PopLocalFrame(env, NULL);
+                return -1;
+            }
+            if (ensure_json_cap(&json, &cap, len + 4) != 0) {
+                (*env)->ReleaseStringUTFChars(env, item, utf);
+                (*env)->DeleteLocalRef(env, item);
+                free(json);
+                (*env)->PopLocalFrame(env, NULL);
+                return -1;
+            }
+            json[len++] = '"';
+            (*env)->ReleaseStringUTFChars(env, item, utf);
+        }
+        (*env)->DeleteLocalRef(env, item);
+    }
+    if (ensure_json_cap(&json, &cap, len + 2) != 0) {
+        free(json);
+        (*env)->PopLocalFrame(env, NULL);
+        return -1;
+    }
+    json[len++] = ']';
+    json[len] = '\0';
+    (*env)->PopLocalFrame(env, NULL);
+    if (ips_json_out) *ips_json_out = json;
+    return 0;
+}
+
+static int jni_webrtc_socket_bind(void *ctx_ptr, int fd) {
+    mdd_webrtc_jni_ctx_t *ctx = (mdd_webrtc_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL || ctx->network_handle <= 0) {
+        return 0;
+    }
+#if defined(__ANDROID__)
+    return android_setsocknetwork((net_handle_t)ctx->network_handle, fd);
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
+static void jni_webrtc_free_ctx(void *ctx_ptr, void *unused) {
+    (void)unused;
+    mdd_webrtc_jni_ctx_t *ctx = (mdd_webrtc_jni_ctx_t *)ctx_ptr;
+    if (ctx == NULL) {
+        return;
+    }
+    JNIEnv *env = acquire_jni_env();
+    if (env != NULL) {
+        if (ctx->audio) (*env)->DeleteGlobalRef(env, ctx->audio);
+        if (ctx->events) (*env)->DeleteGlobalRef(env, ctx->events);
+        if (ctx->dns) (*env)->DeleteGlobalRef(env, ctx->dns);
+        if (ctx->downlink_buf) (*env)->DeleteGlobalRef(env, ctx->downlink_buf);
+    }
+    pthread_mutex_destroy(&ctx->audio_buf_mu);
+    free(ctx);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcCreate(
+        JNIEnv *env, jclass clazz,
+        jobject audio, jobject events, jobject dns, jlong networkHandle, jbyteArray cfgUtf8) {
+    (void)clazz;
+    mdd_webrtc_jni_ctx_t *ctx = (mdd_webrtc_jni_ctx_t *)calloc(1, sizeof(mdd_webrtc_jni_ctx_t));
+    if (ctx == NULL) {
+        return -1;
+    }
+    if (pthread_mutex_init(&ctx->audio_buf_mu, NULL) != 0) {
+        free(ctx);
+        return -1;
+    }
+    ctx->network_handle = (int64_t)networkHandle;
+    if (audio != NULL) {
+        ctx->audio = (*env)->NewGlobalRef(env, audio);
+        jclass cls = (*env)->GetObjectClass(env, audio);
+        ctx->mid_audio_pcm = (*env)->GetMethodID(env, cls, "onDownlinkPcm", "([B)V");
+        (*env)->DeleteLocalRef(env, cls);
+        clear_pending_exception(env);
+    }
+    if (events != NULL) {
+        ctx->events = (*env)->NewGlobalRef(env, events);
+        jclass cls = (*env)->GetObjectClass(env, events);
+        ctx->mid_on_event = (*env)->GetMethodID(env, cls, "onEvent", "(Ljava/lang/String;)V");
+        (*env)->DeleteLocalRef(env, cls);
+        clear_pending_exception(env);
+    }
+    if (dns != NULL) {
+        ctx->dns = (*env)->NewGlobalRef(env, dns);
+        jclass cls = (*env)->GetObjectClass(env, dns);
+        ctx->mid_dns_resolve = (*env)->GetMethodID(env, cls, "resolveHost", "(Ljava/lang/String;)[Ljava/lang/String;");
+        (*env)->DeleteLocalRef(env, cls);
+        clear_pending_exception(env);
+    }
+    mdd_webrtc_callbacks_t cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.ctx = ctx;
+    cb.audio_downlink_pcm = ctx->audio ? jni_webrtc_audio_pcm : NULL;
+    cb.on_event = ctx->events ? jni_webrtc_on_event : NULL;
+    cb.dns_resolve = ctx->dns ? jni_webrtc_dns_resolve : NULL;
+    cb.socket_bind = ctx->network_handle > 0 ? jni_webrtc_socket_bind : NULL;
+    cb.free_ctx = jni_webrtc_free_ctx;
+
+    char *cfg_buf = NULL;
+    if (cfgUtf8 != NULL) {
+        jsize len = (*env)->GetArrayLength(env, cfgUtf8);
+        if (len >= 0) {
+            cfg_buf = (char *)malloc((size_t)len + 1);
+            if (cfg_buf != NULL) {
+                if (len > 0) {
+                    (*env)->GetByteArrayRegion(env, cfgUtf8, 0, len, (jbyte *)cfg_buf);
+                    if ((*env)->ExceptionCheck(env)) {
+                        (*env)->ExceptionClear(env);
+                        free(cfg_buf);
+                        cfg_buf = NULL;
+                    }
+                }
+                if (cfg_buf != NULL) cfg_buf[len] = '\0';
+            }
+        }
+    }
+    int64_t handle = mdd_webrtc_create(cb, cfg_buf != NULL ? cfg_buf : (char *)"{}");
+    free(cfg_buf);
+    return (jlong)handle;
+}
+
+JNIEXPORT void JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcDestroy(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    mdd_webrtc_destroy((int64_t)handle);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcCreateOffer(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_webrtc_create_offer((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcRestartIce(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_webrtc_restart_ice((int64_t)handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcAcceptOffer(JNIEnv *env, jclass clazz, jlong handle, jstring offerSdp) {
+    (void)clazz;
+    const char *c_sdp = offerSdp != NULL ? (*env)->GetStringUTFChars(env, offerSdp, NULL) : "";
+    char *res = mdd_webrtc_accept_offer((int64_t)handle, (char *)c_sdp);
+    if (offerSdp != NULL) (*env)->ReleaseStringUTFChars(env, offerSdp, c_sdp);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcAcceptAnswer(JNIEnv *env, jclass clazz, jlong handle, jstring answerSdp) {
+    (void)clazz;
+    const char *c_sdp = answerSdp != NULL ? (*env)->GetStringUTFChars(env, answerSdp, NULL) : "";
+    char *res = mdd_webrtc_accept_answer((int64_t)handle, (char *)c_sdp);
+    if (answerSdp != NULL) (*env)->ReleaseStringUTFChars(env, answerSdp, c_sdp);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcAddCandidate(JNIEnv *env, jclass clazz, jlong handle, jstring candJson) {
+    (void)clazz;
+    const char *c_cand = candJson != NULL ? (*env)->GetStringUTFChars(env, candJson, NULL) : "{}";
+    char *res = mdd_webrtc_add_candidate((int64_t)handle, (char *)c_cand);
+    if (candJson != NULL) (*env)->ReleaseStringUTFChars(env, candJson, c_cand);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcRunPreflight(JNIEnv *env, jclass clazz, jlong handle, jstring challenge, jint timeoutMs) {
+    (void)clazz;
+    const char *c_ch = challenge != NULL ? (*env)->GetStringUTFChars(env, challenge, NULL) : "";
+    char *res = mdd_webrtc_run_preflight((int64_t)handle, (char *)c_ch, (int)timeoutMs);
+    if (challenge != NULL) (*env)->ReleaseStringUTFChars(env, challenge, c_ch);
+    return take_go_string(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcPromoteLive(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    return take_go_string(env, mdd_webrtc_promote_live((int64_t)handle));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lovitus_mddagent_nativebridge_MddCoreBridge_nativeWebrtcPushUplinkPcm(JNIEnv *env, jclass clazz, jlong handle, jbyteArray pcm, jint length) {
+    (void)clazz;
+    if (pcm == NULL || length <= 0 || length > 65536) {
+        return -1;
+    }
+    jsize capacity = (*env)->GetArrayLength(env, pcm);
+    if (length > capacity) {
+        return -1;
+    }
+    uint8_t stack_buf[4096];
+    uint8_t *buf = stack_buf;
+    uint8_t *heap_buf = NULL;
+    if ((size_t)length > sizeof(stack_buf)) {
+        heap_buf = (uint8_t *)malloc((size_t)length);
+        if (heap_buf == NULL) {
+            return -1;
+        }
+        buf = heap_buf;
+    }
+    (*env)->GetByteArrayRegion(env, pcm, 0, (jsize)length, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        free(heap_buf);
+        return -1;
+    }
+    int rc = mdd_webrtc_push_uplink_pcm((int64_t)handle, buf, (int)length);
     free(heap_buf);
     return (jint)rc;
 }

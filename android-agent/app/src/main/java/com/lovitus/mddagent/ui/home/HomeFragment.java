@@ -145,7 +145,7 @@ public final class HomeFragment extends Fragment {
         boolean batteryOk = bridge.isIgnoringBatteryOptimizations();
         boolean showPermWarn = !PermissionReadiness.isInstrumentationTestProcess() && (!notifOk || !batteryOk);
         boolean readerFirst = loggedIn && hasReaderActivity();
-        return "ready:" + loggedIn + ":" + (bridge.service() != null)
+        return "ready:" + loggedIn + ":" + bridge.isMemberRole() + ":" + (bridge.service() != null)
             + ":" + readerFirst + ":" + showPermWarn + ":" + notifOk + ":" + batteryOk;
     }
 
@@ -412,6 +412,15 @@ public final class HomeFragment extends Fragment {
         msgBtn.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_MESSAGES));
         ThemeTokens.addWeighted(lineActions, msgBtn, 8);
         commCard.addView(lineActions);
+
+        if (bridge.isLoggedIn()) {
+            MaterialButton usageBtn = ThemeTokens.outlinedButton(c, getString(R.string.my_usage_btn));
+            usageBtn.setId(R.id.my_usage_btn);
+            usageBtn.setOnClickListener(v -> bridge.openMyUsageDialog());
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, -2);
+            ulp.bottomMargin = ThemeTokens.dp(c, 6);
+            commCard.addView(usageBtn, ulp);
+        }
 
         homeActivity = ThemeTokens.text(c, "", 12f);
         homeActivity.setId(R.id.home_activity_state);
@@ -703,7 +712,7 @@ public final class HomeFragment extends Fragment {
                     glp.setMarginStart(ThemeTokens.dp(c, 8));
                     bottom.addView(grantBtn, glp);
                 }
-            } else if (isLocal || isRemote) {
+            } else if ((isLocal && !bridge.isMemberRole()) || isRemote) {
                 UsbReaderArbiter.OwnerMode target = isLocal
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
                 MaterialButton toggle = ThemeTokens.chip(c, 0,
@@ -841,7 +850,9 @@ public final class HomeFragment extends Fragment {
         if (name.isEmpty()) name = line.optString("id");
         String num = line.optString("number").trim();
         String card = line.optString("card_id").trim();
+        String hostedBadge = UiLabels.hostedBadgeLabel(c, line);
         StringBuilder subtitle = new StringBuilder();
+        if (!hostedBadge.isEmpty()) subtitle.append(hostedBadge).append(" · ");
         subtitle.append(num.isEmpty() ? getString(R.string.number_unavailable) : num);
         if (!card.isEmpty()) subtitle.append(" · ").append(UiLabels.middleIccid(card));
         if ("migrated".equals(line.optString("presence_state").trim())) {
@@ -852,10 +863,11 @@ public final class HomeFragment extends Fragment {
         }
         chip.bind(name, subtitle.toString(), badgeText, tone);
         final String displayName = name;
-        if (offlineRemovable && !card.isEmpty()) {
+        boolean hostOnly = UiLabels.isHostOnlyLine(line);
+        if (offlineRemovable && !hostOnly && !bridge.isMemberRole() && !card.isEmpty()) {
             chip.setOnClickListener(v -> bridge.confirmRemoveRemoteCard(card, displayName));
         } else {
-            chip.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_CALLS));
+            chip.setOnClickListener(v -> bridge.openTab(hostOnly ? AppBridge.TAB_MESSAGES : AppBridge.TAB_CALLS));
         }
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
         clp.bottomMargin = ThemeTokens.dp(c, 6);
@@ -918,7 +930,13 @@ public final class HomeFragment extends Fragment {
         h = fnvMixString(h, line.optString("name"));
         h = fnvMixString(h, line.optString("number"));
         h = fnvMixString(h, line.optString("card_id"));
+        h = fnvMixString(h, line.optString("execution_mode"));
+        h = fnvMixString(h, line.optString("management"));
+        h = fnvMixString(h, line.optString("host_label"));
+        h = fnvMixString(h, line.optString("host_agent_id"));
         h = fnvMixString(h, line.optString("presence_state"));
+        h = fnvMixString(h, line.optString("blocking_reason"));
+        h = fnvMixLong(h, line.optBoolean("sms_ready") ? 1L : 0L);
         h = fnvMixString(h, line.optString("previous_agent_id"));
         h = fnvMixLong(h, UiLabels.routeState(line, "vowifi", false, online));
         h = fnvMixLong(h, UiLabels.routeState(line, "cellular", false, online));
