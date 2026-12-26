@@ -41,16 +41,24 @@ final class NativeAudio implements AutoCloseable {
 
     private WebSocket socket;
     private String session, path, ticket, resumeTicket = "", challenge = "";
-    private long connectionEpoch, epoch, recoverUntil, lastInbound;
+    private long connectionEpoch, epoch, mediaEpoch, recoverUntil, lastInbound;
     volatile boolean closed, started, active, muted;
     private ScheduledFuture<?> evidence, reconnect;
     volatile int closedReason = R.string.audio_off;
 
     NativeAudio(Context context, GatewayApi api, ScheduledExecutorService timer, Events events) throws Exception {
+        this(context, api, timer, true, events);
+    }
+
+    NativeAudio(Context context, GatewayApi api, ScheduledExecutorService timer, boolean hardwareAudioEnabled, Events events) throws Exception {
         this.context = context;
         this.api = api;
         this.timer = timer;
         this.events = events;
+        if (!hardwareAudioEnabled) {
+            this.engine = null;
+            return;
+        }
         this.engine = new VoiceAudioEngine(context, true, 25, new VoiceAudioEngine.Callbacks() {
             @Override
             public void onUplinkFrame(byte[] pcm, int length, int sampleRate, boolean isMuted) {
@@ -108,7 +116,12 @@ final class NativeAudio implements AutoCloseable {
     }
 
     CompletableFuture<Void> prepare(JSONObject lease, String ticket) throws Exception {
-        session = lease.getString("session_id");
+        synchronized (this) {
+            mediaEpoch = 0;
+        }
+        session = lease.has("media_session_id")
+            ? lease.getString("media_session_id")
+            : lease.getString("session_id");
         path = lease.getString("ws_path");
         api.endpoint.path(path);
         this.ticket = ticket;
@@ -125,14 +138,14 @@ final class NativeAudio implements AutoCloseable {
     }
 
     boolean focusSuspended() {
-        return engine.isFocusSuspended();
+        return engine != null && engine.isFocusSuspended();
     }
 
     private synchronized void connect(boolean resume) {
         if (closed) return;
         long mine = ++epoch;
         started = false;
-        engine.clearDownlinkQueue();
+        if (engine != null) engine.clearDownlinkQueue();
         // Evidence belongs to a claimed connection, never to a queued handshake.
         challenge = "";
         lastInbound = SystemClock.elapsedRealtime();
@@ -163,7 +176,7 @@ final class NativeAudio implements AutoCloseable {
                     }
                     received.incrementAndGet();
                     if (measure(downlinkFrame, downlinkFrame.length, outputPeak)) receivedSignal.incrementAndGet();
-                    engine.enqueueDownlink(downlinkFrame);
+                    if (engine != null) engine.enqueueDownlink(downlinkFrame);
                 }
             }
 
@@ -183,13 +196,27 @@ final class NativeAudio implements AutoCloseable {
                             if (challenge.isEmpty() || resumeTicket.isEmpty() || connectionEpoch < 1) {
                                 throw new IOException();
                             }
+                            if (m.has("media_epoch")) {
+                                mediaEpoch = Math.max(mediaEpoch, m.optLong("media_epoch", mediaEpoch));
+                            }
                             evidence();
                         } else if (type.equals("browser.media.started")) {
-                            String purpose = resume || active ? "call" : "canary";
-                            if (!purpose.equals(m.getString("purpose"))) throw new IOException();
+                            String gotPurpose = m.getString("purpose");
+                            boolean readyOk = ready.isDone() && !ready.isCompletedExceptionally();
+                            boolean allowCallTransition = "call".equals(gotPurpose) && (resume || active || (started && readyOk));
+                            boolean allowCanary = "canary".equals(gotPurpose) && !resume && !active && !started;
+                            if (!allowCallTransition && !allowCanary) throw new IOException();
+                            long nextMediaEpoch = m.optLong("media_epoch", mediaEpoch);
+                            if (nextMediaEpoch > mediaEpoch) {
+                                mediaEpoch = nextMediaEpoch;
+                                if (engine != null) engine.clearDownlinkQueue();
+                            }
+                            boolean preMarkActiveCallTransition = !resume && !active && started && "call".equals(gotPurpose);
                             started = true;
                             if (resume) recoverUntil = 0;
-                            events.state(resume ? R.string.audio_reconnected : R.string.audio_checking);
+                            if (!preMarkActiveCallTransition && !(active && !resume && "call".equals(gotPurpose))) {
+                                events.state(resume ? R.string.audio_reconnected : R.string.audio_checking);
+                            }
                         } else if (type.equals("browser.media.ready")
                                 || (type.equals("browser.media.status") && m.optBoolean("ready"))) {
                             ready.complete(null);
@@ -239,7 +266,7 @@ final class NativeAudio implements AutoCloseable {
         socket = null;
         if (old != null) old.cancel();
         started = false;
-        engine.clearDownlinkQueue();
+        if (engine != null) engine.clearDownlinkQueue();
         if (active && !resumeTicket.isEmpty()) {
             long now = SystemClock.elapsedRealtime();
             if (recoverUntil == 0) recoverUntil = now + 8500;
@@ -284,21 +311,24 @@ final class NativeAudio implements AutoCloseable {
 
     void mute() {
         muted = !muted;
-        engine.setMuted(muted);
+        if (engine != null) engine.setMuted(muted);
         events.state(muted ? R.string.audio_muted : R.string.audio_unmuted);
     }
 
     boolean speakerEnabled() {
-        return engine.isSpeakerEnabled();
+        return engine != null && engine.isSpeakerEnabled();
     }
 
     void speaker() {
         boolean nextSpeaker = !speakerEnabled();
-        engine.setAudioRoute(nextSpeaker ? VoiceAudioEngine.AudioRoute.SPEAKER : VoiceAudioEngine.AudioRoute.EARPIECE);
+        if (engine != null) {
+            engine.setAudioRoute(nextSpeaker ? VoiceAudioEngine.AudioRoute.SPEAKER : VoiceAudioEngine.AudioRoute.EARPIECE);
+        }
         events.state(nextSpeaker ? R.string.audio_speaker : R.string.audio_earpiece);
     }
 
     void cycleAudioRoute() {
+        if (engine == null) return;
         engine.cycleAudioRoute();
         VoiceAudioEngine.AudioRoute r = engine.getAudioRoute();
         events.state(r == VoiceAudioEngine.AudioRoute.SPEAKER ? R.string.audio_speaker
@@ -313,10 +343,15 @@ final class NativeAudio implements AutoCloseable {
         }
     }
 
+    synchronized long mediaEpochForTest() {
+        return mediaEpoch;
+    }
+
     private synchronized void fail(int label) {
         if (closed) return;
         closedReason = label;
-        ready.completeExceptionally(new IOException(context.getString(label)));
+        String msg = context != null ? context.getString(label) : ("audio_error_" + label);
+        ready.completeExceptionally(new IOException(msg != null ? msg : ("audio_error_" + label)));
         close();
         deliverEnded(label);
     }
@@ -343,10 +378,10 @@ final class NativeAudio implements AutoCloseable {
 
     UiText description() {
         if (closed) return UiText.of(closedReason);
-        if (engine.isFocusSuspended()) return UiText.of(R.string.audio_focus_suspended);
+        if (engine != null && engine.isFocusSuspended()) return UiText.of(R.string.audio_focus_suspended);
         if (!started) return UiText.of(active ? R.string.audio_reconnecting : R.string.audio_checking);
         if (!active) return UiText.of(R.string.audio_checking);
-        VoiceAudioEngine.AudioRoute route = engine.getAudioRoute();
+        VoiceAudioEngine.AudioRoute route = engine == null ? VoiceAudioEngine.AudioRoute.EARPIECE : engine.getAudioRoute();
         int routeRes = route == VoiceAudioEngine.AudioRoute.SPEAKER ? R.string.audio_speaker
             : route == VoiceAudioEngine.AudioRoute.BLUETOOTH ? R.string.audio_route_bluetooth
             : (speakerEnabled() ? R.string.audio_speaker : R.string.audio_earpiece);
@@ -366,6 +401,6 @@ final class NativeAudio implements AutoCloseable {
         if (socket != null) socket.cancel();
         socket = null;
         ready.completeExceptionally(new IOException("Audio closed"));
-        engine.close();
+        if (engine != null) engine.close();
     }
 }

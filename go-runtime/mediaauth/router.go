@@ -41,6 +41,7 @@ type ProviderResolver interface {
 
 type LeaseRequest struct {
 	Subject            string
+	PrincipalID        string
 	LineID             string
 	CallID             string
 	ProviderGeneration string
@@ -49,6 +50,7 @@ type LeaseRequest struct {
 
 type Lease struct {
 	SessionID          string
+	PrincipalID        string
 	LineID             string
 	CallID             string
 	ProviderGeneration string
@@ -122,7 +124,7 @@ func (router *Router) Issue(request LeaseRequest) (Lease, error) {
 		if _, exists := router.leases[sessionID]; exists {
 			continue
 		}
-		lease := Lease{SessionID: sessionID, LineID: request.LineID, CallID: request.CallID,
+		lease := Lease{SessionID: sessionID, PrincipalID: strings.TrimSpace(request.PrincipalID), LineID: request.LineID, CallID: request.CallID,
 			ProviderGeneration: request.ProviderGeneration, ExpiresAt: request.ExpiresAt}
 		router.leases[sessionID] = leaseRecord{Lease: lease, subject: request.Subject}
 		return lease, nil
@@ -134,6 +136,43 @@ func (router *Router) Revoke(sessionID string) {
 	router.mu.Lock()
 	delete(router.leases, strings.TrimSpace(sessionID))
 	router.mu.Unlock()
+}
+
+// RevokeIfAuthorized revokes sessionID ONLY if owned by subject/principalID or
+// called by an owner. Returns (found, authorized).
+func (router *Router) RevokeIfAuthorized(sessionID, subject, principalID string, isOwner bool) (bool, bool) {
+	sessionID = strings.TrimSpace(sessionID)
+	router.mu.Lock()
+	defer router.mu.Unlock()
+	record, exists := router.leases[sessionID]
+	if !exists {
+		return false, true
+	}
+	if !isOwner && record.subject != subject && (principalID == "" || record.PrincipalID != principalID) {
+		return true, false
+	}
+	delete(router.leases, sessionID)
+	return true, true
+}
+
+// RevokePrincipal deletes all browser media leases owned by principalID,
+// optionally restricted to one lineID.
+func (router *Router) RevokePrincipal(principalID, lineID string) int {
+	principalID = strings.TrimSpace(principalID)
+	lineID = strings.TrimSpace(lineID)
+	if router == nil || principalID == "" {
+		return 0
+	}
+	router.mu.Lock()
+	defer router.mu.Unlock()
+	removed := 0
+	for id, record := range router.leases {
+		if (record.PrincipalID == principalID || record.subject == principalID) && (lineID == "" || record.LineID == lineID) {
+			delete(router.leases, id)
+			removed++
+		}
+	}
+	return removed
 }
 
 // ActiveLine reports whether a non-expired browser media lease currently
@@ -151,6 +190,26 @@ func (router *Router) ActiveLine(lineID string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// CallOwnerPrincipal returns the durable PrincipalID holding an active lease
+// on (lineID, callID), if any. Used to prevent cross-principal media hijacking.
+func (router *Router) CallOwnerPrincipal(lineID, callID string) (string, bool) {
+	lineID = strings.TrimSpace(lineID)
+	callID = strings.TrimSpace(callID)
+	if lineID == "" || callID == "" {
+		return "", false
+	}
+	now := router.now().UTC()
+	router.mu.Lock()
+	defer router.mu.Unlock()
+	router.purgeExpiredLocked(now)
+	for _, record := range router.leases {
+		if record.LineID == lineID && record.CallID == callID {
+			return record.PrincipalID, true
+		}
+	}
+	return "", false
 }
 
 func (router *Router) AuthorizeMedia(ctx context.Context, request *http.Request) (mediaproxy.Target, error) {

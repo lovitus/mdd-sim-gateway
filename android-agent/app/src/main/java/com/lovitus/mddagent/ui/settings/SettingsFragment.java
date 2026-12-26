@@ -23,6 +23,7 @@ import androidx.fragment.app.Fragment;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.materialswitch.MaterialSwitch;
+import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.databinding.FragmentSettingsBinding;
 import com.lovitus.mddagent.local.LocalVowifiController;
@@ -73,6 +74,12 @@ public final class SettingsFragment extends Fragment {
         if (bridge == null) return "";
         LocalVowifiController lv = bridge.localVowifi();
         String localCard = (lv == null || lv.state().simIdentity == null) ? "" : lv.state().simIdentity.iccid;
+        AgentService svc = bridge.service();
+        String hostedProblem = (svc != null && bridge.isPublishLocalLines() && getContext() != null)
+            ? svc.hostedLineStatusSummary(getContext()) : "";
+        com.lovitus.mddagent.local.PhoneLinkCompanionController plc = bridge.phoneLinkCompanion();
+        String plKey = plc == null ? "none"
+            : (plc.state().name() + ":" + plc.isSingleSimDedicatedVoiceEnabled() + ":" + plc.blockingReason());
         return (bridge.usbPreferences() != null) + "|"
             + (lv != null) + "|"
             + (bridge.localNotificationStore() != null) + "|"
@@ -80,6 +87,13 @@ public final class SettingsFragment extends Fragment {
             + bridge.isIgnoringBatteryOptimizations() + "|"
             + localCard + "|"
             + bridge.isLoggedIn() + "|"
+            + bridge.isMemberRole() + "|"
+            + bridge.hasAgentCredential() + "|"
+            + (svc != null && svc.available()) + "|"
+            + (svc != null && svc.isIntentSaving()) + "|"
+            + bridge.isPublishLocalLines() + "|"
+            + hostedProblem + "|"
+            + plKey + "|"
             + bridge.savedConfig().optString("server");
     }
 
@@ -122,7 +136,110 @@ public final class SettingsFragment extends Fragment {
         LinearLayout.LayoutParams gwLp = new LinearLayout.LayoutParams(-1, -2);
         gwLp.topMargin = ThemeTokens.dp(c, 8);
         connCard.addView(gwBtn, gwLp);
+
+        if (bridge.isLoggedIn()) {
+            MaterialButton usageBtn = ThemeTokens.outlinedButton(c, getString(R.string.my_usage_btn));
+            usageBtn.setId(R.id.my_usage_btn);
+            usageBtn.setOnClickListener(v -> bridge.openMyUsageDialog());
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, -2);
+            ulp.topMargin = ThemeTokens.dp(c, 8);
+            connCard.addView(usageBtn, ulp);
+        }
+
+        AgentService svc = bridge.service();
+        boolean memberRole = bridge.isMemberRole();
+        boolean hasAgentCred = !memberRole && bridge.hasAgentCredential();
+        boolean intentSaving = svc != null && svc.isIntentSaving();
+        boolean canTogglePublish = !memberRole && (hasAgentCred || (svc != null && svc.available())) && !intentSaving;
+        MaterialSwitch publishSwitch = new MaterialSwitch(c);
+        publishSwitch.setId(R.id.publish_local_lines_switch);
+        publishSwitch.setText(R.string.publish_local_lines_switch);
+        publishSwitch.setMinHeight(ThemeTokens.dp(c, 48));
+        publishSwitch.setChecked(hasAgentCred && bridge.isPublishLocalLines());
+        publishSwitch.setEnabled(canTogglePublish);
+        publishSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (bridge.isMemberRole()) return;
+            bridge.setPublishLocalLines(checked);
+        });
+        LinearLayout.LayoutParams pubLp = new LinearLayout.LayoutParams(-1, -2);
+        pubLp.topMargin = ThemeTokens.dp(c, 8);
+        connCard.addView(publishSwitch, pubLp);
+
+        String hostedProblem = (hasAgentCred && bridge.isPublishLocalLines() && svc != null)
+            ? svc.hostedLineStatusSummary(c) : "";
+        TextView pubHint = ThemeTokens.text(c, memberRole
+            ? getString(R.string.member_owner_only_readers_note)
+            : (!hostedProblem.isEmpty()
+                ? hostedProblem
+                : getString((hasAgentCred || (svc != null && svc.available()))
+                    ? R.string.publish_local_lines_hint : R.string.publish_local_lines_need_enroll)), 12f);
+        pubHint.setTextColor((memberRole || !hostedProblem.isEmpty()) ? ThemeTokens.warning(c) : ThemeTokens.textSecondary(c));
+        pubHint.setSingleLine(false);
+        connCard.addView(pubHint);
         content.addView(connCard);
+
+        // 1b. Optional PhoneLink Companion Card (Internal Android SIM Hosting — owner-only publishing)
+        com.lovitus.mddagent.local.PhoneLinkCompanionController plc = memberRole ? null : bridge.phoneLinkCompanion();
+        if (plc != null) {
+            LinearLayout plCard = ThemeTokens.surfaceCard(c);
+            plCard.addView(ThemeTokens.sectionTitle(c, R.string.phonelink_companion_section));
+            int statusRes;
+            switch (plc.state()) {
+                case INSTALLED_NOT_ACTIVATED: statusRes = R.string.phonelink_status_not_activated; break;
+                case ACTIVATED:
+                case TELEPHONY_PROBED: statusRes = R.string.phonelink_status_activated; break;
+                case SMS_READY: statusRes = R.string.phonelink_status_sms_ready; break;
+                case VOICE_READY: statusRes = R.string.phonelink_status_voice_ready; break;
+                case BINDER_DEAD: statusRes = R.string.phonelink_status_binder_dead; break;
+                case REBOOT_REQUIRED: statusRes = R.string.phonelink_status_reboot_required; break;
+                case NOT_INSTALLED:
+                default: statusRes = R.string.phonelink_status_not_installed; break;
+            }
+            TextView plStatusTv = ThemeTokens.text(c, getString(statusRes), 13.5f);
+            plStatusTv.setSingleLine(false);
+            plCard.addView(plStatusTv);
+
+            if (!plc.blockingReason().isEmpty()) {
+                TextView blockTv = ThemeTokens.text(c, plc.blockingReason(), 12f);
+                blockTv.setTextColor(ThemeTokens.warning(c));
+                blockTv.setSingleLine(false);
+                plCard.addView(blockTv);
+            }
+
+            LinearLayout plBtnRow = new LinearLayout(c);
+            plBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(-1, -2);
+            btnRowLp.topMargin = ThemeTokens.dp(c, 8);
+            MaterialButton copyAdbBtn = ThemeTokens.outlinedButton(c, getString(R.string.phonelink_copy_adb_action));
+            copyAdbBtn.setOnClickListener(v -> bridge.copyToClipboard("ADB", plc.adbActivationCommand()));
+            MaterialButton refreshPlBtn = ThemeTokens.tonalButton(c, getString(R.string.phonelink_refresh_action), 0);
+            refreshPlBtn.setOnClickListener(v -> bridge.ioExecutor().execute(plc::probeAndBind));
+            plBtnRow.addView(copyAdbBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            refLp.leftMargin = ThemeTokens.dp(c, 8);
+            plBtnRow.addView(refreshPlBtn, refLp);
+            plCard.addView(plBtnRow, btnRowLp);
+
+            boolean companionActivated = plc.state() == com.lovitus.mddagent.local.PhoneLinkCompanionController.State.ACTIVATED
+                || plc.state() == com.lovitus.mddagent.local.PhoneLinkCompanionController.State.TELEPHONY_PROBED
+                || plc.state() == com.lovitus.mddagent.local.PhoneLinkCompanionController.State.SMS_READY
+                || plc.state() == com.lovitus.mddagent.local.PhoneLinkCompanionController.State.VOICE_READY;
+            MaterialSwitch voiceOptIn = new MaterialSwitch(c);
+            voiceOptIn.setText(R.string.phonelink_dedicated_voice_switch);
+            voiceOptIn.setMinHeight(ThemeTokens.dp(c, 48));
+            voiceOptIn.setChecked(plc.isSingleSimDedicatedVoiceEnabled());
+            voiceOptIn.setEnabled(companionActivated);
+            voiceOptIn.setOnCheckedChangeListener((b, checked) -> bridge.setPhoneLinkDedicatedVoiceEnabled(checked));
+            LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(-1, -2);
+            vLp.topMargin = ThemeTokens.dp(c, 6);
+            plCard.addView(voiceOptIn, vLp);
+
+            TextView voiceHint = ThemeTokens.text(c, getString(R.string.phonelink_dedicated_voice_hint), 12f);
+            voiceHint.setTextColor(ThemeTokens.textSecondary(c));
+            voiceHint.setSingleLine(false);
+            plCard.addView(voiceHint);
+            content.addView(plCard);
+        }
 
         // 2. USB Auto-Connect Defaults Card
         UsbPreferences usbPrefs = bridge.usbPreferences();
@@ -138,7 +255,8 @@ public final class SettingsFragment extends Fragment {
 
             MaterialSwitch autoShare = new MaterialSwitch(c);
             autoShare.setText(R.string.usb_auto_share_online);
-            autoShare.setChecked(def.defaultAutoShareWhenOnline);
+            autoShare.setChecked(!memberRole && def.defaultAutoShareWhenOnline);
+            autoShare.setEnabled(!memberRole);
             usbCard.addView(autoShare);
 
             MaterialButtonToggleGroup prefMode = new MaterialButtonToggleGroup(c);
@@ -168,8 +286,13 @@ public final class SettingsFragment extends Fragment {
                 b.setTextColor(new ColorStateList(
                     new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
                     new int[]{ThemeTokens.tonalTealText(c), ThemeTokens.textSecondary(c)}));
+                if (memberRole && modes[i] == UsbPreferences.PreferredMode.REMOTE) {
+                    b.setEnabled(false);
+                }
                 prefMode.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
-                if (def.defaultPreferredMode == modes[i]) prefMode.check(btnIds[i]);
+                UsbPreferences.PreferredMode effectiveMode = (memberRole && def.defaultPreferredMode == UsbPreferences.PreferredMode.REMOTE)
+                    ? UsbPreferences.PreferredMode.LOCAL : def.defaultPreferredMode;
+                if (effectiveMode == modes[i]) prefMode.check(btnIds[i]);
             }
             LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
             plp.topMargin = ThemeTokens.dp(c, 6);

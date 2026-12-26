@@ -65,6 +65,9 @@ public final class ReadersFragment extends Fragment {
     private TextView readerSummary;
     private TextView readerUsbState;
     private MaterialButton sharingButton;
+    private MaterialSwitch publishLocalLinesSwitch;
+    private TextView publishLocalLinesHint;
+    private boolean updatingPublishSwitch;
     private LinearLayout ccidCardsBox;
     private LinearLayout omapiCardsBox;
 
@@ -203,6 +206,8 @@ public final class ReadersFragment extends Fragment {
         readerSummary = null;
         readerUsbState = null;
         sharingButton = null;
+        publishLocalLinesSwitch = null;
+        publishLocalLinesHint = null;
         ccidCardsBox = null;
         omapiCardsBox = null;
         ccidHolders.clear();
@@ -242,6 +247,7 @@ public final class ReadersFragment extends Fragment {
             readerSummary.setText(R.string.local_service_connecting);
             readerUsbState.setText(R.string.local_service_connecting);
             sharingButton.setEnabled(false);
+            if (publishLocalLinesSwitch != null) publishLocalLinesSwitch.setEnabled(false);
             return;
         }
 
@@ -284,8 +290,36 @@ public final class ReadersFragment extends Fragment {
             : getString(R.string.reader_count, attachedCount));
         readerUsbState.setTextColor(attachedCount == 0 ? ThemeTokens.neutral(c) : ThemeTokens.ok(c));
 
+        boolean memberRole = bridge.isMemberRole();
         sharingButton.setText(bridge.isSharing() ? getString(R.string.stop_sharing) : getString(R.string.share));
-        sharingButton.setEnabled(bridge.isLoggedIn() && bridge.isAvailable());
+        sharingButton.setEnabled(!memberRole && bridge.isLoggedIn() && bridge.isAvailable());
+
+        if (publishLocalLinesSwitch != null) {
+            boolean hasAgentCred = !memberRole && bridge.hasAgentCredential();
+            boolean intentSaving = svc.isIntentSaving();
+            boolean canTogglePublish = !memberRole && (hasAgentCred || svc.available()) && !intentSaving;
+            updatingPublishSwitch = true;
+            publishLocalLinesSwitch.setChecked(hasAgentCred && bridge.isPublishLocalLines());
+            publishLocalLinesSwitch.setEnabled(canTogglePublish);
+            updatingPublishSwitch = false;
+            if (publishLocalLinesHint != null) {
+                if (memberRole) {
+                    publishLocalLinesHint.setText(R.string.member_owner_only_readers_note);
+                    publishLocalLinesHint.setTextColor(ThemeTokens.warning(c));
+                } else {
+                    String problem = (hasAgentCred && bridge.isPublishLocalLines())
+                        ? svc.hostedLineStatusSummary(c) : "";
+                    if (!problem.isEmpty()) {
+                        publishLocalLinesHint.setText(problem);
+                        publishLocalLinesHint.setTextColor(ThemeTokens.warning(c));
+                    } else {
+                        publishLocalLinesHint.setText((hasAgentCred || svc.available())
+                            ? R.string.publish_local_lines_hint : R.string.publish_local_lines_need_enroll);
+                        publishLocalLinesHint.setTextColor(ThemeTokens.textSecondary(c));
+                    }
+                }
+            }
+        }
 
         LocalVowifiController lv = bridge.localVowifi();
         LocalProxyPoolStore.Snapshot poolSnap = (lv != null && lv.proxyPool() != null)
@@ -349,6 +383,24 @@ public final class ReadersFragment extends Fragment {
         esimShortcut.setOnClickListener(v -> bridge.openEsim());
         ThemeTokens.addWeighted(topBtns, esimShortcut, 8);
         statusCard.addView(topBtns);
+
+        publishLocalLinesSwitch = new MaterialSwitch(c);
+        publishLocalLinesSwitch.setId(R.id.publish_local_lines_switch);
+        publishLocalLinesSwitch.setText(R.string.publish_local_lines_switch);
+        publishLocalLinesSwitch.setMinHeight(ThemeTokens.dp(c, 48));
+        publishLocalLinesSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (updatingPublishSwitch) return;
+            bridge.setPublishLocalLines(checked);
+            refreshState();
+        });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
+        plp.topMargin = ThemeTokens.dp(c, 6);
+        statusCard.addView(publishLocalLinesSwitch, plp);
+
+        publishLocalLinesHint = ThemeTokens.text(c, getString(R.string.publish_local_lines_need_enroll), 12f);
+        publishLocalLinesHint.setTextColor(ThemeTokens.textSecondary(c));
+        publishLocalLinesHint.setSingleLine(false);
+        statusCard.addView(publishLocalLinesHint);
 
         LinearLayout tools = ThemeTokens.horizontalRow(c, 8, 0);
         MaterialButton refreshBtn = ThemeTokens.outlinedButton(c, getString(R.string.refresh));
@@ -716,6 +768,12 @@ public final class ReadersFragment extends Fragment {
                 if (!checked || holder.updatingMode) return;
                 UsbReaderArbiter.OwnerMode target = id == holder.remoteBtnId
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
+                if (target == UsbReaderArbiter.OwnerMode.REMOTE_SHARED && bridge.isMemberRole()) {
+                    bridge.showError(getString(R.string.error_owner_required));
+                    lastCcidStructuralSig = "";
+                    refreshState();
+                    return;
+                }
                 UsbReaderArbiter.ReaderSnapshot curSnap = bridge.arbiter() == null ? null : bridge.arbiter().snapshot(key);
                 if (curSnap != null && curSnap.ownerMode == target) return;
                 ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, target,
@@ -941,7 +999,7 @@ public final class ReadersFragment extends Fragment {
                 boolean enabled = snap != null && snap.attached;
                 holder.modeGroup.setEnabled(enabled);
                 holder.localBtn.setEnabled(enabled);
-                holder.remoteBtn.setEnabled(enabled);
+                holder.remoteBtn.setEnabled(enabled && !bridge.isMemberRole());
                 holder.updatingMode = false;
             }
 

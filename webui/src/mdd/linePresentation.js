@@ -1,3 +1,5 @@
+import { hostedLineLabel, isHostedLine, isPhoneLinkHostedLine } from '../goV1Adapter.js'
+
 export function compactReaderName(value) {
   return String(value || '').replace(/\bVirtual PCD\b/g, 'V PCD')
 }
@@ -35,15 +37,23 @@ export function buildRichLineOption(inst, {
   callCoordinator = null,
   translate = value => value,
 } = {}) {
-  const card = cards.find(c => c.present && (
+  const hosted = isHostedLine(inst)
+  const card = hosted ? null : cards.find(c => c.present && (
     String(c.matched) === String(inst.id) ||
     (c.iccid && inst.iccid && String(c.iccid) === String(inst.iccid))
   ))
-  const device = deviceForLine(inst, devices)
-  const agentId = device?.agent_id || card?.agent_id || ''
+  const device = hosted ? null : deviceForLine(inst, devices)
+  const agentId = hosted
+    ? String(inst.host_agent_id || inst.go_projection?.host_agent_id || inst.go_line?.host_agent_id || '').trim()
+    : (device?.agent_id || card?.agent_id || '')
   const agent = agents.find(a => String(a?.agent_id || a?.id || '') === String(agentId)) || null
-  const isOnline = !!card || device?.present === true
-  const iccid = String(inst.iccid || card?.iccid || device?.sim?.iccid || '').trim()
+  const hostedPresence = String(inst.presence_state || inst.go_projection?.presence_state || '').trim().toLowerCase()
+  const hostedBlocking = String(inst.blocking_reason || inst.go_projection?.blocking_reason || '').trim()
+  const hostedSmsReady = inst.sms_ready === true || inst.operations?.vowifi_sms?.ready === true
+  const isOnline = hosted
+    ? (hostedPresence === 'online' || hostedPresence === 'active' || (hostedPresence === '' && hostedSmsReady))
+    : (!!card || device?.present === true)
+  const iccid = String(inst.iccid || inst.card_id || card?.iccid || device?.sim?.iccid || '').trim()
   const euiccMeta = euiccActiveProfileMeta(card || device?.go_device?.reader, iccid)
 
   const configuredName = String(inst.name || '').trim()
@@ -62,25 +72,58 @@ export function buildRichLineOption(inst, {
   const countryCode = String(inst.proxy_country || device?.egress?.country || '').trim().toUpperCase()
   const carrierBadge = [carrierRaw, countryCode].filter(Boolean).join(' · ')
 
-  const vowifiOpReady = inst.operations?.vowifi_call?.ready === true || inst.operations?.vowifi_sms?.ready === true
+  const phoneLinkHosted = isPhoneLinkHostedLine(inst)
+  const vowifiOpReady = inst.operations?.vowifi_call?.ready === true || inst.operations?.vowifi_sms?.ready === true || (hosted && hostedSmsReady)
   const cellularOpReady = inst.operations?.cellular_call?.ready === true || inst.operations?.cellular_sms?.ready === true
   const routeParts = []
-  if (vowifiOpReady || inst.enabled) routeParts.push('VoWiFi')
-  if (cellularOpReady || device?.device_type === 'modem') routeParts.push('4G')
+  if (phoneLinkHosted) routeParts.push(translate('Cellular SIM'))
+  else if (vowifiOpReady || inst.enabled) routeParts.push('VoWiFi')
+  if (!hosted && (cellularOpReady || device?.device_type === 'modem')) routeParts.push('4G')
   const routeBadge = routeParts.join(' + ')
 
-  const endpoint = lineEndpointLabel(card, device, inst, translate)
-  const hostLabel = String(agent?.label || agent?.meta?.hostname || agentId || '').trim()
-  const hostBadge = hostLabel && endpoint !== translate('Device not reported')
-    ? `${endpoint} · ${hostLabel}`
-    : (hostLabel || (endpoint !== translate('Device not reported') ? endpoint : ''))
+  const endpoint = hosted ? '' : lineEndpointLabel(card, device, inst, translate)
+  const hostLabel = hosted
+    ? hostedLineLabel(inst, agents)
+    : String(agent?.label || agent?.meta?.hostname || agentId || '').trim()
+  const hostBadge = hosted
+    ? `Hosted · ${hostLabel}`
+    : (hostLabel && endpoint !== translate('Device not reported')
+      ? `${endpoint} · ${hostLabel}`
+      : (hostLabel || (endpoint !== translate('Device not reported') ? endpoint : '')))
 
   const summaryCode = String(inst.facts?.summary?.code || '').toLowerCase()
-  const stoppedIntentionally = inst.enabled === false || intentionalLineStop(inst.facts)
+  const stoppedIntentionally = !hosted && (inst.enabled === false || intentionalLineStop(inst.facts))
   let status = ''
   let statusTone = 'muted'
 
-  if (stoppedIntentionally) {
+  if (hosted) {
+    if (hostedPresence === 'conflict' || hostedBlocking.toLowerCase().includes('conflict') || summaryCode.includes('conflict')) {
+      status = translate('Conflict')
+      statusTone = 'conflict'
+    } else if (hostedPresence === 'offline' || hostedBlocking.toLowerCase() === 'host_offline') {
+      status = translate('Offline')
+      statusTone = 'offline'
+    } else if (service === 'call') {
+      if (inst.operations?.vowifi_call?.ready === true) {
+        status = phoneLinkHosted ? `Cellular ${translate('Ready')}` : `VoWiFi ${translate('Ready')}`
+        statusTone = 'ready'
+      } else {
+        status = translate(hostedBlocking || 'Unavailable')
+        statusTone = 'warning'
+      }
+    } else if (hostedSmsReady) {
+      status = service === 'sms'
+        ? (phoneLinkHosted ? `Cellular ${translate('Ready')}` : `VoWiFi ${translate('Ready')}`)
+        : translate('Ready')
+      statusTone = 'ready'
+    } else if (hostedBlocking) {
+      status = translate(hostedBlocking)
+      statusTone = 'warning'
+    } else {
+      status = translate('Unavailable')
+      statusTone = 'warning'
+    }
+  } else if (stoppedIntentionally) {
     status = translate('Disabled')
     statusTone = 'muted'
   } else if (summaryCode.includes('conflict') || summaryCode.includes('duplicate')) {
@@ -131,13 +174,17 @@ export function buildRichLineOption(inst, {
     }
   }
 
-  const badges = [carrierBadge, routeBadge, hostBadge].filter(Boolean)
-  const legacyDetail = service
-    ? lineServiceStatus(inst, service, translate)
-    : lineCompositeStatus(inst, devices, translate, {
-      includeBrowserVoice: showVoiceReadiness,
-      coordinatorLine: callCoordinator?.line?.(inst.id),
-    })
+  const badges = hosted
+    ? [hostBadge, carrierBadge, routeBadge].filter(Boolean)
+    : [carrierBadge, routeBadge, hostBadge].filter(Boolean)
+  const legacyDetail = hosted
+    ? `${hostBadge}${hostedBlocking ? ` · ${translate(hostedBlocking)}` : ''}`
+    : (service
+      ? lineServiceStatus(inst, service, translate)
+      : lineCompositeStatus(inst, devices, translate, {
+        includeBrowserVoice: showVoiceReadiness,
+        coordinatorLine: callCoordinator?.line?.(inst.id),
+      }))
 
   return {
     value: String(inst.id),
@@ -150,8 +197,10 @@ export function buildRichLineOption(inst, {
     badges,
     secondary: !badges.length ? legacyDetail : '',
     isOnline,
+    isHosted: hosted,
+    management: hosted ? 'host_only' : (inst.management || 'core_managed'),
     raw: inst,
-    label: `${title}${phone ? ` · ${phone}` : ''}${iccid ? ` · ${formatMiddleEllipsis(iccid)}` : ''} — ${status}`,
+    label: `${title}${phone ? ` · ${phone}` : ''}${iccid ? ` · ${formatMiddleEllipsis(iccid)}` : ''}${hosted ? ` · ${hostBadge}` : ''} — ${status}`,
     keywords: [
       inst.id,
       configuredName,
@@ -165,6 +214,11 @@ export function buildRichLineOption(inst, {
       countryCode,
       endpoint,
       hostLabel,
+      hostBadge,
+      hosted ? 'Hosted' : '',
+      hosted ? 'host_only' : '',
+      phoneLinkHosted ? 'phonelink_internal_sim' : '',
+      phoneLinkHosted ? 'Cellular SIM' : '',
       agentId,
       agent?.meta?.hostname,
     ].filter(Boolean),

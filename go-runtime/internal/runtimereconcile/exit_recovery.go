@@ -186,7 +186,7 @@ func (reconciler *Reconciler) observeExitRecovery(ctx context.Context, catalog l
 			break
 		}
 	}
-	latestCatalog, err := reconciler.catalog.Snapshot()
+	latestCatalog, err := reconciler.managedCatalogSnapshot()
 	if err != nil || latestCatalog.Revision != catalog.Revision {
 		return errors.New("catalog changed during recovery observation")
 	}

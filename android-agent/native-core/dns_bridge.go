@@ -17,8 +17,8 @@ import (
 // DnsResolveFunc resolves a hostname via Android's Java ConnectivityManager / Network.getAllByName.
 type DnsResolveFunc func(host string) ([]string, error)
 
-// DnsBridge bridges Android DNS resolution into Go's net.DefaultResolver and
-// explicit ResolveContext / HTTP transports because GOOS=android lacks /etc/resolv.conf.
+// DnsBridge bridges Android DNS resolution into per-Runtime explicit ResolveContext
+// and HTTP transports without mutating process-global net.DefaultResolver state.
 type DnsBridge struct {
 	mu              sync.RWMutex
 	closed          bool
@@ -26,13 +26,6 @@ type DnsBridge struct {
 	fallbackServers []string
 	inflight        sync.WaitGroup
 }
-
-var (
-	globalDnsMu         sync.RWMutex
-	globalDnsBridge     *DnsBridge
-	installedDnsBridges []*DnsBridge
-	installOnce         sync.Once
-)
 
 func NewDnsBridge(resolveFn DnsResolveFunc, servers []string) *DnsBridge {
 	b := &DnsBridge{resolveFn: resolveFn}
@@ -194,64 +187,6 @@ func (b *DnsBridge) fallbackResolver() *net.Resolver {
 			return nil, lastErr
 		},
 	}
-}
-
-// InstallGlobalDnsBridge hooks net.DefaultResolver for Android where /etc/resolv.conf is absent.
-func InstallGlobalDnsBridge(bridge *DnsBridge) {
-	globalDnsMu.Lock()
-	if bridge != nil {
-		filtered := installedDnsBridges[:0]
-		for _, item := range installedDnsBridges {
-			if item != nil && item != bridge {
-				filtered = append(filtered, item)
-			}
-		}
-		installedDnsBridges = append(filtered, bridge)
-	}
-	globalDnsBridge = bridge
-	globalDnsMu.Unlock()
-
-	installOnce.Do(func() {
-		net.DefaultResolver.PreferGo = true
-		net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-			globalDnsMu.RLock()
-			active := globalDnsBridge
-			globalDnsMu.RUnlock()
-			dialer := &net.Dialer{Timeout: 4 * time.Second}
-			if active != nil {
-				for _, server := range active.Servers() {
-					if conn, err := dialer.DialContext(ctx, network, server); err == nil {
-						return conn, nil
-					}
-				}
-			}
-			return dialer.DialContext(ctx, network, address)
-		}
-	})
-}
-
-// UninstallGlobalDnsBridge removes bridge from active tracking and restores the most recent
-// remaining installed bridge (or nil if none remain) when bridge was active.
-func UninstallGlobalDnsBridge(bridge *DnsBridge) {
-	if bridge == nil {
-		return
-	}
-	globalDnsMu.Lock()
-	filtered := installedDnsBridges[:0]
-	for _, item := range installedDnsBridges {
-		if item != nil && item != bridge {
-			filtered = append(filtered, item)
-		}
-	}
-	installedDnsBridges = filtered
-	if globalDnsBridge == bridge {
-		if len(installedDnsBridges) > 0 {
-			globalDnsBridge = installedDnsBridges[len(installedDnsBridges)-1]
-		} else {
-			globalDnsBridge = nil
-		}
-	}
-	globalDnsMu.Unlock()
 }
 
 func ipNetwork(network string) string {

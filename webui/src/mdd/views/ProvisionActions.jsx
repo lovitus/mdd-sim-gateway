@@ -1,6 +1,7 @@
 import { dialogs } from '../../dialogs.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { api } from '../api.js'
+import { isHostOnlyLine } from '../../goV1Adapter.js'
 import { candidateForDevice, claimedDraftForm, savedCatalogLine, modemProvisionIntent, lineForm } from '../lineAdapter.js'
 import { useI18n } from '../i18n.jsx'
 import {rememberProvision,recalledProvision,forgetProvision,provisionTerminal} from '../provisionRecovery.js'
@@ -66,8 +67,9 @@ export default function ProvisionActions({form,device,onSaved,refresh,operationL
   const savedReady = !!saved && /^\d{5,18}$/.test(saved.sim.imsi || '') && /^\d{3}$/.test(saved.sim.mcc || '') &&
     /^\d{2,3}$/.test(saved.sim.mnc || '') && /^\+?\d{3,32}$/.test(saved.sim.smsc || '') &&
     (device?.device_type === 'reader' || /^\d{15}$/.test(saved.sim.imei || ''))
+  const hostOnly = isHostOnlyLine(form) || isHostOnlyLine(form?.__catalog_line) || isHostOnlyLine(device)
   const run = async action => {
-    if (inFlight.current || busy) return
+    if (hostOnly || inFlight.current || busy) return
     inFlight.current = true; setBusy(true); setMessage('')
     const epoch = generation.current
     try { await action(epoch) }
@@ -156,6 +158,9 @@ export default function ProvisionActions({form,device,onSaved,refresh,operationL
     if(mounted.current && epoch===generation.current)onSaved(lineForm(result.line,result.revision))
     await refresh?.()
   })
+  if (hostOnly) {
+    return <section><p role="status" className="u-note">{t('This line is managed exclusively by its hosting Agent (host_only). Remote provisioning and catalog apply are disabled.')}</p></section>
+  }
   return <section>
     <div className="u-inline">
       {!form.__catalog_revision && <button className="btn btn-primary" disabled={busy || !candidate?.can_claim} onClick={claim}>{t('Create disabled draft')}</button>}

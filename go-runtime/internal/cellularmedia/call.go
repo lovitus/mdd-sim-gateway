@@ -7,7 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/adminauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/accesscontrol"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/usageledger"
 )
 
 func (service *Service) serveCall(response http.ResponseWriter, request *http.Request) {
@@ -18,9 +21,16 @@ func (service *Service) serveCall(response http.ResponseWriter, request *http.Re
 		return
 	}
 	if operation == "status" && request.Method == http.MethodGet {
-		if _, err := service.config.Auth.VerifyBrowserSession(request.Context(), request); err != nil {
+		_, pc, err := service.verifySessionPrincipal(request)
+		if err != nil {
 			writeJSON(response, http.StatusUnauthorized, map[string]string{"code": "login_required"})
 			return
+		}
+		if service.config.PolicyGate != nil {
+			if _, grantErr := service.config.PolicyGate.AuthorizeLineCapability(pc, lineID, accesscontrol.CapViewAvailability); grantErr != nil {
+				accesscontrol.WritePolicyError(response, grantErr)
+				return
+			}
 		}
 		service.writeCallStatus(response, lineID)
 		return
@@ -29,21 +39,21 @@ func (service *Service) serveCall(response http.ResponseWriter, request *http.Re
 		writeJSON(response, http.StatusNotFound, map[string]string{"code": "cellular_call_operation_not_found"})
 		return
 	}
-	subject, err := service.config.Auth.AuthorizeBrowserMutation(request)
+	subject, pc, err := service.authorizeMutationPrincipal(request)
 	if err != nil {
 		writeJSON(response, http.StatusForbidden, map[string]string{"code": "browser_authorization_failed"})
 		return
 	}
 	if operation == "start" {
-		service.startCall(response, request, lineID, subject)
+		service.startCall(response, request, lineID, subject, pc)
 		return
 	}
 	if operation == "answer" {
-		service.answerIncoming(response, request, lineID, subject)
+		service.answerIncoming(response, request, lineID, subject, pc)
 		return
 	}
 	if operation == "reject" {
-		service.rejectIncoming(response, request, lineID, subject)
+		service.rejectIncoming(response, request, lineID, subject, pc)
 		return
 	}
 	if operation == "dtmf" {
@@ -69,7 +79,13 @@ func validIncomingAction(input incomingActionRequest, requireSession bool) bool 
 		validID(input.SIMSessionGeneration) && input.NativeCallIndex > 0 && input.CallOccurrence > 0
 }
 
-func (service *Service) answerIncoming(response http.ResponseWriter, request *http.Request, lineID, subject string) {
+func (service *Service) answerIncoming(response http.ResponseWriter, request *http.Request, lineID, subject string, pc adminauth.PrincipalContext) {
+	if service.config.PolicyGate != nil {
+		if _, grantErr := service.config.PolicyGate.AuthorizeLineCapability(pc, lineID, accesscontrol.CapAnswerIncoming); grantErr != nil {
+			accesscontrol.WritePolicyError(response, grantErr)
+			return
+		}
+	}
 	var input incomingActionRequest
 	if decodeRequest(request.Body, &input) != nil || !validIncomingAction(input, true) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_cellular_incoming_answer"})
@@ -176,7 +192,13 @@ func (service *Service) answerIncoming(response http.ResponseWriter, request *ht
 		"detail": "the Agent may have answered the exact call and retained its paid-call safety lease"})
 }
 
-func (service *Service) rejectIncoming(response http.ResponseWriter, request *http.Request, lineID, subject string) {
+func (service *Service) rejectIncoming(response http.ResponseWriter, request *http.Request, lineID, subject string, pc adminauth.PrincipalContext) {
+	if service.config.PolicyGate != nil {
+		if _, grantErr := service.config.PolicyGate.AuthorizeLineCapability(pc, lineID, accesscontrol.CapAnswerIncoming); grantErr != nil {
+			accesscontrol.WritePolicyError(response, grantErr)
+			return
+		}
+	}
 	var input incomingActionRequest
 	if decodeRequest(request.Body, &input) != nil || !validIncomingAction(input, false) || input.SessionID != "" {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_cellular_incoming_reject"})
@@ -286,7 +308,7 @@ func (service *Service) sendDTMF(response http.ResponseWriter, request *http.Req
 	})
 }
 
-func (service *Service) startCall(response http.ResponseWriter, request *http.Request, lineID, subject string) {
+func (service *Service) startCall(response http.ResponseWriter, request *http.Request, lineID, subject string, pc adminauth.PrincipalContext) {
 	var input struct {
 		OperationID    string `json:"operation_id"`
 		SessionID      string `json:"session_id"`
@@ -294,7 +316,7 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 		ExpectedCardID string `json:"expected_card_id"`
 	}
 	if decodeRequest(request.Body, &input) != nil || !validID(input.OperationID) || !validID(input.SessionID) ||
-		!validTelephone(input.Callee) || !validCardID(input.ExpectedCardID) {
+		strings.TrimSpace(input.Callee) == "" || len(input.Callee) > 64 || !validCardID(input.ExpectedCardID) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_cellular_call_start"})
 		return
 	}
@@ -304,8 +326,31 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 		return
 	}
 	expectedCardID := strings.TrimSpace(input.ExpectedCardID)
+	var grantID string
+	if service.config.PolicyGate != nil {
+		adm, admErr := service.config.PolicyGate.AdmitPaidDispatch(
+			pc, usageledger.KindCall, lineID, expectedCardID,
+			strings.TrimSpace(input.OperationID), strings.TrimSpace(input.Callee),
+			"core_cellular", current.target.AgentID, current.target.ProcessGeneration, current.callID, 1,
+		)
+		if admErr != nil {
+			accesscontrol.WritePolicyError(response, admErr)
+			return
+		}
+		grantID = adm.Grant.ID
+	}
+	if !validTelephone(input.Callee) {
+		if service.config.PolicyGate != nil && service.config.PolicyGate.Ledger != nil {
+			_ = service.config.PolicyGate.Ledger.SettleCall(strings.TrimSpace(input.OperationID), current.callID, "core_wss", usageledger.StateRejected, "invalid_cellular_call_start", nil, nil, service.config.Now().UTC())
+		}
+		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_cellular_call_start"})
+		return
+	}
 	line, catalogErr := service.config.Catalog.Get(lineID)
 	if catalogErr != nil || line.CardID != expectedCardID || current.target.CardID != expectedCardID {
+		if service.config.PolicyGate != nil && service.config.PolicyGate.Ledger != nil {
+			_ = service.config.PolicyGate.Ledger.SettleCall(strings.TrimSpace(input.OperationID), current.callID, "core_wss", usageledger.StateRejected, "paid_action_card_mismatch", nil, nil, service.config.Now().UTC())
+		}
 		writeJSON(response, http.StatusConflict, map[string]string{
 			"code": "paid_action_card_mismatch", "detail": errPaidActionCardMismatch.Error(),
 		})
@@ -315,14 +360,27 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 	current.mu.Lock()
 	if current.phase != "ready" || !current.canaryReady || current.connection == nil || now.Sub(current.lastHeartbeat) >= heartbeatTimeout {
 		current.mu.Unlock()
+		if service.config.PolicyGate != nil && service.config.PolicyGate.Ledger != nil {
+			_ = service.config.PolicyGate.Ledger.SettleCall(strings.TrimSpace(input.OperationID), current.callID, "core_wss", usageledger.StateRejected, "cellular_media_not_ready", nil, nil, now)
+		}
 		writeJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "cellular_media_not_ready"})
 		return
 	}
 	current.phase = "starting"
 	current.lastFailure = ""
+	current.commitOperationID = strings.TrimSpace(input.OperationID)
+	current.durablePrincipalID = pc.PrincipalID
+	if grantID != "" {
+		current.grantID = grantID
+	}
 	current.mu.Unlock()
 	if service.config.Calls != nil {
 		_ = service.config.Calls.Start(lineID, "cellular", current.callID, "out", strings.TrimSpace(input.Callee), now)
+		if actorSetter, ok := service.config.Calls.(interface {
+			SetActor(lineID, transport, callID, actorPrincipalID, grantID string, at time.Time) error
+		}); ok && pc.PrincipalID != "" {
+			_ = actorSetter.SetActor(lineID, "cellular", current.callID, pc.PrincipalID, grantID, now)
+		}
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), 30*time.Second)
 	result, err := service.config.Agents.ExecuteModem(ctx, current.target.AgentID, current.target.ProcessGeneration,
@@ -346,8 +404,12 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 		}
 		current.nextRenew = service.config.Now().UTC().Add(renewEvery)
 		current.mu.Unlock()
-		if recordActive && service.config.Calls != nil {
-			_ = service.config.Calls.Active(lineID, "cellular", current.callID, service.config.Now().UTC())
+		if recordActive {
+			activeNow := service.config.Now().UTC()
+			if service.config.Calls != nil {
+				_ = service.config.Calls.Active(lineID, "cellular", current.callID, activeNow)
+			}
+			service.markCellularLedgerActive(current, activeNow)
 		}
 		writeJSON(response, http.StatusOK, map[string]any{
 			"code": "cellular_call_started", "session_id": current.id, "call_id": current.callID,
@@ -360,6 +422,7 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 		current.nextRenew = service.config.Now().UTC()
 		current.lastFailure = "cellular_call_start_uncertain"
 		current.mu.Unlock()
+		service.settleCellularLedger(current, usageledger.StateUncertain, "cellular_call_start_uncertain", nil)
 		writeJSON(response, http.StatusBadGateway, map[string]string{
 			"code": "cellular_call_start_uncertain", "detail": "the Agent may have started the call and retained its paid-call safety lease",
 		})
@@ -368,9 +431,11 @@ func (service *Service) startCall(response http.ResponseWriter, request *http.Re
 	current.phase = "ready"
 	current.lastFailure = err.Error()
 	current.mu.Unlock()
+	failAt := service.config.Now().UTC()
 	if service.config.Calls != nil {
-		_ = service.config.Calls.Finish(lineID, "cellular", current.callID, "failed", service.config.Now().UTC())
+		_ = service.config.Calls.Finish(lineID, "cellular", current.callID, "failed", failAt)
 	}
+	service.settleCellularLedger(current, usageledger.StateRejected, err.Error(), &failAt)
 	writeServiceError(response, err)
 }
 
@@ -438,6 +503,7 @@ func (service *Service) renew(current *session) {
 						persistErr = finishErr
 					}
 				}
+				service.settleCellularLedger(current, usageledger.StateCompleted, "", &now)
 				if incoming != nil && service.config.Incoming != nil {
 					if endErr := service.config.Incoming.MarkCellularEnded(incoming.eventID, now); endErr != nil {
 						needIncomingEnd = true
@@ -492,7 +558,9 @@ func (service *Service) renew(current *session) {
 					current.mu.Unlock()
 				}
 			} else if recordActive && service.config.Calls != nil {
-				_ = service.config.Calls.Active(current.lineID, "cellular", current.callID, service.config.Now().UTC())
+				activeAt := service.config.Now().UTC()
+				_ = service.config.Calls.Active(current.lineID, "cellular", current.callID, activeAt)
+				service.markCellularLedgerActive(current, activeAt)
 			}
 			return
 		}
@@ -541,11 +609,13 @@ func (service *Service) hangup(current *session, operationID, reason string) (bo
 		current.callState = "idle"
 		current.lastFailure = ""
 		current.mu.Unlock()
+		endAt := service.config.Now().UTC()
 		if service.config.Calls != nil {
-			_ = service.config.Calls.Finish(current.lineID, "cellular", current.callID, "ended", service.config.Now().UTC())
+			_ = service.config.Calls.Finish(current.lineID, "cellular", current.callID, "ended", endAt)
 		}
+		service.settleCellularLedger(current, usageledger.StateCompleted, "", &endAt)
 		if current.incoming != nil && service.config.Incoming != nil {
-			_ = service.config.Incoming.MarkCellularEnded(current.incoming.eventID, service.config.Now().UTC())
+			_ = service.config.Incoming.MarkCellularEnded(current.incoming.eventID, endAt)
 		}
 		service.remove(current)
 		service.stopMedia(current)

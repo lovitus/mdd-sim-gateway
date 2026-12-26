@@ -63,7 +63,7 @@ def compileTargets = { List targets, File outDir ->
             environment 'CGO_ENABLED', '1'
             environment 'CC', ccPath.absolutePath
             environment 'CGO_LDFLAGS', '-Wl,-soname,libmddmobile.so'
-            commandLine goExe, 'build', '-trimpath', '-buildmode=c-shared', '-ldflags', '-s -w', '-o', soFile.absolutePath, '.'
+            commandLine goExe, 'build', '-trimpath', '-buildmode=c-shared', '-ldflags', '-s -w -checklinkname=0', '-o', soFile.absolutePath, '.'
         }
     }
 }
@@ -77,6 +77,10 @@ def registerNativeBuildTask = { String taskName, String desc, List targets, File
         inputs.dir(file("${projectDir}/../../providers/vowifi-go/mobilevowifi"))
         inputs.dir(file("${projectDir}/../../providers/vowifi-go/internal"))
         inputs.dir(file("${projectDir}/../../go-runtime/third_party/euicc-go"))
+        inputs.dir(file("${projectDir}/../../go-runtime/telephony"))
+        inputs.dir(file("${projectDir}/../../go-runtime/callsafety"))
+        inputs.dir(file("${projectDir}/../../go-runtime/clientcore"))
+        inputs.dir(file("${projectDir}/../../go-runtime/webrtcendpoint"))
         outputs.dir(outDir)
         doLast {
             compileTargets(targets, outDir)

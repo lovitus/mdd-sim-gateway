@@ -1,6 +1,7 @@
 import { dialogs } from '../../dialogs.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { api } from '../api.js'
+import { isHostOnlyLine } from '../../goV1Adapter.js'
 import { simPINIdentity, pinProof, runtimeNetworkSelection } from '../lineAdapter.js'
 import ProvisionActions from './ProvisionActions.jsx'
 import ReaderSetupActions from './ReaderSetupActions.jsx'
@@ -344,9 +345,11 @@ function SimConfig({ instances, selected, refresh, cards, setSelected, targetDev
   const missing = targetDevice?.provisioning?.missing || []
   const missingLabels = { imsi: 'IMSI / PIN', imei: 'IMEI', smsc: t('SMS centre (SMSC)') }
   const imeiReady = !!binding.imei && !binding.loading && !binding.error
-  const existingLine = instances.some(line => String(line.id) === String(form.id))
+  const managedInstances = (instances || []).filter(line => !isHostOnlyLine(line))
+  const existingLine = managedInstances.some(line => String(line.id) === String(form.id))
+  const hostOnlySelected = isHostOnlyLine(managedSelected) || isHostOnlyLine(form) || isHostOnlyLine(form.__catalog_line) || isHostOnlyLine(targetDevice)
   const onSaved = value => {adoptedDraft.current=null;setForm({...emptyInstance(),...value});setCreating(value.provisioning_state==='draft');setSavedLineId(String(value.id));setSelected(String(value.id))}
-  const readerSetup = targetDevice?.device_type==='reader'
+  const readerSetup = targetDevice?.device_type==='reader' && !hostOnlySelected
   const changeEditorMode = mode => {
     if (mode === editorMode) return
     ++draftEpoch.current
@@ -371,7 +374,7 @@ function SimConfig({ instances, selected, refresh, cards, setSelected, targetDev
           placeholder={t('Choose a saved line')}
           options={[
             { value: '', title: t('Choose a saved line'), statusTone: 'muted' },
-            ...instances.map(line => buildRichLineOption(line, { cards, devices, translate: t })),
+            ...managedInstances.map(line => buildRichLineOption(line, { cards, devices, translate: t })),
           ]}
           onChange={value => {
             if (value === savedLineId) return
@@ -400,7 +403,10 @@ function SimConfig({ instances, selected, refresh, cards, setSelected, targetDev
           : t('Claim the SIM, save its configuration, then verify and provision the hardware.')}
         {!!missing.length && <div style={{ marginTop: 6 }}>{t('Missing information')}: {missing.map(key => missingLabels[key] || key).join('、')}</div>}
       </div>}
-      <fieldset disabled={saving || loadingConfiguration} style={{minWidth:0,border:0,padding:0}}>
+      {hostOnlySelected && <div role="status" className="u-note" style={{ marginBottom: 14 }}>
+        {t('This line is managed exclusively by its hosting Agent (host_only). Hardware, SIM, proxy, and lifecycle controls are disabled here.')}
+      </div>}
+      <fieldset disabled={saving || loadingConfiguration || hostOnlySelected} style={{minWidth:0,border:0,padding:0}}>
       <div className="mdd-sim-layout">
       {/* Card / PIN panel */}
       <div className="card" style={{ padding: 20 }}>
@@ -544,12 +550,12 @@ function SimConfig({ instances, selected, refresh, cards, setSelected, targetDev
           </label>
         </details>
 
-        {!readerSetup && <div style={{ display: 'flex', gap: 8, marginTop: 18 }}>
+        {!readerSetup && !hostOnlySelected && <div style={{ display: 'flex', gap: 8, marginTop: 18 }}>
           <button className="btn btn-primary" onClick={save} disabled={saving || deleting || detecting || pinBusy || (!form.__catalog_revision && !(creating && targetDevice?.present === true && targetDevice?.sim?.iccid && !targetDevice.stale && !targetDevice.observed_only))}>{t('Save')}</button>
         </div>}
-        {!readerSetup && <ProvisionActions form={form} device={targetDevice} refresh={refresh} operationLock={mutationBusy} blocked={saving || deleting || detecting || pinBusy}
+        {!readerSetup && !hostOnlySelected && <ProvisionActions form={form} device={targetDevice} refresh={refresh} operationLock={mutationBusy} blocked={saving || deleting || detecting || pinBusy}
           onSaved={onSaved} />}
-        {existingLine && <div className="u-line-delete" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {existingLine && !hostOnlySelected && <div className="u-line-delete" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <div>
               <h4 style={{ margin: 0 }}>{t('Move to Recycle Bin (Soft Delete)')}</h4>

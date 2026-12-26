@@ -16,6 +16,8 @@ final class RemoteCall {
     private ScheduledFuture<?> activeWatch;
     android.os.PowerManager.WakeLock wake;
     volatile NativeAudio audio;
+    volatile WebRtcCallerAudio webrtcAudio;
+    volatile String selectedTransportTier="";
     volatile UiText state=UiText.of(R.string.call_preparing);
     volatile UiText toneState=UiText.EMPTY;
     private final AtomicBoolean sendingTone=new AtomicBoolean();
@@ -23,7 +25,9 @@ final class RemoteCall {
     private volatile int mediaEndReason;
     private volatile int preparationStage=R.string.layer_card;
     volatile String session="",phase="PREPARING";
+    volatile String admissionId="",ownerLeaseId="";
     private volatile String releasedSession="";
+    private volatile String releasedAdmission="";
     volatile boolean submitted,ended;
     private volatile boolean admissionRejected,admissionAccepted;
     private volatile boolean endDispatched;
@@ -34,22 +38,71 @@ final class RemoteCall {
         service=s;api=a;plan=p;io=executor;origin=a.endpoint.origin;pin=a.endpoint.fingerprint;starting=true;
     }
     boolean ownsRecord(){return !invalidated&&service.ownsCall(this);}
-    boolean busy(){return starting||audio!=null&&!audio.closed;}
+    boolean hasLiveAudio(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&!rtc.isClosed())return true;
+        NativeAudio cur=audio;
+        return cur!=null&&!cur.closed;
+    }
+    boolean isAudioActive(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&!rtc.isClosed())return rtc.isActive();
+        NativeAudio cur=audio;
+        return cur!=null&&cur.active&&!cur.closed;
+    }
+    boolean isAudioMuted(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&!rtc.isClosed())return rtc.isMuted();
+        NativeAudio cur=audio;
+        return cur!=null&&!cur.closed&&cur.muted;
+    }
+    boolean isAudioSpeaker(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&!rtc.isClosed())return rtc.speakerEnabled();
+        NativeAudio cur=audio;
+        return cur!=null&&!cur.closed&&cur.speakerEnabled();
+    }
+    UiText audioDescription(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null)return rtc.description();
+        NativeAudio cur=audio;
+        return cur==null?UiText.of(R.string.audio_off):cur.description();
+    }
+    void toggleMute(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&!rtc.isClosed()){rtc.mute();return;}
+        NativeAudio cur=audio;
+        if(cur!=null&&!cur.closed)cur.mute();
+    }
+    void toggleSpeaker(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&!rtc.isClosed()){rtc.speaker();return;}
+        NativeAudio cur=audio;
+        if(cur!=null&&!cur.closed)cur.speaker();
+    }
+    void networkChanged(){
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null&&rtc.isActive()){rtc.requestIceRestart("network_changed");return;}
+        NativeAudio cur=audio;
+        if(cur!=null)cur.networkChanged();
+    }
+    private void closeAllAudio(){
+        NativeAudio cur=audio;
+        if(cur!=null)cur.close();
+        WebRtcCallerAudio rtc=webrtcAudio;
+        if(rtc!=null)rtc.close();
+    }
+    boolean busy(){return starting||hasLiveAudio();}
     void invalidate(){
         invalidated=true;ended=true;
         synchronized(this){
             if(reconcileTimer!=null){reconcileTimer.cancel(false);reconcileTimer=null;}
             if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}
         }
-        api.cancel(this);NativeAudio current=audio;if(current!=null)current.close();service.microphoneFinished(this);
+        api.cancel(this);closeAllAudio();service.microphoneFinished(this);
     }
-    private void requireOwner(){if(!ownsRecord())throw new IllegalStateException("Call owner was replaced");}
-    void start(){io.execute(()->{try{
-        if(ended){finishPreparation();return;}
-        JSONObject fresh=api.exactLine(plan.line,plan.card);if(plan.incoming==null)GatewayApi.requireReady(fresh,plan.mode+"_call");
-        requireOwner();if(ended){finishPreparation();return;}
-        preparationStage=R.string.layer_media;
-        audio=new NativeAudio(service,api,service.loop,new NativeAudio.Events(){
+    private NativeAudio createNativeAudio()throws Exception{
+        return new NativeAudio(service,api,service.loop,service.callerHardwareAudioEnabled(),new NativeAudio.Events(){
             public void state(int label){if(!ended&&ownsRecord())service.changed();}
             public void ended(int reason){
                 if(!ownsRecord())return;
@@ -66,6 +119,130 @@ final class RemoteCall {
                 service.callAudioEnded(RemoteCall.this);
             }
         });
+    }
+    static boolean allowsCoreWssFallback(JSONObject admission){
+        if(admission==null)return false;
+        if(admission.optBoolean("peer_encryption_required",false))return false;
+        JSONArray allowed=admission.optJSONArray("allowed_transports");
+        if(allowed==null||allowed.length()==0)return true;
+        for(int i=0;i<allowed.length();i++){
+            if("core_wss".equals(allowed.optString(i).trim()))return true;
+        }
+        return false;
+    }
+    private void requireOwner(){if(!ownsRecord())throw new IllegalStateException("Call owner was replaced");}
+    void start(){io.execute(()->{try{
+        if(ended){finishPreparation();return;}
+        JSONObject fresh=api.exactLine(plan.line,plan.card,service.snapshotLine(plan.line));if(plan.incoming==null)GatewayApi.requireReady(fresh,plan.mode+"_call");
+        if(plan.incoming==null&&!UiLabels.canDialOutbound(fresh)){
+            throw new GatewayApi.Failure(403,Json.obj("code","grant_revoked","layer","authorization","dispatch_state","not_dispatched","dispatched",false,"line_id",plan.line,"capability","dial_outbound"));
+        }
+        if(plan.incoming!=null&&!UiLabels.canAnswerIncoming(fresh)){
+            throw new GatewayApi.Failure(403,Json.obj("code","grant_revoked","layer","authorization","dispatch_state","not_dispatched","dispatched",false,"line_id",plan.line,"capability","answer_incoming"));
+        }
+        String requiredMediaPolicy=UiLabels.lineMediaPrivacyPolicy(fresh,api.isMember());
+        if(UiLabels.MEDIA_PRIVACY_RELAY_ONLY.equalsIgnoreCase(plan.mediaPrivacyPolicy)){
+            requiredMediaPolicy=UiLabels.MEDIA_PRIVACY_RELAY_ONLY;
+        }
+        requireOwner();if(ended){finishPreparation();return;}
+        preparationStage=R.string.layer_media;
+        if(plan.hosted){
+            JSONObject admission=api.json("POST",plan.admissionPath(),plan.admissionPrepareBody("android-"+service.processGeneration(),requiredMediaPolicy),this);
+            admissionId=admission.getString("admission_id");
+            session=admission.getString("media_session_id");
+            ownerLeaseId=admission.getString("owner_lease_id");
+            if(UiLabels.MEDIA_PRIVACY_RELAY_ONLY.equalsIgnoreCase(requiredMediaPolicy)){
+                admission.put("media_privacy_policy",UiLabels.MEDIA_PRIVACY_RELAY_ONLY);
+            }
+            if(ended){finishPreparation();return;}
+
+            String sigGrant=admission.optString("signaling_grant").trim();
+            String sigPath=admission.optString("signaling_ws_path").trim();
+            boolean useWebRtc=false;
+            if(!sigGrant.isEmpty()&&!sigPath.isEmpty()){
+                java.util.concurrent.atomic.AtomicReference<WebRtcCallerAudio> rtcRef=new java.util.concurrent.atomic.AtomicReference<>();
+                WebRtcCallerAudio rtc=new WebRtcCallerAudio(service,api,io,service.webRtcEngineClient(),
+                    service.callerHardwareAudioEnabled(),new WebRtcCallerAudio.Events(){
+                        public void state(int label){if(!ended&&ownsRecord())service.changed();}
+                        public void ended(int reason){
+                            if(!ownsRecord()||webrtcAudio!=rtcRef.get())return;
+                            if(admissionRejected){finishPreparationAsync();return;}
+                            synchronized(RemoteCall.this){
+                                if(!ended){
+                                    if(submitted)mediaEndReason=reason;
+                                    else preparationFailure=UiText.of(R.string.call_preflight_failed,UiText.of(R.string.layer_media),UiText.of(reason));
+                                }
+                                ended=true;
+                            }
+                            api.cancel(RemoteCall.this);
+                            state=submitted?UiText.of(R.string.call_reason,UiText.of(R.string.call_audio_stopped),UiText.of(reason)):preparationFailure;
+                            service.callAudioEnded(RemoteCall.this);
+                        }
+                    });
+                rtcRef.set(rtc);
+                webrtcAudio=rtc;
+                if(ended){rtc.close();finishPreparation();return;}
+                try{
+                    rtc.prepare(admission,10_000L).get(14,TimeUnit.SECONDS);
+                    useWebRtc=true;
+                    selectedTransportTier=rtc.selectedTier();
+                }catch(Exception rtcFail){
+                    webrtcAudio=null;
+                    rtc.disposeTransportOnly();
+                    if(ended||!ownsRecord()){finishPreparation();return;}
+                    if(!allowsCoreWssFallback(admission)){
+                        throw new java.io.IOException("peer_encryption_required: WebRTC preflight failed and Core WSS fallback is forbidden",rtcFail);
+                    }
+                    // Zero-redial fallback_wss preserving call_id, admissionId, and plan.operation!
+                    JSONObject fb=api.json("POST",plan.admissionActionsPath(admissionId),
+                        plan.admissionFallbackWssBody(ownerLeaseId,Json.id(),"webrtc_preflight_failed"),this);
+                    if(ended||!ownsRecord()){finishPreparation();return;}
+                    String fbSession=fb.optString("media_session_id").trim();
+                    if(!fbSession.isEmpty())session=fbSession;
+                    String fbTicket=fb.optString("initial_ticket").trim();
+                    if(fbTicket.isEmpty())throw new java.io.IOException("Fallback WSS initial ticket missing");
+                    audio=createNativeAudio();
+                    audio.prepare(fb,fbTicket).get(22,TimeUnit.SECONDS);
+                    selectedTransportTier="core_wss";
+                }
+            }else{
+                String initialTicket=admission.getString("initial_ticket");
+                if(initialTicket.isEmpty())throw new java.io.IOException("Hosted media initial ticket missing");
+                audio=createNativeAudio();
+                if(ended){audio.close();finishPreparation();return;}
+                audio.prepare(admission,initialTicket).get(22,TimeUnit.SECONDS);
+                selectedTransportTier="core_wss";
+            }
+
+            synchronized(this){
+                phase="START_MAY_HAVE_RUN";
+                boolean audioClosed=useWebRtc?(webrtcAudio==null||webrtcAudio.isClosed()):(audio==null||audio.closed);
+                if(!ownsRecord()||!CallRecovery.mayDispatch(phase,ended)||audioClosed){ended=true;finishPreparationAsync();return;}
+                submitted=true;
+            }
+            state=UiText.of(R.string.call_dispatching);service.changed();
+            JSONObject result=api.json("POST",plan.admissionCommitPath(admissionId),plan.admissionCommitBody(ownerLeaseId),this);
+            String commitState=result.optString("state");
+            if("uncertain".equals(commitState)){
+                state=UiText.of(R.string.call_result_unknown);
+                service.reconcileSoon(this);
+                return;
+            }
+            if(!"active".equals(commitState)||!admissionId.equals(result.optString("admission_id"))){
+                throw new java.io.IOException("Hosted call admission commit identity unavailable");
+            }
+            admissionAccepted=true;
+            boolean activate;synchronized(this){activate=ownsRecord()&&!ended&&!retired;if(activate){phase="ACTIVE";state=UiText.of(R.string.call_request_accepted);}}
+            if(activate){
+                if(useWebRtc&&webrtcAudio!=null)webrtcAudio.markActive();
+                else if(audio!=null)audio.markActive();
+                startHostedWatch();
+            }else if(ownsRecord()&&ended){
+                service.controlIO.execute(()->{if(!endDispatched&&!phase.equals("TERMINAL"))hangup();});
+            }
+            return;
+        }
+        audio=createNativeAudio();
         if(ended){audio.close();finishPreparation();return;}
         requireOwner();
         JSONObject lease=api.json("POST",plan.leases(),plan.lease(),this);session=lease.getString("session_id");
@@ -84,11 +261,12 @@ final class RemoteCall {
         }
         else if(ownsRecord()&&ended)service.controlIO.execute(()->{if(!endDispatched&&!phase.equals("TERMINAL"))hangup();});
     }catch(Exception e){
+        UiText detail=UiLabels.failureUiText(e);
         if(submitted&&CallRecovery.rejectedAdmission(plan,e)){
-            synchronized(this){admissionRejected=true;phase="REJECTED";preparationFailure=UiText.of(R.string.call_reason,UiText.of(R.string.call_not_admitted),safe(e));}
+            synchronized(this){admissionRejected=true;phase="REJECTED";preparationFailure=UiText.of(R.string.call_reason,UiText.of(R.string.call_not_admitted),detail);}
         }
-        synchronized(this){if(!submitted&&preparationFailure.empty()&&!ended){UiText reason=audio!=null&&audio.closedReason!=R.string.audio_off?audio.failureDescription():null;preparationFailure=UiText.of(R.string.call_preflight_failed,UiText.of(preparationStage),reason==null?safe(e):reason);}}
-        if(audio!=null)audio.close();service.microphoneFinished(this);
+        synchronized(this){if(!submitted&&preparationFailure.empty()&&!ended){UiText reason=audio!=null&&audio.closedReason!=R.string.audio_off?audio.failureDescription():null;preparationFailure=UiText.of(R.string.call_preflight_failed,UiText.of(preparationStage),reason==null?detail:reason);}}
+        closeAllAudio();service.microphoneFinished(this);
         if(!submitted||admissionRejected)finishPreparation();else if(ownsRecord()&&!ending.get()){state=UiText.of(R.string.call_result_unknown);service.reconcileSoon(this);}
     }finally{starting=false;service.changed();}});}
     private void startCellularWatch(){
@@ -97,6 +275,53 @@ final class RemoteCall {
             try{
                 activeWatch=service.loop.scheduleWithFixedDelay(this::watchCellularTick,3,3,TimeUnit.SECONDS);
             }catch(RejectedExecutionException ignored){}
+        }
+    }
+    private void startHostedWatch(){
+        synchronized(this){
+            if(invalidated||ended||retired||activeWatch!=null)return;
+            try{
+                activeWatch=service.loop.scheduleWithFixedDelay(this::watchHostedTick,3,3,TimeUnit.SECONDS);
+            }catch(RejectedExecutionException ignored){}
+        }
+    }
+    void watchHostedTick(){
+        if(!ownsRecord()||ended||retired||ending.get()||!admissionAccepted||!plan.hosted||admissionId.isEmpty())return;
+        if(!watching.compareAndSet(false,true))return;
+        try{
+            io.execute(()->{
+                try{pollHostedStatusOnce();}
+                finally{watching.set(false);}
+            });
+        }catch(RejectedExecutionException ignored){
+            watching.set(false);
+        }
+    }
+    void pollHostedStatusOnce(){
+        if(!ownsRecord()||ended||retired||ending.get()||!admissionAccepted||!plan.hosted||admissionId.isEmpty())return;
+        if(!authorized())return;
+        try{
+            JSONObject snap=api.json("GET",plan.admissionItemPath(admissionId),null);
+            if(!ownsRecord()||ended||retired||ending.get())return;
+            String rowState=snap.optString("state");
+            String rowPhase=snap.optString("call_phase");
+            if("ended".equals(rowState)||"failed".equals(rowState)||"expired".equals(rowState)
+                    ||"ended".equals(rowPhase)||"ended_reconciled".equals(rowPhase)){
+                cancelCellularWatch();
+                synchronized(this){ended=true;phase="TERMINAL";}
+                closeAllAudio();
+                service.microphoneFinished(this);
+                retire(UiText.of(R.string.call_remote_ended));
+            }
+        }catch(GatewayApi.Failure notFound){
+            if(notFound.status==404){
+                cancelCellularWatch();
+                synchronized(this){ended=true;phase="TERMINAL";}
+                closeAllAudio();
+                service.microphoneFinished(this);
+                retire(UiText.of(R.string.call_remote_ended));
+            }
+        }catch(Exception ignored){
         }
     }
     private void cancelCellularWatch(){
@@ -206,6 +431,36 @@ final class RemoteCall {
         if(admissionRejected){finishPreparation();return;}
         if(phase.equals("PREPARING")&&!submitted){finishPreparation();return;}
         if(phase.equals("TERMINAL")){retire(UiText.of(R.string.call_ended));return;}
+        if(plan.hosted){
+            if(admissionId.isEmpty()){state=UiText.of(R.string.call_no_evidence);return;}
+            JSONObject snap=api.json("GET",plan.admissionItemPath(admissionId),null);
+            if(!ownsRecord()){retry=false;return;}
+            if(admissionRejected){finishPreparation();return;}
+            String rowState=snap.optString("state");
+            String rowPhase=snap.optString("call_phase");
+            boolean observedHostedActive="active".equals(rowState)||"uncertain".equals(rowState)||"starting".equals(rowState);
+            boolean terminalHosted="ended".equals(rowState)||"failed".equals(rowState)||"expired".equals(rowState)
+                ||"ended".equals(rowPhase)||"ended_reconciled".equals(rowPhase);
+            state=UiText.of(R.string.call_remote_state,UiLabels.unconfirmedCallState(rowPhase.isEmpty()?rowState:rowPhase));
+            if(terminalHosted){
+                cancelCellularWatch();
+                closeAllAudio();
+                service.microphoneFinished(this);
+                phase="TERMINAL";
+                retire(UiText.of(!endDispatched?R.string.call_remote_ended:R.string.call_ended));
+                return;
+            }
+            if(!hasLiveAudio()&&!starting&&!observedHostedActive){
+                JSONObject history=api.json("GET","/v1/calls?line_id="+CallPlan.encode(plan.line)+"&transport=vowifi&limit=100",null);
+                if(!ownsRecord()){retry=false;return;}
+                if(hasEndedHistoryRecord(history)){
+                    cancelCellularWatch();
+                    phase="TERMINAL";
+                    retire(UiText.of(R.string.call_ended));
+                }
+            }
+            return;
+        }
         JSONObject status=api.json("GET",plan.mode.equals("cellular")?plan.prefix()+"status":"/v1/lines/"+CallPlan.encode(plan.line)+"/vowifi/status",null);
         if(!ownsRecord()){retry=false;return;}
         if(admissionRejected){finishPreparation();return;}
@@ -253,15 +508,15 @@ final class RemoteCall {
                 retire(UiText.of(cellularRemoteEndCheck&&!endDispatched?R.string.call_remote_ended:R.string.call_ended));
             }
         }
-    }catch(Exception e){if(admissionRejected){finishPreparation();}else{state=UiText.of(R.string.call_check_failed);if(e instanceof GatewayApi.Failure){int status=((GatewayApi.Failure)e).status;if(status==401||status==403){retry=false;state=UiText.of(R.string.call_login_required);}else if(status==404){retry=false;state=UiText.of(R.string.call_evidence_unavailable);}}}}
-        finally{checking.set(false);service.changed();synchronized(this){if(retry&&ownsRecord()&&!retired&&!phase.equals("TERMINAL")&&(audio==null||audio.closed)&&reconcileAttempts<6){try{reconcileTimer=service.loop.schedule(()->reconcile(false),Math.min(30,1L<<reconcileAttempts),TimeUnit.SECONDS);}catch(RejectedExecutionException ignored){}}}}});}
+    }catch(Exception e){if(admissionRejected){finishPreparation();}else{state=UiText.of(R.string.call_check_failed);if(e instanceof GatewayApi.Failure){GatewayApi.Failure gf=(GatewayApi.Failure)e;int status=gf.status;if(status==401){retry=false;state=UiText.of(R.string.call_login_required);}else if(status==403){retry=false;state=UiLabels.failureUiText(gf);}else if(status==404){retry=false;state=UiText.of(R.string.call_evidence_unavailable);}}}}
+        finally{checking.set(false);service.changed();synchronized(this){if(retry&&ownsRecord()&&!retired&&!phase.equals("TERMINAL")&&!hasLiveAudio()&&reconcileAttempts<6){try{reconcileTimer=service.loop.schedule(()->reconcile(false),Math.min(30,1L<<reconcileAttempts),TimeUnit.SECONDS);}catch(RejectedExecutionException ignored){}}}}});}
     void hangup(){
-        if(!service.ownsCall(this)){if(audio!=null)audio.close();service.microphoneFinished(this);return;}
+        if(!service.ownsCall(this)){closeAllAudio();service.microphoneFinished(this);return;}
         if(!authorized()){state=UiText.of(R.string.call_owner_changed);service.changed();return;}
         if(admissionRejected){service.controlIO.execute(this::finishPreparation);return;}
         if(!ending.compareAndSet(false,true))return;
         synchronized(this){ended=true;if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}}
-        api.cancel(this);if(audio!=null)audio.close();service.microphoneFinished(this);
+        api.cancel(this);closeAllAudio();service.microphoneFinished(this);
         service.controlIO.execute(()->{try{
             if(!service.ownsCall(this))return;
             if(admissionRejected){finishPreparation();return;}
@@ -269,9 +524,18 @@ final class RemoteCall {
             if(!submitted){state=UiText.of(R.string.call_cancel_preparing);return;}
             if(session.isEmpty()){state=UiText.of(R.string.call_missing_media);return;}
             // Incoming call IDs are shared by all ringing clients. Without our
-            // exact answer receipt, /end could terminate the winning client.
-            if(plan.mode.equals("vowifi")&&plan.incoming!=null&&!admissionAccepted){
+            // exact answer receipt, /end or hosted hangup could terminate the winning client.
+            if((plan.mode.equals("vowifi")||plan.hosted)&&plan.incoming!=null&&!admissionAccepted){
                 release();state=UiText.of(R.string.call_admission_unknown);return;
+            }
+            if(plan.hosted){
+                if(admissionId.isEmpty()||ownerLeaseId.isEmpty()){state=UiText.of(R.string.call_missing_media);return;}
+                endDispatched=true;
+                JSONObject result=api.json("POST",plan.admissionActionsPath(admissionId),plan.admissionHangupBody(ownerLeaseId));
+                if(!service.ownsCall(this))return;
+                if(CallRecovery.terminal(plan,session,result)){phase="TERMINAL";retire(UiText.of(R.string.call_remote_ended));}
+                else state=UiText.of(R.string.call_end_unconfirmed);
+                return;
             }
             endDispatched=true;
             JSONObject result=api.json("POST",plan.prefix()+(plan.mode.equals("cellular")?"hangup":"end"),plan.end(session));
@@ -283,7 +547,7 @@ final class RemoteCall {
     private void retire(UiText message){
         if(!ownsRecord())return;
         synchronized(this){if(retired||retiring)return;retiring=true;ended=true;if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}}
-        if(audio!=null)audio.close();service.microphoneFinished(this);
+        closeAllAudio();service.microphoneFinished(this);
         if(!release()&&!phase.equals("TERMINAL")){state=preparationFailure.empty()?UiText.of(R.string.call_prepare_cleanup_unknown):UiText.of(R.string.call_reason,UiText.of(R.string.call_prepare_cleanup_unknown),preparationFailure);retiring=false;service.changed();return;}
         synchronized(this){retired=true;retiring=false;phase="TERMINAL";if(reconcileTimer!=null){reconcileTimer.cancel(false);reconcileTimer=null;}if(activeWatch!=null){activeWatch.cancel(false);activeWatch=null;}}
         // A terminal history record confirms the end, not the absence of a media failure.
@@ -294,9 +558,25 @@ final class RemoteCall {
         }
         state=message;service.clearCall(this,message);
     }
-    boolean release(){String current=session;if(current.isEmpty()||current.equals(releasedSession))return true;try{api.json("DELETE",plan.leases(),Json.obj("session_id",current));releasedSession=current;return true;}catch(Exception e){return false;}}
+    boolean release(){
+        if(plan.hosted){
+            String curAdm=admissionId;
+            if(curAdm.isEmpty()||curAdm.equals(releasedAdmission)||admissionAccepted)return true;
+            try{
+                api.json("DELETE",plan.admissionItemPath(curAdm),null);
+                releasedAdmission=curAdm;
+                return true;
+            }catch(GatewayApi.Failure f){
+                if(f.status==404||f.status==409){releasedAdmission=curAdm;return true;}
+                return false;
+            }catch(Exception e){
+                return false;
+            }
+        }
+        String current=session;if(current.isEmpty()||current.equals(releasedSession))return true;try{api.json("DELETE",plan.leases(),Json.obj("session_id",current));releasedSession=current;return true;}catch(Exception e){return false;}
+    }
     static String safe(Exception e){Throwable c=e instanceof ExecutionException?e.getCause():e;String s=c==null?"Unavailable":c.getMessage();return s==null?"Unavailable":s.substring(0,Math.min(180,s.length()));}
-    boolean canSendTone(){NativeAudio current=audio;return ownsRecord()&&!ended&&phase.equals("ACTIVE")&&current!=null&&current.active&&!current.closed;}
+    boolean canSendTone(){return ownsRecord()&&!ended&&phase.equals("ACTIVE")&&isAudioActive();}
     boolean toneBusy(){return sendingTone.get();}
     void dtmf(String signal){
         if(sendingTone.get())return;
@@ -309,7 +589,15 @@ final class RemoteCall {
         try{io.execute(()->{
             try{
                 if(!canSendTone()){toneState=UiText.of(R.string.dtmf_unavailable);return;}
-                String operation=Json.id();JSONObject body=Json.obj("operation_id",operation,"signal",signal);
+                String operation=Json.id();
+                if(plan.hosted){
+                    if(admissionId.isEmpty()||ownerLeaseId.isEmpty()){toneState=UiText.of(R.string.dtmf_unavailable);return;}
+                    JSONObject result=api.json("POST",plan.admissionActionsPath(admissionId),plan.admissionDtmfBody(ownerLeaseId,operation,signal));
+                    boolean confirmed="dtmf_sent".equals(result.optString("code"))||"active".equals(result.optString("state"));
+                    toneState=confirmed?UiText.of(R.string.dtmf_accepted,signal):UiText.of(R.string.dtmf_unconfirmed);
+                    return;
+                }
+                JSONObject body=Json.obj("operation_id",operation,"signal",signal);
                 if(plan.mode.equals("cellular"))body.put("session_id",session);
                 else body.put("call_id",plan.id).put("duration_ms",160);
                 JSONObject result=api.json("POST",plan.prefix()+"dtmf",body);

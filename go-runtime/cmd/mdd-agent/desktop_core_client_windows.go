@@ -22,6 +22,7 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/hostedmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/pintls"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
@@ -32,11 +33,27 @@ import (
 // --- Core Snapshot & Device Projection DTOs ---
 
 type browserLineProjection struct {
-	LineID     string                         `json:"line_id"`
-	Facts      []state.FactView               `json:"facts"`
-	Operations map[string]state.Readiness     `json:"operations"`
-	Incoming   *vowifiipc.PendingIncomingCall `json:"incoming,omitempty"`
-	Active     *vowifiipc.ActiveCall          `json:"active,omitempty"`
+	LineID             string                         `json:"line_id"`
+	Name               string                         `json:"name,omitempty"`
+	CardID             string                         `json:"card_id,omitempty"`
+	Enabled            *bool                          `json:"enabled,omitempty"`
+	Facts              []state.FactView               `json:"facts"`
+	Operations         map[string]state.Readiness     `json:"operations"`
+	Incoming           *vowifiipc.PendingIncomingCall `json:"incoming,omitempty"`
+	Active             *vowifiipc.ActiveCall          `json:"active,omitempty"`
+	ExecutionMode      string                         `json:"execution_mode,omitempty"`
+	Management         string                         `json:"management,omitempty"`
+	ProviderKind       string                         `json:"provider_kind,omitempty"`
+	HostAgentID        string                         `json:"host_agent_id,omitempty"`
+	HostLabel          string                         `json:"host_label,omitempty"`
+	PresenceState      string                         `json:"presence_state,omitempty"`
+	SMSReady           *bool                          `json:"sms_ready,omitempty"`
+	BlockingReason     string                         `json:"blocking_reason,omitempty"`
+	ExecutionRevision  uint64                         `json:"execution_revision,omitempty"`
+	MSISDN             string                         `json:"msisdn,omitempty"`
+	GrantID            string                         `json:"grant_id,omitempty"`
+	Capabilities       *desktopLineCapabilities       `json:"capabilities,omitempty"`
+	MediaPrivacyPolicy string                         `json:"media_privacy_policy,omitempty"`
 }
 
 type coreDeviceLineProjection struct {
@@ -92,44 +109,35 @@ type coreDeviceProjection struct {
 }
 
 type browserSnapshot struct {
-	Type              string                           `json:"type"`
-	SchemaVersion     int                              `json:"schema_version"`
-	Sequence          uint64                           `json:"sequence"`
-	At                time.Time                        `json:"at"`
-	Lines             []browserLineProjection          `json:"lines"`
-	Agents            []agentlink.ConnectionStatus     `json:"agents"`
-	Messages          []providermessages.Record        `json:"messages,omitempty"`
+	Type                  string                           `json:"type"`
+	SchemaVersion         int                              `json:"schema_version"`
+	Sequence              uint64                           `json:"sequence"`
+	At                    time.Time                        `json:"at"`
+	Projection            string                           `json:"projection,omitempty"`
+	PrincipalID           string                           `json:"principal_id,omitempty"`
+	Role                  string                           `json:"role,omitempty"`
+	GrantRevision         uint64                           `json:"grant_revision,omitempty"`
+	Complete              *bool                            `json:"complete,omitempty"`
+	Lines                 []browserLineProjection          `json:"lines"`
+	HostedLines           []json.RawMessage                `json:"hosted_lines,omitempty"`
+	Agents                []agentlink.ConnectionStatus     `json:"agents"`
+	Messages              []providermessages.Record        `json:"messages,omitempty"`
 	Catalog               linecatalog.Snapshot             `json:"catalog"`
 	Devices               []coreDeviceProjection           `json:"devices,omitempty"`
 	ConfirmedRemovedCards []string                         `json:"confirmed_removed_cards,omitempty"`
 	CellularCalls         []cellularmedia.IncomingCallView `json:"cellular_calls,omitempty"`
-	CellularCallError string                           `json:"cellular_call_error,omitempty"`
+	HostedCalls           []hostedmedia.IncomingCallView   `json:"hosted_calls,omitempty"`
+	VoiceRoutes           []hostedVoiceRouteDescriptor     `json:"voice_routes,omitempty"`
+	CellularCallError     string                           `json:"cellular_call_error,omitempty"`
 }
 
 const coreHTTPFallbackTimeout = 45 * time.Second
 
-type coreAPIError struct {
-	Status              int
-	Code                string
-	Detail              string
-	PreDispatchRejected bool
-}
-
-func (e *coreAPIError) Error() string {
-	if e.Detail != "" && e.Code != "" {
-		return fmt.Sprintf("HTTP %d (%s): %s", e.Status, e.Code, e.Detail)
-	}
-	if e.Code != "" {
-		return fmt.Sprintf("HTTP %d (%s)", e.Status, e.Code)
-	}
-	if e.Detail != "" {
-		return fmt.Sprintf("HTTP %d: %s", e.Status, e.Detail)
-	}
-	return fmt.Sprintf("HTTP %d", e.Status)
-}
-
 func isAmbiguousCallStartError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if isDefinitiveNotDispatchedCoreError(err) {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -332,6 +340,10 @@ func (e *desktopCommsEngine) buildDPAPIRecordLocked() dpapiSessionRecord {
 		TLSPin:           e.tlsPin,
 		TrustedPins:      pinsCopy,
 		Username:         e.username,
+		AccountID:        e.accountID,
+		PrincipalID:      e.principalID,
+		Role:             e.role,
+		GrantRevision:    e.grantRevision,
 		Remember:         e.rememberSession,
 		OperatorOverride: e.operatorOverride,
 		StreamPaused:     e.streamPaused,
@@ -360,14 +372,17 @@ func (e *desktopCommsEngine) buildDPAPITrustRecordLocked() dpapiTrustRecord {
 }
 
 type commsSessionIdentity struct {
-	gen      uint64
-	origin   string
-	baseURL  string
-	username string
-	token    string
-	csrf     string
-	client   *http.Client
-	valid    bool
+	gen         uint64
+	origin      string
+	baseURL     string
+	username    string
+	accountID   string
+	principalID string
+	role        string
+	token       string
+	csrf        string
+	client      *http.Client
+	valid       bool
 }
 
 func (e *desktopCommsEngine) currentSessionIdentityLocked() commsSessionIdentity {
@@ -375,14 +390,17 @@ func (e *desktopCommsEngine) currentSessionIdentityLocked() commsSessionIdentity
 		return commsSessionIdentity{}
 	}
 	return commsSessionIdentity{
-		gen:      e.authSessionGen,
-		origin:   strings.ToLower(strings.TrimSpace(e.origin)),
-		baseURL:  e.baseURL,
-		username: e.username,
-		token:    e.sessionToken,
-		csrf:     e.csrfToken,
-		client:   e.httpClient,
-		valid:    true,
+		gen:         e.authSessionGen,
+		origin:      strings.ToLower(strings.TrimSpace(e.origin)),
+		baseURL:     e.baseURL,
+		username:    e.username,
+		accountID:   e.accountID,
+		principalID: e.principalID,
+		role:        e.role,
+		token:       e.sessionToken,
+		csrf:        e.csrfToken,
+		client:      e.httpClient,
+		valid:       true,
 	}
 }
 
@@ -582,6 +600,10 @@ func (e *desktopCommsEngine) RestoreSavedSession(ctx context.Context) error {
 	var out struct {
 		Authenticated bool   `json:"authenticated"`
 		Username      string `json:"username"`
+		AccountID     string `json:"account_id"`
+		PrincipalID   string `json:"principal_id"`
+		Role          string `json:"role"`
+		GrantRevision uint64 `json:"grant_revision"`
 		Token         string `json:"token"`
 		CSRF          string `json:"csrf"`
 	}
@@ -619,6 +641,16 @@ func (e *desktopCommsEngine) RestoreSavedSession(ctx context.Context) error {
 	if user == "" {
 		user = rec.Username
 	}
+	accountID := firstNonEmpty(out.AccountID, rec.AccountID, "default")
+	role := normalizeCorePrincipalRole(firstNonEmpty(out.Role, rec.Role), firstNonEmpty(out.PrincipalID, rec.PrincipalID), true)
+	principalID := firstNonEmpty(out.PrincipalID, rec.PrincipalID)
+	if principalID == "" && role == "owner" {
+		principalID = "owner"
+	}
+	grantRev := out.GrantRevision
+	if grantRev == 0 {
+		grantRev = rec.GrantRevision
+	}
 	e.mu.Lock()
 	if e.closed || e.authenticated || e.authOpGen != myOpGen || rCtx.Err() != nil {
 		e.mu.Unlock()
@@ -627,7 +659,7 @@ func (e *desktopCommsEngine) RestoreSavedSession(ctx context.Context) error {
 	e.rememberSession = true
 	e.persistWarning = ""
 	e.mu.Unlock()
-	e.activateSessionWithPauseGuarded(user, tok, csrf, rec.StreamPaused, &myOpGen)
+	e.activateSessionWithPrincipalGuarded(user, accountID, principalID, role, grantRev, tok, csrf, rec.StreamPaused, &myOpGen)
 	return nil
 }
 
@@ -744,12 +776,27 @@ func (e *desktopCommsEngine) Login(ctx context.Context, username, password strin
 	var out struct {
 		OK            bool   `json:"ok"`
 		Authenticated bool   `json:"authenticated"`
+		Username      string `json:"username"`
+		AccountID     string `json:"account_id"`
+		PrincipalID   string `json:"principal_id"`
+		Role          string `json:"role"`
+		GrantRevision uint64 `json:"grant_revision"`
 		Token         string `json:"token"`
 		CSRF          string `json:"csrf"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || !out.Authenticated || strings.TrimSpace(out.CSRF) == "" {
 		return errors.New("invalid login response from Core")
 	}
+	if strings.TrimSpace(out.Username) != "" {
+		username = strings.TrimSpace(out.Username)
+	}
+	accountID := firstNonEmpty(out.AccountID, "default")
+	role := normalizeCorePrincipalRole(out.Role, out.PrincipalID, true)
+	principalID := strings.TrimSpace(out.PrincipalID)
+	if principalID == "" && role == "owner" {
+		principalID = "owner"
+	}
+	grantRev := out.GrantRevision
 	sessionToken := strings.TrimSpace(out.Token)
 	for _, c := range resp.Cookies() {
 		if c.Name == "mdd_session" && strings.TrimSpace(c.Value) != "" {
@@ -772,6 +819,10 @@ func (e *desktopCommsEngine) Login(ctx context.Context, username, password strin
 	}
 	rec := e.buildDPAPIRecordLocked()
 	rec.Username = username
+	rec.AccountID = accountID
+	rec.PrincipalID = principalID
+	rec.Role = role
+	rec.GrantRevision = grantRev
 	rec.SessionToken = sessionToken
 	rec.CSRFToken = out.CSRF
 	rec.Remember = remember
@@ -848,7 +899,7 @@ func (e *desktopCommsEngine) Login(ctx context.Context, username, password strin
 	e.mu.Unlock()
 	e.dpapiMu.Unlock()
 
-	if !e.activateSessionWithPauseGuarded(username, sessionToken, out.CSRF, false, &myOpGen) {
+	if !e.activateSessionWithPrincipalGuarded(username, accountID, principalID, role, grantRev, sessionToken, out.CSRF, false, &myOpGen) {
 		if dpapi != nil && wroteSession {
 			e.rollbackOwnedSessionWrite(dpapi, myWriteSeq)
 		}
@@ -869,14 +920,18 @@ func (e *desktopCommsEngine) rollbackOwnedSessionWrite(dpapi *dpapiSessionStore,
 }
 
 func (e *desktopCommsEngine) activateSession(username, sessionToken, csrfToken string) {
-	e.activateSessionWithPauseGuarded(username, sessionToken, csrfToken, false, nil)
+	e.activateSessionWithPrincipalGuarded(username, "default", "owner", "owner", 0, sessionToken, csrfToken, false, nil)
 }
 
 func (e *desktopCommsEngine) activateSessionWithPause(username, sessionToken, csrfToken string, paused bool) {
-	e.activateSessionWithPauseGuarded(username, sessionToken, csrfToken, paused, nil)
+	e.activateSessionWithPrincipalGuarded(username, "default", "owner", "owner", 0, sessionToken, csrfToken, paused, nil)
 }
 
 func (e *desktopCommsEngine) activateSessionWithPauseGuarded(username, sessionToken, csrfToken string, paused bool, expectedOpGen *uint64) bool {
+	return e.activateSessionWithPrincipalGuarded(username, "default", "owner", "owner", 0, sessionToken, csrfToken, paused, expectedOpGen)
+}
+
+func (e *desktopCommsEngine) activateSessionWithPrincipalGuarded(username, accountID, principalID, role string, grantRev uint64, sessionToken, csrfToken string, paused bool, expectedOpGen *uint64) bool {
 	if !e.stopSessionWorkersIfOpGen(expectedOpGen) {
 		return false
 	}
@@ -887,7 +942,15 @@ func (e *desktopCommsEngine) activateSessionWithPauseGuarded(username, sessionTo
 		return false
 	}
 	var callToClose *activeCallSession
-	newIdentKey := strings.ToLower(strings.TrimSpace(e.origin)) + "|" + username
+	normRole := normalizeCorePrincipalRole(role, principalID, true)
+	normAccount := firstNonEmpty(accountID, "default")
+	normPrincipal := firstNonEmpty(principalID, func() string {
+		if normRole == "owner" {
+			return "owner"
+		}
+		return username
+	}())
+	newIdentKey := strings.ToLower(strings.TrimSpace(e.origin)) + "|" + normAccount + "|" + normPrincipal + "|" + username
 	if e.lastAuthIdentity != "" && e.lastAuthIdentity != newIdentKey {
 		if e.activeCall != nil && e.activeCall.Source != "local" {
 			callToClose = e.activeCall
@@ -904,6 +967,11 @@ func (e *desktopCommsEngine) activateSessionWithPauseGuarded(username, sessionTo
 	e.lastRefreshErr = ""
 	e.lastSnapshotID = 0
 	e.username = username
+	e.accountID = normAccount
+	e.principalID = normPrincipal
+	e.role = normRole
+	e.grantRevision = grantRev
+	e.projection = ""
 	e.sessionToken = sessionToken
 	e.csrfToken = csrfToken
 	e.authenticated = true
@@ -1236,6 +1304,11 @@ func (e *desktopCommsEngine) clearAuthStateGuarded(expectedSessionGen uint64, ex
 	e.sessionToken = ""
 	e.csrfToken = ""
 	e.username = ""
+	e.accountID = ""
+	e.principalID = ""
+	e.role = ""
+	e.grantRevision = 0
+	e.projection = ""
 	e.sessionExpired = expired
 	e.statusBanner = banner
 	e.lastSnapshotAt = time.Time{}
@@ -1286,9 +1359,13 @@ func (e *desktopCommsEngine) clearAuthStateGuarded(expectedSessionGen uint64, ex
 
 func (e *desktopCommsEngine) linesClearLocked() {
 	e.lineProjections = nil
+	e.hostedLineMeta = make(map[string]hostedLineMetadata)
+	e.coreMessageOrigins = make(map[string]string)
 	e.catalog = linecatalog.Snapshot{}
 	e.agents = nil
 	e.cellularCalls = nil
+	e.hostedCalls = nil
+	e.voiceRoutes = nil
 	e.vowifiStatuses = make(map[string]vowifiipc.Snapshot)
 	e.devices = nil
 	e.confirmedRemovedCards = nil
@@ -1384,26 +1461,5 @@ func (e *desktopCommsEngine) doCoreJSONForSession(ctx context.Context, ident com
 }
 
 func parseCoreError(status int, raw []byte) error {
-	var parsed struct {
-		Code   string `json:"code"`
-		Detail any    `json:"detail"`
-		Error  string `json:"error"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	detail := parsed.Error
-	switch d := parsed.Detail.(type) {
-	case string:
-		detail = d
-	case map[string]any:
-		if msg, ok := d["message"].(string); ok {
-			detail = msg
-		} else if code, ok := d["code"].(string); ok && parsed.Code == "" {
-			parsed.Code = code
-		}
-	}
-	return &coreAPIError{
-		Status: status,
-		Code:   parsed.Code,
-		Detail: detail,
-	}
+	return parseStructuredCoreAPIError(status, raw)
 }

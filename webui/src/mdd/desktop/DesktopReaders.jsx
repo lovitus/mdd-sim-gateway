@@ -348,6 +348,7 @@ export default function DesktopReaders({ state, bridge, notify, onNavigate, onOp
   const overrides = hw.vowifi_overrides || {}
 
   const [rescanning, setRescanning] = useState(false)
+  const [publishBusy, setPublishBusy] = useState(false)
   const [ovOpen, setOvOpen] = useState(false)
   const [ovCardID, setOvCardID] = useState('')
   const [ovEPDG, setOvEPDG] = useState('')
@@ -397,6 +398,18 @@ export default function DesktopReaders({ state, bridge, notify, onNavigate, onOp
       notify?.(err.message || '重新扫描失败', 'error')
     } finally {
       setRescanning(false)
+    }
+  }
+
+  async function togglePublishLocalLines(checked) {
+    setPublishBusy(true)
+    try {
+      await bridge.request('/hosted/publish-local-lines', { body: { enabled: Boolean(checked) } })
+      notify?.(checked ? '已开启“共享本机电话线路”：就绪的本机独占线路将作为 Hosted 线路同步到 Core（不改变读卡器独占模式）' : '已关闭“共享本机电话线路”')
+    } catch (err) {
+      notify?.(err.message || '切换本机电话线路共享失败', 'error')
+    } finally {
+      setPublishBusy(false)
     }
   }
 
@@ -474,6 +487,37 @@ export default function DesktopReaders({ state, bridge, notify, onNavigate, onOp
             <button type="button" className="btn btn-primary" disabled={rescanning} onClick={handleRescan}>
               {rescanning ? '扫描中…' : '重新扫描读卡器'}
             </button>
+          </div>
+        </div>
+
+        <div className="dt-local-config-box" style={{ marginTop: 12 }}>
+          <div className="dt-row-between">
+            <div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, cursor: 'pointer', color: 'var(--text)', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(hw.publish_local_lines)}
+                  disabled={publishBusy}
+                  onChange={e => togglePublishLocalLines(e.target.checked)}
+                />
+                共享本机电话线路到 Core (Share local telephone lines)
+              </label>
+              <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4 }}>
+                独立于单卡槽“共享给 Core”读卡器透传：仅将本机已就绪的独占 VoWiFi 线路以 host_only 方式发布到已配对 Core 供统一收发短信，不会改变读卡器独占模式，也不会将本机读卡器/代理/IMEI/eSIM 暴露给远端控制。
+              </div>
+            </div>
+            <div className="dt-row" style={{ gap: 6 }}>
+              {hw.publish_local_lines ? (
+                <span className={`dt-pill ${hw.can_publish_local_lines ? 'ok' : 'warn'}`}>
+                  {hw.can_publish_local_lines ? '已启用发布' : (hw.publish_blocked_reason || '等待服务配对/连接')}
+                </span>
+              ) : (
+                <span className="dt-pill">默认关闭</span>
+              )}
+              {hw.pending_inbound_outbox_count > 0 && (
+                <span className="dt-pill warn">待上送入站短信 {hw.pending_inbound_outbox_count}</span>
+              )}
+            </div>
           </div>
         </div>
 

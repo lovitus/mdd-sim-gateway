@@ -77,64 +77,70 @@ func (subscriptions Subscriptions) Enabled(event string) bool {
 }
 
 type WebhookConfig struct {
-	Enabled         bool              `json:"enabled"`
-	Events          Subscriptions     `json:"events"`
-	Format          string            `json:"format"`
-	Method          string            `json:"method"`
-	BodyMode        string            `json:"body_mode"`
-	URL             string            `json:"url,omitempty"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	PayloadTemplate string            `json:"payload_template,omitempty"`
-	TLSCertSHA256   string            `json:"tls_cert_sha256,omitempty"`
-	ConfiguredAt    time.Time         `json:"configured_at,omitempty"`
+	Enabled          bool              `json:"enabled"`
+	OwnerPrincipalID string            `json:"owner_principal_id,omitempty"`
+	Events           Subscriptions     `json:"events"`
+	Format           string            `json:"format"`
+	Method           string            `json:"method"`
+	BodyMode         string            `json:"body_mode"`
+	URL              string            `json:"url,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	PayloadTemplate  string            `json:"payload_template,omitempty"`
+	TLSCertSHA256    string            `json:"tls_cert_sha256,omitempty"`
+	ConfiguredAt     time.Time         `json:"configured_at,omitempty"`
 }
 
 type TelegramConfig struct {
-	Enabled        bool          `json:"enabled"`
-	Events         Subscriptions `json:"events"`
-	BotToken       string        `json:"bot_token,omitempty"`
-	ChatID         string        `json:"chat_id,omitempty"`
-	ProxyMode      string        `json:"proxy_mode"`
-	ProxyURL       string        `json:"proxy_url,omitempty"`
-	ProxyCountry   string        `json:"proxy_country,omitempty"`
-	ProxyProfileID string        `json:"proxy_profile_id,omitempty"`
-	ConfiguredAt   time.Time     `json:"configured_at,omitempty"`
+	Enabled          bool          `json:"enabled"`
+	OwnerPrincipalID string        `json:"owner_principal_id,omitempty"`
+	Events           Subscriptions `json:"events"`
+	BotToken         string        `json:"bot_token,omitempty"`
+	ChatID           string        `json:"chat_id,omitempty"`
+	ProxyMode        string        `json:"proxy_mode"`
+	ProxyURL         string        `json:"proxy_url,omitempty"`
+	ProxyCountry     string        `json:"proxy_country,omitempty"`
+	ProxyProfileID   string        `json:"proxy_profile_id,omitempty"`
+	ConfiguredAt     time.Time     `json:"configured_at,omitempty"`
 }
 
 type PushPlusConfig struct {
-	Enabled      bool          `json:"enabled"`
-	Events       Subscriptions `json:"events"`
-	Token        string        `json:"token,omitempty"`
-	Topic        string        `json:"topic,omitempty"`
-	Template     string        `json:"template"`
-	Channel      string        `json:"channel"`
-	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+	Enabled          bool          `json:"enabled"`
+	OwnerPrincipalID string        `json:"owner_principal_id,omitempty"`
+	Events           Subscriptions `json:"events"`
+	Token            string        `json:"token,omitempty"`
+	Topic            string        `json:"topic,omitempty"`
+	Template         string        `json:"template"`
+	Channel          string        `json:"channel"`
+	ConfiguredAt     time.Time     `json:"configured_at,omitempty"`
 }
 
 type FeishuConfig struct {
-	Enabled      bool          `json:"enabled"`
-	Events       Subscriptions `json:"events"`
-	URL          string        `json:"url,omitempty"`
-	Secret       string        `json:"secret,omitempty"`
-	LineIDs      []string      `json:"line_ids,omitempty"`
-	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+	Enabled          bool          `json:"enabled"`
+	OwnerPrincipalID string        `json:"owner_principal_id,omitempty"`
+	Events           Subscriptions `json:"events"`
+	URL              string        `json:"url,omitempty"`
+	Secret           string        `json:"secret,omitempty"`
+	LineIDs          []string      `json:"line_ids,omitempty"`
+	ConfiguredAt     time.Time     `json:"configured_at,omitempty"`
 }
 
 type WeComConfig struct {
-	Enabled      bool          `json:"enabled"`
-	Events       Subscriptions `json:"events"`
-	URL          string        `json:"url,omitempty"`
-	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+	Enabled          bool          `json:"enabled"`
+	OwnerPrincipalID string        `json:"owner_principal_id,omitempty"`
+	Events           Subscriptions `json:"events"`
+	URL              string        `json:"url,omitempty"`
+	ConfiguredAt     time.Time     `json:"configured_at,omitempty"`
 }
 
 type BarkConfig struct {
-	Enabled      bool          `json:"enabled"`
-	Events       Subscriptions `json:"events"`
-	URL          string        `json:"url,omitempty"`
-	Group        string        `json:"group,omitempty"`
-	Icon         string        `json:"icon,omitempty"`
-	Level        string        `json:"level,omitempty"`
-	ConfiguredAt time.Time     `json:"configured_at,omitempty"`
+	Enabled          bool          `json:"enabled"`
+	OwnerPrincipalID string        `json:"owner_principal_id,omitempty"`
+	Events           Subscriptions `json:"events"`
+	URL              string        `json:"url,omitempty"`
+	Group            string        `json:"group,omitempty"`
+	Icon             string        `json:"icon,omitempty"`
+	Level            string        `json:"level,omitempty"`
+	ConfiguredAt     time.Time     `json:"configured_at,omitempty"`
 }
 
 type EventTemplate struct {
@@ -209,6 +215,15 @@ func (config Config) Validate() error {
 	}
 	if err := config.Templates.validate(); err != nil {
 		return err
+	}
+	for _, ownerID := range []string{
+		config.Webhook.OwnerPrincipalID, config.Telegram.OwnerPrincipalID,
+		config.PushPlus.OwnerPrincipalID, config.Feishu.OwnerPrincipalID,
+		config.WeCom.OwnerPrincipalID, config.Bark.OwnerPrincipalID,
+	} {
+		if ownerID != "" && (len(ownerID) > 128 || hasControl(ownerID)) {
+			return errors.New("invalid notification channel owner_principal_id")
+		}
 	}
 	if config.Imported != nil {
 		if !hexSHA256.MatchString(config.Imported.SourceSHA256) || config.Imported.ImportedAt.IsZero() || len(config.Imported.Warnings) > 16 {
@@ -487,6 +502,27 @@ func (templates TemplateConfig) ForEvent(eventType string) *EventTemplate {
 		return templates.LineUnrecoverable
 	default:
 		return nil
+	}
+}
+
+// ChannelOwnerPrincipalID returns the optional durable PrincipalID owning a
+// channel ("" means global owner channel).
+func (config Config) ChannelOwnerPrincipalID(channel string) string {
+	switch channel {
+	case ChannelWebhook:
+		return strings.TrimSpace(config.Webhook.OwnerPrincipalID)
+	case ChannelTelegram:
+		return strings.TrimSpace(config.Telegram.OwnerPrincipalID)
+	case ChannelPushPlus:
+		return strings.TrimSpace(config.PushPlus.OwnerPrincipalID)
+	case ChannelFeishu:
+		return strings.TrimSpace(config.Feishu.OwnerPrincipalID)
+	case ChannelWeCom:
+		return strings.TrimSpace(config.WeCom.OwnerPrincipalID)
+	case ChannelBark:
+		return strings.TrimSpace(config.Bark.OwnerPrincipalID)
+	default:
+		return ""
 	}
 }
 

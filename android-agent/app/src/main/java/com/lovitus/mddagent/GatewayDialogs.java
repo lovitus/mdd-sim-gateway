@@ -43,6 +43,9 @@ final class GatewayDialogs {
         boolean isLoggedIn();
         boolean isOnline();
         boolean isAvailable();
+        default boolean isMemberRole() { return false; }
+        default String currentUsername() { return ""; }
+        default void openMyUsageDialog() {}
         JSONObject savedConfig();
         JSONArray linesArray();
         void populateLoginSection(LinearLayout container);
@@ -229,8 +232,10 @@ final class GatewayDialogs {
 
         if (hubModeBadge != null) {
             hubModeBadge.setBadge(
-                activity.getString(loggedIn ? R.string.mode_online_unified : R.string.mode_offline_local),
-                loggedIn ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.INFO
+                activity.getString(!loggedIn ? R.string.mode_offline_local
+                    : host.isMemberRole() ? R.string.role_member_badge : R.string.mode_online_unified),
+                !loggedIn ? StatusBadgeView.Tone.INFO
+                    : host.isMemberRole() ? StatusBadgeView.Tone.WARNING : StatusBadgeView.Tone.OK
             );
         }
 
@@ -303,11 +308,20 @@ final class GatewayDialogs {
         ThemeTokens.addWeighted(row1, webUiBtn, 8);
         gatewayHubBody.addView(row1);
 
-        MaterialButton removedBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.confirmed_removed_cards_btn));
-        removedBtn.setOnClickListener(v -> host.openConfirmedRemovedCardsDialog());
-        LinearLayout.LayoutParams rml = new LinearLayout.LayoutParams(-1, -2);
-        rml.bottomMargin = ThemeTokens.dp(activity, 8);
-        gatewayHubBody.addView(removedBtn, rml);
+        MaterialButton myUsageBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.my_usage_btn));
+        myUsageBtn.setId(R.id.my_usage_btn);
+        myUsageBtn.setOnClickListener(v -> host.openMyUsageDialog());
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(-1, -2);
+        uLp.bottomMargin = ThemeTokens.dp(activity, 8);
+        gatewayHubBody.addView(myUsageBtn, uLp);
+
+        if (!host.isMemberRole()) {
+            MaterialButton removedBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.confirmed_removed_cards_btn));
+            removedBtn.setOnClickListener(v -> host.openConfirmedRemovedCardsDialog());
+            LinearLayout.LayoutParams rml = new LinearLayout.LayoutParams(-1, -2);
+            rml.bottomMargin = ThemeTokens.dp(activity, 8);
+            gatewayHubBody.addView(removedBtn, rml);
+        }
 
         LinearLayout row2 = ThemeTokens.horizontalRow(activity, 0, 0);
         MaterialButton signInBtn = ThemeTokens.outlinedButton(activity, activity.getString(R.string.sign_in_again));
@@ -330,7 +344,10 @@ final class GatewayDialogs {
             String srv = cfg == null ? "" : cfg.optString("server");
             String tls = activity.getString(cfg == null || cfg.optString("pin").isEmpty()
                 ? R.string.tls_system : R.string.tls_pinned);
-            hubServerView.setText(srv.isEmpty() ? tls : (srv + " · " + tls));
+            String user = host.currentUsername();
+            String roleStr = activity.getString(host.isMemberRole() ? R.string.role_member_badge : R.string.role_owner_badge);
+            String prefix = user.isEmpty() ? roleStr : (user + " (" + roleStr + ")");
+            hubServerView.setText(srv.isEmpty() ? (prefix + " · " + tls) : (prefix + " · " + srv + " · " + tls));
         }
         if (hubAvailabilitySwitch != null) {
             hubUpdatingAvailability = true;
@@ -475,6 +492,104 @@ final class GatewayDialogs {
             .show();
     }
 
+    void openMyUsageDialog(AgentService service) {
+        if (service == null || !service.online()) {
+            host.showError(activity.getString(R.string.connect_first));
+            return;
+        }
+        closeHistory();
+        long epoch = service.accountEpoch();
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(ThemeTokens.dp(activity, 16), ThemeTokens.dp(activity, 10),
+            ThemeTokens.dp(activity, 16), ThemeTokens.dp(activity, 10));
+        TextView status = ThemeTokens.text(activity, activity.getString(R.string.my_usage_loading), 14f);
+        box.addView(status);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+            .setTitle(R.string.my_usage_title)
+            .setView(scroll)
+            .setNegativeButton(R.string.close, null)
+            .create();
+        activeHistoryDialog = dialog;
+        historyAccountEpoch = epoch;
+        dialog.show();
+
+        service.loadMyUsage(epoch, usage -> {
+            if (!dialog.isShowing() || host.service() != service || service.accountEpoch() != epoch) return;
+            box.removeAllViews();
+            JSONObject summary = Json.object(usage, "summary");
+            String window = summary.optString("window", "monthly");
+            String resetsAt = summary.optString("resets_at", "-");
+            TextView hdr = ThemeTokens.text(activity,
+                activity.getString(R.string.my_usage_window_header, window, resetsAt.isEmpty() ? "-" : resetsAt), 12.5f);
+            hdr.setTextColor(ThemeTokens.textSecondary(activity));
+            box.addView(hdr);
+
+            LinearLayout totalCard = ThemeTokens.surfaceCard(activity);
+            TextView callsTv = ThemeTokens.text(activity, activity.getString(R.string.my_usage_calls_row,
+                summary.optLong("call_minutes_used", 0L), summary.optLong("call_minutes_reserved", 0L)), 14f);
+            callsTv.setTypeface(null, Typeface.BOLD);
+            totalCard.addView(callsTv);
+            TextView smsTv = ThemeTokens.text(activity, activity.getString(R.string.my_usage_sms_row,
+                summary.optLong("sms_parts_used", 0L), summary.optLong("sms_parts_reserved", 0L)), 14f);
+            smsTv.setTypeface(null, Typeface.BOLD);
+            totalCard.addView(smsTv);
+            long uncertain = summary.optLong("uncertain_operations", 0L);
+            if (uncertain > 0L) {
+                TextView uncTv = ThemeTokens.text(activity, activity.getString(R.string.my_usage_uncertain_row, uncertain), 12.5f);
+                uncTv.setTextColor(ThemeTokens.warning(activity));
+                totalCard.addView(uncTv);
+            }
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+            tlp.topMargin = ThemeTokens.dp(activity, 8);
+            box.addView(totalCard, tlp);
+
+            JSONArray lineRows = Json.array(usage, "lines");
+            if (lineRows.length() > 0) {
+                TextView lHdr = ThemeTokens.sectionTitle(activity, R.string.my_usage_lines_section);
+                LinearLayout.LayoutParams lhlp = new LinearLayout.LayoutParams(-1, -2);
+                lhlp.topMargin = ThemeTokens.dp(activity, 10);
+                box.addView(lHdr, lhlp);
+                String unlim = activity.getString(R.string.my_usage_unlimited);
+                for (int i = 0; i < lineRows.length(); i++) {
+                    JSONObject row = lineRows.optJSONObject(i);
+                    if (row == null) continue;
+                    String lid = row.optString("line_id");
+                    JSONObject meta = service.messageLine(lid);
+                    String title = meta == null || meta.optString("name").isEmpty() ? lid : meta.optString("name");
+                    JSONObject quota = Json.object(row, "quota");
+                    JSONObject ls = Json.object(row, "summary");
+                    long maxCalls = quota.optLong("max_call_minutes", 0L);
+                    long maxSms = quota.optLong("max_sms_parts", 0L);
+                    LinearLayout rowCard = ThemeTokens.card(activity, ThemeTokens.bgElevated(activity),
+                        ThemeTokens.strokeCard(activity), 12, 10, 6);
+                    TextView nameTv = ThemeTokens.text(activity, title, 13.5f);
+                    nameTv.setTypeface(null, Typeface.BOLD);
+                    rowCard.addView(nameTv);
+                    TextView qTv = ThemeTokens.text(activity, activity.getString(R.string.my_usage_line_summary,
+                        ls.optLong("call_minutes_used", 0L), maxCalls > 0L ? String.valueOf(maxCalls) : unlim,
+                        ls.optLong("sms_parts_used", 0L), maxSms > 0L ? String.valueOf(maxSms) : unlim), 12.5f);
+                    qTv.setTextColor(ThemeTokens.textSecondary(activity));
+                    rowCard.addView(qTv);
+                    box.addView(rowCard);
+                }
+            } else if (summary.optLong("call_minutes_used", 0L) == 0L && summary.optLong("sms_parts_used", 0L) == 0L) {
+                TextView emptyTv = ThemeTokens.text(activity, activity.getString(R.string.my_usage_empty), 13f);
+                emptyTv.setTextColor(ThemeTokens.textSecondary(activity));
+                LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
+                elp.topMargin = ThemeTokens.dp(activity, 8);
+                box.addView(emptyTv, elp);
+            }
+        }, err -> {
+            if (dialog.isShowing()) {
+                status.setText(activity.getString(R.string.my_usage_failed, err == null ? "" : err));
+                status.setTextColor(ThemeTokens.error(activity));
+            }
+        });
+    }
+
     void openIncomingCallsDialog(AgentService service) {
         if (service == null) return;
         LinearLayout box = new LinearLayout(activity);
@@ -502,11 +617,16 @@ final class GatewayDialogs {
                 JSONArray items = Json.array(page, "lines");
                 for (int i = 0; i < items.length(); i++) {
                     JSONObject line = items.optJSONObject(i);
-                    if (line == null) continue;
-                    for (String field : new String[]{"incoming", "cellular_incoming"}) {
+                    if (line == null || !UiLabels.canReceiveIncomingRing(line)) continue;
+                    for (String field : new String[]{"incoming", "cellular_incoming", "hosted_incoming"}) {
                         JSONObject event = line.optJSONObject(field);
                         if (event != null) {
-                            rows.add(Json.obj("line", line, "mode", field.equals("incoming") ? "vowifi" : "cellular", "event", event));
+                            if ("hosted_incoming".equals(field)
+                                    && (!event.optBoolean("actionable") || event.optBoolean("answered_elsewhere", false))) {
+                                continue;
+                            }
+                            String mode = "cellular_incoming".equals(field) ? "cellular" : "vowifi";
+                            rows.add(Json.obj("line", line, "mode", mode, "event", event));
                             labels.add(UiLabels.line(activity, line) + " · " + event.optString("caller", event.optString("number")));
                         }
                     }
@@ -525,13 +645,18 @@ final class GatewayDialogs {
         list.setOnItemClickListener((p, v, index, id) -> {
             JSONObject row = rows.get(index), line = Json.object(row, "line"), event = Json.object(row, "event");
             String mode = row.optString("mode");
-            new AlertDialog.Builder(activity)
+            boolean canAnswer = UiLabels.canAnswerIncoming(line);
+            String msg = event.optString("caller", event.optString("number"));
+            if (!canAnswer) msg = msg + "\n\n" + activity.getString(R.string.ring_only_incoming_notice);
+            AlertDialog.Builder b = new AlertDialog.Builder(activity)
                 .setTitle(UiLabels.line(activity, line))
-                .setMessage(event.optString("caller", event.optString("number")))
-                .setPositiveButton(R.string.answer, (d, w) -> host.startRemoteCall(line, mode, "", event))
+                .setMessage(msg)
                 .setNeutralButton(R.string.reject, (d, w) -> host.rejectRemoteIncoming(line, mode, event))
-                .setNegativeButton(R.string.cancel, null)
-                .show();
+                .setNegativeButton(R.string.cancel, null);
+            if (canAnswer) {
+                b.setPositiveButton(R.string.answer, (d, w) -> host.startRemoteCall(line, mode, "", event));
+            }
+            b.show();
         });
         more.setOnClickListener(v -> load.run());
         dialog.show();
@@ -722,6 +847,19 @@ final class GatewayDialogs {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(ThemeTokens.dp(activity, 14), ThemeTokens.dp(activity, 8),
             ThemeTokens.dp(activity, 14), ThemeTokens.dp(activity, 8));
+        JSONObject threadLine = service.messageLine(lineId);
+        final boolean canReadReceivedSms = UiLabels.canReadReceivedSms(threadLine);
+        if (!canReadReceivedSms) {
+            TextView sendOnlyTv = ThemeTokens.text(activity, activity.getString(R.string.send_only_sms_banner), 12.5f);
+            sendOnlyTv.setTextColor(ThemeTokens.warning(activity));
+            sendOnlyTv.setBackground(ThemeTokens.rounded(activity, ThemeTokens.warningBg(activity),
+                ThemeTokens.warningStroke(activity), 10, 1));
+            sendOnlyTv.setPadding(ThemeTokens.dp(activity, 10), ThemeTokens.dp(activity, 6),
+                ThemeTokens.dp(activity, 10), ThemeTokens.dp(activity, 6));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+            slp.bottomMargin = ThemeTokens.dp(activity, 8);
+            box.addView(sendOnlyTv, slp);
+        }
         TextView st = ThemeTokens.text(activity, activity.getString(R.string.reading_history), 13.5f);
         box.addView(st);
         ListView list = new ListView(activity);
@@ -792,7 +930,9 @@ final class GatewayDialogs {
                 ArrayList<JSONObject> pageRows = new ArrayList<>();
                 for (int i = 0; i < items.length(); i++) {
                     JSONObject item = items.optJSONObject(i);
-                    if (item != null) pageRows.add(item);
+                    if (item == null) continue;
+                    if (!canReadReceivedSms && "received".equals(item.optString("kind"))) continue;
+                    pageRows.add(item);
                 }
                 retainedEvents.addAll(0, pageRows);
                 before[0] = page.optString("next_before");
@@ -827,7 +967,7 @@ final class GatewayDialogs {
             ArrayList<JSONObject> choices = new ArrayList<>();
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject row = rows.optJSONObject(i);
-                if (row != null) choices.add(row);
+                if (row != null && UiLabels.canSendSms(row)) choices.add(row);
             }
             if (choices.isEmpty()) {
                 host.showError(activity.getString(R.string.no_lines));

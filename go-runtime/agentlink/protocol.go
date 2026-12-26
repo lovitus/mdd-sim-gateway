@@ -72,6 +72,13 @@ const (
 	kindHealth                 = "health"
 	kindModemEvent             = "modem_event"
 	kindModemEventAck          = "modem_event_ack"
+	kindHostedLineReport       = "hosted_line_report"
+	kindHostedLineAck          = "hosted_line_ack"
+	kindTelephonyRequest       = "telephony_request"
+	kindTelephonyResponse      = "telephony_response"
+	kindTelephonyEvent         = "telephony_event"
+	kindTelephonyEventAck      = "telephony_event_ack"
+	kindMediaSignal            = "media_signal"
 )
 
 type envelope struct {
@@ -114,6 +121,13 @@ type envelope struct {
 	Health                *HealthReport              `json:"health,omitempty"`
 	ModemEvent            *ModemEvent                `json:"modem_event,omitempty"`
 	ModemEventAck         *ModemEventAck             `json:"modem_event_ack,omitempty"`
+	HostedLineReport      *HostedLineReport          `json:"hosted_line_report,omitempty"`
+	HostedLineAck         *HostedLineAck             `json:"hosted_line_ack,omitempty"`
+	TelephonyRequest      *TelephonyRequest          `json:"telephony_request,omitempty"`
+	TelephonyResult       *TelephonyResponse         `json:"telephony_response,omitempty"`
+	TelephonyEvent        *TelephonyEvent            `json:"telephony_event,omitempty"`
+	TelephonyEventAck     *TelephonyEventAck         `json:"telephony_event_ack,omitempty"`
+	MediaSignal           *MediaSignalMessage        `json:"media_signal,omitempty"`
 }
 
 type kindPayloadSpec struct {
@@ -305,6 +319,43 @@ var kindPayloadSpecs = map[string]kindPayloadSpec{
 		validate:       func(m envelope) error { return m.ModemEventAck.Validate() },
 		invalidMessage: "invalid modem event acknowledgement envelope",
 	},
+	kindHostedLineReport: {
+		present:        func(m envelope) bool { return m.HostedLineReport != nil },
+		validate:       func(m envelope) error { return m.HostedLineReport.Validate() },
+		invalidMessage: "invalid hosted line report envelope",
+	},
+	kindHostedLineAck: {
+		present:        func(m envelope) bool { return m.HostedLineAck != nil },
+		validate:       func(m envelope) error { return m.HostedLineAck.Validate() },
+		invalidMessage: "invalid hosted line acknowledgement envelope",
+	},
+	kindTelephonyRequest: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.TelephonyRequest != nil },
+		validate:         func(m envelope) error { return m.TelephonyRequest.Validate() },
+		invalidMessage:   "invalid telephony request envelope",
+	},
+	kindTelephonyResponse: {
+		requireRequestID: true,
+		present:          func(m envelope) bool { return m.TelephonyResult != nil },
+		validate:         func(m envelope) error { return m.TelephonyResult.Validate() },
+		invalidMessage:   "invalid telephony response envelope",
+	},
+	kindTelephonyEvent: {
+		present:        func(m envelope) bool { return m.TelephonyEvent != nil },
+		validate:       func(m envelope) error { return m.TelephonyEvent.Validate() },
+		invalidMessage: "invalid telephony event envelope",
+	},
+	kindTelephonyEventAck: {
+		present:        func(m envelope) bool { return m.TelephonyEventAck != nil },
+		validate:       func(m envelope) error { return m.TelephonyEventAck.Validate() },
+		invalidMessage: "invalid telephony event acknowledgement envelope",
+	},
+	kindMediaSignal: {
+		present:        func(m envelope) bool { return m.MediaSignal != nil },
+		validate:       func(m envelope) error { return m.MediaSignal.Validate() },
+		invalidMessage: "invalid media signal envelope",
+	},
 }
 
 func countPresentPayloads(message envelope) int {
@@ -346,6 +397,13 @@ func countPresentPayloads(message envelope) int {
 		message.Health != nil,
 		message.ModemEvent != nil,
 		message.ModemEventAck != nil,
+		message.HostedLineReport != nil,
+		message.HostedLineAck != nil,
+		message.TelephonyRequest != nil,
+		message.TelephonyResult != nil,
+		message.TelephonyEvent != nil,
+		message.TelephonyEventAck != nil,
+		message.MediaSignal != nil,
 	}
 	count := 0
 	for _, isSet := range present {
@@ -384,6 +442,9 @@ func writeEnvelope(ctx context.Context, socket *websocket.Conn, message envelope
 	payload, err := json.Marshal(message)
 	if err != nil {
 		return err
+	}
+	if len(payload) > maximumMessage {
+		return ErrMediaSignalTooLarge
 	}
 	return socket.Write(ctx, websocket.MessageText, payload)
 }

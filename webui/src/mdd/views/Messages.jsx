@@ -1,9 +1,18 @@
 import { dialogs } from '../../dialogs.js'
 import React, { useEffect, useState, useCallback, useRef } from 'react'
 import { api } from '../api.js'
+import { hostedLineLabel, isHostedLine } from '../../goV1Adapter.js'
 import { mergeMessagePages } from '../historyAdapter.js'
 import { canComposeSMS, isSMSSubmitKey } from '../smsAdapter.js'
-import { beginSMS, recordSMSResult, replyLine, smsOperations } from '../smsJournal.js'
+import { beginSMS, discardSMS, recordSMSResult, replyLine, smsOperations } from '../smsJournal.js'
+import {
+  formatStructuredPolicyError,
+  isDefinitiveNotDispatchedError,
+  isOwnerRole,
+  isSendOnlySMSLine,
+  principalStorageScope,
+  resolveLineCapabilities,
+} from '../accessControl.js'
 import SimSelector from './SimSelector.jsx'
 import { useI18n } from '../i18n.jsx'
 import AllowancePanel from './AllowancePanel.jsx'
@@ -23,8 +32,14 @@ function Messages({
   agents = [],
   setSelected,
   callCoordinator,
+  authState,
 }) {
   const { t: tr } = useI18n()
+  const effectiveAuth = authState === undefined
+    ? { role: 'owner', account_id: 'default', principal_id: 'owner' }
+    : authState
+  const owner = isOwnerRole(effectiveAuth)
+  const principalScope = authState === undefined ? '' : principalStorageScope(effectiveAuth)
   const id = selected?.id
   const [threads, setThreads] = useState([])
   const [threadsLoading, setThreadsLoading] = useState(false)
@@ -67,19 +82,24 @@ function Messages({
   activeHistory.current=historyLineID
   const senderLine = conversation ? replyLine(instances, conversation) : selected
   const senderID = senderLine?.id
+  const lineCaps = resolveLineCapabilities(senderLine || selected, effectiveAuth)
+  const canSendSMS = owner || lineCaps.send_sms === true
+  const canReadReceivedSMS = owner || lineCaps.read_received_sms === true
+  const sendOnlyMode = !owner && isSendOnlySMSLine(senderLine || selected, effectiveAuth)
   const composeTarget = JSON.stringify([senderID, senderLine?.iccid || senderLine?.card_id || '', transport, peer || newTo, text, operation?.id])
   const activeCompose = useRef(composeTarget)
   activeCompose.current = composeTarget
   const readJournal = useCallback(() => {
     if (!mounted.current) return
-    try { setReceipts(smsOperations(localStorage, String(activeId.current || ''))); setJournalError('') }
+    try { setReceipts(smsOperations(localStorage, String(activeId.current || ''), principalScope)); setJournalError('') }
     catch (error) {setJournalError(error.message)}
-  }, [])
+  }, [principalScope])
   useEffect(() => { readJournal(); window.addEventListener('storage',readJournal); return () => window.removeEventListener('storage',readJournal) }, [id, readJournal])
   const sendTransport = transport
   const cellularAvailable = senderLine?.operations?.cellular_sms?.ready === true
-  const vowifiAvailable = senderLine?.operations?.vowifi_sms?.ready === true
-  const cellularPreferred = cellularAvailable && senderLine?.operations?.vowifi_sms?.ready !== true
+  const vowifiAvailable = (senderLine?.operations?.vowifi_sms?.ready === true || (isHostedLine(senderLine) && senderLine?.sms_ready === true)) &&
+    !['offline', 'conflict'].includes(String(senderLine?.presence_state || '').trim().toLowerCase())
+  const cellularPreferred = cellularAvailable && !vowifiAvailable
 
   const loadThreads = useCallback(async (showLoading = false) => {
     if (!mounted.current || activeHistory.current !== historyLineID) return
@@ -150,12 +170,12 @@ function Messages({
     setOperation(null)
     setConversation(null); setText(''); setNewTo(''); setTransport('')
     try {
-      const pending = smsOperations(localStorage,String(id || '')).find(row=>row.state !== 'submitted')
+      const pending = smsOperations(localStorage,String(id || ''), principalScope).find(row=>row.state !== 'submitted')
       if (pending) {
         setOperation(pending);setText(pending.payload.body);setNewTo(pending.payload.to);setTransport(pending.payload.transport)
       }
     } catch (error) {setJournalError(error.message)}
-  }, [id, selected?.iccid, selected?.card_id])
+  }, [id, selected?.iccid, selected?.card_id, principalScope])
   useEffect(() => {
     ++messagesRequest.current
     loadedCursors.current = ['']
@@ -176,6 +196,10 @@ function Messages({
     // React state is updated asynchronously, so `sending` alone leaves a short window where
     // a double click or a repeating Enter key can submit the same billable SMS twice.
     if (sendingRef.current) return
+    if (!canSendSMS) {
+      showToast?.(tr('Sending SMS is not granted for this line.'))
+      return
+    }
     const to = String(peer || newTo || '').trim()
     if (!canComposeSMS(senderLine,sendTransport,to,text)) return
     sendingRef.current = true
@@ -188,17 +212,20 @@ function Messages({
       if (operation && (operation.lineID !== String(senderID) || JSON.stringify(operation.payload) !== JSON.stringify(payload)))
         throw new Error(tr('The original SMS is retained. Choose New message for a different request.'))
       if (!operation) {
-        const unknown = smsOperations(localStorage,lineID).some(row=>row.state !== 'submitted')
+        const unknown = smsOperations(localStorage,lineID, principalScope).some(row=>row.state !== 'submitted')
         const warning = unknown ? tr('An earlier SMS may already have been sent. This is a separate request that may incur another charge; it does not cancel the original request.') + '\n\n' : ''
         const confirmation = tr('Send a new SMS using {name} (ICCID {card}) via {transport} to {to}? This may incur charges.\n\n{body}',
           {name:senderLine.name || lineID,card:payload.cardID,transport:payload.transport,to:payload.to,body:payload.body})
         if (!(await dialogs.confirm(warning + confirmation))) return
         if (!mounted.current || generation !== composeGeneration.current || activeCompose.current !== composeTarget) return
       }
-      owned = operation || beginSMS(localStorage, lineID, payload)
+      owned = operation || beginSMS(localStorage, lineID, payload, principalScope)
       setOperation(owned); readJournal()
-      const result = await api.sendSms(owned.lineID, payload.to, payload.body, payload.transport, owned.id, payload.cardID)
-      const receipt = recordSMSResult(localStorage, owned, result)
+      const sendOptions = isHostedLine(senderLine) && Number(senderLine?.execution_revision || 0) > 0
+        ? { expected_execution_revision: Number(senderLine.execution_revision) }
+        : null
+      const result = await api.sendSms(owned.lineID, payload.to, payload.body, payload.transport, owned.id, payload.cardID, sendOptions)
+      const receipt = recordSMSResult(localStorage, owned, result, '', principalScope)
       if (receipt.state !== 'submitted') throw new Error(tr('Submission remains unknown; the original request is retained.'))
       if (mounted.current && composeGeneration.current === generation) {
         composeGeneration.current++
@@ -208,12 +235,23 @@ function Messages({
       showToast?.(tr('Server accepted the message'))
       if (mounted.current) { await loadThreads(); await loadMsgs() }
     } catch (e) {
-      if (owned) {
-        try { recordSMSResult(localStorage, owned, null, e.message) }
-        catch (error) { showToast?.(error.message) }
+      if (isDefinitiveNotDispatchedError(e)) {
+        if (owned) {
+          try { discardSMS(localStorage, owned, principalScope) } catch {}
+        }
+        if (mounted.current && composeGeneration.current === generation) {
+          setOperation(null)
+        }
+        const msg = formatStructuredPolicyError(e, tr)
+        showToast ? showToast(msg) : (await dialogs.alert(msg))
+      } else {
+        if (owned) {
+          try { recordSMSResult(localStorage, owned, null, e.message, principalScope) }
+          catch (error) { showToast?.(error.message) }
+        }
+        const msg = 'SMS failed: ' + [...new Set([e.code,e.data?.diagnostic_code,e.message].filter(Boolean))].join(' · ') + '. ' + tr('Retry uses the same request identity; do not create a second send.')
+        showToast ? showToast(msg) : (await dialogs.alert(msg))
       }
-      const msg = 'SMS failed: ' + [...new Set([e.code,e.data?.diagnostic_code,e.message].filter(Boolean))].join(' · ') + '. ' + tr('Retry uses the same request identity; do not create a second send.')
-      showToast ? showToast(msg) : (await dialogs.alert(msg))
     } finally {
       sendingRef.current = false
       if (mounted.current) {setSending(false); readJournal()}
@@ -227,7 +265,7 @@ function Messages({
     sendingRef.current=true;setSending(true)
     try {
       const result = await api.readSmsReceipt(saved.lineID,saved)
-      const receipt = recordSMSResult(localStorage,saved,result)
+      const receipt = recordSMSResult(localStorage,saved,result,'',principalScope)
       if (receipt.state !== 'submitted') throw new Error(tr('Submission remains unknown; the original request is retained.'))
       showToast?.(tr('Stored Agent receipt confirms submission; no SMS was resent.'))
       await loadThreads();await loadMsgs()
@@ -294,15 +332,25 @@ function Messages({
           setSelected={setSelected} callCoordinator={callCoordinator}
           service="sms" />
       </div>
-      {senderID && <AllowancePanel instanceId={String(senderID)} cardID={String(senderLine.iccid || senderLine.card_id || '')} mode="messages" transport={sendTransport} showToast={showToast} />}
+      {owner && senderID && <AllowancePanel instanceId={String(senderID)} cardID={String(senderLine.iccid || senderLine.card_id || '')} mode="messages" transport={sendTransport} showToast={showToast} />}
+      {sendOnlyMode && (
+        <div role="status" className="u-note" data-banner="send-only-sms" style={{ marginBottom: 12 }}>
+          {tr('Send-only SMS: inbound SMS reading is not granted by the line owner.')}
+        </div>
+      )}
+      {!owner && selected && !canSendSMS && (
+        <div role="status" className="u-note" data-banner="sms-send-not-granted" style={{ marginBottom: 12 }}>
+          {tr('Sending SMS is not granted for this line.')}
+        </div>
+      )}
       {cellularPreferred && <div className="u-note" style={{ marginBottom: 12 }}>{tr('Cellular SMS is ready. VoWiFi may remain stopped because the host operating system owns this SIM.')}</div>}
       <div className="mdd-message-layout">
       <div className="card" style={{ padding: 12, overflow: 'auto', minHeight: 0 }}>
-        <button className="btn btn-primary" style={{ width: '100%', marginBottom: 8 }} onClick={newMessage}>+ {tr('New message')}</button>
+        <button className="btn btn-primary" style={{ width: '100%', marginBottom: 8 }} disabled={!canSendSMS} onClick={newMessage}>+ {tr('New message')}</button>
         <select aria-label={tr('Message history scope')} value={historyScope} onChange={event => { setHistoryScope(event.target.value); setConversation(null) }}>
           <option value="all">{tr('All lines')}</option><option value="line" disabled={!id}>{tr('Selected line')}</option>
         </select>
-        {threads.length > 0 && historyScope === 'line' &&
+        {owner && threads.length > 0 && historyScope === 'line' &&
           <button className="btn btn-ghost" style={{ width: '100%', marginBottom: 10, color: '#ef4444', fontSize: 12 }}
             onClick={clearAll}>{tr('Clear all conversations')}</button>}
         {threads.map((t) => (
@@ -314,8 +362,8 @@ function Messages({
               <div style={{ fontSize:12 }}>{instances.find(line => String(line.id) === t.line_id)?.name || t.line_id} · {t.transport}</div>
               <div style={{ fontSize: 12, color: 'var(--text-mute)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.last_body}</div>
             </div>
-            <button className="row-del" title={tr('Delete conversation')} aria-label={tr('Delete conversation with {peer}', { peer: t.peer })}
-              onClick={(e) => deleteThread(t, e)}>🗑</button>
+            {owner && <button className="row-del" title={tr('Delete conversation')} aria-label={tr('Delete conversation with {peer}', { peer: t.peer })}
+              onClick={(e) => deleteThread(t, e)}>🗑</button>}
           </div>
         ))}
         {threadsLoading && <div aria-live="polite" style={{ color: 'var(--text-mute)', fontSize: 13, padding: 8 }}>{tr('Loading conversations…')}</div>}
@@ -325,9 +373,9 @@ function Messages({
 
       <div className="card" style={{ display: 'flex', flexDirection: 'column', padding: 0, minHeight: 0 }}>
         <div style={{ padding: 14, borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-          {peer ? <span className="mono" style={{ fontWeight: 600, flex: 1 }}>{peer}<small style={{ display:'block' }}>{senderLine?.name || conversation.line_id} · {conversation.transport}</small></span>
+          {peer ? <span className="mono" style={{ fontWeight: 600, flex: 1 }}>{peer}<small style={{ display:'block' }}>{senderLine?.name || conversation.line_id} · {conversation.transport}{isHostedLine(senderLine) ? ` · Hosted · ${hostedLineLabel(senderLine, agents)}` : ''}</small></span>
             : <input placeholder={tr('Recipient number e.g. +1...')} value={newTo} disabled={Boolean(operation)} onChange={(e) => {composeGeneration.current++; setNewTo(e.target.value)}} style={{ maxWidth: 300, flex: 1 }} />}
-          {peer && msgs.length > 0 && (
+          {owner && peer && msgs.length > 0 && (
             selMode ? (
               <>
                 <span style={{ fontSize: 12, color: 'var(--text-mute)' }}>{selIds.size} {tr('selected')}</span>
@@ -365,7 +413,7 @@ function Messages({
           {messagesLoading && <div aria-live="polite" style={{ color: 'var(--text-mute)', fontSize: 13 }}>{tr('Loading messages…')}</div>}
           {messageError && <div role="alert" className="u-error">{messageError}<button className="btn btn-ghost" disabled={messagesLoading} onClick={() => loadMsgs(undefined,true)}>{tr('Retry')}</button></div>}
           {!messagesLoading && !messageError && peer && msgs.length === 0 && <div style={{ color: 'var(--text-mute)', fontSize: 13 }}>{tr('No messages in this conversation.')}</div>}
-          {msgs.map((m) => {
+          {(canReadReceivedSMS ? msgs : msgs.filter(m => m.direction === 'out')).map((m) => {
             const failed = m.status === 'failed'
             // Outbound delivery lifecycle: pending -> sent (IMS accepted) -> delivered | failed.
             // 'delivered' is confirmed by the network's SMS submit report; 'sent' means accepted
@@ -423,7 +471,7 @@ function Messages({
         <div style={{ display: 'flex', gap: 8, padding: 12, borderTop: '1px solid var(--border)', flexShrink: 0, flexWrap: 'wrap', alignItems: 'center' }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-mute)', whiteSpace: 'nowrap' }}>
             {tr('Send via')}
-            <select value={sendTransport} disabled={Boolean(operation)}
+            <select value={sendTransport} disabled={!canSendSMS || Boolean(operation)}
               onChange={(e) => {composeGeneration.current++; setTransport(e.target.value)}}
               aria-label={tr('Send via')}
               title={!cellularAvailable ? tr('This line does not have an available cellular modem.') : ''}
@@ -435,14 +483,14 @@ function Messages({
               </option>
             </select>
           </label>
-          <input placeholder={tr('Type a message…')} value={text} disabled={Boolean(operation)}
+          <input placeholder={tr('Type a message…')} value={text} disabled={!canSendSMS || Boolean(operation)}
             onChange={(e) => {composeGeneration.current++; setText(e.target.value)}}
             onKeyDown={(e) => {
               if (!isSMSSubmitKey(e)) return
               e.preventDefault()
               send()
             }} style={{ flex: '1 1 220px' }} />
-          <button className="btn btn-primary" disabled={sending || Boolean(journalError) || !canComposeSMS(senderLine,sendTransport,peer || newTo,text)} onClick={send}>{tr(operation ? 'Retry original request' : 'Send')}</button>
+          <button className="btn btn-primary" disabled={!canSendSMS || sending || Boolean(journalError) || !canComposeSMS(senderLine,sendTransport,peer || newTo,text)} onClick={send}>{tr(operation ? 'Retry original request' : 'Send')}</button>
         </div>
       </div>
       </div>
@@ -456,12 +504,23 @@ function Messages({
 // events still update the component through its own subscription above.
 const visibleProps = (props) => ({
   selected: String(props.selected?.id || props.selected || ''),
+  auth_role: props.authState?.role || '',
+  auth_principal: props.authState?.principal_id || '',
+  grant_revision: Number(props.authState?.grant_revision || 0),
   instances: (props.instances || []).map((item) => ({
     id: String(item.id || ''), name: item.name || '', carrier: item.carrier || '',
     profile_name: item.profile_name || '', mcc: item.mcc || '', mnc: item.mnc || '',
     msisdn: item.msisdn || '', iccid: item.iccid || '', reader: item.reader || '',
     card_id: item.card_id || '',
-    sms_ready: [item.operations?.cellular_sms?.ready, item.operations?.vowifi_sms?.ready],
+    execution_mode: item.execution_mode || '', management: item.management || '',
+    provider_kind: item.provider_kind || '', host_agent_id: item.host_agent_id || '',
+    host_label: item.host_label || '', presence_state: item.presence_state || '',
+    sms_ready: item.sms_ready === true, blocking_reason: item.blocking_reason || '',
+    execution_revision: item.execution_revision || 0,
+    grant_id: item.grant_id || '',
+    media_privacy_policy: item.media_privacy_policy || '',
+    capabilities: item.capabilities || null,
+    sms_ready_ops: [item.operations?.cellular_sms?.ready, item.operations?.vowifi_sms?.ready],
     reader_name: item.reader_name || '', reader_index: item.reader_index ?? null,
     status_state: item.status?.state ?? null,
     status_label: item.status?.label || '',

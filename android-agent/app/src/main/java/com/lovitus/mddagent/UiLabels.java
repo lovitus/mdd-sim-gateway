@@ -13,6 +13,180 @@ public final class UiLabels {
         "(?i)(?:验证码|校验码|动态码|确认码|安全码|认证码|verification\\s*code|security\\s*code|auth(?:entication)?\\s*code|login\\s*code|passcode|otp|\\bcode\\b|\\bG-)[^0-9+]{0,14}(?<![0-9+])([0-9]{4,8})(?![0-9])");
     private static final Pattern OTP_SUFFIX = Pattern.compile(
         "(?i)(?<![0-9+-])([0-9]{4,8})(?![0-9-])[^\\n]{0,20}(?:验证码|校验码|动态码|确认码|安全码|is\\s+your\\s+[a-z0-9 _-]{0,24}(?:code|otp|passcode)|for\\s+verification)");
+    public static final String PROVIDER_KIND_PHONELINK="phonelink_internal_sim";
+    public static final String ROLE_OWNER="owner";
+    public static final String ROLE_MEMBER="member";
+    public static final String MEDIA_PRIVACY_RELAY_ONLY="relay_only";
+    public static final String MEDIA_PRIVACY_DIRECT_ALLOWED="direct_allowed";
+    public static final String[] HOSTED_LINE_FIELDS={
+        "execution_mode","management","provider_kind","host_agent_id","host_label",
+        "presence_state","sms_ready","voice_ready","blocking_reason","execution_revision"
+    };
+    public static String normalizeRole(String rawRole,String principalId){
+        String r=rawRole==null?"":rawRole.trim().toLowerCase(java.util.Locale.ROOT);
+        if(ROLE_OWNER.equals(r))return ROLE_OWNER;
+        if(ROLE_MEMBER.equals(r))return ROLE_MEMBER;
+        if(!r.isEmpty())return ROLE_MEMBER; // Fail-closed on unrecognized non-empty role.
+        String pid=principalId==null?"":principalId.trim();
+        if(!pid.isEmpty()&&!ROLE_OWNER.equalsIgnoreCase(pid))return ROLE_MEMBER;
+        return ROLE_OWNER;
+    }
+    public static boolean isMemberRole(String role){
+        if(role==null)return false;
+        String r=role.trim().toLowerCase(java.util.Locale.ROOT);
+        return !r.isEmpty()&&!ROLE_OWNER.equals(r);
+    }
+    public static boolean isOwnerRole(String role){
+        return !isMemberRole(role);
+    }
+    public static void copyGrantFields(JSONObject src,JSONObject dst,boolean overwrite){
+        if(src==null||dst==null)return;
+        try{
+            String gid=src.optString("grant_id").trim();
+            if(!gid.isEmpty()&&(overwrite||dst.optString("grant_id").trim().isEmpty()))dst.put("grant_id",gid);
+            JSONObject caps=src.optJSONObject("capabilities");
+            if(caps!=null&&(overwrite||!dst.has("capabilities"))){
+                dst.put("capabilities",new JSONObject(caps.toString()));
+            }
+            String policy=src.optString("media_privacy_policy").trim();
+            if(policy.isEmpty()&&caps!=null)policy=caps.optString("media_privacy_policy").trim();
+            if(!policy.isEmpty()&&(overwrite||dst.optString("media_privacy_policy").trim().isEmpty())){
+                dst.put("media_privacy_policy",policy);
+            }
+        }catch(org.json.JSONException ignored){}
+    }
+    public static JSONObject lineCapabilities(JSONObject line){
+        return line==null?null:line.optJSONObject("capabilities");
+    }
+    private static boolean capabilityFlag(JSONObject line,String key,boolean defaultWhenUnrestricted){
+        if(line==null)return false;
+        if(line.optBoolean("is_local"))return true;
+        JSONObject caps=lineCapabilities(line);
+        if(caps==null)return defaultWhenUnrestricted;
+        return caps.optBoolean(key,false);
+    }
+    public static boolean canViewAvailability(JSONObject line){return capabilityFlag(line,"view_availability",true);}
+    public static boolean canDialOutbound(JSONObject line){return capabilityFlag(line,"dial_outbound",true);}
+    public static boolean canReceiveIncomingRing(JSONObject line){return capabilityFlag(line,"receive_incoming_ring",true);}
+    public static boolean canAnswerIncoming(JSONObject line){return capabilityFlag(line,"answer_incoming",true);}
+    public static boolean canSendSms(JSONObject line){return capabilityFlag(line,"send_sms",true);}
+    public static boolean canReadReceivedSms(JSONObject line){return capabilityFlag(line,"read_received_sms",true);}
+    public static String viewHistoryScope(JSONObject line){
+        if(line==null||line.optBoolean("is_local"))return "line_all";
+        JSONObject caps=lineCapabilities(line);
+        if(caps==null)return "line_all";
+        String s=caps.optString("view_history").trim();
+        return s.isEmpty()?"own_only":s;
+    }
+    public static String lineMediaPrivacyPolicy(JSONObject line,boolean memberRole){
+        if(line!=null){
+            String top=line.optString("media_privacy_policy").trim();
+            if(!top.isEmpty())return top;
+            JSONObject caps=lineCapabilities(line);
+            if(caps!=null){
+                String nested=caps.optString("media_privacy_policy").trim();
+                if(!nested.isEmpty())return nested;
+                return MEDIA_PRIVACY_RELAY_ONLY;
+            }
+        }
+        return memberRole?MEDIA_PRIVACY_RELAY_ONLY:MEDIA_PRIVACY_DIRECT_ALLOWED;
+    }
+    public static boolean isRelayOnlyPolicy(JSONObject line,boolean memberRole){
+        return MEDIA_PRIVACY_RELAY_ONLY.equalsIgnoreCase(lineMediaPrivacyPolicy(line,memberRole));
+    }
+    public static boolean isSendOnlySmsLine(JSONObject line){
+        return line!=null&&!line.optBoolean("is_local")&&canSendSms(line)&&!canReadReceivedSms(line);
+    }
+    public static boolean isRingOnlyIncomingLine(JSONObject line){
+        return line!=null&&!line.optBoolean("is_local")&&canReceiveIncomingRing(line)&&!canAnswerIncoming(line);
+    }
+    public static UiText failureUiText(Throwable error){
+        Throwable cause=error instanceof java.util.concurrent.ExecutionException?error.getCause():error;
+        if(cause instanceof GatewayApi.Failure){
+            GatewayApi.Failure gf=(GatewayApi.Failure)cause;
+            if("destination_rejected".equals(gf.code)){
+                StringBuilder details=new StringBuilder();
+                if(!gf.reason.isEmpty())details.append(gf.reason);
+                if(!gf.destCountry.isEmpty()){
+                    if(details.length()>0)details.append(" · ");
+                    details.append(gf.destCountry);
+                }
+                if(!gf.numberClass.isEmpty()){
+                    if(details.length()>0)details.append(" · ");
+                    details.append(gf.numberClass);
+                }
+                return UiText.of(R.string.error_destination_rejected,details.length()>0?details.toString():"policy");
+            }
+            if("quota_exceeded".equals(gf.code)){
+                String label=(!gf.window.isEmpty()?gf.window:"window")
+                    +(!gf.metric.isEmpty()?(" "+gf.metric):"");
+                String resets=gf.resetsAt.isEmpty()?"-":gf.resetsAt;
+                return UiText.of(R.string.error_quota_exceeded,label,gf.used,gf.limit,resets);
+            }
+            if("grant_revoked".equals(gf.code)){
+                String what=!gf.capability.isEmpty()?gf.capability:(!gf.lineId.isEmpty()?gf.lineId:"access");
+                return UiText.of(R.string.error_grant_revoked,what);
+            }
+            if("media_privacy_policy_required".equals(gf.code)){
+                return UiText.of(R.string.error_media_privacy_required);
+            }
+            if("owner_required".equals(gf.code)){
+                return UiText.of(R.string.error_owner_required);
+            }
+            if("operation_id_reused".equals(gf.code)){
+                return UiText.of(R.string.error_operation_id_reused);
+            }
+        }
+        return UiText.raw(RemoteCall.safe(cause instanceof Exception?(Exception)cause:new Exception(cause)));
+    }
+    public static boolean isHostOnlyLine(JSONObject line){
+        if(line==null)return false;
+        String mgmt=line.optString("management").trim();
+        String exec=line.optString("execution_mode").trim();
+        String prov=line.optString("provider_kind").trim();
+        return "host_only".equalsIgnoreCase(mgmt)
+            ||"agent_hosted".equalsIgnoreCase(exec)
+            ||PROVIDER_KIND_PHONELINK.equalsIgnoreCase(prov);
+    }
+    public static boolean isAgentHostedLine(JSONObject line){
+        return isHostOnlyLine(line);
+    }
+    public static String hostedBadgeLabel(Context context,JSONObject line){
+        if(!isAgentHostedLine(line))return "";
+        String host=line.optString("host_label").trim();
+        if(host.isEmpty())host=line.optString("host_agent_id").trim();
+        if(host.isEmpty())return context.getString(R.string.hosted_line_badge_generic);
+        return context.getString(R.string.hosted_line_badge,host);
+    }
+    public static String resolveLineNumber(JSONObject row){
+        if(row==null)return "";
+        String top=row.optString("number").trim();
+        if(!top.isEmpty())return top;
+        String display=row.optString("display_number").trim();
+        if(!display.isEmpty())return display;
+        String msisdn=row.optString("msisdn").trim();
+        if(!msisdn.isEmpty())return msisdn;
+        return Json.object(row,"sim").optString("msisdn").trim();
+    }
+    public static void copyHostedLineFields(JSONObject src,JSONObject dst,boolean overwrite){
+        if(src==null||dst==null)return;
+        JSONObject nested=src.optJSONObject("hosted");
+        for(String field:HOSTED_LINE_FIELDS){
+            Object val=null;
+            if(src.has(field)&&!src.isNull(field)){
+                val=src.opt(field);
+            }else if(nested!=null&&nested.has(field)&&!nested.isNull(field)){
+                val=nested.opt(field);
+            }
+            if(val==null)continue;
+            if(val instanceof String&&((String)val).trim().isEmpty())continue;
+            if(!overwrite&&dst.has(field)&&!dst.isNull(field)){
+                Object cur=dst.opt(field);
+                if(!(cur instanceof String&&((String)cur).trim().isEmpty()))continue;
+            }
+            try{dst.put(field,val);}catch(org.json.JSONException ignored){}
+        }
+    }
     private UiLabels(){}
     private static boolean hasFactCode(JSONArray facts,String target){
         if(facts==null||target==null)return false;
@@ -42,6 +216,9 @@ public final class UiLabels {
         if(cellIncoming!=null&&(cellIncoming.optBoolean("actionable")
             ||!cellIncoming.optString("incoming_event_id").isEmpty()
             ||!cellIncoming.optString("call_id").isEmpty()))return false;
+        JSONObject hostedIncoming=line.optJSONObject("hosted_incoming");
+        if(hostedIncoming!=null&&hostedIncoming.optBoolean("actionable")
+            &&!hostedIncoming.optBoolean("answered_elsewhere",false))return false;
         String presence=line.optString("presence_state").trim();
         if("offline".equals(presence))return true;
         if("active".equals(presence)||"migrated".equals(presence))return false;
@@ -61,6 +238,9 @@ public final class UiLabels {
     public static boolean isCellularNotApplicable(JSONObject line){
         if(line==null)return false;
         if(line.optBoolean("is_local"))return true;
+        String provider=line.optString("provider_kind").trim();
+        if(PROVIDER_KIND_PHONELINK.equalsIgnoreCase(provider))return false;
+        if("windows_local_vowifi".equalsIgnoreCase(provider)||"android_local_vowifi".equalsIgnoreCase(provider))return true;
         JSONObject ops=Json.object(line,"operations");
         JSONObject cellCall=ops.optJSONObject("cellular_call");
         JSONObject cellSms=ops.optJSONObject("cellular_sms");
@@ -89,8 +269,24 @@ public final class UiLabels {
         if("cellular".equals(mode)&&line.optBoolean("is_local"))return R.string.route_disabled;
         JSONObject readiness=Json.object(Json.object(line,"operations"),mode+(sms?"_sms":"_call"));
         if(!sms&&"vowifi".equals(mode)&&!Json.object(line,"active").optString("call_id").isEmpty())return R.string.route_busy;
-        if("offline".equals(line.optString("presence_state").trim()))return R.string.route_offline;
-        if(!readiness.has("ready"))return R.string.route_unknown;
+        String presence=line.optString("presence_state").trim();
+        if("offline".equals(presence))return R.string.route_offline;
+        if("conflict".equals(presence))return R.string.route_unavailable;
+        if(!readiness.has("ready")){
+            boolean hostedModeMatch=isAgentHostedLine(line)
+                &&("vowifi".equals(mode)
+                    ||("cellular".equals(mode)&&PROVIDER_KIND_PHONELINK.equalsIgnoreCase(line.optString("provider_kind").trim())));
+            if(hostedModeMatch){
+                if(sms&&line.has("sms_ready")){
+                    return line.optBoolean("sms_ready")?R.string.route_ready:R.string.route_unavailable;
+                }
+                if(!sms&&(line.has("voice_ready")||line.optBoolean("quarantined"))){
+                    return (line.optBoolean("voice_ready")&&!line.optBoolean("quarantined"))
+                        ?R.string.route_ready:R.string.route_unavailable;
+                }
+            }
+            return R.string.route_unknown;
+        }
         if(readiness.optBoolean("ready"))return R.string.route_ready;
         JSONArray facts=Json.array(readiness,"facts");
         if("cellular".equals(mode)&&hasFactCode(facts,"cellular_not_applicable"))return R.string.route_disabled;
@@ -171,7 +367,7 @@ public final class UiLabels {
         if(id==R.string.dtmf_failed||id==R.string.dtmf_unavailable)return ERROR;
         if(id==R.string.dtmf_sending||id==R.string.dtmf_unconfirmed)return WARNING;
         if(id==R.string.link_online||id==R.string.link_reader_online||id==R.string.availability_on||id==R.string.reader_count||id==R.string.reader_identity_ready||id==R.string.call_request_accepted||id==R.string.call_ended||id==R.string.call_remote_ended||id==R.string.call_original_ended||id==R.string.call_still_active||id==R.string.audio_connected||id==R.string.audio_live_description||id==R.string.audio_reconnected||id==R.string.audio_focus_resumed||id==R.string.message_received||id==R.string.message_submitted||id==R.string.message_delivered||id==R.string.activity_reader_connected||id==R.string.activity_call_active)return OK;
-        if(id==R.string.call_preflight_failed||id==R.string.call_reason||id==R.string.call_rejected||id==R.string.call_check_failed||id==R.string.call_end_unknown||id==R.string.call_prepare_cleanup_unknown||id==R.string.link_schema||id==R.string.link_auth_required||id==R.string.link_upgrade||id==R.string.link_auth_tls||id==R.string.reader_usb_unavailable||id==R.string.reader_usb_write_failed||id==R.string.reader_identity_unavailable||id==R.string.reader_omapi_blocked||id==R.string.settings_unavailable||id==R.string.settings_save_failed||id==R.string.availability_failed||id==R.string.audio_check_timeout||id==R.string.audio_capture_stopped||id==R.string.audio_playback_stopped||id==R.string.audio_invalid_frame||id==R.string.audio_invalid_handshake||id==R.string.audio_lost||id==R.string.audio_focus_lost||id==R.string.audio_focus_pause_failed||id==R.string.audio_reconnect_expired||id==R.string.history_failed||id==R.string.message_failed||id==R.string.message_not_dispatched||id==R.string.enrollment_failed)return ERROR;
+        if(id==R.string.call_preflight_failed||id==R.string.call_reason||id==R.string.call_rejected||id==R.string.call_check_failed||id==R.string.call_end_unknown||id==R.string.call_prepare_cleanup_unknown||id==R.string.link_schema||id==R.string.link_auth_required||id==R.string.link_upgrade||id==R.string.link_auth_tls||id==R.string.reader_usb_unavailable||id==R.string.reader_usb_write_failed||id==R.string.reader_identity_unavailable||id==R.string.reader_omapi_blocked||id==R.string.settings_unavailable||id==R.string.settings_save_failed||id==R.string.availability_failed||id==R.string.audio_check_timeout||id==R.string.audio_capture_stopped||id==R.string.audio_playback_stopped||id==R.string.audio_invalid_frame||id==R.string.audio_invalid_handshake||id==R.string.audio_lost||id==R.string.audio_focus_lost||id==R.string.audio_focus_pause_failed||id==R.string.audio_reconnect_expired||id==R.string.history_failed||id==R.string.message_failed||id==R.string.message_not_dispatched||id==R.string.enrollment_failed||id==R.string.error_destination_rejected||id==R.string.error_quota_exceeded||id==R.string.error_grant_revoked||id==R.string.error_media_privacy_required||id==R.string.error_owner_required||id==R.string.error_operation_id_reused||id==R.string.member_enrollment_blocked)return ERROR;
         if(id==R.string.link_connecting||id==R.string.link_interrupted||id==R.string.link_wait_network||id==R.string.link_handshake_timeout||id==R.string.link_network_changed||id==R.string.link_heartbeat_missed||id==R.string.link_backpressure||id==R.string.call_preparing||id==R.string.call_result_unknown||id==R.string.call_dispatching||id==R.string.call_end_unconfirmed||id==R.string.call_no_evidence||id==R.string.call_no_active_evidence||id==R.string.audio_checking||id==R.string.audio_reconnecting||id==R.string.audio_focus_suspended||id==R.string.reader_scan_details||id==R.string.reader_identity_pin||id==R.string.reader_identity_partial||id==R.string.reader_link_pending||id==R.string.message_unknown_id||id==R.string.message_saving||id==R.string.activity_reader_disconnected)return WARNING;
         return NEUTRAL;
     }
@@ -216,7 +412,9 @@ public final class UiLabels {
     public static String line(Context context,JSONObject line){
         String name=line.optString("name"),number=line.optString("number"),card=line.optString("card_id");
         if(name.isEmpty())name=line.optString("id");
-        return name+"\n"+(number.isEmpty()?context.getString(R.string.number_unavailable):number)+
+        String hosted=hostedBadgeLabel(context,line);
+        String head=hosted.isEmpty()?name:(name+" · "+hosted);
+        return head+"\n"+(number.isEmpty()?context.getString(R.string.number_unavailable):number)+
             (card.isEmpty()?"":" · "+cardSuffix(context,card))+(line.optBoolean("enabled")?"":"\n"+context.getString(R.string.line_disabled));
     }
     public static UiText unconfirmedCallState(String code){

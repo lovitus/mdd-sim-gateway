@@ -184,7 +184,28 @@ public final class EsimFragment extends Fragment {
         renderLocalEsim(c, content);
     }
 
+    /** Excludes {@code management == "host_only"} / {@code agent_hosted} lines from remote server eSIM controls. */
+    public static List<JSONObject> filterManageableRemoteLines(JSONArray lines) {
+        java.util.ArrayList<JSONObject> out = new java.util.ArrayList<>();
+        if (lines == null) return out;
+        for (int i = 0; i < lines.length(); i++) {
+            JSONObject l = lines.optJSONObject(i);
+            if (l == null || UiLabels.isHostOnlyLine(l)) continue;
+            out.add(l);
+        }
+        return out;
+    }
+
     private void renderRemoteEsim(Context c, LinearLayout content) {
+        if (bridge.isMemberRole()) {
+            EmptyStateView empty = new EmptyStateView(c);
+            empty.bind(R.drawable.ic_mdd_esim,
+                getString(R.string.esim_source_remote),
+                getString(R.string.member_owner_only_remote_esim),
+                null, null);
+            content.addView(empty);
+            return;
+        }
         if (!bridge.isLoggedIn() || !bridge.isOnline()) {
             EmptyStateView empty = new EmptyStateView(c);
             empty.bind(R.drawable.ic_mdd_esim,
@@ -198,8 +219,8 @@ public final class EsimFragment extends Fragment {
             content.addView(empty);
             return;
         }
-        JSONArray lines = bridge.linesArray();
-        if (lines.length() == 0) {
+        List<JSONObject> manageableLines = filterManageableRemoteLines(bridge.linesArray());
+        if (manageableLines.isEmpty()) {
             EmptyStateView empty = new EmptyStateView(c);
             empty.bind(R.drawable.ic_mdd_esim, getString(R.string.no_lines), getString(R.string.directory_empty), null, null);
             content.addView(empty);
@@ -207,9 +228,7 @@ public final class EsimFragment extends Fragment {
         }
         LinearLayout card = ThemeTokens.surfaceCard(c);
         card.addView(ThemeTokens.sectionTitle(c, R.string.esim_source_remote));
-        for (int i = 0; i < lines.length(); i++) {
-            JSONObject l = lines.optJSONObject(i);
-            if (l == null) continue;
+        for (JSONObject l : manageableLines) {
             SimChipView chip = new SimChipView(c);
             String cardId = l.optString("card_id");
             chip.bind(

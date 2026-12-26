@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import DialogHost from '../DialogHost.jsx'
 import { createToastLifecycle } from '../toastLifecycle.js'
-import { api, connectWs, setCsrf, setAuthToken } from './api.js'
+import { api, connectWs, setCsrf, setAuthToken, setAuthRole, resetClientCache } from './api.js'
+import { clampViewForRole, isMemberRole, isOwnerRole, normalizePrincipalState } from './accessControl.js'
 import Softphone from './views/Softphone.jsx'
 import Messages from './views/Messages.jsx'
 import HostAlerts from './views/HostAlerts.jsx'
@@ -115,29 +116,65 @@ export default function App() {
     updateCompletionSeen.current=completion.key
     if(completion.notify)showToast(t('Updated to v{version}',{version:status.target||''}))
   },[showToast,t])
-  const expireAuth=useCallback(()=>{
-    setCsrf('')
+  const isOwner = isOwnerRole(authState)
+  const isMember = isMemberRole(authState)
+  const visibleNav = useMemo(
+    () => (isOwner ? NAV : NAV.filter(([key]) => ['overview', 'calls', 'messages'].includes(key))),
+    [isOwner],
+  )
+
+  const resetClientSessionState = useCallback(() => {
+    resetClientCache()
+    snapshotEpoch.current += 1
     observationRef.current = null
     wsStateRef.current = 'disconnected'
+    unifiedAvailable.current = false
     setObservation(null)
-    setAuthState(s=>({...s,configured:true,authenticated:false,csrf:''}))
-  },[])
+    setInstances([])
+    setCards([])
+    setDevices([])
+    setAgents([])
+    setSelected(null)
+    setSelectedDeviceId(null)
+    setSystemMeta({ version: '', repository_url: '' })
+    setDiscovering(true)
+  }, [])
+
+  const expireAuth = useCallback(() => {
+    setCsrf('')
+    setAuthToken('')
+    resetClientSessionState()
+    setAuthState(s => normalizePrincipalState({ ...s, configured: true, authenticated: false, csrf: '', token: '', role: '', principal_id: '' }))
+  }, [resetClientSessionState])
+
+  useEffect(() => {
+    if (!authState?.authenticated) return
+    const clamped = clampViewForRole(view, authState)
+    if (clamped !== view) setView(clamped)
+  }, [authState, view])
 
   const refresh = useCallback(async () => {
-    if (refreshInFlight.current) return
+    if (refreshInFlight.current || !authState?.authenticated) return
+    if (!isOwner && !isMember) return // Fail closed on unrecognized role
     refreshInFlight.current = true
     try {
       const epoch = snapshotEpoch.current
-      const snapshot = await api.snapshot()
+      const snapshot = await api.snapshot({ role: authState.role })
       setTransports(value => ({ ...value, rest: 'connected' }))
       if (snapshotEpoch.current !== epoch) return
       if (!snapshotObservation(snapshot, Date.now())) throw new Error('device_snapshot_unavailable')
       observeSnapshot(snapshot)
       unifiedAvailable.current = true
       setInstances(snapshot.instances || [])
-      setCards(snapshot.cards || [])
-      setDevices(snapshot.devices || [])
-      if (Array.isArray(snapshot.agents)) setAgents(snapshot.agents.map(a => normalizeCoreAgentHealth(a, snapshot.at)))
+      setCards(isOwner ? (snapshot.cards || []) : [])
+      setDevices(isOwner ? (snapshot.devices || []) : [])
+      if (isOwner && Array.isArray(snapshot.agents)) setAgents(snapshot.agents.map(a => normalizeCoreAgentHealth(a, snapshot.at)))
+      else if (!isOwner) setAgents([])
+      if (Number(snapshot.grant_revision || 0) > 0) {
+        setAuthState(prev => prev && Number(prev.grant_revision || 0) !== Number(snapshot.grant_revision)
+          ? { ...prev, grant_revision: Number(snapshot.grant_revision) }
+          : prev)
+      }
       setDiscovering(!!snapshot.discovering)
       setSelected(value => value && (snapshot.instances || []).some(item => String(item.id) === String(value)) ? value : null)
     } catch (error) {
@@ -147,25 +184,33 @@ export default function App() {
     } finally {
       refreshInFlight.current = false
     }
-  }, [])
+  }, [authState?.authenticated, authState?.role, isOwner, isMember, observeSnapshot, showToast])
   useEffect(()=>{
     window.addEventListener('mdd-auth-expired',expireAuth)
     return()=>window.removeEventListener('mdd-auth-expired',expireAuth)
   },[expireAuth])
-  useEffect(()=>{ api.authStatus().then(s=>{ if(s.csrf) setCsrf(s.csrf); if(s.token) setAuthToken(s.token); setAuthState(s) }).catch(()=>setAuthState({configured:true,authenticated:false})) },[])
-  useEffect(()=>{ if(authState?.authenticated) refresh() },[authState?.authenticated]) // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(()=>{ if(!authState?.authenticated)return;
+  useEffect(()=>{
+    api.authStatus().then(s=>{
+      const norm = normalizePrincipalState(s)
+      if(norm.csrf) setCsrf(norm.csrf)
+      if(norm.token) setAuthToken(norm.token)
+      setAuthRole(norm.role)
+      setAuthState(norm)
+    }).catch(()=>setAuthState(normalizePrincipalState({configured:true,authenticated:false})))
+  },[])
+  useEffect(()=>{ if(authState?.authenticated) refresh() },[authState?.authenticated, authState?.principal_id, authState?.role]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(()=>{ if(!authState?.authenticated || !isOwner)return;
     const load=()=>api.systemStatus().then(value=>setSystemMeta(s=>({...s,...value}))).catch(()=>{})
-    load(); const timer=setInterval(load,60*1000); return()=>clearInterval(timer) },[authState?.authenticated])
-  useEffect(()=>{if(!authState?.authenticated)return;const check=()=>api.checkUpdate().then(update=>setSystemMeta(s=>({...s,update}))).catch(()=>{});check();const timer=setInterval(check,6*60*60*1000);return()=>clearInterval(timer)},[authState?.authenticated])
+    load(); const timer=setInterval(load,60*1000); return()=>clearInterval(timer) },[authState?.authenticated, isOwner])
+  useEffect(()=>{if(!authState?.authenticated || !isOwner)return;const check=()=>api.checkUpdate().then(update=>setSystemMeta(s=>({...s,update}))).catch(()=>{});check();const timer=setInterval(check,6*60*60*1000);return()=>clearInterval(timer)},[authState?.authenticated, isOwner])
   // The self-update restarts the control plane, which drops the session mid-update — surface
   // the final outcome on the next sign-in instead.
-  useEffect(()=>{if(!authState?.authenticated)return;api.updateProgress().then(s=>{
+  useEffect(()=>{if(!authState?.authenticated || !isOwner)return;api.updateProgress().then(s=>{
     const age=(Date.now()-Date.parse(s.updated_at || ''))/1000
     const outcome=updateProgressOutcome(s)
     if(outcome==='failed'&&age>=0&&age<1800)showToast(t('Update failed: {error}',{error:String(s.error_code||s.error||'').split('\n')[0].slice(0,160)}))
     else if(outcome==='complete'&&age>=0&&age<900)handleUpdateCompleted(s)
-  }).catch(()=>{})},[authState?.authenticated,handleUpdateCompleted,showToast,t])
+  }).catch(()=>{})},[authState?.authenticated,isOwner,handleUpdateCompleted,showToast,t])
   useEffect(()=>{
     if(!authState?.authenticated)return;
     const timer=setInterval(()=>{
@@ -189,9 +234,16 @@ export default function App() {
         unifiedAvailable.current = true
         ++snapshotEpoch.current
         setInstances(msg.snapshot.instances || [])
-        setCards(msg.snapshot.cards || [])
-        setDevices(msg.snapshot.devices || [])
-        if (Array.isArray(msg.snapshot.agents)) setAgents(msg.snapshot.agents.map(a => normalizeCoreAgentHealth(a, msg.snapshot.at)))
+        setCards(isOwner ? (msg.snapshot.cards || []) : [])
+        setDevices(isOwner ? (msg.snapshot.devices || []) : [])
+        if (isOwner && Array.isArray(msg.snapshot.agents)) setAgents(msg.snapshot.agents.map(a => normalizeCoreAgentHealth(a, msg.snapshot.at)))
+        else if (!isOwner) setAgents([])
+        if (Number(msg.snapshot.grant_revision || 0) > 0) {
+          setAuthState(prev => prev && Number(prev.grant_revision || 0) !== Number(msg.snapshot.grant_revision)
+            ? { ...prev, grant_revision: Number(msg.snapshot.grant_revision) }
+            : prev)
+        }
+        setSelected(value => value && (msg.snapshot.instances || []).some(item => String(item.id) === String(value)) ? value : null)
         setDiscovering(!!msg.snapshot.discovering)
       }
       if (msg.type === 'go.heartbeat') {
@@ -214,7 +266,8 @@ export default function App() {
   },[authState?.authenticated,expireAuth,observeSnapshot,observeHeartbeat])
   const subscribe=useCallback(h=>{wsEvents.current.handlers.add(h);return()=>wsEvents.current.handlers.delete(h)},[])
   const callCoordinator = useGoCallCoordinator({
-    enabled: !!authState?.authenticated,
+    enabled: !!authState?.authenticated && (isOwner || isMember),
+    authState,
     instances,
     subscribe,
     showToast,
@@ -230,14 +283,18 @@ export default function App() {
     return () => window.removeEventListener('mdd-host-alerts', onAlerts)
   }, [])
   if (!authState) return <div className="auth-shell"><div className="auth-card"><h1>MDD Sim Gateway</h1><p>{t('Loading…')}</p></div></div>
-  if (!authState.authenticated) return <AuthScreen configured={authState.configured} accountUsername={authState.username} t={t} onDone={result=>{if(result.csrf) setCsrf(result.csrf); if(result.token) setAuthToken(result.token); setAuthState(s=>({...s,configured:true,authenticated:true,csrf:result.csrf,token:result.token}))}} />
+  if (!authState.authenticated) return <AuthScreen configured={authState.configured} accountUsername={authState.username} t={t} onDone={result=>{resetClientSessionState(); const norm = normalizePrincipalState({...result, configured: true, authenticated: true}); if(norm.csrf) setCsrf(norm.csrf); if(norm.token) setAuthToken(norm.token); setAuthRole(norm.role); setView(clampViewForRole(viewFromHash(), norm)); setAuthState(norm)}} />
+  if (!isOwner && !isMember) {
+    return <div className="auth-shell"><div className="auth-card"><h1>MDD Sim Gateway</h1><p className="auth-error">{t('Unrecognized account role; access blocked fail-closed.')}</p><button className="primary" onClick={expireAuth}>{t('Sign out')}</button></div></div>
+  }
+  const activeView = clampViewForRole(view, authState)
   const sel=instances.find(i=>i.id===selected)
-  const common={devices,discovering,refreshDevices:refresh,instances,cards,agents,fleetSummary,selected:sel,setSelected,refresh,subscribe,showToast,setView,selectedDeviceId,setSelectedDeviceId,deviceTab,setDeviceTab,openUpdateDialog,setSystemMeta,callCoordinator}
+  const common={authState,devices,discovering,refreshDevices:refresh,instances,cards,agents,fleetSummary,selected:sel,setSelected,refresh,subscribe,showToast,setView:next=>setView(clampViewForRole(next, authState)),selectedDeviceId,setSelectedDeviceId,deviceTab,setDeviceTab,openUpdateDialog,setSystemMeta,callCoordinator}
   const content={
-    overview:<UnifiedOverview {...common}/>, devices:<DevicesPage {...common}/>, imeis:<ImeiPoolPanel {...common}/>, calls:<Softphone {...common}/>,
-    messages:<Messages {...common}/>, esim:<Esim {...common}/>, egress:<EgressPage {...common}/>,
-    notifications:<NotificationsPage {...common}/>, settings:<SystemPage {...common}/>, diagnostics:<DiagnosticsPage {...common}/>,
-  }[view]
+    overview:<UnifiedOverview {...common}/>, devices:isOwner ? <DevicesPage {...common}/> : <UnifiedOverview {...common}/>, imeis:isOwner ? <ImeiPoolPanel {...common}/> : <UnifiedOverview {...common}/>, calls:<Softphone {...common}/>,
+    messages:<Messages {...common}/>, esim:isOwner ? <Esim {...common}/> : <UnifiedOverview {...common}/>, egress:isOwner ? <EgressPage {...common}/> : <UnifiedOverview {...common}/>,
+    notifications:isOwner ? <NotificationsPage {...common}/> : <UnifiedOverview {...common}/>, settings:isOwner ? <SystemPage {...common}/> : <UnifiedOverview {...common}/>, diagnostics:isOwner ? <DiagnosticsPage {...common}/> : <UnifiedOverview {...common}/>,
+  }[activeView]
   const issueUrl = `${(systemMeta.repository_url || 'https://github.com/lovitus/mdd-sim-gateway').replace(/\/$/, '')}/issues/new/choose`
   const hasCriticalHostAlert = Boolean(systemMeta.host_alerts?.some(a => a.severity === 'critical'))
   const hasAnyHostAlert = Boolean(systemMeta.host_alerts?.length)
@@ -250,13 +307,13 @@ export default function App() {
     <GlobalGoCallOverlay coordinator={callCoordinator} translate={t} />
     <aside className={`u-sidebar ${menuOpen?'open':''}`}>
       <div className="u-brand"><img src="/logo.svg" alt="" /><div>MDD Sim Gateway<small>{t('4G + VoWiFi unified')}</small></div></div>
-      <nav>{NAV.map(([key,label,icon])=><button key={key} className={view===key?'active':''} onClick={()=>{setView(key);setMenuOpen(false)}}><span>{icon}</span>{t(label)}{key==='devices'&&devicesDot&&<i className={`u-nav-dot ${devicesDot}`} aria-hidden="true" title={t('Agent fleet needs attention')}/>}{key==='diagnostics'&&diagDot&&<i className={`u-nav-dot ${diagDot}`} aria-hidden="true" title={t('The gateway host needs attention')}/>}</button>)}</nav>
-      <div className="u-sidebar-foot"><div className="u-theme">{[['auto','◐'],['light','☀'],['dark','☾']].map(([k,x])=><button key={k} className={theme===k?'active':''} onClick={()=>setTheme(k)} title={t(k)}>{x}</button>)}</div><small>{discovering&&!devices.length?t('Detecting devices…'):`${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`}</small><a className="u-feedback-link" href={issueUrl} target="_blank" rel="noreferrer"><span>◉</span>{t('Issues and suggestions')}<b>↗</b></a><div className="u-project-meta">{systemMeta.update?.update_available&&systemMeta.update?.release_url?<a className="u-version has-update" href={systemMeta.update.release_url} onClick={e=>{e.preventDefault();openUpdateDialog(systemMeta.update)}} title={t('New version available: v{version}',{version:systemMeta.update.latest})}><i />v{systemMeta.version}</a>:<span className="u-version">{systemMeta.version ? `v${systemMeta.version}` : '—'}</span>}<span className="u-repo-actions">{systemMeta.repository_url&&<><a href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.29-1.69-1.29-1.69-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.4-1.27.74-1.56-2.57-.29-5.27-1.29-5.27-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.75 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.71 5.39-5.29 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></svg></a><a className="u-star-link" href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label={t('Star on GitHub')} title={t('Star on GitHub')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.7 2.75 5.58 6.16.9-4.46 4.34 1.05 6.13L12 16.76l-5.5 2.89 1.05-6.13-4.46-4.34 6.16-.9L12 2.7Z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/></svg><b>{starCount(systemMeta.update?.stars) || '—'}</b></a></>}</span></div><button className="btn btn-ghost" onClick={async()=>{try{await api.authLogout()}finally{setCsrf('');setAuthToken('');observationRef.current=null;wsStateRef.current='disconnected';setObservation(null);setAuthState(s=>({...s,configured:true,authenticated:false,csrf:'',token:''}))}}}>{t('Sign out')}</button></div>
+      <nav>{visibleNav.map(([key,label,icon])=><button key={key} className={activeView===key?'active':''} onClick={()=>{setView(key);setMenuOpen(false)}}><span>{icon}</span>{t(label)}{isOwner&&key==='devices'&&devicesDot&&<i className={`u-nav-dot ${devicesDot}`} aria-hidden="true" title={t('Agent fleet needs attention')}/>}{isOwner&&key==='diagnostics'&&diagDot&&<i className={`u-nav-dot ${diagDot}`} aria-hidden="true" title={t('The gateway host needs attention')}/>}</button>)}</nav>
+      <div className="u-sidebar-foot"><div className="u-theme">{[['auto','◐'],['light','☀'],['dark','☾']].map(([k,x])=><button key={k} className={theme===k?'active':''} onClick={()=>setTheme(k)} title={t(k)}>{x}</button>)}</div><small>{isMember ? `${authState.username || authState.principal_id} · ${t('Family member')}` : (discovering&&!devices.length?t('Detecting devices…'):`${devices.length} ${t(devices.length === 1 ? 'device' : 'devices')}`)}</small>{isOwner && <><a className="u-feedback-link" href={issueUrl} target="_blank" rel="noreferrer"><span>◉</span>{t('Issues and suggestions')}<b>↗</b></a><div className="u-project-meta">{systemMeta.update?.update_available&&systemMeta.update?.release_url?<a className="u-version has-update" href={systemMeta.update.release_url} onClick={e=>{e.preventDefault();openUpdateDialog(systemMeta.update)}} title={t('New version available: v{version}',{version:systemMeta.update.latest})}><i />v{systemMeta.version}</a>:<span className="u-version">{systemMeta.version ? `v${systemMeta.version}` : '—'}</span>}<span className="u-repo-actions">{systemMeta.repository_url&&<><a href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.29-1.69-1.29-1.69-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.4-1.27.74-1.56-2.57-.29-5.27-1.29-5.27-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.75 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.71 5.39-5.29 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></svg></a><a className="u-star-link" href={systemMeta.repository_url} target="_blank" rel="noreferrer" aria-label={t('Star on GitHub')} title={t('Star on GitHub')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.7 2.75 5.58 6.16.9-4.46 4.34 1.05 6.13L12 16.76l-5.5 2.89 1.05-6.13-4.46-4.34 6.16-.9L12 2.7Z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/></svg><b>{starCount(systemMeta.update?.stars) || '—'}</b></a></>}</span></div></>}<button className="btn btn-ghost" onClick={async()=>{try{await api.authLogout()}finally{expireAuth()}}}>{t('Sign out')}</button></div>
     </aside>
     <button className="u-menu" onClick={()=>setMenuOpen(!menuOpen)}>☰</button>
     {menuOpen&&<button className="u-scrim" aria-label={t('Close menu')} onClick={()=>setMenuOpen(false)}/>}
-    <main className="u-main"><header><div><h1>{t(NAV.find(x=>x[0]===view)?.[1]||view)}</h1><p>{t(`page.${view}.subtitle`)}</p></div><div className="u-live"><span className="u-dot" />{unifiedAvailable.current?t('Live device control'):t('Compatibility view')}</div></header>
-      <div className="u-content">{!snapshotIsFresh(observation, snapshotClock) && <div role="status" className="u-note" style={{ color: 'var(--warning, #996600)' }}><b>{t('Current device state is unconfirmed')}</b><p>{t('Last valid observation')}: {observation ? new Date(observation.observedAt).toLocaleString() : '—'}</p><small>REST: {t(transports.rest)} · WebSocket: {t(transports.ws)}</small></div>}<HostAlerts/>{content}</div></main>
+    <main className="u-main"><header><div><h1>{t(NAV.find(x=>x[0]===activeView)?.[1]||activeView)}</h1><p>{t(`page.${activeView}.subtitle`)}</p></div><div className="u-live"><span className="u-dot" />{isMember ? t('Communication access') : (unifiedAvailable.current?t('Live device control'):t('Compatibility view'))}</div></header>
+      <div className="u-content">{!snapshotIsFresh(observation, snapshotClock) && <div role="status" className="u-note" style={{ color: 'var(--warning, #996600)' }}><b>{t('Current device state is unconfirmed')}</b><p>{t('Last valid observation')}: {observation ? new Date(observation.observedAt).toLocaleString() : '—'}</p><small>REST: {t(transports.rest)} · WebSocket: {t(transports.ws)}</small></div>}{isOwner && <HostAlerts/>}{content}</div></main>
     {toast&&<div className="u-toast" key={toast.id} role="status" style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
       <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{toast.message}</span>
       <button type="button" className="btn btn-ghost" aria-label={t('Dismiss')} title={t('Dismiss')} onClick={dismissToast} style={{ flexShrink: 0, background: 'transparent', color: 'inherit' }}>×</button>
@@ -392,8 +449,8 @@ function UpdateModal({ update, current, t, onClose, onCompleted }) {
 }
 
 function AuthScreen({ accountUsername, t, onDone }) {
-  const [username]=useState(accountUsername || 'admin'); const [password,setPassword]=useState(''); const [error,setError]=useState(''); const [busy,setBusy]=useState(false); const [retry,setRetry]=useState(0)
+  const [username,setUsername]=useState(accountUsername || 'admin'); const [password,setPassword]=useState(''); const [error,setError]=useState(''); const [busy,setBusy]=useState(false); const [retry,setRetry]=useState(0)
   useEffect(()=>{if(!retry)return;const timer=setInterval(()=>setRetry(v=>Math.max(0,v-1)),1000);return()=>clearInterval(timer)},[retry])
-  const submit=async()=>{if(busy||retry||!password)return;setError('');setBusy(true);try{onDone(await api.authLogin(username,password))}catch(err){if(err.status===429){const seconds=Math.max(1,Number(err.data?.retry_after)||60);setRetry(seconds);setError(t('Too many attempts. Try again in {seconds} seconds.',{seconds}))}else setError(err.message)}finally{setBusy(false)}}
-  return <div className="auth-shell"><form className="auth-card" onSubmit={e=>{e.preventDefault();submit()}}><div className="auth-brand"><div className="auth-mark">M</div><h1>MDD Sim Gateway</h1></div><p>{t('Sign in to manage the gateway')}</p><label>{t('Username')}<input value={username} readOnly autoComplete="username" required /></label><label>{t('Password')}<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" minLength="1" required /></label>{error&&<p className="auth-error">{retry?t('Too many attempts. Try again in {seconds} seconds.',{seconds:retry}):error}</p>}<button type="submit" className="primary" disabled={busy||retry>0||!password}>{retry?t('Try again in {seconds}s',{seconds:retry}):t(busy?'Please wait…':'Sign in')}</button></form></div>
+  const submit=async()=>{if(busy||retry||!username.trim()||!password)return;setError('');setBusy(true);try{onDone(await api.authLogin(username,password))}catch(err){if(err.status===429){const seconds=Math.max(1,Number(err.data?.retry_after)||60);setRetry(seconds);setError(t('Too many attempts. Try again in {seconds} seconds.',{seconds}))}else setError(err.message)}finally{setBusy(false)}}
+  return <div className="auth-shell"><form className="auth-card" onSubmit={e=>{e.preventDefault();submit()}}><div className="auth-brand"><div className="auth-mark">M</div><h1>MDD Sim Gateway</h1></div><p>{t('Sign in to manage the gateway')}</p><label>{t('Username')}<input value={username} onChange={e=>setUsername(e.target.value.trimStart())} autoComplete="username" required /></label><label>{t('Password')}<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" minLength="1" required /></label>{error&&<p className="auth-error">{retry?t('Too many attempts. Try again in {seconds} seconds.',{seconds:retry}):error}</p>}<button type="submit" className="primary" disabled={busy||retry>0||!username.trim()||!password}>{retry?t('Try again in {seconds}s',{seconds:retry}):t(busy?'Please wait…':'Sign in')}</button></form></div>
 }

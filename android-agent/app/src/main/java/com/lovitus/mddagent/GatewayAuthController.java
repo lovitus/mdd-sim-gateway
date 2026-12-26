@@ -512,25 +512,18 @@ final class GatewayAuthController {
                         if (!currentLogin(version)) return;
                         final String token = candidate.token, csrf = candidate.csrf;
                         final String scope = candidate.authenticatedScope(), accountName = candidate.authenticatedName();
+                        final String accountId = candidate.authenticatedAccountId();
+                        final String principalId = candidate.authenticatedPrincipalId();
+                        final String role = candidate.authenticatedRole();
+                        final long grantRevision = candidate.authenticatedGrantRevision();
                         ConfigStore.intent(() -> {
                             try {
                                 if (!currentLogin(version)) return;
                                 JSONObject cfg = new ConfigStore(activity).update(current -> {
                                     if (!currentLogin(version)) throw new IllegalStateException("Login target changed");
-                                    String prior = current.optString("server");
-                                    if (!prior.isEmpty()) prior = new Endpoint(prior, "").origin;
-                                    if (!prior.equals(endpoint.origin)) {
-                                        current.remove("agent_token");
-                                        current.remove("agent_id");
-                                        current.remove("share");
-                                    }
-                                    if (enrollmentOrigin.equals(endpoint.origin) && !enrolledID.isEmpty() && !enrolledToken.isEmpty()) {
-                                        current.put("agent_id", enrolledID).put("agent_token", enrolledToken);
-                                    }
-                                    MessageJournal.adoptConfirmedTrustChange(current, endpoint.origin, endpoint.fingerprint, accountName);
-                                    current.put("server", endpoint.origin).put("pin", endpoint.fingerprint)
-                                        .put("username", user).put("token", token).put("csrf", csrf)
-                                        .put("account_scope", scope).put("account_user", accountName);
+                                    ConfigStore.applyPrincipalLogin(current, endpoint.origin, endpoint.fingerprint,
+                                        user, token, csrf, scope, accountName, accountId, principalId, role, grantRevision,
+                                        enrollmentOrigin, enrolledID, enrolledToken);
                                 });
                                 activity.runOnUiThread(() -> {
                                     if (!currentLogin(version)) return;
@@ -556,6 +549,12 @@ final class GatewayAuthController {
     }
 
     void importSetup(String data) {
+        JSONObject saved = host.savedConfig();
+        if (saved != null && !saved.optString("token").isEmpty()
+                && UiLabels.isMemberRole(UiLabels.normalizeRole(saved.optString("role"), saved.optString("principal_id")))) {
+            host.showError(activity.getString(R.string.member_enrollment_blocked));
+            return;
+        }
         try {
             Setup s = new Setup(data);
             host.showConfirm(activity.getString(R.string.setup_confirm, s.endpoint.origin,

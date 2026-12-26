@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { isDesktopHostOnlyLine } from './desktopBridge.js'
 
 export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
   const esim = state?.esim || {}
@@ -47,9 +48,34 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
     [readers],
   )
 
+  const hostOnlyIccids = useMemo(
+    () =>
+      new Set(
+        (state?.lines || [])
+          .filter(isDesktopHostOnlyLine)
+          .map(l => String(l.card_id || '').trim())
+          .filter(Boolean),
+      ),
+    [state?.lines],
+  )
+
+  const remoteEuiccs = useMemo(
+    () =>
+      (esim.remote_euiccs || []).filter(item => {
+        if (!item) return false
+        if (item.management === 'host_only' || item.execution_mode === 'agent_hosted') return false
+        const cardID = String(item.card_id || '').trim()
+        if (cardID && hostOnlyIccids.has(cardID)) return false
+        const profiles = item.euicc?.profiles || []
+        if (profiles.some(p => hostOnlyIccids.has(String(p?.iccid || '').trim()))) return false
+        return true
+      }),
+    [esim.remote_euiccs, hostOnlyIccids],
+  )
+
   const remoteEIDOptions = useMemo(
     () =>
-      (esim.remote_euiccs || []).map(item => ({
+      remoteEuiccs.map(item => ({
         value: item.euicc?.eid || '',
         title: `${item.chip_label || item.slot_label || item.reader_name || 'eUICC'} (${item.agent_id})`,
         secondary: item.euicc?.eid || '',
@@ -60,7 +86,7 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
           item.usb_port_path || '',
         ].filter(Boolean),
       })),
-    [esim.remote_euiccs],
+    [remoteEuiccs],
   )
 
   const proxyOptions = useMemo(
@@ -73,10 +99,9 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
 
   const localState = esim.local_state || null
   const activeRemoteEntry = useMemo(() => {
-    const list = esim.remote_euiccs || []
-    if (!list.length) return null
-    return list.find(e => e.euicc?.eid === selectedRemoteEID) || list[0]
-  }, [esim.remote_euiccs, selectedRemoteEID])
+    if (!remoteEuiccs.length) return null
+    return remoteEuiccs.find(e => e.euicc?.eid === selectedRemoteEID) || remoteEuiccs[0]
+  }, [remoteEuiccs, selectedRemoteEID])
   const remoteDetail = activeRemoteEntry ? esim.remote_details?.[activeRemoteEntry.euicc?.eid] : null
 
   async function loadLocalInventory(refresh = true) {

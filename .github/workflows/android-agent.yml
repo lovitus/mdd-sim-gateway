@@ -16,6 +16,11 @@ on:
       - '.github/workflows/android-agent.yml'
       - 'go-runtime/internal/core/mobile*'
       - 'go-runtime/agentlink/**'
+      - 'go-runtime/telephony/**'
+      - 'go-runtime/clientcore/**'
+      - 'go-runtime/webrtcendpoint/**'
+      - 'go-runtime/go.mod'
+      - 'go-runtime/go.sum'
   pull_request:
     branches: [main]
     paths:
@@ -29,6 +34,11 @@ on:
       - '.github/workflows/android-agent.yml'
       - 'go-runtime/internal/core/mobile*'
       - 'go-runtime/agentlink/**'
+      - 'go-runtime/telephony/**'
+      - 'go-runtime/clientcore/**'
+      - 'go-runtime/webrtcendpoint/**'
+      - 'go-runtime/go.mod'
+      - 'go-runtime/go.sum'
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,12 +73,12 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;30.0.16248370'
           log-accepted-android-sdk-licenses: false
-      - name: Compile, lint and unit-test native app
-        run: gradle -p android-agent --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest minifyReleaseWithR8 externalNativeBuildRelease
-      - name: Sign non-debuggable test APK and verify it
+      - name: Compile, lint and unit-test native app and companion
+        run: gradle -p android-agent --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest :app:minifyReleaseWithR8 :app:externalNativeBuildRelease :phonelink-companion:testDebugUnitTest :phonelink-companion:lintDebug :phonelink-companion:assembleDebug :phonelink-companion:minifyReleaseWithR8
+      - name: Sign non-debuggable test APK and optional companion APK
         if: >-
           (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-preview-v')) ||
-          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+          github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           PREVIEW_KEYSTORE: ${{ secrets.MDD_ANDROID_PREVIEW_KEYSTORE_BASE64 }}
@@ -79,13 +89,14 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p android-evidence
+          mkdir -p android-evidence android-companion-evidence
           test -n "$PREVIEW_KEYSTORE" && test -n "$MDD_ANDROID_STORE_PASSWORD"
           export MDD_ANDROID_KEYSTORE="$RUNNER_TEMP/android-preview.p12"
           trap 'rm -f "$MDD_ANDROID_KEYSTORE"' EXIT
           printf '%s' "$PREVIEW_KEYSTORE" | base64 --decode > "$MDD_ANDROID_KEYSTORE"
           unset PREVIEW_KEYSTORE
-          gradle -p android-agent --no-daemon assembleRelease
+          gradle -p android-agent --no-daemon :app:assembleRelease :phonelink-companion:assembleRelease
+          # Strictly preserve the exact 5-file android-evidence/ asset contract for tools/publish-release.mjs!
           cp android-agent/app/build/outputs/apk/release/app-release.apk android-evidence/mdd-agent-preview.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-evidence/mdd-agent-preview.apk > android-evidence/signature.txt
           grep -Fq 'Signer #1 certificate SHA-256 digest: 8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2' android-evidence/signature.txt
@@ -97,6 +108,20 @@ jobs:
           (cd android-evidence && sha256sum mdd-agent-preview.apk > SHA256SUMS)
           git rev-parse HEAD HEAD^{tree} > android-evidence/source.txt
           cp android-agent/README.md android-evidence/README.md
+          # Stage optional :phonelink-companion APK strictly in separate android-companion-evidence/
+          cp android-agent/phonelink-companion/build/outputs/apk/release/phonelink-companion-release.apk android-companion-evidence/mdd-phonelink-companion.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-companion-evidence/mdd-phonelink-companion.apk > android-companion-evidence/signature.txt
+          grep -Fq 'Signer #1 certificate SHA-256 digest: 8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2' android-companion-evidence/signature.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging android-companion-evidence/mdd-phonelink-companion.apk > android-companion-evidence/package.txt
+          if grep -q application-debuggable android-companion-evidence/package.txt; then
+            echo '::error::Refusing a debuggable companion release APK'; exit 1
+          fi
+          if "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions android-companion-evidence/mdd-phonelink-companion.apk | grep -Fq 'android.permission.INTERNET'; then
+            echo '::error::Companion APK must NEVER request android.permission.INTERNET'; exit 1
+          fi
+          grep -Fq "package: name='com.lovitus.mddagent.phonelink' versionCode='$MDD_ANDROID_VERSION_CODE' versionName='$(cat VERSION)-companion'" android-companion-evidence/package.txt
+          (cd android-companion-evidence && sha256sum mdd-phonelink-companion.apk > SHA256SUMS)
+          git rev-parse HEAD HEAD^{tree} > android-companion-evidence/source.txt
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -106,6 +131,16 @@ jobs:
             android-agent/app/build/reports/
             android-agent/app/build/test-results/
             android-agent/app/build/outputs/apk/
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-companion-preview-build
+          path: |
+            android-companion-evidence/
+            android-agent/phonelink-companion/build/reports/
+            android-agent/phonelink-companion/build/test-results/
+            android-agent/phonelink-companion/build/outputs/apk/
           retention-days: 14
   device:
     needs: build
@@ -155,7 +190,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           script: |
-            gradle -p android-agent --no-daemon connectedDebugAndroidTest
+            gradle -p android-agent --no-daemon :app:connectedDebugAndroidTest
             mkdir -p android-screens
             adb -P 5037 -s emulator-5554 pull /data/local/tmp/mdd-screens/. android-screens/
             case "$GITHUB_REF" in refs/tags/android-preview-v*) test -s release-bundle/android-evidence/mdd-agent-preview.apk ;; esac

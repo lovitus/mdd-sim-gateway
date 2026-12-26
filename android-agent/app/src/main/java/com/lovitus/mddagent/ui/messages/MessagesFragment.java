@@ -65,6 +65,8 @@ public final class MessagesFragment extends Fragment {
 
     private LineRouteSelectorHelper lineSelector;
     private LinearLayout localUnreadyNoticeCard;
+    private TextView sendOnlySmsBanner;
+    private TextView inboxSendOnlyBanner;
     private EditText numberInput;
     private EditText messageInput;
     private LinearLayout messageOperations;
@@ -121,6 +123,8 @@ public final class MessagesFragment extends Fragment {
         binding = null;
         lineSelector = null;
         localUnreadyNoticeCard = null;
+        sendOnlySmsBanner = null;
+        inboxSendOnlyBanner = null;
         numberInput = null;
         messageInput = null;
         messageOperations = null;
@@ -171,6 +175,8 @@ public final class MessagesFragment extends Fragment {
         }
         lineSelector = null;
         localUnreadyNoticeCard = null;
+        sendOnlySmsBanner = null;
+        inboxSendOnlyBanner = null;
         numberInput = null;
         messageInput = null;
         messageOperations = null;
@@ -283,6 +289,16 @@ public final class MessagesFragment extends Fragment {
         messageOperations.setOrientation(LinearLayout.VERTICAL);
         header.addView(messageOperations);
 
+        inboxSendOnlyBanner = ThemeTokens.text(c, getString(R.string.send_only_sms_banner), 12.5f);
+        inboxSendOnlyBanner.setId(R.id.send_only_sms_banner);
+        inboxSendOnlyBanner.setTextColor(ThemeTokens.warning(c));
+        inboxSendOnlyBanner.setBackground(ThemeTokens.rounded(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 10, 1));
+        inboxSendOnlyBanner.setPadding(ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 6), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 6));
+        inboxSendOnlyBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams sobLp = new LinearLayout.LayoutParams(-1, -2);
+        sobLp.bottomMargin = ThemeTokens.dp(c, 6);
+        header.addView(inboxSendOnlyBanner, sobLp);
+
         RecyclerView rv = binding.messageConversationList;
         if (rv.getLayoutManager() == null) {
             rv.setLayoutManager(new LinearLayoutManager(c));
@@ -327,7 +343,10 @@ public final class MessagesFragment extends Fragment {
         if (!bridge.getReplyBannerPeer().isEmpty() && bridge.getPinnedLine() != null) {
             JSONObject pinned = bridge.getPinnedLine();
             LinearLayout banner = ThemeTokens.tonalCard(c);
-            String simSum = pinned.optString("name", pinned.optString("id")) + " · " + UiLabels.middleIccid(pinned.optString("card_id"));
+            String pinnedHosted = UiLabels.hostedBadgeLabel(c, pinned);
+            String simSum = pinned.optString("name", pinned.optString("id"))
+                + (pinnedHosted.isEmpty() ? "" : " · " + pinnedHosted)
+                + " · " + UiLabels.middleIccid(pinned.optString("card_id"));
             TextView rbText = ThemeTokens.text(c, getString(R.string.reply_pinned_banner, bridge.getReplyBannerPeer(), simSum), 12.5f);
             rbText.setTypeface(null, Typeface.BOLD);
             rbText.setTextColor(ThemeTokens.tonalTealText(c));
@@ -363,6 +382,16 @@ public final class MessagesFragment extends Fragment {
         localUnreadyNoticeCard.addView(openReadersCta, ctaLp);
         localUnreadyNoticeCard.setVisibility(View.GONE);
         content.addView(localUnreadyNoticeCard);
+
+        sendOnlySmsBanner = ThemeTokens.text(c, getString(R.string.send_only_sms_banner), 12.5f);
+        sendOnlySmsBanner.setId(R.id.send_only_sms_banner);
+        sendOnlySmsBanner.setTextColor(ThemeTokens.warning(c));
+        sendOnlySmsBanner.setBackground(ThemeTokens.rounded(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 10, 1));
+        sendOnlySmsBanner.setPadding(ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 8), ThemeTokens.dp(c, 10), ThemeTokens.dp(c, 8));
+        sendOnlySmsBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams csbLp = new LinearLayout.LayoutParams(-1, -2);
+        csbLp.bottomMargin = ThemeTokens.dp(c, 8);
+        content.addView(sendOnlySmsBanner, csbLp);
 
         // Compose Card
         LinearLayout composeCard = ThemeTokens.surfaceCard(c);
@@ -439,6 +468,10 @@ public final class MessagesFragment extends Fragment {
             return;
         }
 
+        if (!line.optBoolean("is_local") && !UiLabels.canSendSms(line)) {
+            bridge.showError(getString(R.string.capability_send_sms_not_granted));
+            return;
+        }
         String mode = lineSelector.selectedMode();
         bridge.showConfirm(getString(R.string.sms_confirm) + "\n\n" + UiLabels.line(c, line)
                 + " · " + UiLabels.transport(c, mode) + "\n" + target,
@@ -535,6 +568,9 @@ public final class MessagesFragment extends Fragment {
             && (sel == null || sel.optString("id").equals("local:" + lvState.readerKey));
         boolean localReady = matchesActive && lvState.imsRegistered && lvState.messagingAvailable;
         localUnreadyNoticeCard.setVisibility(localReader != null && localSelected && !localReady ? View.VISIBLE : View.GONE);
+        if (sendOnlySmsBanner != null) {
+            sendOnlySmsBanner.setVisibility(sel != null && UiLabels.isSendOnlySmsLine(sel) ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void bindRemoteMessageOperations(Context c, LinearLayout container, boolean composingMode) {
@@ -582,6 +618,12 @@ public final class MessagesFragment extends Fragment {
                 UiLabels.messageState(c, state) + " · " + record.optString("recipient"), 13f);
             tv.setTypeface(null, Typeface.BOLD);
             card.addView(tv);
+            String failureDetail = record.optString("failure_detail").trim();
+            if (!failureDetail.isEmpty() && ("not_dispatched".equals(state) || "failure_observed".equals(state))) {
+                TextView detailTv = ThemeTokens.text(c, failureDetail, 12f);
+                detailTv.setTextColor(ThemeTokens.error(c));
+                card.addView(detailTv);
+            }
             if (!MessageJournal.resolved(record)) {
                 MaterialButton checkBtn = ThemeTokens.outlinedButton(c, getString(R.string.check_original_message));
                 checkBtn.setId(R.id.message_reconcile);
@@ -657,9 +699,21 @@ public final class MessagesFragment extends Fragment {
             + "|" + bridge.isOnline()
             + "|" + inboxFailure
             + "|" + linesFingerprint(lines)
+            + "|" + bridge.currentGrantRevision()
             + "|" + bridge.accountEpoch();
         if (sig.equals(lastInboxRenderSig)) return;
         lastInboxRenderSig = sig;
+
+        boolean hasSendOnlyLine = false;
+        for (int i = 0; i < lines.length(); i++) {
+            if (UiLabels.isSendOnlySmsLine(lines.optJSONObject(i))) {
+                hasSendOnlyLine = true;
+                break;
+            }
+        }
+        if (inboxSendOnlyBanner != null) {
+            inboxSendOnlyBanner.setVisibility(hasSendOnlyLine ? View.VISIBLE : View.GONE);
+        }
 
         List<ConversationItem> entries = new ArrayList<>();
 
@@ -713,8 +767,12 @@ public final class MessagesFragment extends Fragment {
             String lineId = conv.optString("line_id");
             String transport = conv.optString("transport");
             JSONObject line = bridge.messageLine(lineId);
+            boolean canReadLineSms = UiLabels.canReadReceivedSms(line);
+            if (!canReadLineSms && "received".equals(last.optString("kind"))) {
+                continue;
+            }
             String peer = conv.optString("peer");
-            String body = last.optString("body");
+            String body = (!canReadLineSms && "received".equals(last.optString("kind"))) ? "" : last.optString("body");
             String card = line.optString("card_id");
             if (!query.isEmpty()
                     && !(peer + " " + body + " " + UiLabels.line(c, line) + " " + card).toLowerCase(Locale.ROOT).contains(query)) {
@@ -723,11 +781,14 @@ public final class MessagesFragment extends Fragment {
 
             String lineName = line.optString("name", line.optString("id"));
             if (lineName.isEmpty()) lineName = line.optString("id");
-            String chipStr = lineName + (card.isEmpty() ? "" : " · " + UiLabels.middleIccid(card))
+            String hostedBadge = UiLabels.hostedBadgeLabel(c, line);
+            String chipStr = lineName
+                + (hostedBadge.isEmpty() ? "" : " · " + hostedBadge)
+                + (card.isEmpty() ? "" : " · " + UiLabels.middleIccid(card))
                 + " · " + UiLabels.transport(c, transport);
             long ts = UiLabels.parseTimestampMs(last.optString("received_at",
                 last.optString("observed_at", last.optString("created_at"))));
-            int remoteUnread = bridge.unreadSmsCountForRemoteThread(lineId, transport, peer);
+            int remoteUnread = canReadLineSms ? bridge.unreadSmsCountForRemoteThread(lineId, transport, peer) : 0;
             int count = conv.optInt("count");
             String timeCount = UiLabels.messageTime(c, last) + " · "
                 + getResources().getQuantityString(R.plurals.history_event_count, count, count);
@@ -854,7 +915,7 @@ public final class MessagesFragment extends Fragment {
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
         int localCount = (lvState == null || lvState.smsMessages == null) ? 0 : lvState.smsMessages.size();
         String localSig = localMessagesFingerprint(lvState == null ? null : lvState.smsMessages);
-        String key = messageArrayFingerprint(rawMsgs) + "|" + localSig + "|" + bridge.accountEpoch();
+        String key = messageArrayFingerprint(rawMsgs) + "|" + localSig + "|" + bridge.currentGrantRevision() + "|" + bridge.accountEpoch();
         if (messageList.getChildCount() > 0 && key.equals(messageViewKey)) return;
         messageViewKey = key;
         messageList.removeAllViews();
@@ -890,6 +951,10 @@ public final class MessagesFragment extends Fragment {
         for (int i = totalRemote - 1; i >= startIdx; i--) {
             JSONObject ev = remoteMessages.optJSONObject(i);
             if (ev == null) continue;
+            if ("received".equals(ev.optString("kind"))) {
+                JSONObject evLine = bridge.messageLine(ev.optString("line_id"));
+                if (!UiLabels.canReadReceivedSms(evLine)) continue;
+            }
             messageList.addView(buildRemoteMessageRow(c, ev));
         }
     }
@@ -1013,6 +1078,10 @@ public final class MessagesFragment extends Fragment {
             h = fnvMixString(h, l.optString("name"));
             h = fnvMixString(h, l.optString("card_id"));
             h = fnvMixString(h, l.optString("number"));
+            h = fnvMixString(h, l.optString("execution_mode"));
+            h = fnvMixString(h, l.optString("management"));
+            h = fnvMixString(h, l.optString("host_label"));
+            h = fnvMixString(h, l.optString("host_agent_id"));
         }
         return n + ":" + Long.toHexString(h);
     }

@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { desktopHostedBadge, isDesktopHostOnlyLine } from './desktopBridge.js'
 import { humanizeCoreBlockedSummary } from './cardLifecycle.js'
 import { LocalModemGuide } from './DesktopCardGuide.jsx'
 
@@ -79,6 +80,10 @@ export default function DesktopFleet({ state, bridge, notify }) {
   }
 
   async function renameLine(line) {
+    if (isDesktopHostOnlyLine(line)) {
+      notify?.('该线路为宿主机独占托管线路 (host_only)，仅允许在宿主机修改', 'error')
+      return
+    }
     const next = await dialogs.prompt(`修改线路 "${line.name}" 的显示名称：`, line.name)
     if (next === null || !next.trim()) return
     try {
@@ -208,68 +213,97 @@ export default function DesktopFleet({ state, bridge, notify }) {
                 </tr>
               </thead>
               <tbody>
-                {lines.map(l => (
-                  <tr key={l.line_id}>
-                    <td>
-                      <b>{l.name}</b>
-                      <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>{l.msisdn || l.line_id}</div>
-                    </td>
-                    <td className="mono" style={{ fontSize: 12 }}>
-                      {formatMiddleEllipsis(l.card_id || '', 6, 4)}
-                      {l.egress_country ? ` · ${l.egress_country.toUpperCase()}` : ''}
-                    </td>
-                    <td>
-                      <div className="dt-row" style={{ gap: 5 }}>
-                        {l.presence_state === 'migrated' && l.previous_agent_id && (
-                          <span className="dt-pill warn">已迁移自 {l.previous_agent_id}</span>
-                        )}
-                        {l.presence_state === 'offline' ? (
-                          <span className="dt-pill">已拔出 · 离线</span>
+                {lines.map(l => {
+                  const isHosted = isDesktopHostOnlyLine(l)
+                  const presence = String(l.presence_state || '').trim().toLowerCase()
+                  const hostedReady = !isHosted ? false : (presence !== 'offline' && presence !== 'conflict' && Boolean(l.sms_ready || l.vowifi_sms))
+                  return (
+                    <tr key={l.line_id}>
+                      <td>
+                        <div className="dt-row" style={{ gap: 6 }}>
+                          <b>{l.name}</b>
+                          {isHosted && <span className="dt-pill ok">{desktopHostedBadge(l)}</span>}
+                          {isHosted && <span className="dt-pill">host_only</span>}
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>{l.msisdn || l.line_id}</div>
+                      </td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        {formatMiddleEllipsis(l.card_id || '', 6, 4)}
+                        {!isHosted && l.egress_country ? ` · ${l.egress_country.toUpperCase()}` : ''}
+                      </td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 5 }}>
+                          {isHosted ? (
+                            presence === 'conflict' ? (
+                              <span className="dt-pill err">重复卡冲突</span>
+                            ) : presence === 'offline' ? (
+                              <span className="dt-pill">宿主机离线</span>
+                            ) : (
+                              <>
+                                <span className={`dt-pill ${hostedReady ? 'ok' : 'warn'}`}>
+                                  {hostedReady ? '托管短信就绪' : (l.blocking_reason || '短信未就绪')}
+                                </span>
+                              </>
+                            )
+                          ) : (
+                            <>
+                              {l.presence_state === 'migrated' && l.previous_agent_id && (
+                                <span className="dt-pill warn">已迁移自 {l.previous_agent_id}</span>
+                              )}
+                              {l.presence_state === 'offline' ? (
+                                <span className="dt-pill">已拔出 · 离线</span>
+                              ) : (
+                                <>
+                                  <span className={`dt-pill ${l.vowifi_ready ? 'ok' : ''}`}>VoWiFi {l.vowifi_ready ? '就绪' : '未就绪'}</span>
+                                  {l.cellular_call && <span className="dt-pill ok">4G 通话</span>}
+                                  {l.blocked_summary && <span className="dt-pill warn">{humanizeCoreBlockedSummary(l.blocked_summary)}</span>}
+                                </>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        {isHosted ? (
+                          <span style={{ fontSize: 12, color: 'var(--text-dim)' }}>仅宿主机管理 (host_only)</span>
                         ) : (
-                          <>
-                            <span className={`dt-pill ${l.vowifi_ready ? 'ok' : ''}`}>VoWiFi {l.vowifi_ready ? '就绪' : '未就绪'}</span>
-                            {l.cellular_call && <span className="dt-pill ok">4G 通话</span>}
-                            {l.blocked_summary && <span className="dt-pill warn">{humanizeCoreBlockedSummary(l.blocked_summary)}</span>}
-                          </>
+                          <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 5 }}>
+                            {l.presence_state === 'offline' && l.card_id && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                style={{ padding: '4px 8px', fontSize: 12 }}
+                                disabled={busy}
+                                onClick={() => mutateResourceLifecycle('cards', l.card_id, 'confirm_remove')}
+                              >
+                                确认移除
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                              onClick={() => bridge.request('/fleet/line/vowifi-register', { body: { line_id: l.line_id, expected_card_id: l.card_id } }).then(() => notify?.('已触发 IMS 重注册')).catch(e => notify?.(e.message, 'error'))}
+                            >
+                              重注册
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                              onClick={() => bridge.request('/fleet/line/vowifi-runtime', { body: { line_id: l.line_id, action: l.vowifi_ready ? 'stop' : 'start', expected_card_id: l.card_id } }).then(() => notify?.('已发送 VoWiFi 运行指令')).catch(e => notify?.(e.message, 'error'))}
+                            >
+                              {l.vowifi_ready ? '停止' : '启动'}
+                            </button>
+                            <button type="button" className="btn btn-ghost" style={{ padding: '4px 8px', fontSize: 12 }} onClick={() => renameLine(l)}>
+                              改名
+                            </button>
+                          </div>
                         )}
-                      </div>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 5 }}>
-                        {l.presence_state === 'offline' && l.card_id && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            style={{ padding: '4px 8px', fontSize: 12 }}
-                            disabled={busy}
-                            onClick={() => mutateResourceLifecycle('cards', l.card_id, 'confirm_remove')}
-                          >
-                            确认移除
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          style={{ padding: '4px 8px', fontSize: 12 }}
-                          onClick={() => bridge.request('/fleet/line/vowifi-register', { body: { line_id: l.line_id, expected_card_id: l.card_id } }).then(() => notify?.('已触发 IMS 重注册')).catch(e => notify?.(e.message, 'error'))}
-                        >
-                          重注册
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          style={{ padding: '4px 8px', fontSize: 12 }}
-                          onClick={() => bridge.request('/fleet/line/vowifi-runtime', { body: { line_id: l.line_id, action: l.vowifi_ready ? 'stop' : 'start', expected_card_id: l.card_id } }).then(() => notify?.('已发送 VoWiFi 运行指令')).catch(e => notify?.(e.message, 'error'))}
-                        >
-                          {l.vowifi_ready ? '停止' : '启动'}
-                        </button>
-                        <button type="button" className="btn btn-ghost" style={{ padding: '4px 8px', fontSize: 12 }} onClick={() => renameLine(l)}>
-                          改名
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>

@@ -222,6 +222,48 @@ func (c *windowsLocalOpsPipeClient) ESIMDownload(ctx context.Context, req localE
 	return out, err
 }
 
+func (c *windowsLocalOpsPipeClient) HostedRegister(ctx context.Context, req localHostedRegisterRequest) (localHostedRegisterResponse, error) {
+	var out localHostedRegisterResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedRegisterPath, req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) HostedReport(ctx context.Context, req localHostedReportRequest) (localHostedReportResponse, error) {
+	var out localHostedReportResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedReportPath, req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) HostedReceive(ctx context.Context, req localHostedReceiveRequest) (localHostedReceiveResponse, error) {
+	var out localHostedReceiveResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedReceivePath, req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) HostedComplete(ctx context.Context, req localHostedCompleteRequest) (localHostedCompleteResponse, error) {
+	var out localHostedCompleteResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedCompletePath, req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) HostedEvent(ctx context.Context, req localHostedEventRequest) (localHostedEventResponse, error) {
+	var out localHostedEventResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedEventPath, req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) HostedSignal(ctx context.Context, req localHostedSignalRequest) (localHostedSignalResponse, error) {
+	var out localHostedSignalResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedSignalSendPath, req, &out)
+	return out, err
+}
+
+func (c *windowsLocalOpsPipeClient) HostedDetach(ctx context.Context, req localHostedDetachRequest) (localHostedDetachResponse, error) {
+	var out localHostedDetachResponse
+	err := c.doPipeRequest(ctx, http.MethodPost, hostedDetachPath, req, &out)
+	return out, err
+}
+
 type standaloneLocalOpsClient struct {
 	settings config
 }

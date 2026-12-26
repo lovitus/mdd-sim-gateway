@@ -59,6 +59,10 @@
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 -dontwarn javax.annotation.**
 
+# PhoneLink Companion shared AIDL client interfaces
+-keep class com.lovitus.mddagent.phonelink.IMddPhoneLinkCompanion** { *; }
+-keep class com.lovitus.mddagent.phonelink.IMddPhoneLinkCallback** { *; }
+
 # ZXing QR scanner
 -keep class com.journeyapps.barcodescanner.** { *; }
 -keep class com.google.zxing.** { *; }

@@ -196,7 +196,23 @@ server {
 
 ---
 
-## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 至 2026-12-26 定向升级回执）
+## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 至 2026-12-27 定向升级与候选实机验证回执）
+
+- **边缘托管语音网格、多用户隔离与可选 PhoneLink 伴侣 4 端候选实机验证回执（2026-12-26 至 2026-12-27，Draft PR #80 — 未合并 `main`、未打发布标签）**：
+  - 源码与质量门禁（公开 `Latest` 发布基线维持 `v2.3.0` / `android-preview-v2.3.0` 不变，不合并 `main`、不推送 release tag）：
+    - **Go Core / Windows 候选包**（`e209e9654975e59e8467ae8593e24b9e79683cc2`，Hosted CI `go-runtime.yml` 触发运行 `51970943528` 12/12 全绿；`go-runtime/**` 与 `webui/**` 子树同最终 PR 提交 `449170c17ff1ca44369979adcf375ac3923a8880` 字节级一致）：
+      - `mdd-e209e9654975-linux-amd64.tar`：`80adc7aea1723af54023b09216bc2edb011a03e856baa86a9c13a91b375630ff`
+      - `MDD-Agent-Windows-amd64.tar.gz`：`dffbbe36c52f92f32e1424f0d5a6a4ca829784b28603d1aa924719b5ca7224d9`
+    - **Android 签名预览包与伴侣包**（`449170c17ff1ca44369979adcf375ac3923a8880`，Hosted CI `android-agent.yml` 签名构建 `51978915898` 与 PR 四项门禁 `51978840722` / `51978840736` / `51978840753` / `51978840822` 全绿；固定签名证书 SHA-256 `8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2`，均非 debuggable）：
+      - `mdd-agent-preview.apk`（`versionCode=382` / `2.3.0-preview` / `targetSdk=36`）：`987d451fc9800e1bfe260591c14ce312236d2097e882e034759f4000be728077`
+      - `mdd-phonelink-companion.apk`（`versionCode=382` / `2.3.0-companion` / `targetSdk=32` / `INTERNET=0`）：`508c837e0b77d78d6531df3995053ff5991502242622484a49a0bfbd66063a56`
+  - **经 owner 明确授权的 4 端候选安装与实网核验摘要**（全部保留既有回滚指针：Linux 网关保留 `mdd-8058f5ae6ac2` 与升级前数据库备份且 `mdd-egress` 进程零中断，Windows 主机保留 `8058f5ae...` 回滚目录；核验结束后 4 端均稳定收敛于 `Gateway online · 5/5`）：
+    1. **托管目录与 `host_only` 共存（`A.1`）**：Windows 与 Android 13 宿主均完成 `Hosted · <HostLabel>` 发布，REST/WS `0` 重复卡片，休眠 `core_managed` 与在线 `agent_hosted` 共存无损，8/8 远端变更接口返回 `403 host_only`。
+    2. **断连看门狗与有界自愈（`A.3`）**：实网主叫 WS 突发断开后，Android 宿主在 `11.14 s`（≤15 s）自主发送物理 `SIP BYE` 止损，并在 `14.19 s`（≤45 s）完成有界隔离自愈回到 `5/5 Ready` 并结算语音 CDR（`seq=2`）。
+    3. **跨网段全双工语音与无宿主麦克风 FGS（`A.2` 部分通过）**：远端 Android 15 客户端经 Android 13 宿主本机 VoWiFi 拨打英国公开免费 IVR，完成跨网段 WebRTC 10 s 超时 → 零重拨 `fallback_wss` → 双向金丝雀 → `Commit`（`Invalid media handshake = 0`），持续全双工 8 kHz 语音 10.26 s（下行 `AudioTrack` 交付 `81,760` 采样、`0` underruns，上行 `AudioRecord` 非静音信号，宿主端 `0` 麦克风前台服务），客户端正常挂断后宿主发出 `SIP BYE` 并结算语音 CDR（`seq=3`）；Windows 端复验 `WM_CLOSE` 释放 WebView2（`6 -> 0`）而托盘与 helper 存活。
+    4. **PhoneLink 伴侣激活、免界面自动重绑与内部卡短信（`B.1` / `B.2` / `B.3` 通过、`B.4` 部分通过）**：Android 13 宿主安装签名 `:app` + `:phonelink-companion`（访问端 Android 15 仅装 `:app`、零伴侣包），非阻塞 ADB 激活达成 `VOICE_READY`；强杀伴侣后仅掉线内部卡（`5/5 -> 4/4`、外置 USB VoWiFi 不受影响），`+5.06 s` 自动重绑 `CompanionService` 并在零触碰设置界面下回放缓存语音配置自动恢复 `VOICE_READY`（`5/5`）；完成 1 条授权出站短信 + 3GPP 送达回执（`seq=1`）+ 1 条真实入站回复单通知防回声；硬件确认 `CAPTURE_AUDIO_OUTPUT=granted`、`INCALL_MUSIC` 路由与 11.5 s 跨网段 `fallback_wss` 双向 PCM 金丝雀（预提交 `DELETE 204`，`0` 运营商拨号）。
+    5. **多用户 `member` 隔离与 CDR 账本（`C.1` 通过、`C.2` 部分通过）**：临时 `member` 账号 9/9 管理接口返回 `403`，真实无头 Chromium 仅呈现 3 个通信标签且入站短信/OTP 可见数为 `0`，8/8 违禁号段/短号/MMI 被 `destination_rejected` 预拦截（`0` 计费），`relay_only` 排除 `webrtc_direct`，撤销授权即时推送 `0` 条线路并完成清理；`usage-ledger.db` 已持久落盘 `seq=1..3` 结算记录。
+  - **边界声明与待闭环项**：工作项 `EDGE_HOSTED_TELEPHONY_AND_PHONELINK_COMPANION` 继续诚实维持 `needs_verification`，公开 `Latest` 标签仍为 `v2.3.0` / `android-preview-v2.3.0`。剩余待白天/后续关闭项：物理本机控制台 Windows 麦克风实网通话（RDP 会话 1 暴露 `0` 个 WASAPI 采集设备并已预提交 fail-closed）、同局域网或公网 TURN 直连 WebRTC 通话、实网 `A.4` 并发接听/本机优先竞态、白天内部 SIM 卡实网摘机通话（`B.4` 夜间礼仪暂缓），以及现网 `2.2 GB` `events.db` 触发 `POST /v1/system/backups` 既有 `128 MiB` 单文件上限（`503 backup_source_too_large`）后的实网整包导出核验。
 
 - **跨平台资源生命周期标准化、USB 物理拓扑去重与 Android 重入前台服务加固 3 端定向升级回执（2026-12-26，PR #78 + PR #79）**：
   - 源码与质量门禁：

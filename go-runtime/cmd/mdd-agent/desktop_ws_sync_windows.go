@@ -20,6 +20,7 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/hostedmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
@@ -143,7 +144,9 @@ func (e *desktopCommsEngine) runBrowserWSOnce(ctx context.Context, ident commsSe
 			continue
 		}
 		gotSnapshot = true
-		if e.applyBrowserSnapshotForSession(ident, snap) {
+		hostedMeta := extractCatalogHostedMetadata(payload)
+		msgOrigins := extractCoreMessageOrigins(payload)
+		if e.applyBrowserSnapshotWithExtras(ident, snap, hostedMeta, msgOrigins) {
 			e.triggerDeltaRefreshFor(ident)
 		}
 	}
@@ -169,14 +172,18 @@ func (e *desktopCommsEngine) applyBrowserHeartbeat(ident commsSessionIdentity, s
 }
 
 func (e *desktopCommsEngine) applyBrowserSnapshot(snap browserSnapshot) {
-	e.applyBrowserSnapshotGuarded(nil, snap)
+	e.applyBrowserSnapshotGuarded(nil, snap, nil, nil)
 }
 
 func (e *desktopCommsEngine) applyBrowserSnapshotForSession(ident commsSessionIdentity, snap browserSnapshot) bool {
-	return e.applyBrowserSnapshotGuarded(&ident, snap)
+	return e.applyBrowserSnapshotGuarded(&ident, snap, nil, nil)
 }
 
-func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIdentity, snap browserSnapshot) bool {
+func (e *desktopCommsEngine) applyBrowserSnapshotWithExtras(ident commsSessionIdentity, snap browserSnapshot, hostedMeta map[string]hostedLineMetadata, msgOrigins map[string]string) bool {
+	return e.applyBrowserSnapshotGuarded(&ident, snap, hostedMeta, msgOrigins)
+}
+
+func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIdentity, snap browserSnapshot, hostedMeta map[string]hostedLineMetadata, msgOrigins map[string]string) bool {
 	var newSMS []providermessages.Record
 	var newIncoming []incomingCallItem
 
@@ -194,8 +201,44 @@ func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIden
 		e.lastSnapshotAt = time.Now().UTC()
 	}
 	e.lastSnapshotID++
+	prevGrantRev := e.grantRevision
+	prevPrincipal := e.principalID
+	prevIncoming := e.collectIncomingCallsLocked()
+	if strings.TrimSpace(snap.Projection) != "" {
+		e.projection = strings.TrimSpace(snap.Projection)
+	}
+	if strings.TrimSpace(snap.PrincipalID) != "" {
+		e.principalID = strings.TrimSpace(snap.PrincipalID)
+	}
+	if strings.TrimSpace(snap.Role) != "" {
+		e.role = normalizeCorePrincipalRole(snap.Role, snap.PrincipalID, true)
+	}
+	if snap.GrantRevision > 0 {
+		e.grantRevision = snap.GrantRevision
+	}
+	revokedTransition := shouldSuppressRevokedMissedCalls(prevGrantRev, e.grantRevision, prevPrincipal, e.principalID)
 	if !sameLineProjections(e.lineProjections, snap.Lines) {
 		e.lineProjections = append([]browserLineProjection(nil), snap.Lines...)
+	}
+	if hostedMeta != nil {
+		e.hostedLineMeta = hostedMeta
+	} else {
+		if e.hostedLineMeta == nil {
+			e.hostedLineMeta = make(map[string]hostedLineMetadata)
+		}
+		for _, lp := range snap.Lines {
+			if lp.LineID != "" {
+				e.hostedLineMeta[lp.LineID] = mergeHostedLineMetadata(e.hostedLineMeta[lp.LineID], hostedLineMetaFromProjection(lp))
+			}
+		}
+	}
+	if len(msgOrigins) > 0 {
+		if e.coreMessageOrigins == nil {
+			e.coreMessageOrigins = make(map[string]string)
+		}
+		for evID, origID := range msgOrigins {
+			e.coreMessageOrigins[evID] = origID
+		}
 	}
 	if !sameCatalog(e.catalog, snap.Catalog) {
 		e.catalog = snap.Catalog
@@ -211,6 +254,12 @@ func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIden
 	}
 	if !sameCellularIncoming(e.cellularCalls, snap.CellularCalls) {
 		e.cellularCalls = append([]cellularmedia.IncomingCallView(nil), snap.CellularCalls...)
+	}
+	if !reflect.DeepEqual(e.hostedCalls, snap.HostedCalls) {
+		e.hostedCalls = append([]hostedmedia.IncomingCallView(nil), snap.HostedCalls...)
+	}
+	if !reflect.DeepEqual(e.voiceRoutes, snap.VoiceRoutes) {
+		e.voiceRoutes = append([]hostedVoiceRouteDescriptor(nil), snap.VoiceRoutes...)
 	}
 	if !e.seededMessages {
 		baseline := snap.At
@@ -231,6 +280,18 @@ func (e *desktopCommsEngine) applyBrowserSnapshotGuarded(ident *commsSessionIden
 		newSMS = e.mergeMessagesWithBaselineLocked(snap.Messages, time.Time{})
 	}
 	allIncoming = e.collectIncomingCallsLocked()
+	if revokedTransition {
+		// Suppress phantom missed-call alerts for ringing lines removed by a mid-session revocation.
+		nextKeys := make(map[string]struct{}, len(allIncoming))
+		for _, item := range allIncoming {
+			nextKeys[item.EventKey] = struct{}{}
+		}
+		for _, prev := range prevIncoming {
+			if _, still := nextKeys[prev.EventKey]; !still {
+				e.markCallHandledLocked(prev.CallID, prev.EventKey)
+			}
+		}
+	}
 	newIncoming = e.detectIncomingCallsLocked()
 	onNewSMS = e.onCoreNewSMS
 	onIncoming = e.onCoreIncoming
@@ -300,7 +361,9 @@ func (e *desktopCommsEngine) mergeMessagesWithBaselineLocked(incoming []provider
 			e.seenMessageOrder = append(e.seenMessageOrder, m.EventID)
 			ts := coreMessageOrderingTime(m)
 			isHistoricalBackfill := !seedCutoff.IsZero() && (ts.IsZero() || !ts.After(seedCutoff))
-			if !isHistoricalBackfill && m.Kind == providermessages.KindReceived {
+			isLocalEcho := m.Kind == providermessages.KindReceived && e.isLocalOriginEcho != nil &&
+				e.isLocalOriginEcho(m, e.coreMessageOrigins[m.EventID])
+			if !isHistoricalBackfill && !isLocalEcho && m.Kind == providermessages.KindReceived {
 				newlyReceived = append(newlyReceived, m)
 				e.unreadSMSCount++
 			}
@@ -428,6 +491,7 @@ func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
 			LineName:             firstNonEmpty(line.Name, cc.LineID),
 			ExpectedCardID:       firstNonEmpty(cc.CardID, line.CardID),
 			CallID:               cc.IncomingEventID,
+			IncomingEventID:      cc.IncomingEventID,
 			Caller:               firstNonEmpty(cc.Number, "未知号码"),
 			Actionable:           cc.Actionable,
 			Blocked:              cc.Blocked,
@@ -436,8 +500,39 @@ func (e *desktopCommsEngine) collectIncomingCallsLocked() []incomingCallItem {
 			CallOccurrence:       cc.Occurrence,
 		})
 	}
+	for _, hc := range e.hostedCalls {
+		if hc.State != "ringing_in" || hc.AnsweredElsewhere {
+			continue
+		}
+		line := lineByID[hc.LineID]
+		meta := e.hostedLineMetaLocked(hc.LineID)
+		out = append(out, incomingCallItem{
+			Source:            "core",
+			EventKey:          "hosted:" + hc.IncomingEventID,
+			Mode:              "hosted",
+			LineID:            hc.LineID,
+			LineName:          firstNonEmpty(line.Name, meta.Name, hc.LineID),
+			ExpectedCardID:    firstNonEmpty(hc.CardID, meta.CardID, line.CardID),
+			CallID:            firstNonEmpty(hc.CallID, hc.IncomingEventID),
+			IncomingEventID:   hc.IncomingEventID,
+			Caller:            firstNonEmpty(hc.Caller, "未知号码"),
+			Actionable:        hc.Actionable,
+			Blocked:           hc.Blocked,
+			AnsweredElsewhere: hc.AnsweredElsewhere,
+			HostAgentID:       hc.HostAgentID,
+			HostLabel:         meta.HostLabel,
+			ProviderKind:      hc.ProviderKind,
+			ExecutionRevision: hc.ExecutionRevision,
+		})
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].EventKey < out[j].EventKey })
-	return out
+	capsByLine := make(map[string]desktopLineCapabilities, len(e.lineProjections))
+	for _, lp := range e.lineProjections {
+		if lp.LineID != "" {
+			capsByLine[lp.LineID] = resolveDesktopLineCapabilities(e.role, lp.Capabilities, lp.MediaPrivacyPolicy)
+		}
+	}
+	return filterIncomingCallsByRole(out, e.role, capsByLine)
 }
 
 func (e *desktopCommsEngine) triggerDeltaRefresh() {
@@ -499,9 +594,20 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 		e.mu.Unlock()
 		return nil
 	}
+	isMember := isCoreMemberRole(firstNonEmpty(e.role, ident.role))
 	lines := append([]linecatalog.Line(nil), e.catalog.Lines...)
+	hostedMeta := make(map[string]hostedLineMetadata, len(e.hostedLineMeta))
+	for k, v := range e.hostedLineMeta {
+		hostedMeta[k] = v
+	}
+	for _, lp := range e.lineProjections {
+		if lp.LineID != "" {
+			hostedMeta[lp.LineID] = mergeHostedLineMetadata(hostedMeta[lp.LineID], hostedLineMetaFromProjection(lp))
+		}
+	}
 	e.mu.Unlock()
 
+	var rawMsgOut json.RawMessage
 	var msgOut struct {
 		Messages []providermessages.Record `json:"messages"`
 	}
@@ -518,11 +624,28 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 	var agentsOut struct {
 		Agents []agentlink.ConnectionStatus `json:"agents"`
 	}
+	var memberLinesOut struct {
+		Projection    string                       `json:"projection"`
+		PrincipalID   string                       `json:"principal_id"`
+		Role          string                       `json:"role"`
+		GrantRevision uint64                       `json:"grant_revision"`
+		Lines         []browserLineProjection      `json:"lines"`
+		VoiceRoutes   []hostedVoiceRouteDescriptor `json:"voice_routes"`
+	}
+	var memberLinesRaw json.RawMessage
 
 	var errs []error
-	_, msgErr := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages?limit=100", nil, &msgOut, nil)
+	var msgOrigins map[string]string
+	_, msgErr := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages?limit=100", nil, &rawMsgOut, nil)
 	if msgErr != nil {
 		errs = append(errs, msgErr)
+	} else if len(rawMsgOut) > 0 {
+		if unmarshalErr := json.Unmarshal(rawMsgOut, &msgOut); unmarshalErr != nil {
+			msgErr = unmarshalErr
+			errs = append(errs, unmarshalErr)
+		} else {
+			msgOrigins = extractCoreMessageOrigins(rawMsgOut)
+		}
 	}
 	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/messages/conversations?all=true", nil, &convOut, nil); err != nil {
 		// Older Core versions without ?all=true remain gracefully tolerated.
@@ -531,21 +654,31 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/calls?limit=100", nil, &callsOut, nil); err != nil {
 		errs = append(errs, err)
 	}
-	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/devices", nil, &devOut, nil); err != nil {
-		errs = append(errs, err)
-	}
-	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/agents", nil, &agentsOut, nil); err != nil {
-		_ = err
-	}
 
 	vowifiUpdated := make(map[string]vowifiipc.Snapshot)
-	for _, line := range lines {
-		if !line.Enabled || line.Deleted {
-			continue
+	if isMember {
+		// Member sessions strictly skip admin inventory reads (/v1/devices, /v1/agents,
+		// /vowifi/status) and refresh communication-projection lines from GET /v1/lines.
+		if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/lines", nil, &memberLinesRaw, nil); err != nil {
+			errs = append(errs, err)
+		} else if len(memberLinesRaw) > 0 {
+			_ = json.Unmarshal(memberLinesRaw, &memberLinesOut)
 		}
-		var st vowifiipc.Snapshot
-		if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/lines/"+url.PathEscape(line.ID)+"/vowifi/status", nil, &st, nil); err == nil {
-			vowifiUpdated[line.ID] = st
+	} else {
+		if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/devices", nil, &devOut, nil); err != nil {
+			errs = append(errs, err)
+		}
+		if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/agents", nil, &agentsOut, nil); err != nil {
+			_ = err
+		}
+		for _, line := range lines {
+			if !shouldPollCoreProviderStatus(line.Enabled, line.Deleted, hostedMeta[line.ID]) {
+				continue
+			}
+			var st vowifiipc.Snapshot
+			if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, "/v1/lines/"+url.PathEscape(line.ID)+"/vowifi/status", nil, &st, nil); err == nil {
+				vowifiUpdated[line.ID] = st
+			}
 		}
 	}
 
@@ -567,6 +700,14 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 		e.lastRefreshErr = errs[0].Error()
 	} else {
 		e.lastRefreshErr = ""
+	}
+	if len(msgOrigins) > 0 {
+		if e.coreMessageOrigins == nil {
+			e.coreMessageOrigins = make(map[string]string)
+		}
+		for evID, origID := range msgOrigins {
+			e.coreMessageOrigins[evID] = origID
+		}
 	}
 	if msgErr == nil && msgOut.Messages != nil {
 		beforeLen := len(e.messages)
@@ -610,7 +751,49 @@ func (e *desktopCommsEngine) refreshDeltasForSession(ctx context.Context, ident 
 			changed = true
 		}
 	}
+	prevGrantRev := e.grantRevision
+	prevPrincipal := e.principalID
+	prevIncoming := e.collectIncomingCallsLocked()
+	if isMember && len(memberLinesRaw) > 0 {
+		if memberLinesOut.Projection != "" {
+			e.projection = memberLinesOut.Projection
+		}
+		if memberLinesOut.PrincipalID != "" {
+			e.principalID = memberLinesOut.PrincipalID
+		}
+		if memberLinesOut.GrantRevision > 0 && memberLinesOut.GrantRevision != e.grantRevision {
+			e.grantRevision = memberLinesOut.GrantRevision
+			changed = true
+		}
+		if memberLinesOut.Lines != nil && !sameLineProjections(e.lineProjections, memberLinesOut.Lines) {
+			e.lineProjections = append([]browserLineProjection(nil), memberLinesOut.Lines...)
+			changed = true
+		}
+		if memberLinesOut.VoiceRoutes != nil && !reflect.DeepEqual(e.voiceRoutes, memberLinesOut.VoiceRoutes) {
+			e.voiceRoutes = append([]hostedVoiceRouteDescriptor(nil), memberLinesOut.VoiceRoutes...)
+			changed = true
+		}
+		if parsedMeta := extractCatalogHostedMetadata(memberLinesRaw); len(parsedMeta) > 0 {
+			if e.hostedLineMeta == nil {
+				e.hostedLineMeta = make(map[string]hostedLineMetadata)
+			}
+			for k, v := range parsedMeta {
+				e.hostedLineMeta[k] = mergeHostedLineMetadata(e.hostedLineMeta[k], v)
+			}
+		}
+	}
 	allIncoming = e.collectIncomingCallsLocked()
+	if shouldSuppressRevokedMissedCalls(prevGrantRev, e.grantRevision, prevPrincipal, e.principalID) {
+		nextKeys := make(map[string]struct{}, len(allIncoming))
+		for _, item := range allIncoming {
+			nextKeys[item.EventKey] = struct{}{}
+		}
+		for _, prev := range prevIncoming {
+			if _, still := nextKeys[prev.EventKey]; !still {
+				e.markCallHandledLocked(prev.CallID, prev.EventKey)
+			}
+		}
+	}
 	newIncoming = e.detectIncomingCallsLocked()
 	onNewSMS = e.onCoreNewSMS
 	onIncoming = e.onCoreIncoming

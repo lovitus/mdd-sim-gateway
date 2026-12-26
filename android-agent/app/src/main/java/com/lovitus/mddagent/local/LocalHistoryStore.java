@@ -132,20 +132,8 @@ public final class LocalHistoryStore {
                 o.put("started_at_ms", r.startedAtMs);
                 callArr.put(o);
             }
-            JSONArray smsArr = new JSONArray();
-            for (LocalVowifiController.LocalSmsRecord r : finalSms) {
-                JSONObject o = new JSONObject();
-                o.put("message_id", r.messageId);
-                o.put("kind", r.kind);
-                o.put("peer", r.peer);
-                o.put("body", r.body);
-                o.put("state", r.state);
-                o.put("card_id", r.cardId);
-                o.put("observed_at_ms", r.observedAtMs);
-                smsArr.put(o);
-            }
             copy.put("calls", callArr);
-            copy.put("sms", smsArr);
+            copy.put("sms", toSmsArray(finalSms));
             return true;
         });
     }
@@ -208,8 +196,7 @@ public final class LocalHistoryStore {
                             return false;
                         }
                         if (!nextState.equals(cur.state)) {
-                            list.set(i, new LocalVowifiController.LocalSmsRecord(
-                                cur.messageId, cur.kind, cur.peer, cur.body, nextState, cur.cardId, cur.observedAtMs));
+                            list.set(i, cur.withState(nextState));
                             changed = true;
                         }
                         break;
@@ -318,7 +305,14 @@ public final class LocalHistoryStore {
                 obj.optString("body"),
                 obj.optString("state"),
                 obj.optString("card_id"),
-                obj.optLong("observed_at_ms", 0L)
+                obj.optLong("observed_at_ms", 0L),
+                obj.optInt("parts_submitted", 0),
+                obj.optInt("parts_total", 0),
+                obj.optBoolean("partial_failure", false),
+                obj.optBoolean("possibly_dispatched", false),
+                obj.optString("delivery_state"),
+                obj.optString("operation_id"),
+                obj.optString("origin_event_id")
             ));
         }
         return out;
@@ -353,6 +347,15 @@ public final class LocalHistoryStore {
             o.put("state", r.state);
             o.put("card_id", r.cardId);
             o.put("observed_at_ms", r.observedAtMs);
+            if (r.partsSubmitted > 0 || r.partsTotal > 0 || r.partialFailure || r.possiblyDispatched) {
+                o.put("parts_submitted", r.partsSubmitted);
+                o.put("parts_total", r.partsTotal);
+                o.put("partial_failure", r.partialFailure);
+                o.put("possibly_dispatched", r.possiblyDispatched);
+            }
+            if (!r.deliveryState.isEmpty()) o.put("delivery_state", r.deliveryState);
+            if (!r.operationId.isEmpty()) o.put("operation_id", r.operationId);
+            if (!r.originEventId.isEmpty()) o.put("origin_event_id", r.originEventId);
             smsArr.put(o);
         }
         return smsArr;

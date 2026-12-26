@@ -29,6 +29,10 @@ type dpapiSessionRecord struct {
 	TLSPin           string            `json:"tls_pin,omitempty"`
 	TrustedPins      map[string]string `json:"trusted_pins,omitempty"`
 	Username         string            `json:"username"`
+	AccountID        string            `json:"account_id,omitempty"`
+	PrincipalID      string            `json:"principal_id,omitempty"`
+	Role             string            `json:"role,omitempty"`
+	GrantRevision    uint64            `json:"grant_revision,omitempty"`
 	SessionToken     string            `json:"session_token"`
 	CSRFToken        string            `json:"csrf_token"`
 	Remember         bool              `json:"remember,omitempty"`

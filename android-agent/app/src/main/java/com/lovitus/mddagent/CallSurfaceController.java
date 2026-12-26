@@ -62,7 +62,12 @@ final class CallSurfaceController {
     }
 
     void consumeIncoming(String mode, JSONObject call) {
-        String key = mode.equals("cellular") ? "cell:" + call.optString("incoming_event_id") : "call:" + call.optString("call_id");
+        String key;
+        if (call != null && !call.optString("incoming_event_id").isEmpty() && !mode.equals("cellular")) {
+            key = "hosted:" + call.optString("incoming_event_id");
+        } else {
+            key = mode.equals("cellular") ? "cell:" + call.optString("incoming_event_id") : "call:" + call.optString("call_id");
+        }
         if (focusIncoming.equals(key) || focusIncoming.equals("all")) focusIncoming = "";
     }
 
@@ -74,7 +79,7 @@ final class CallSurfaceController {
             return;
         }
         RemoteCall current = service.call;
-        boolean hasAudio = current != null && current.audio != null && !current.audio.closed;
+        boolean hasAudio = current != null && current.hasLiveAudio();
         if (current != renderedCall || hasAudio != renderedAudioControls) {
             callSurfaceKey = "";
             if (current == null && renderedCall != null && renderedCall.plan.incoming != null) {
@@ -90,8 +95,7 @@ final class CallSurfaceController {
 
         if (current != null) {
             String callState = current.state.render(activity);
-            String audioState = current.audio == null
-                ? activity.getString(R.string.audio_off) : current.audio.description().render(activity);
+            String audioState = current.audioDescription().render(activity);
             String key = "active:" + current.plan.operation + ":" + tab + ":" + callState + ":" + audioState;
             if (key.equals(callSurfaceKey)) return;
             callSurfaceKey = key;
@@ -116,6 +120,7 @@ final class CallSurfaceController {
             container.removeAllViews();
             String callerText = inc.caller.isEmpty() ? activity.getString(R.string.unknown) : inc.caller;
             renderIncomingCard(container, activity.getString(R.string.local_vowifi_label), callerText, "",
+                true,
                 () -> host.answerLocalIncoming(lv, inc.callId),
                 () -> host.rejectLocalIncoming(lv, inc.callId));
             return;
@@ -139,10 +144,17 @@ final class CallSurfaceController {
         JSONArray rows = Json.array(service.snapshot, service.snapshot.has("incoming_lines") ? "incoming_lines" : "lines");
         for (int i = 0; i < rows.length(); i++) {
             JSONObject line = rows.optJSONObject(i);
-            if (line == null) continue;
+            if (line == null || !UiLabels.canReceiveIncomingRing(line)) continue;
             JSONObject vowifi = line.optJSONObject("incoming"), cell = line.optJSONObject("cellular_incoming");
+            JSONObject hostedInc = line.optJSONObject("hosted_incoming");
             if (vowifi != null && (focusIncoming.isEmpty() || focusIncoming.equals("call:" + vowifi.optString("call_id")))) {
                 showRemoteIncoming(container, service, line, "vowifi", vowifi);
+                return;
+            }
+            if (hostedInc != null && hostedInc.optBoolean("actionable")
+                    && !hostedInc.optBoolean("answered_elsewhere", false)
+                    && (focusIncoming.isEmpty() || focusIncoming.equals("hosted:" + hostedInc.optString("incoming_event_id")))) {
+                showRemoteIncoming(container, service, line, "vowifi", hostedInc);
                 return;
             }
             if (cell != null && cell.optBoolean("actionable")
@@ -168,8 +180,10 @@ final class CallSurfaceController {
 
     private void showRemoteIncoming(LinearLayout container, AgentService service,
                                     JSONObject line, String mode, JSONObject call) {
+        boolean canAnswer = UiLabels.canAnswerIncoming(line);
         String key = Json.obj("owner", service.accountEpoch(), "line", line.optString("id"),
-            "card", line.optString("card_id"), "enabled", line.optBoolean("enabled"), "mode", mode, "call", call).toString();
+            "card", line.optString("card_id"), "enabled", line.optBoolean("enabled"),
+            "can_answer", canAnswer, "mode", mode, "call", call).toString();
         if (key.equals(callSurfaceKey)) return;
         callSurfaceKey = key;
         container.removeAllViews();
@@ -177,6 +191,7 @@ final class CallSurfaceController {
         renderIncomingCard(container, UiLabels.transport(activity, mode),
             call.optString("caller", call.optString("number")),
             UiLabels.line(activity, line).replace('\n', ' '),
+            canAnswer,
             () -> host.startRemoteCall(line, mode, "", call),
             () -> host.rejectRemoteIncoming(line, mode, call));
     }
@@ -218,7 +233,7 @@ final class CallSurfaceController {
     }
 
     private void renderIncomingCard(LinearLayout container, String modeLabel, String callerText, String targetLineText,
-                                    Runnable onAnswer, Runnable onReject) {
+                                    boolean canAnswer, Runnable onAnswer, Runnable onReject) {
         LinearLayout incCard = ThemeTokens.card(activity, ThemeTokens.tonalTealBg(activity),
             ThemeTokens.primary(activity), 14, 12, 8);
         TextView badge = ThemeTokens.text(activity,
@@ -237,17 +252,25 @@ final class CallSurfaceController {
             incCard.addView(targetLine);
         }
 
+        if (!canAnswer) {
+            TextView ringOnly = ThemeTokens.text(activity, activity.getString(R.string.ring_only_incoming_notice), 12f);
+            ringOnly.setTextColor(ThemeTokens.warning(activity));
+            incCard.addView(ringOnly);
+        }
+
         LinearLayout row = ThemeTokens.horizontalRow(activity, 8, 0);
-        MaterialButton ans = ThemeTokens.primaryButton(activity,
-            activity.getString(R.string.answer), R.drawable.ic_mdd_call);
-        ans.setId(R.id.call_answer);
-        ans.setOnClickListener(v -> onAnswer.run());
-        ThemeTokens.addWeighted(row, ans, 0);
+        if (canAnswer) {
+            MaterialButton ans = ThemeTokens.primaryButton(activity,
+                activity.getString(R.string.answer), R.drawable.ic_mdd_call);
+            ans.setId(R.id.call_answer);
+            ans.setOnClickListener(v -> onAnswer.run());
+            ThemeTokens.addWeighted(row, ans, 0);
+        }
 
         MaterialButton rej = ThemeTokens.dangerButton(activity, activity.getString(R.string.reject), 0);
         rej.setId(R.id.call_reject);
         rej.setOnClickListener(v -> onReject.run());
-        ThemeTokens.addWeighted(row, rej, 8);
+        ThemeTokens.addWeighted(row, rej, canAnswer ? 8 : 0);
         incCard.addView(row);
         container.addView(incCard);
     }

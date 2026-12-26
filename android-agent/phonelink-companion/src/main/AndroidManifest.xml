@@ -1,0 +1,57 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+        OS-ENFORCED ZERO-NETWORK ISOLATION:
+        android.permission.INTERNET is intentionally ABSENT from :phonelink-companion.
+        All MDD Core networking, credentials, TLS pins, and WebRTC signaling stay exclusively in :app.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <permission
+        android:name="com.lovitus.mddagent.permission.BIND_PHONELINK_COMPANION"
+        android:protectionLevel="signature" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/companion_app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".CompanionStatusActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".CompanionService"
+            android:exported="true"
+            android:permission="com.lovitus.mddagent.permission.BIND_PHONELINK_COMPANION">
+            <intent-filter>
+                <action android:name="com.lovitus.mddagent.phonelink.ACTION_BIND_COMPANION" />
+            </intent-filter>
+        </service>
+
+        <provider
+            android:name=".BridgeProvider"
+            android:authorities="${applicationId}.bridge"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
+        <service
+            android:name=".PrivilegeAnchor"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:process=":privileged" />
+    </application>
+
+    <instrumentation
+        android:name=".HostInstrumentation"
+        android:targetPackage="${applicationId}"
+        android:targetProcesses="${applicationId}:privileged" />
+</manifest>

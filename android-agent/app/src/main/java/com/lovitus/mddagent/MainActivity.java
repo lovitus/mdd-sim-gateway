@@ -176,6 +176,24 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             @Override public void render() { MainActivity.this.render(); }
             @Override public void onAuthenticated(JSONObject cfg) {
                 requestNotification();
+                String prevScope = savedConfig == null ? "" : savedConfig.optString("account_scope");
+                String prevPid = savedConfig == null ? "" : savedConfig.optString("principal_id");
+                String nextScope = cfg == null ? "" : cfg.optString("account_scope");
+                String nextPid = cfg == null ? "" : cfg.optString("principal_id");
+                boolean principalChanged = (!prevScope.isEmpty() && !prevScope.equals(nextScope))
+                    || (!prevPid.isEmpty() && !prevPid.equals(nextPid));
+                if (principalChanged) {
+                    selectedLine = "";
+                    selectedCard = "";
+                    selectedLocalToken = "";
+                    draftNumber = "";
+                    draftMessage = "";
+                    pinnedLine = null;
+                    replyBannerPeer = "";
+                    composeDraftVersion++;
+                    dialogs.closeHistory();
+                    callSurface.setFocusIncoming("");
+                }
                 savedConfig = cfg;
                 startAvailability();
                 MainActivity.this.render();
@@ -208,6 +226,9 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             @Override public boolean isLoggedIn() { return MainActivity.this.isLoggedIn(); }
             @Override public boolean isOnline() { return MainActivity.this.isOnline(); }
             @Override public boolean isAvailable() { return MainActivity.this.isAvailable(); }
+            @Override public boolean isMemberRole() { return MainActivity.this.isMemberRole(); }
+            @Override public String currentUsername() { return MainActivity.this.currentUsername(); }
+            @Override public void openMyUsageDialog() { MainActivity.this.openMyUsageDialog(); }
             @Override public JSONObject savedConfig() { return savedConfig; }
             @Override public JSONArray linesArray() { return MainActivity.this.linesArray(); }
             @Override public void populateLoginSection(LinearLayout container) { auth.populateLoginSection(container); }
@@ -889,6 +910,58 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
     @Override public boolean isOnline() { return service != null && service.online(); }
     @Override public boolean isAvailable() { return service != null && service.available(); }
     @Override public boolean isSharing() { return service != null && service.sharing(); }
+    @Override public String currentRole() {
+        if (service != null && isLoggedIn()) return service.currentRole();
+        return UiLabels.normalizeRole(savedConfig.optString("role"), savedConfig.optString("principal_id"));
+    }
+    @Override public boolean isMemberRole() {
+        return isLoggedIn() && UiLabels.isMemberRole(currentRole());
+    }
+    @Override public boolean isOwnerRole() { return !isMemberRole(); }
+    @Override public String currentUsername() {
+        String acct = savedConfig.optString("account_user").trim();
+        return acct.isEmpty() ? savedConfig.optString("username").trim() : acct;
+    }
+    @Override public long currentGrantRevision() {
+        if (service != null) return service.currentGrantRevision();
+        return savedConfig.optLong("grant_revision", 0L);
+    }
+    @Override public void openMyUsageDialog() { dialogs.openMyUsageDialog(service); }
+    @Override public void loadMyUsage(Consumer<JSONObject> onLoaded, Consumer<String> onError) {
+        if (service == null) {
+            if (onError != null) onError.accept(getString(R.string.connect_first));
+            return;
+        }
+        service.loadMyUsage(service.accountEpoch(), onLoaded, onError);
+    }
+    @Override public void clearPinnedLine() {
+        pinnedLine = null;
+        replyBannerPeer = "";
+    }
+    @Override public boolean isPublishLocalLines() {
+        if (isMemberRole()) return false;
+        return service != null ? service.publishLocalLines() : savedConfig.optBoolean("publish_local_lines", false);
+    }
+    @Override public boolean hasAgentCredential() {
+        if (isMemberRole()) return false;
+        if (service != null) return service.hasAgentCredential();
+        if (savedConfig.optString("agent_id").trim().isEmpty()
+                || savedConfig.optString("agent_token").trim().isEmpty()) {
+            return false;
+        }
+        String ownerPid = savedConfig.optString("agent_owner_principal_id").trim();
+        String curPid = savedConfig.optString("principal_id").trim();
+        return ownerPid.isEmpty() || curPid.isEmpty() || ownerPid.equals(curPid);
+    }
+    @Override public void setPublishLocalLines(boolean enabled) {
+        if (service != null) service.enrollAndSetPublishLocalLines(enabled);
+    }
+    @Override public com.lovitus.mddagent.local.PhoneLinkCompanionController phoneLinkCompanion() {
+        return service == null ? null : service.phoneLinkCompanion();
+    }
+    @Override public void setPhoneLinkDedicatedVoiceEnabled(boolean enabled) {
+        if (service != null) service.setPhoneLinkDedicatedVoiceEnabled(enabled);
+    }
 
     @Override public UsbPreferences usbPreferences() { return testUsbPrefs != null ? testUsbPrefs : service == null ? null : service.usbPreferences(); }
     @Override public UsbReaderArbiter arbiter() { return testArbiter != null ? testArbiter : service == null ? null : service.arbiter(); }
@@ -1083,19 +1156,19 @@ public final class MainActivity extends AppCompatActivity implements AppBridge {
             + " · " + UiLabels.cardSuffix(this, c.plan.card) + "\n" + c.plan.number + " · " + UiLabels.transport(this, c.plan.mode);
     }
     @Override public String activeRemoteCallAudioDescription() {
-        return service == null || service.call == null || service.call.audio == null ? getString(R.string.audio_off)
-            : service.call.audio.description().render(this);
+        return service == null || service.call == null ? getString(R.string.audio_off)
+            : service.call.audioDescription().render(this);
     }
     @Override public int activeRemoteCallAudioColor() {
-        return service == null || service.call == null || service.call.audio == null ? UiLabels.WARNING
-            : UiLabels.statusColor(service.call.audio.description());
+        return service == null || service.call == null ? UiLabels.WARNING
+            : UiLabels.statusColor(service.call.audioDescription());
     }
-    @Override public boolean hasActiveRemoteAudio() { return service != null && service.call != null && service.call.audio != null && !service.call.audio.closed; }
-    @Override public boolean isRemoteAudioMuted() { return hasActiveRemoteAudio() && service.call.audio.muted; }
-    @Override public boolean isRemoteAudioSpeaker() { return hasActiveRemoteAudio() && service.call.audio.speakerEnabled(); }
-    @Override public boolean canSendRemoteDtmf() { return hasActiveRemoteAudio() && service.call.audio.active; }
-    @Override public void toggleRemoteMute() { if (hasActiveRemoteAudio()) service.call.audio.mute(); }
-    @Override public void toggleRemoteSpeaker() { if (hasActiveRemoteAudio()) service.call.audio.speaker(); }
+    @Override public boolean hasActiveRemoteAudio() { return service != null && service.call != null && service.call.hasLiveAudio(); }
+    @Override public boolean isRemoteAudioMuted() { return hasActiveRemoteAudio() && service.call.isAudioMuted(); }
+    @Override public boolean isRemoteAudioSpeaker() { return hasActiveRemoteAudio() && service.call.isAudioSpeaker(); }
+    @Override public boolean canSendRemoteDtmf() { return hasActiveRemoteAudio() && service.call.isAudioActive(); }
+    @Override public void toggleRemoteMute() { if (hasActiveRemoteAudio()) service.call.toggleMute(); }
+    @Override public void toggleRemoteSpeaker() { if (hasActiveRemoteAudio()) service.call.toggleSpeaker(); }
     @Override public void openRemoteDtmfDialog() { dialogs.openRemoteDtmfDialog(service); }
     @Override public void reconcileRemoteCall() { if (service != null && service.call != null) service.call.reconcile(); }
     @Override public void hangupRemoteCall() { if (service != null && service.call != null) service.call.hangup(); }

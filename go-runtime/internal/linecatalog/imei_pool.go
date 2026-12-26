@@ -390,6 +390,9 @@ func (store *Store) changeIMEIBinding(entryID, lineID, expectedCardID string,
 		if err != nil {
 			return err
 		}
+		if line.IsHostOnly() {
+			return ErrHostOnly
+		}
 		if line.CardID != expectedCardID {
 			return ErrCardInUse
 		}

@@ -8,6 +8,8 @@ import Maintenance from './Maintenance.jsx'
 import AdvancedDiagnostics from './AdvancedDiagnostics.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import AgentFleetPanel from './AgentFleetPanel.jsx'
+import FamilyAccessPanel from './FamilyAccessPanel.jsx'
+import UsageLedgerPanel from './UsageLedgerPanel.jsx'
 import { Badge, Empty, LineVerificationPanel, capability, deviceIdentityLine, deviceTitle } from './DeviceControlViews.jsx'
 
 function AuditHistory() {
@@ -39,7 +41,7 @@ export function SystemPage({ showToast, openUpdateDialog, instances, cards, devi
   const loadStatus = () => api.systemRuntime().then(value => setStatus({...value,version:value.build_version || value.module_version || ''})).catch(error => showToast(error.message))
   useEffect(() => { api.settings().then(setS).catch(error => setSettingsError(error.message)); loadStatus() }, [])
   if (!s) return settingsError ? <p role="alert" className="u-error">{settingsError}<button className="btn btn-ghost" onClick={() => api.settings().then(value => {setS(value);setSettingsError('')}).catch(error => setSettingsError(error.message))}>{t('Retry')}</button></p> : <p>{t('Loading')}…</p>
-  const tabs = [['general', t('General')], ['web', t('Web access')], ['voice', t('Calls & VoWiFi')], ['verification', language === 'zh' ? '验证与排障' : 'Verification'], ['security', t('Security')], ['backup', t('Backup & updates')], ['maintenance', t('Maintenance')]]
+  const tabs = [['general', t('General')], ['web', t('Web access')], ['voice', t('Calls & VoWiFi')], ['access', t('Family & Access')], ['usage', t('Usage & CDR')], ['verification', language === 'zh' ? '验证与排障' : 'Verification'], ['security', t('Security')], ['backup', t('Backup & updates')], ['maintenance', t('Maintenance')]]
   const saveDomain = async domain => {
     if (settingsLock.current) return
     if(domain==='hardware' && !(await dialogs.confirm(t(s.hardware?.modem_backend==='serial'?'serialModeEnableConfirm':'serialModeDisableConfirm'))))return
@@ -83,6 +85,8 @@ export function SystemPage({ showToast, openUpdateDialog, instances, cards, devi
     {tab === 'voice' && <><h2>{t('Calls & VoWiFi')}</h2><div className="u-form-grid"><div><label>{t('VoWiFi outgoing call timeout (seconds)')}</label><input type="number" min="5" max="180" disabled={settingsBusy || !s.__ring_timeout_supported} value={s.ring_timeout ?? ''} onChange={event => setS({...s,ring_timeout:Number(event.target.value)})}/></div></div><fieldset disabled={settingsBusy || !s.__retry_supported}>{!s.__retry_supported && <legend>{t('Not available in the current Go settings API')}</legend>}<div className="u-form-grid"><div><label>{t('Max retries')}</label><input type="number" min="1" value={s.retry?.max ?? ''} onChange={e => setS({ ...s, retry: { ...s.retry, max: +e.target.value } })} /></div><div><label>{t('Seconds per attempt')}</label><input type="number" min="5" value={s.retry?.interval ?? ''} onChange={e => setS({ ...s, retry: { ...s.retry, interval: +e.target.value } })} /></div>
     </div></fieldset><div className="u-form-grid"><div><label htmlFor="cellular-audio-buffer-ms">{t('Call audio buffer limit (ms)')}</label><input id="cellular-audio-buffer-ms" disabled={settingsBusy || !s.__voice_supported} type="number" min="100" max="2000" step="1" value={s.cellular_audio_buffer_ms ?? ''} onChange={e => setS({ ...s, cellular_audio_buffer_ms: +e.target.value })} /><p className="u-hint">{t('Call audio buffer hint')}</p></div>
     </div><div className="u-form-grid"><div><label>{t('CHILD rekey minutes (0 disables)')}</label><input type="number" min="0" max="1440" disabled={settingsBusy || !s.__rekey_supported} value={s.rekey?.minutes ?? ''} onChange={event=>setS({...s,rekey:{...s.rekey,minutes:Number(event.target.value)}})}/></div><div><label>{t("IKE rekey minutes (0 disables)")}</label><input type="number" min="0" max="1440" disabled={settingsBusy || !s.__ike_rekey_supported} value={s.rekey?.ikeMinutes ?? ""} onChange={event=>setS({...s,rekey:{...s.rekey,ikeMinutes:Number(event.target.value)}})}/></div></div><div className="u-inline"><button className="btn btn-ghost" disabled={settingsBusy || !s.__rekey_supported} onClick={saveRekey}>{t('Save rekey default')}</button><button className="btn btn-ghost" disabled={settingsBusy || !s.__rekey_supported || s.rekey?.minutes !== s.__saved_rekey_minutes || (s.__ike_rekey_supported && s.rekey?.ikeMinutes !== s.__saved_ike_rekey_minutes)} onClick={applyRekey}>{t('Apply saved catalog')}</button></div></>}
+    {tab === 'access' && <FamilyAccessPanel instances={instances} showToast={showToast} />}
+    {tab === 'usage' && <UsageLedgerPanel instances={instances} />}
     {tab === 'verification' && <LineVerificationPanel instances={instances} cards={cards} devices={devices} agents={agents} callCoordinator={callCoordinator} setSelected={setSelected} setView={setView} showToast={showToast} />}
     {tab === 'security' && <>
       <h2>{t('Security')}</h2>

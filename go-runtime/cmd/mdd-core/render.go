@@ -92,7 +92,7 @@ func renderProviderDirectory(settings config, snapshot linecatalog.Snapshot, exi
 	artifacts := make([]artifact, 0, len(snapshot.Lines)+1)
 	enabledLines := 0
 	for _, line := range snapshot.Lines {
-		if !line.Enabled {
+		if !line.Enabled || line.IsAgentHosted() {
 			continue
 		}
 		enabledLines++

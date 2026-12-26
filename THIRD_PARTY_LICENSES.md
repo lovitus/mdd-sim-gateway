@@ -31,6 +31,8 @@ used here as proof of license compliance.
 | jchv/go-webview2 (`v0.0.0-20260205173254-56598839c808`) / jchv/go-winloader | On-demand Windows Evergreen WebView2 host (`//go:build gui && windows` only; excluded from `CGO_ENABLED=0` CLI/service builds and macOS GUI; loads `WebView2Loader.dll` in-memory without adding non-system static PE DLL imports) | MIT; ISC | https://github.com/jchv/go-webview2 ; https://github.com/jchv/go-winloader |
 | opencore-amr (`0.1.6`) / vo-amrwbenc (`0.1.3`) | cgo AMR-NB and AMR-WB media codecs statically linked into Linux `mdd-vowifi` and Windows `mdd-local-vowifi-helper.exe` | Apache-2.0 | https://sourceforge.net/projects/opencore-amr/ |
 | mobile-broadband-provider-info | Embedded APN advisory data; dedication retained in XML | Public domain | https://gitlab.gnome.org/GNOME/mobile-broadband-provider-info |
+| shellus/phonelink (`985c20a9`) | Upstream reference architecture & `AudioPolicyRoute` / ADB-delegated `HostInstrumentation` / `CallAudio` concepts adapted for the optional `:phonelink-companion` APK (`StkProfileSwitcher`, `webrtc-sdk`, `okhttp3`, and `INTERNET` excluded) | MIT | https://github.com/shellus/phonelink |
+| LSPosed/AndroidHiddenApiBypass (`5.1`) | Hidden framework API exemption inside the optional `:phonelink-companion` `:privileged` instrumentation process only | Apache-2.0 | https://github.com/LSPosed/AndroidHiddenApiBypass |
 
 The table is a summary. Exact Go versions are in go.mod/go.sum; npm versions in webui/package-lock.json;
 macOS native helper pins in agent/cellular-io/THIRD_PARTY.md. Distribution PC/SC/CCID dependencies remain subject
@@ -67,6 +69,39 @@ the MIT license requires:
 MIT License
 
 Copyright (c) 2026 pagecat
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Retained upstream notice: shellus/phonelink (MIT)
+
+The optional `:phonelink-companion` Android module (`android-agent/phonelink-companion/**`)
+adapts ADB-delegated `UiAutomation` instrumentation, `AudioPolicyRoute` dump parsing, and
+cellular telephony TX/RX routing concepts from
+[shellus/phonelink](https://github.com/shellus/phonelink) at commit `985c20a9` (excluding
+`StkProfileSwitcher`, `webrtc-sdk`, `okhttp3`, and `android.permission.INTERNET`). The original
+MIT copyright and permission notice is retained below as required:
+
+```
+MIT License
+
+Copyright (c) 2026 shellus
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

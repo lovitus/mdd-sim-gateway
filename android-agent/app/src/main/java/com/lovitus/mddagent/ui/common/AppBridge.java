@@ -44,6 +44,19 @@ public interface AppBridge {
     boolean isOnline();
     boolean isAvailable();
     boolean isSharing();
+    default boolean isMemberRole() { return false; }
+    default boolean isOwnerRole() { return !isMemberRole(); }
+    default String currentRole() { return "owner"; }
+    default String currentUsername() { return ""; }
+    default long currentGrantRevision() { return 0L; }
+    default void openMyUsageDialog() {}
+    default void loadMyUsage(Consumer<JSONObject> onLoaded, Consumer<String> onError) {}
+    default void clearPinnedLine() { clearPinnedReply(); }
+    default boolean isPublishLocalLines() { return false; }
+    default boolean hasAgentCredential() { return false; }
+    default void setPublishLocalLines(boolean enabled) {}
+    default com.lovitus.mddagent.local.PhoneLinkCompanionController phoneLinkCompanion() { return null; }
+    default void setPhoneLinkDedicatedVoiceEnabled(boolean enabled) {}
 
     UsbPreferences usbPreferences();
     UsbReaderArbiter arbiter();

@@ -108,12 +108,20 @@ func (handler *Handler) agentCredentials(response http.ResponseWriter, request *
 		writeJSON(response, http.StatusMethodNotAllowed, map[string]string{"code": "method_not_allowed"})
 		return
 	}
-	if _, err := handler.manager.Authorize(request, request.Method == http.MethodPost); err != nil {
+	session, err := handler.manager.Authorize(request, request.Method == http.MethodPost)
+	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, ErrCSRF) {
 			status = http.StatusForbidden
 		}
 		writeJSON(response, status, map[string]string{"detail": "authentication or CSRF validation failed"})
+		return
+	}
+	if PrincipalFromSession(session).Role != RoleOwner {
+		writeJSON(response, http.StatusForbidden, map[string]string{
+			"code":  "owner_required",
+			"layer": "authorization",
+		})
 		return
 	}
 	if request.Method == http.MethodGet {
@@ -246,7 +254,8 @@ func (handler *Handler) writeAgentCredentialError(response http.ResponseWriter, 
 }
 
 func (handler *Handler) password(response http.ResponseWriter, request *http.Request) {
-	if _, err := handler.manager.Authorize(request, true); err != nil {
+	session, err := handler.manager.Authorize(request, true)
+	if err != nil {
 		status, detail := http.StatusUnauthorized, "authentication required"
 		if errors.Is(err, ErrCSRF) {
 			status, detail = http.StatusForbidden, "invalid CSRF token"
@@ -262,7 +271,7 @@ func (handler *Handler) password(response http.ResponseWriter, request *http.Req
 		writeJSON(response, http.StatusBadRequest, map[string]string{"detail": "invalid password request"})
 		return
 	}
-	if err := handler.manager.ChangePassword(input.CurrentPassword, input.NewPassword); err != nil {
+	if err := handler.manager.ChangePasswordForSession(session, input.CurrentPassword, input.NewPassword); err != nil {
 		if errors.Is(err, ErrInvalidCredentials) {
 			writeJSON(response, http.StatusUnauthorized, map[string]string{"detail": "invalid current or new password"})
 			return
@@ -280,7 +289,14 @@ func (handler *Handler) status(response http.ResponseWriter, request *http.Reque
 	session, found := handler.manager.Session(token)
 	result := map[string]any{"configured": true, "authenticated": found, "username": handler.manager.Username(), "token": "", "csrf": ""}
 	if found {
-		result["token"], result["csrf"] = token, session.CSRF
+		pc := PrincipalFromSession(session)
+		result["username"] = pc.Username
+		result["token"] = token
+		result["csrf"] = session.CSRF
+		result["account_id"] = pc.AccountID
+		result["principal_id"] = pc.PrincipalID
+		result["role"] = pc.Role
+		result["grant_revision"] = pc.GrantRevision
 	}
 	writeJSON(response, http.StatusOK, result)
 }
@@ -308,9 +324,20 @@ func (handler *Handler) login(response http.ResponseWriter, request *http.Reques
 		}
 		return
 	}
+	pc := PrincipalFromSession(result.Session)
 	http.SetCookie(response, &http.Cookie{Name: SessionCookie, Value: result.Token, Path: "/",
 		MaxAge: int(SessionTTL.Seconds()), HttpOnly: true, Secure: handler.manager.SecureCookies(), SameSite: http.SameSiteLaxMode})
-	writeJSON(response, http.StatusOK, map[string]any{"ok": true, "authenticated": true, "token": result.Token, "csrf": result.Session.CSRF})
+	writeJSON(response, http.StatusOK, map[string]any{
+		"ok":             true,
+		"authenticated":  true,
+		"token":          result.Token,
+		"csrf":           result.Session.CSRF,
+		"username":       pc.Username,
+		"account_id":     pc.AccountID,
+		"principal_id":   pc.PrincipalID,
+		"role":           pc.Role,
+		"grant_revision": pc.GrantRevision,
+	})
 }
 
 func (handler *Handler) logout(response http.ResponseWriter, request *http.Request) {

@@ -21,5 +21,5 @@ LOCAL_MODULE := mdd_bridge
 LOCAL_SRC_FILES := mdd_bridge_jni.c
 LOCAL_CFLAGS := -Wall -Wextra -Werror
 LOCAL_SHARED_LIBRARIES := mddmobile
-LOCAL_LDLIBS := -llog
+LOCAL_LDLIBS := -llog -landroid
 include $(BUILD_SHARED_LIBRARY)
