@@ -84,6 +84,7 @@ if (kind === 'go') {
     if (platform === 'macOS' && !(mode && process.env.GITHUB_EVENT_NAME === 'pull_request')) {
       assert.equal(build.team_identifier, '8WPJLUNLY8');
       assert.equal(build.signing, 'developer-id');
+      assert.equal(build.notarization, 'notarized');
     }
     if (platform !== 'Linux') {
       assert.equal(build.version, version);
@@ -202,7 +203,7 @@ if (kind === 'go') {
 }
 if (!release) {
   const notes = kind === 'go'
-    ? `Go-only release from ${sha} (tree ${tree}).\n\nLinux amd64 server/Agent; Linux ARM64 headless Agent with PC/SC, audio helper and fresh managed installer (glibc >=2.39; managed modem requires systemd/cgroup and the existing isolation guard; reader-only manual operation remains available); Windows amd64 Agent; macOS 15+ arm64 and Universal (Apple Silicon/Intel), Developer ID signed, not notarized. Linux version alias and revision archive are identical. Verify SHA256SUMS before installation.\n\n[Download, first installation and existing-Go upgrade instructions](https://github.com/${repo}/blob/${sha}/README.md#-快速开始). This is not an automatic Python/Docker migration or a production rollout. [Matching Android preview](https://github.com/${repo}/releases/tag/android-preview-v${version}) remains a preview. Hardware/endurance deferrals remain unchanged.`
+    ? `Go-only release from ${sha} (tree ${tree}).\n\nLinux amd64 server/Agent; Linux ARM64 headless Agent with PC/SC, audio helper and fresh managed installer (glibc >=2.39; managed modem requires systemd/cgroup and the existing isolation guard; reader-only manual operation remains available); Windows amd64 Agent; macOS 15+ arm64 and Universal (Apple Silicon/Intel), Developer ID signed and Apple-notarized (MDD Agent.app stapled; standalone CLI helpers verified via online Gatekeeper lookup). Linux version alias and revision archive are identical. Verify SHA256SUMS before installation.\n\n[Download, first installation and existing-Go upgrade instructions](https://github.com/${repo}/blob/${sha}/README.md#-快速开始). This is not an automatic Python/Docker migration or a production rollout. [Matching Android preview](https://github.com/${repo}/releases/tag/android-preview-v${version}) remains a preview. Hardware/endurance deferrals remain unchanged.`
     : `Native Android ${version}-preview, versionCode ${versionCode}; source ${sha}, tree ${tree}.\n\nStable existing preview signing identity and application ID; no uninstall required for compatible earlier previews. Android 9+, optional reader sharing and server calls/SMS. Verify SHA256SUMS and signature.txt.\n\n[Matching Go Core v${version}](https://github.com/${repo}/releases/tag/v${version}) is published separately after its gates pass; that link may not exist yet. Do not use the old Python 1.x Latest as a fallback. [Setup and scoped acceptance](https://github.com/${repo}/blob/${sha}/android-agent/README.md). No fleet upgrade, new paid operation or extended endurance acceptance is implied.`;
   const result = spawnSync('gh', ['release', 'create', tag, '--repo', repo, '--verify-tag', '--draft', '--latest=false', ...(kind === 'android' ? ['--prerelease'] : []), '--title', `MDD ${kind === 'android' ? 'Android preview ' : ''}${version}`, '--notes', notes], { encoding: 'utf8', timeout: 25000 });
   release = releaseFor(tag);

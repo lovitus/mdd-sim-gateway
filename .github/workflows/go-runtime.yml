@@ -2142,7 +2142,7 @@ jobs:
     needs:
       - validate-core
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
@@ -2152,17 +2152,27 @@ jobs:
       - name: Select macOS signing mode
         id: signing
         env:
-          CERTIFICATE: ${{ github.event_name != 'pull_request' && secrets.BUILD_CERTIFICATE_BASE64 || '' }}
+          HAS_CERTIFICATE: ${{ github.event_name != 'pull_request' && secrets.BUILD_CERTIFICATE_BASE64 != '' }}
+          HAS_NOTARY_KEY: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_PRIVATE_KEY != '' }}
+          HAS_NOTARY_KEY_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY != '' }}
+          HAS_NOTARY_ISSUER: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_ISSUER != '' }}
           REQUIRE_SIGNING: ${{ inputs.require_macos_signing || startsWith(github.ref, 'refs/tags/') }}
         run: |
           set -euo pipefail
-          if [[ -n "$CERTIFICATE" ]]; then
+          if [[ "$HAS_CERTIFICATE" == true ]]; then
             echo 'enabled=true' >> "$GITHUB_OUTPUT"
+            if [[ "$HAS_NOTARY_KEY" == true && "$HAS_NOTARY_KEY_ID" == true && "$HAS_NOTARY_ISSUER" == true ]]; then
+              echo 'notarize=true' >> "$GITHUB_OUTPUT"
+            else
+              echo '::error::Developer ID signing is enabled on non-PR runs; APPLE_API_KEY, APPLE_API_ISSUER, and APPLE_API_PRIVATE_KEY repository secrets are required for notarization.'
+              exit 1
+            fi
           elif [[ "$REQUIRE_SIGNING" == true ]]; then
             echo '::error::Developer ID signing requires BUILD_CERTIFICATE_BASE64 and P12_PASSWORD repository secrets.'
             exit 1
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'notarize=false' >> "$GITHUB_OUTPUT"
             echo '::notice::Development signature only; this artifact cannot replace a Developer ID installation.'
           fi
 
@@ -2336,6 +2346,49 @@ jobs:
             --amd64 "$RUNNER_TEMP/MDD-Agent-macOS-amd64" \
             --output "$RUNNER_TEMP/MDD-Agent-macOS-universal" "$@"
 
+      - name: Notarize and staple macOS arm64 and Universal packages
+        if: steps.signing.outputs.notarize == 'true'
+        timeout-minutes: 35
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          TMPDIR: ${{ runner.temp }}/mdd-agent-build-tmp
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMPDIR"
+          key_path="$RUNNER_TEMP/mdd-asc-key.p8"
+          trap 'rm -f "$key_path"' EXIT
+          (
+            umask 077
+            node -e '
+              const fs = require("node:fs");
+              const raw = (process.env.APPLE_API_PRIVATE_KEY || "").trim();
+              let buf = raw.includes("BEGIN PRIVATE KEY")
+                ? Buffer.from(raw, "utf8")
+                : Buffer.from(raw.replace(/\s+/g, ""), "base64");
+              if (!buf.length || buf[buf.length - 1] !== 0x0a) buf = Buffer.concat([buf, Buffer.from("\n")]);
+              fs.writeFileSync(process.argv[1], buf, { mode: 0o600 });
+            ' "$key_path"
+          )
+          unset APPLE_API_PRIVATE_KEY
+          node tools/macos-package.mjs notarize \
+            --package "$RUNNER_TEMP/MDD-Agent-macOS-arm64" \
+            --arch arm64 \
+            --key "$key_path" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER"
+          node tools/macos-package.mjs notarize \
+            --package "$RUNNER_TEMP/MDD-Agent-macOS-universal" \
+            --arch universal \
+            --key "$key_path" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER"
+
+      - name: Clean up temporary notarization key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mdd-asc-key.p8"
+
       - name: Exercise final Universal slices and cutover preflight without hardware
         env:
           TMPDIR: ${{ runner.temp }}/mdd-agent-build-tmp
@@ -2346,13 +2399,21 @@ jobs:
             "$RUNNER_TEMP/MDD-Agent-macOS-universal" > "$RUNNER_TEMP/macos-universal-evidence.json"
           cat "$RUNNER_TEMP/macos-universal-evidence.json"
 
-      - name: Archive qualified macOS packages
+      - name: Archive and verify qualified macOS packages
+        env:
+          TMPDIR: ${{ runner.temp }}/mdd-agent-build-tmp
         run: |
           set -euo pipefail
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/MDD-Agent-macOS-arm64.tar.gz" \
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/MDD-Agent-macOS-arm64.tar.gz" \
             MDD-Agent-macOS-arm64
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/MDD-Agent-macOS-universal.tar.gz" \
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/MDD-Agent-macOS-universal.tar.gz" \
             MDD-Agent-macOS-universal
+          verify_root="$(mktemp -d "$TMPDIR/mdd-tar-verify.XXXXXX")"
+          trap 'rm -rf "$verify_root"' EXIT
+          tar -xzf "$RUNNER_TEMP/MDD-Agent-macOS-arm64.tar.gz" -C "$verify_root"
+          tar -xzf "$RUNNER_TEMP/MDD-Agent-macOS-universal.tar.gz" -C "$verify_root"
+          node tools/macos-package.mjs verify --package "$verify_root/MDD-Agent-macOS-arm64" --arch arm64
+          node tools/macos-package.mjs verify --package "$verify_root/MDD-Agent-macOS-universal" --arch universal
 
       - name: Upload macOS Agent package
         uses: actions/upload-artifact@v7
