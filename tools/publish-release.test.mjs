@@ -49,7 +49,7 @@ function fixture(kind, change = () => {}) {
     tar('linux', `mdd-${sha.slice(0, 12)}-linux-amd64.tar`, { [`mdd-${sha.slice(0, 12)}/manifest.json`]: JSON.stringify({ source_revision: sha, os: 'linux', architecture: 'amd64' }) });
     for (const [folder, platform, arch] of [['arm64', 'Linux', 'arm64'], ['windows', 'Windows', 'amd64'], ['macos', 'macOS', 'arm64'], ['macos-universal', 'macOS', 'universal']]) {
       const name = `MDD-Agent-${platform}-${arch}`;
-      const build = `source_revision=${sha}\nsource_tree=${arch === 'universal' ? 'clean' : tree}\nsource_tree_hash=${tree}\nplatform=linux/arm64\narchitecture=${arch}\nminimum_macos=15.0\nversion=2.0.0\nteam_identifier=8WPJLUNLY8\nsigning=developer-id\n`;
+      const build = `source_revision=${sha}\nsource_tree=${arch === 'universal' ? 'clean' : tree}\nsource_tree_hash=${tree}\nplatform=linux/arm64\narchitecture=${arch}\nminimum_macos=15.0\nversion=2.0.0\nteam_identifier=8WPJLUNLY8\nsigning=developer-id\nnotarization=notarized\n`;
       tar(folder, `${name}.tar.gz`, { [`${name}/BUILD.txt`]: build, [`${name}/MODEM_AGENT.md`]: 'fixture guide', [`${name}/install-${platform === 'Windows' ? 'windows-agent.ps1' : 'macos-agent.sh'}`]: 'fixture installer' });
     }
     const previewTag = 'android-preview-v2.0.0';
@@ -112,7 +112,8 @@ try {
     ['go', 'missing package', c => fs.rmSync(path.join(c.dir, 'windows'), { recursive: true })],
     ['go', 'missing Universal package', c => fs.rmSync(path.join(c.dir, 'macos-universal'), { recursive: true })],
     ['go', 'wrong source', c => c.tar('linux', `mdd-${sha.slice(0, 12)}-linux-amd64.tar`, { [`mdd-${sha.slice(0, 12)}/manifest.json`]: JSON.stringify({ source_revision: 'wrong', os: 'linux', architecture: 'amd64' }) })],
-    ['go', 'wrong Mac signing identity', c => c.tar('macos', 'MDD-Agent-macOS-arm64.tar.gz', { 'MDD-Agent-macOS-arm64/BUILD.txt': `source_revision=${sha}\nsource_tree_hash=${tree}\narchitecture=arm64\nversion=2.0.0\nteam_identifier=wrong\nsigning=developer-id\n`, 'MDD-Agent-macOS-arm64/MODEM_AGENT.md': 'fixture guide', 'MDD-Agent-macOS-arm64/install-macos-agent.sh': 'fixture installer' })],
+    ['go', 'wrong Mac signing identity', c => c.tar('macos', 'MDD-Agent-macOS-arm64.tar.gz', { 'MDD-Agent-macOS-arm64/BUILD.txt': `source_revision=${sha}\nsource_tree_hash=${tree}\narchitecture=arm64\nversion=2.0.0\nteam_identifier=wrong\nsigning=developer-id\nnotarization=notarized\n`, 'MDD-Agent-macOS-arm64/MODEM_AGENT.md': 'fixture guide', 'MDD-Agent-macOS-arm64/install-macos-agent.sh': 'fixture installer' })],
+    ['go', 'unnotarized Mac package', c => c.tar('macos-universal', 'MDD-Agent-macOS-universal.tar.gz', { 'MDD-Agent-macOS-universal/BUILD.txt': `source_revision=${sha}\nsource_tree=clean\nsource_tree_hash=${tree}\narchitecture=universal\nminimum_macos=15.0\nversion=2.0.0\nteam_identifier=8WPJLUNLY8\nsigning=developer-id\nnotarization=not-performed\n`, 'MDD-Agent-macOS-universal/MODEM_AGENT.md': 'fixture guide', 'MDD-Agent-macOS-universal/install-macos-agent.sh': 'fixture installer' })],
     ['go', 'draft preview', c => { c.state.releases['android-preview-v2.0.0'].draft = true; }],
     ['go', 'missing preview checksum manifest', c => { const r = c.state.releases['android-preview-v2.0.0']; r.assets = r.assets.filter(x => x.name !== 'SHA256SUMS'); }],
     ['go', 'wrong preview checksum contents', c => {
@@ -138,6 +139,9 @@ try {
   for (const [kind, name, change] of failures) {
     const test = fixture(kind, change), result = test.run();
     assert.notEqual(result.status, 0, `${name} must fail`);
+    if (name === 'unnotarized Mac package') {
+      assert.match(result.stderr, /notarized|not-performed/, 'unnotarized Mac package failure must cite notarization mismatch');
+    }
     assert(!test.read().writes.includes('publish'), `${name} must not publish`);
   }
   for (const kind of ['go', 'android']) {

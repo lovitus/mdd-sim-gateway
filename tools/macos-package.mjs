@@ -8,15 +8,15 @@ import { fileURLToPath } from 'node:url';
 
 const [mode, ...args] = process.argv.slice(2);
 const { values } = parseArgs({ args, options: Object.fromEntries(
-  ['package', 'arch', 'arm64', 'amd64', 'output', 'identity', 'team-id'].map(name => [name, { type: 'string' }])) });
+  ['package', 'arch', 'arm64', 'amd64', 'output', 'identity', 'team-id', 'key', 'key-id', 'issuer'].map(name => [name, { type: 'string' }])) });
 assert.equal(process.platform, 'darwin', 'macOS packaging requires Apple tools');
-assert(['verify', 'combine'].includes(mode), 'expected verify or combine');
+assert(['verify', 'combine', 'notarize'].includes(mode), 'expected verify, combine, or notarize');
 const arches = { arm64: ['arm64'], amd64: ['x86_64'], universal: ['arm64', 'x86_64'] };
 const app = 'MDD Agent.app';
 const entitlements = fileURLToPath(new URL('../go-runtime/release/macos-agent.entitlements', import.meta.url));
-function command(bin, argv, input) {
-  const result = spawnSync(bin, argv, { input, encoding: 'utf8', timeout: 90000, maxBuffer: 8 << 20 });
-  assert(!result.error && result.status === 0, `${bin} failed: ${result.error || result.stderr}`);
+function command(bin, argv, input, timeout = 90000) {
+  const result = spawnSync(bin, argv, { input, encoding: 'utf8', timeout, maxBuffer: 8 << 20 });
+  assert(!result.error && result.status === 0, `${bin} failed: ${result.error || result.stderr || result.stdout}`);
   return { stdout: result.stdout, text: result.stdout + result.stderr };
 }
 function sha(file) { return createHash('sha256').update(fs.readFileSync(file)).digest('hex'); }
@@ -88,7 +88,11 @@ function verify(root, expected) {
   assert(/^[a-f0-9]{40}$/.test(build.source_revision) && /^[a-f0-9]{40}$/.test(build.source_tree_hash));
   assert.equal(build.source_tree, 'clean');
   assert.equal(build.minimum_macos, '15.0');
-  assert.equal(build.notarization, 'not-performed');
+  if (build.signing === 'developer-id') {
+    assert(['not-performed', 'notarized'].includes(build.notarization), `unexpected notarization state: ${build.notarization}`);
+  } else {
+    assert.equal(build.notarization, 'not-performed');
+  }
   assert.equal(build.team_identifier, build.signing === 'developer-id' ? '8WPJLUNLY8' : 'not-set');
   const architecture = expected || build.architecture;
   assert(Object.hasOwn(arches, architecture), 'unsupported package architecture');
@@ -124,14 +128,113 @@ function verify(root, expected) {
   }
   assert.equal(build.architecture, architecture, 'BUILD architecture disagrees with package');
   command('codesign', ['--verify', '--deep', '--strict', '--all-architectures', path.join(root, app)]);
+  const ticketPath = path.join(root, app, 'Contents/CodeResources');
+  if (build.notarization === 'notarized') {
+    assert(fs.existsSync(ticketPath), 'missing stapled notarization ticket');
+    const readme = fs.readFileSync(path.join(root, 'README.txt'), 'utf8');
+    assert(!readme.includes('this package is not notarized'), 'README still claims package is not notarized');
+    assert(readme.includes('Apple-notarized'), 'README missing notarized statement');
+    command('xcrun', ['stapler', 'validate', path.join(root, app)]);
+    const spctlOut = command('spctl', ['--assess', '--type', 'execute', '--verbose=2', path.join(root, app)]).text;
+    assert(/accepted/i.test(spctlOut) && /Notarized Developer ID/i.test(spctlOut), `unexpected spctl assessment: ${spctlOut}`);
+  } else {
+    assert(!fs.existsSync(ticketPath), 'unexpected notarization ticket in unnotarized package');
+  }
   return { build, info, code, signatures, files: list };
 }
 
 if (mode === 'verify') {
   const result = verify(values.package, values.arch);
-  console.log(JSON.stringify({ source: result.build.source_revision, architecture: result.build.architecture, components: result.code.length, signing: result.build.signing }));
+  console.log(JSON.stringify({ source: result.build.source_revision, architecture: result.build.architecture, components: result.code.length, signing: result.build.signing, notarization: result.build.notarization }));
+} else if (mode === 'notarize') {
+  assert(values.package && path.isAbsolute(values.package), 'package path must be absolute');
+  assert(values.key && fs.existsSync(values.key), 'App Store Connect private key path is required');
+  assert(values['key-id'] && values.issuer, 'key-id and issuer are required for notarization');
+  assert(process.env.TMPDIR && path.isAbsolute(process.env.TMPDIR), 'task-scoped TMPDIR is required for notarization');
+  const initial = verify(values.package, values.arch);
+  assert.equal(initial.build.signing, 'developer-id', 'notarization requires a Developer ID signed package');
+  const stage = fs.mkdtempSync(path.join(process.env.TMPDIR, '.mdd-notarize-'));
+  const archive = path.join(stage, `${path.basename(values.package)}.zip`);
+  try {
+    command('ditto', ['-c', '-k', '--keepParent', values.package, archive], undefined, 300000);
+    let parsed = null;
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      parsed = null;
+      const result = spawnSync('xcrun', [
+        'notarytool', 'submit', archive,
+        '--key', values.key,
+        '--key-id', values['key-id'],
+        '--issuer', values.issuer,
+        '--wait', '--timeout', '15m', '--output-format', 'json',
+      ], { encoding: 'utf8', timeout: 18 * 60 * 1000, maxBuffer: 8 << 20 });
+      if (result.stdout && result.stdout.trim().startsWith('{')) {
+        try { parsed = JSON.parse(result.stdout); } catch { parsed = null; }
+      }
+      if (!result.error && result.status === 0 && parsed) {
+        break;
+      }
+      if (parsed && parsed.id) {
+        break;
+      }
+      const errText = String(result.error || result.stderr || result.stdout || `exit ${result.status}`);
+      lastError = errText;
+      if (/HTTP\s*401|status code 401|unauthorized|invalid credentials|authentication/i.test(errText)) {
+        break;
+      }
+      if (attempt < 3) {
+        spawnSync('sleep', [String(attempt * 15)]);
+      }
+    }
+    assert(parsed !== null, `notarytool submit failed: ${lastError}`);
+    if (parsed.status !== 'Accepted') {
+      let detail = '';
+      if (parsed.id) {
+        const logRes = spawnSync('xcrun', [
+          'notarytool', 'log', parsed.id,
+          '--key', values.key,
+          '--key-id', values['key-id'],
+          '--issuer', values.issuer,
+        ], { encoding: 'utf8', timeout: 120000, maxBuffer: 8 << 20 });
+        detail = logRes.stdout || logRes.stderr || '';
+      }
+      assert.fail(`Apple notarization rejected (${parsed.status || 'unknown'}): ${detail}`);
+    }
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+  const appPath = path.join(values.package, app);
+  let stapled = false;
+  let stapleErr = '';
+  for (const delay of [0, 10, 20, 30, 30]) {
+    if (delay > 0) spawnSync('sleep', [String(delay)]);
+    const res = spawnSync('xcrun', ['stapler', 'staple', appPath], { encoding: 'utf8', timeout: 120000, maxBuffer: 8 << 20 });
+    if (!res.error && res.status === 0) {
+      stapled = true;
+      break;
+    }
+    stapleErr = String(res.error || res.stderr || res.stdout || `exit ${res.status}`);
+  }
+  assert(stapled, `xcrun stapler staple failed after retries: ${stapleErr}`);
+  fs.chmodSync(path.join(appPath, 'Contents/CodeResources'), 0o644);
+  command('xcrun', ['stapler', 'validate', appPath], undefined, 90000);
+  const build = { ...initial.build, notarization: 'notarized' };
+  fs.writeFileSync(path.join(values.package, 'BUILD.txt'), Object.entries(build).map(([key, value]) => `${key}=${value}\n`).join(''));
+  const readmePath = path.join(values.package, 'README.txt');
+  const readme = fs.readFileSync(readmePath, 'utf8');
+  const oldSentence = 'this package is not notarized.';
+  assert(readme.includes(oldSentence), 'README.txt missing expected notarization placeholder sentence');
+  fs.writeFileSync(
+    readmePath,
+    readme.replace(oldSentence, 'this package is Developer ID signed and Apple-notarized (MDD Agent.app carries a stapled ticket; standalone CLI helpers rely on online Gatekeeper lookup).')
+  );
+  manifest(values.package);
+  const result = verify(values.package, initial.build.architecture);
+  console.log(JSON.stringify({ source: result.build.source_revision, architecture: result.build.architecture, components: result.code.length, signing: result.build.signing, notarization: result.build.notarization }));
 } else {
   const arm = verify(values.arm64, 'arm64'), intel = verify(values.amd64, 'amd64');
+  assert.equal(arm.build.notarization, 'not-performed', 'combine expects unnotarized arm64 input; notarize after combine');
+  assert.equal(intel.build.notarization, 'not-performed', 'combine expects unnotarized amd64 input; notarize after combine');
   assert(values.output && path.isAbsolute(values.output) && !fs.existsSync(values.output), 'output must be a new absolute path');
   assert.deepEqual({ ...arm.build, architecture: '' }, { ...intel.build, architecture: '' }, 'input build/source/signing mismatch');
   assert.deepEqual(arm.info, intel.info, 'App metadata mismatch');
