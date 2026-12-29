@@ -46,7 +46,7 @@ func (store *BoltStore) PendingExitRecoveryNotices(limit int) ([]recovery.ExitNo
 		return nil, errors.New("invalid exit notice limit")
 	}
 	result := []recovery.ExitNotice{}
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		cursor := tx.Bucket(bucketMetadata).Cursor()
 		for key, payload := cursor.Seek(exitNoticePrefix); key != nil && bytes.HasPrefix(key, exitNoticePrefix) && len(result) < limit; key, payload = cursor.Next() {
 			var notice recovery.ExitNotice
@@ -64,7 +64,7 @@ func (store *BoltStore) AckExitRecoveryNotice(id string) error {
 	if len(id) != 64 || strings.TrimLeft(id, "0123456789abcdef") != "" {
 		return errors.New("invalid exit notice ID")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bucketMetadata).Delete(exitNoticeKey(id)) })
+	return store.update(func(tx *bolt.Tx) error { return tx.Bucket(bucketMetadata).Delete(exitNoticeKey(id)) })
 }
 
 func purgeExitNotices(tx *bolt.Tx, lineID string) error {

@@ -2083,3 +2083,128 @@ func TestModemCallRenewResponseValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSameProcessGenerationSupersedesHalfOpenSocketAndRejectsDifferentGeneration(t *testing.T) {
+	server, err := NewServer(TokenResolverFunc(func(context.Context, string) (string, error) {
+		return testToken, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type disconnectEvent struct {
+		agentID           string
+		processGeneration string
+		connectionEpoch   uint64
+	}
+	disconnects := make(chan disconnectEvent, 8)
+	server.SetOnAgentDisconnect(func(agentID, processGeneration string, connectionEpoch uint64) {
+		disconnects <- disconnectEvent{
+			agentID:           agentID,
+			processGeneration: processGeneration,
+			connectionEpoch:   connectionEpoch,
+		}
+	})
+	httpServer := httptest.NewServer(server)
+	defer httpServer.Close()
+
+	dialRaw := func(agentID, processGen string) (*websocket.Conn, error) {
+		wsURL := strings.Replace(httpServer.URL, "http://", "ws://", 1) + "/v1/agent/ws"
+		headers := http.Header{}
+		headers.Set("Authorization", "Bearer "+testToken)
+		headers.Set("X-MDD-Agent-ID", agentID)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			return nil, err
+		}
+		if err := writeEnvelope(ctx, conn, envelope{
+			Kind:  kindHello,
+			Hello: &Hello{SchemaVersion: SchemaVersion, AgentID: agentID, ProcessGeneration: processGen},
+		}); err != nil {
+			_ = conn.CloseNow()
+			return nil, err
+		}
+		return conn, nil
+	}
+
+	// 1. Connect socket #1 with (agent-overlap-1, proc-same-1) and keep it open (half-open NAT/Wi-Fi blip).
+	conn1, err := dialRaw("agent-overlap-1", "proc-same-1")
+	if err != nil {
+		t.Fatalf("dial conn1: %v", err)
+	}
+	defer conn1.CloseNow()
+	ackCtx1, cancelAck1 := context.WithTimeout(context.Background(), 3*time.Second)
+	ack1, err := readEnvelope(ackCtx1, conn1)
+	cancelAck1()
+	if err != nil || ack1.Kind != kindHelloAck {
+		t.Fatalf("conn1 hello_ack = %+v, err = %v", ack1, err)
+	}
+	status1, ok := server.Status("agent-overlap-1")
+	if !ok || status1.ConnectionEpoch == 0 {
+		t.Fatalf("conn1 status = %+v, ok = %t", status1, ok)
+	}
+	conn1Closed := make(chan error, 1)
+	go func() {
+		_, _, rerr := conn1.Read(context.Background())
+		conn1Closed <- rerr
+	}()
+
+	// 2. While conn1 is still open, reconnect with the SAME (agent-overlap-1, proc-same-1).
+	// Core must supersede conn1 atomically, admit conn2, close conn1, and fire disconnect for conn1's epoch!
+	conn2, err := dialRaw("agent-overlap-1", "proc-same-1")
+	if err != nil {
+		t.Fatalf("dial conn2: %v", err)
+	}
+	defer conn2.CloseNow()
+	ackCtx2, cancelAck2 := context.WithTimeout(context.Background(), 3*time.Second)
+	ack2, err := readEnvelope(ackCtx2, conn2)
+	cancelAck2()
+	if err != nil || ack2.Kind != kindHelloAck {
+		t.Fatalf("same-process reconnect was rejected instead of superseding half-open socket: ack=%+v err=%v", ack2, err)
+	}
+	select {
+	case err1 := <-conn1Closed:
+		if err1 == nil {
+			t.Fatal("superseded conn1 unexpectedly returned nil error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("superseded conn1 was not closed")
+	}
+	select {
+	case ev := <-disconnects:
+		if ev.agentID != "agent-overlap-1" || ev.processGeneration != "proc-same-1" || ev.connectionEpoch != status1.ConnectionEpoch {
+			t.Fatalf("unexpected disconnect event = %+v, want epoch %d", ev, status1.ConnectionEpoch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for notifyAgentDisconnect for superseded conn1")
+	}
+	status2, ok := server.Status("agent-overlap-1")
+	if !ok || status2.ConnectionEpoch <= status1.ConnectionEpoch {
+		t.Fatalf("Status after supersede = %+v (ok=%t), want epoch > %d", status2, ok, status1.ConnectionEpoch)
+	}
+
+	// 3. While conn2 is active, a competing connection with a DIFFERENT ProcessGeneration MUST still be rejected with 1008!
+	conn3, err := dialRaw("agent-overlap-1", "proc-competing-2")
+	if err != nil {
+		t.Fatalf("dial conn3: %v", err)
+	}
+	defer conn3.CloseNow()
+	ackCtx3, cancelAck3 := context.WithTimeout(context.Background(), 3*time.Second)
+	_, err3 := readEnvelope(ackCtx3, conn3)
+	cancelAck3()
+	if err3 == nil {
+		t.Fatal("competing different process generation unexpectedly admitted")
+	}
+	if code := websocket.CloseStatus(err3); code != websocket.StatusPolicyViolation {
+		t.Fatalf("competing process close status = %v (err=%v), want StatusPolicyViolation(1008)", code, err3)
+	}
+	if !strings.Contains(err3.Error(), "Agent admission changed") {
+		t.Fatalf("competing process close error = %q, want reason 'Agent admission changed'", err3.Error())
+	}
+	statusAfter3, ok := server.Status("agent-overlap-1")
+	if !ok || statusAfter3.ConnectionEpoch != status2.ConnectionEpoch {
+		t.Fatalf("Status changed after rejected competing process: got %+v (ok=%t), want epoch %d",
+			statusAfter3, ok, status2.ConnectionEpoch)
+	}
+}

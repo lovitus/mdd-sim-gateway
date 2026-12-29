@@ -321,6 +321,9 @@ func (store *Store) ReconcileProvisionOperation(input Line, operationID, request
 			if err := cards.Delete([]byte(prior.CardID)); err != nil {
 				return err
 			}
+			if err := restoreHostedCardOwner(lines, cards, prior.CardID); err != nil {
+				return err
+			}
 			if err := cards.Put([]byte(line.CardID), []byte(line.ID)); err != nil {
 				return err
 			}

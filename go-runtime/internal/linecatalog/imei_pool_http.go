@@ -167,6 +167,8 @@ func (handler *IMEIPoolHandler) writeError(response http.ResponseWriter, err err
 		response.Header().Set("ETag", revisionETag(revision))
 	}
 	switch {
+	case errors.Is(err, ErrHostOnly):
+		writeCatalogJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
 	case errors.Is(err, ErrIMEIPoolRevision):
 		writeCatalogJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "imei_pool_revision_changed"})
 	case errors.Is(err, ErrIMEIEntryNotFound):
@@ -186,6 +188,8 @@ func (handler *IMEIPoolHandler) writeBindingError(response http.ResponseWriter, 
 		response.Header().Set("ETag", revisionETag(poolRevision))
 	}
 	switch {
+	case errors.Is(err, ErrHostOnly):
+		writeCatalogJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
 	case errors.Is(err, ErrIMEIPoolRevision):
 		writeCatalogJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "imei_pool_revision_changed"})
 	case errors.Is(err, ErrRevision):

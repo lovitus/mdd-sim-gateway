@@ -339,6 +339,12 @@ try {
   await page.goto(vite.resolvedUrls.local[0] + '#/egress')
   await page.getByRole('heading', { name: 'Proxy library', exact: true }).waitFor()
   const donorCombo = page.locator('.u-proxy-row').getByRole('combobox').first()
+  await donorCombo.waitFor({ state: 'visible' })
+  await page.waitForFunction(
+    () => /HK Backup 4G/.test(document.querySelector('.u-proxy-row [role="combobox"]')?.innerText || ''),
+    null,
+    { timeout: 5000 },
+  )
   const donorText = await donorCombo.innerText()
   assert.match(donorText, /HK Backup 4G/, 'EGRESS_DONOR_SELECT: must show SIM nickname')
   assert.match(donorText, /\+85251234567/, 'EGRESS_DONOR_SELECT: must show phone number')

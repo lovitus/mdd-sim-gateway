@@ -171,6 +171,12 @@ func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Re
 		service.activeOps.Add(1)
 		defer service.activeOps.Add(-1)
 	}
+	if eid, iccid := strings.TrimSpace(request.PathValue("eid")), strings.TrimSpace(request.PathValue("iccid")); eid != "" || iccid != "" {
+		if service.isHostOnlyTarget(eid, iccid) {
+			writeJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
+			return
+		}
+	}
 	if strings.HasSuffix(request.URL.Path, "/recovery-codes") {
 		service.recoveryCodes(response, request)
 		return
@@ -747,9 +753,85 @@ func writeDownloadError(response http.ResponseWriter, err error) {
 	writeEUICCError(response, err, "euicc_download_operation_failed")
 }
 
+func (service *Service) isHostOnlyTarget(eid, iccid string) bool {
+	if service == nil {
+		return false
+	}
+	hostOnlyCards := make(map[string]struct{})
+	if service.catalog != nil {
+		if snap, err := service.catalog.Snapshot(); err == nil {
+			for _, line := range snap.Lines {
+				if line.IsHostOnly() && line.CardID != "" {
+					hostOnlyCards[line.CardID] = struct{}{}
+				}
+			}
+		}
+	}
+	if claimsSource, ok := service.agents.(interface {
+		LiveCardClaims() map[string]agentlink.CardClaimSummary
+	}); ok {
+		for cardID, summary := range claimsSource.LiveCardClaims() {
+			if len(summary.HostedClaims) > 0 && cardID != "" {
+				hostOnlyCards[cardID] = struct{}{}
+			}
+		}
+	}
+	if len(hostOnlyCards) == 0 {
+		return false
+	}
+	if iccid != "" {
+		if _, found := hostOnlyCards[iccid]; found {
+			return true
+		}
+	}
+	if eid == "" {
+		return false
+	}
+	if service.agents != nil {
+		for _, status := range service.agents.Statuses() {
+			if status.Topology == nil {
+				continue
+			}
+			for _, reader := range status.Topology.Readers {
+				for _, slot := range agentlink.ReaderEUICCs(reader) {
+					if slot.EUICC.EID != eid {
+						continue
+					}
+					if _, found := hostOnlyCards[reader.CardID]; found {
+						return true
+					}
+					for _, profile := range slot.EUICC.Profiles {
+						if _, found := hostOnlyCards[profile.ICCID]; found {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	if service.lifecycle != nil {
+		for _, entry := range service.lifecycle.ListEUICCLifecycles() {
+			if entry.EID != eid {
+				continue
+			}
+			if _, found := hostOnlyCards[entry.CardID]; found {
+				return true
+			}
+			for _, profile := range entry.EUICC.Profiles {
+				if _, found := hostOnlyCards[profile.ICCID]; found {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func writeEUICCError(response http.ResponseWriter, err error, fallback string) {
 	status, code := http.StatusBadGateway, fallback
 	switch {
+	case errors.Is(err, agentlink.ErrHostOnly):
+		status, code = http.StatusForbidden, "host_only"
 	case errors.Is(err, agentlink.ErrCardOffline), errors.Is(err, agentlink.ErrAgentOffline):
 		status, code = http.StatusServiceUnavailable, "euicc_offline"
 	case errors.Is(err, agentlink.ErrCardAmbiguous):
@@ -762,17 +844,21 @@ func writeEUICCError(response http.ResponseWriter, err error, fallback string) {
 		var remote *agentlink.RemoteError
 		if errors.As(err, &remote) {
 			code = remote.Code
-			switch remote.Kind {
-			case "conflict":
-				status = http.StatusConflict
-			case "rejected":
-				status = http.StatusUnprocessableEntity
-			case "not_ready":
-				status = http.StatusServiceUnavailable
-			case "transport":
-				status = http.StatusBadGateway
-			default:
-				status = http.StatusInternalServerError
+			if remote.Code == "host_only" {
+				status = http.StatusForbidden
+			} else {
+				switch remote.Kind {
+				case "conflict":
+					status = http.StatusConflict
+				case "rejected":
+					status = http.StatusUnprocessableEntity
+				case "not_ready":
+					status = http.StatusServiceUnavailable
+				case "transport":
+					status = http.StatusBadGateway
+				default:
+					status = http.StatusInternalServerError
+				}
 			}
 		}
 	}

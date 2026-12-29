@@ -57,7 +57,9 @@ function playFrame(node, frame) {
 
 export function selectCallID(mode, incoming, create) {
   if (!incoming) return create()
-  const id = mode === 'cellular' ? incoming.incoming_event_id : incoming.call_id
+  const id = mode === 'cellular'
+    ? incoming.incoming_event_id
+    : (mode === 'hosted' ? (incoming.call_id || incoming.incoming_event_id) : incoming.call_id)
   if (typeof id !== 'string' || !id) throw new Error('Incoming call identity is missing')
   return id
 }
@@ -86,6 +88,7 @@ export class CallMedia {
     this.challenge = ''
     this.resumeTicket = ''
     this.connectionEpoch = 0
+    this.mediaEpoch = 0
     this.stats = { capture_callbacks: 0, playback_callbacks: 0, played_frames: 0 }
     this.evidenceTimer = null
     this.readyTimer = null
@@ -120,12 +123,30 @@ export class CallMedia {
     return this.audioPromise
   }
 
+  detachAudio() {
+    const audio = { context: this.context, stream: this.stream, source: this.source }
+    this.context = null
+    this.stream = null
+    this.source = null
+    this.audioPromise = null
+    return audio
+  }
+
+  adoptAudio({ context, stream, source = null } = {}) {
+    if (!context || !stream) throw new Error('Shared browser audio session is required')
+    this.closed = false
+    this.context = context
+    this.stream = stream
+    this.source = source
+    this.audioPromise = Promise.resolve(stream)
+  }
+
   async prepare(lease, ticket) {
     this.lease = lease
     this.ticket = ticket
     this.stream = await this.audioPromise
     await this.context.audioWorklet.addModule(new URL('./browserMediaWorklet.js', import.meta.url))
-    this.source = this.context.createMediaStreamSource(this.stream)
+    if (!this.source) this.source = this.context.createMediaStreamSource(this.stream)
     this.node = new AudioWorkletNode(this.context, 'mdd-pcm-duplex', {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
     })
@@ -166,12 +187,13 @@ export class CallMedia {
     this.socket = socket
     this.started = false
     socket.binaryType = 'arraybuffer'
+    const sessionID = this.lease.media_session_id || this.lease.session_id
     socket.onopen = () => {
       if (this.socket !== socket || this.closed) return
       socket.send(JSON.stringify(resume ? {
-        type: 'browser.media.resume', version: 1, session_id: this.lease.session_id,
+        type: 'browser.media.resume', version: 1, session_id: sessionID,
         resume_ticket: this.resumeTicket, connection_epoch: this.connectionEpoch,
-      } : { type: 'browser.media.hello', version: 1, session_id: this.lease.session_id, ticket: this.ticket }))
+      } : { type: 'browser.media.hello', version: 1, session_id: sessionID, ticket: this.ticket }))
     }
     socket.onmessage = event => {
       if (this.socket !== socket || this.closed) return
@@ -185,6 +207,7 @@ export class CallMedia {
         this.challenge = String(message.challenge || '')
         this.resumeTicket = String(message.resume_ticket || '')
         this.connectionEpoch = Number(message.connection_epoch || 0)
+        if (message.media_epoch != null) this.mediaEpoch = Number(message.media_epoch || 0)
         if (!this.challenge || !this.resumeTicket || !Number.isSafeInteger(this.connectionEpoch)) {
           this.fail(new Error('Media resume identity is incomplete')); return
         }
@@ -192,10 +215,12 @@ export class CallMedia {
         clearTimeout(this.reconnectTimer)
         this.sendEvidence()
       } else if (message.type === 'browser.media.started') {
-        const expected = resume || this.phase === 'active' ? 'call' : 'canary'
-        if (message.purpose !== expected) { this.fail(new Error('Media session purpose changed')); return }
+        const allowCallTransition = message.purpose === 'call' && (resume || this.phase === 'active' || this.phase === 'ready')
+        const allowCanary = message.purpose === 'canary' && !resume && this.phase === 'opening'
+        if (!allowCallTransition && !allowCanary) { this.fail(new Error('Media session purpose changed')); return }
+        if (message.media_epoch != null) this.mediaEpoch = Number(message.media_epoch || 0)
         this.started = true
-        this.onEvent(resume ? 'reconnected' : 'media-started')
+        this.onEvent(resume ? 'reconnected' : (message.purpose === 'call' ? 'call-started' : 'media-started'))
       } else if (message.type === 'browser.media.ready' ||
           (message.type === 'browser.media.status' && message.ready === true)) {
         if (this.phase === 'opening') {

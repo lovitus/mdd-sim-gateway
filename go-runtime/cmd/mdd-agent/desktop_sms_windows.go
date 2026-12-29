@@ -15,7 +15,10 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
 
-const maxSubmittedSMSJournalEntries = 200
+const (
+	maxSubmittedSMSJournalEntries = 200
+	maxFailedSMSJournalEntries    = 50
+)
 
 type smsJournalEntry struct {
 	Key         string
@@ -28,6 +31,8 @@ type smsJournalEntry struct {
 	MessageID   string
 	State       string // "pending" | "submitted" | "uncertain" | "failed"
 	Error       string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type smsConversation struct {
@@ -65,6 +70,10 @@ func conversationThreadKey(source, lineID, cardID, transport, peer string) strin
 // --- Idempotent SMS Send Journal & Conversations ---
 
 func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref, rawRecipient, body string) error {
+	return e.SendSMSWithFence(ctx, lineID, transportPref, rawRecipient, body, desktopCoreSMSSendFence{})
+}
+
+func (e *desktopCommsEngine) SendSMSWithFence(ctx context.Context, lineID, transportPref, rawRecipient, body string, fence desktopCoreSMSSendFence) error {
 	recipient, err := normalizeDialTarget(rawRecipient)
 	if err != nil {
 		return err
@@ -84,24 +93,60 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 		e.mu.Unlock()
 		return errors.New("未找到所选线路")
 	}
+	if isCoreMemberRole(e.role) {
+		caps := e.lineCapabilitiesLocked(line.ID)
+		if !caps.SendSMS {
+			e.mu.Unlock()
+			dispatched := false
+			retryable := false
+			return &coreAPIError{
+				Status:              http.StatusForbidden,
+				Code:                "grant_revoked",
+				Layer:               "authorization",
+				DispatchState:       "not_dispatched",
+				Dispatched:          &dispatched,
+				Retryable:           &retryable,
+				LineID:              line.ID,
+				Capability:          "send_sms",
+				Detail:              "send_sms capability not granted for this line",
+				PreDispatchRejected: true,
+			}
+		}
+	}
+	meta := e.hostedLineMetaLocked(line.ID)
+	effectiveCardID, fenceErr := validateCoreSMSSendFence(line.ID, line.CardID, meta, fence)
+	if fenceErr != nil {
+		e.mu.Unlock()
+		return fenceErr
+	}
 	transport := e.resolveSMSTransportLocked(line.ID, transportPref)
+	if meta.isAgentHosted() {
+		transport = "vowifi"
+	}
 	if transport == "" {
 		e.mu.Unlock()
 		return errors.New("当前线路没有就绪的短信传输通道")
 	}
 	journalKey := line.ID + "\x00" + transport + "\x00" + recipient + "\x00" + body
 	entry := e.smsJournal[journalKey]
-	if entry == nil || entry.State == "submitted" {
+	now := time.Now().UTC()
+	if entry == nil || entry.State == "submitted" || entry.State == "failed" {
+		opID := strings.TrimSpace(fence.ComposeOpID)
+		if opID == "" {
+			opID = newDesktopOpID("desktop-sms")
+		}
 		entry = &smsJournalEntry{
 			Key:         journalKey,
 			LineID:      line.ID,
 			Transport:   transport,
-			CardID:      line.CardID,
+			CardID:      effectiveCardID,
 			Recipient:   recipient,
 			Body:        body,
-			OperationID: newDesktopOpID("desktop-sms"),
+			OperationID: opID,
 			MessageID:   newDesktopOpID("desktop-msg"),
 			State:       "pending",
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		}
 		e.smsJournal[journalKey] = entry
 		e.removeSMSJournalKeyOrderLocked(journalKey)
@@ -109,37 +154,61 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	}
 	opID := entry.OperationID
 	msgID := entry.MessageID
-	cardID := entry.CardID
+	cardID := firstNonEmpty(effectiveCardID, entry.CardID)
+	expectedExecRev := fence.ExpectedExecutionRevision
+	if expectedExecRev == 0 && meta.ExecutionRevision > 0 {
+		expectedExecRev = meta.ExecutionRevision
+	}
 	e.mu.Unlock()
+	// Emit immediately so the desktop UI shows the outbound pending bubble without waiting for round-trip.
+	e.emitChange()
 
-	var path string
-	if transport == "cellular" {
-		path = "/v1/lines/" + url.PathEscape(line.ID) + "/cellular/messages"
-	} else {
-		path = "/v1/lines/" + url.PathEscape(line.ID) + "/vowifi/messages/send"
-	}
-	reqBody := map[string]any{
-		"operation_id":     opID,
-		"message_id":       msgID,
-		"expected_card_id": cardID,
-		"recipient":        recipient,
-		"body":             body,
-	}
+	path, reqBody := buildCoreSMSSendRequest(coreSMSSendRequestInput{
+		LineID:                    line.ID,
+		Transport:                 transport,
+		OperationID:               opID,
+		MessageID:                 msgID,
+		CardID:                    cardID,
+		Recipient:                 recipient,
+		Body:                      body,
+		Meta:                      meta,
+		ExpectedExecutionRevision: expectedExecRev,
+	})
 	var res map[string]any
 	sendErr := e.doCoreJSON(ctx, http.MethodPost, path, reqBody, &res, nil)
 
 	e.mu.Lock()
+	doneAt := time.Now().UTC()
 	if sendErr == nil {
-		entry.State = "submitted"
-		entry.Error = ""
+		if retMsgID, ok := res["message_id"].(string); ok && strings.TrimSpace(retMsgID) != "" {
+			entry.MessageID = strings.TrimSpace(retMsgID)
+		}
+		resState := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			stringValue(res["delivery_state"]),
+			stringValue(res["state"]),
+		)))
+		possiblyDispatched, _ := res["possibly_dispatched"].(bool)
+		partialFailure, _ := res["partial_failure"].(bool)
+		if possiblyDispatched || partialFailure || resState == "unknown" || resState == "delivery_unknown" || resState == "partial_failure" {
+			entry.State = "uncertain"
+			entry.Error = firstNonEmpty(stringValue(res["reason"]), stringValue(res["error_code"]), "回执状态未确认")
+		} else {
+			entry.State = "submitted"
+			entry.Error = ""
+		}
+		entry.UpdatedAt = doneAt
 		e.pruneSMSJournalLocked()
 	} else if isAmbiguousCallStartError(sendErr) {
 		entry.State = "uncertain"
 		entry.Error = sendErr.Error()
+		entry.UpdatedAt = doneAt
 	} else {
-		// Definite 4xx rejection: allow a fresh operation_id on next user edit/attempt.
-		delete(e.smsJournal, journalKey)
-		e.removeSMSJournalKeyOrderLocked(journalKey)
+		// Definite rejection: keep a bounded failed record so the thread/list shows
+		// the failure visibly; a subsequent retry starts a fresh operation_id above.
+		entry.State = "failed"
+		entry.Error = sendErr.Error()
+		entry.UpdatedAt = doneAt
+		e.pruneSMSJournalLocked()
 	}
 	e.mu.Unlock()
 
@@ -148,6 +217,70 @@ func (e *desktopCommsEngine) SendSMS(ctx context.Context, lineID, transportPref,
 	}
 	e.emitChange()
 	return sendErr
+}
+
+func stringValue(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func (e *desktopCommsEngine) resolveCoreMessageCardIDLocked(lineID, transport, peer, fallbackCardID string) string {
+	meta := e.hostedLineMetaLocked(lineID)
+	if meta.isAgentHosted() {
+		cardID := strings.TrimSpace(fallbackCardID)
+		if cardID == "" {
+			if line, ok := e.findCatalogLineLocked(lineID); ok {
+				cardID = strings.TrimSpace(line.CardID)
+			}
+		}
+		if cardID == "" {
+			cardID = strings.TrimSpace(meta.CardID)
+		}
+		return cardID
+	}
+	// Core-managed VoWiFi/cellular records from /v1/messages typically leave
+	// CardID empty; match any existing cached record for this thread first so
+	// optimistic journal entries merge into the exact same conversation key.
+	for _, m := range e.messages {
+		if m.LineID != lineID || !strings.EqualFold(strings.TrimSpace(m.Transport), strings.TrimSpace(transport)) {
+			continue
+		}
+		mPeer := m.Sender
+		if m.Kind == providermessages.KindSubmitted {
+			mPeer = m.Recipient
+		}
+		if strings.TrimSpace(mPeer) == strings.TrimSpace(peer) {
+			return strings.TrimSpace(m.CardID)
+		}
+	}
+	return ""
+}
+
+func (e *desktopCommsEngine) ResolveCoreSMSThreadKey(lineID, transportPref, rawRecipient, expectedCardID string) string {
+	recipient, err := normalizeDialTarget(rawRecipient)
+	if err != nil {
+		recipient = strings.TrimSpace(rawRecipient)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	meta := e.hostedLineMetaLocked(lineID)
+	transport := e.resolveSMSTransportLocked(lineID, transportPref)
+	if meta.isAgentHosted() {
+		transport = "vowifi"
+	}
+	cardID := e.resolveCoreMessageCardIDLocked(lineID, transport, recipient, expectedCardID)
+	return conversationThreadKey("core", lineID, cardID, transport, recipient)
+}
+
+func (e *desktopCommsEngine) isLineOpReadyLocked(lineID, opName string) bool {
+	for _, lp := range e.lineProjections {
+		if lp.LineID == lineID {
+			return lp.Operations[opName].Ready
+		}
+	}
+	return false
 }
 
 func (e *desktopCommsEngine) resolveSMSTransportLocked(lineID, pref string) string {
@@ -197,9 +330,16 @@ func (e *desktopCommsEngine) pruneSMSJournalLocked() {
 		}
 	}
 	submittedCount := 0
+	failedCount := 0
 	for _, entry := range e.smsJournal {
-		if entry != nil && entry.State == "submitted" {
+		if entry == nil {
+			continue
+		}
+		switch entry.State {
+		case "submitted":
 			submittedCount++
+		case "failed":
+			failedCount++
 		}
 	}
 	if submittedCount > maxSubmittedSMSJournalEntries {
@@ -210,6 +350,19 @@ func (e *desktopCommsEngine) pruneSMSJournalLocked() {
 			}
 			entry := e.smsJournal[key]
 			if entry != nil && entry.State == "submitted" {
+				delete(e.smsJournal, key)
+				toDrop--
+			}
+		}
+	}
+	if failedCount > maxFailedSMSJournalEntries {
+		toDrop := failedCount - maxFailedSMSJournalEntries
+		for _, key := range e.smsJournalOrder {
+			if toDrop <= 0 {
+				break
+			}
+			entry := e.smsJournal[key]
+			if entry != nil && entry.State == "failed" {
 				delete(e.smsJournal, key)
 				toDrop--
 			}
@@ -294,12 +447,54 @@ func sortMessagesDesc(in []providermessages.Record) []providermessages.Record {
 	return out
 }
 
-func buildConversations(messages []providermessages.Record) []smsConversation {
-	grouped := make(map[string]*smsConversation)
-	for _, m := range messages {
-		if m.Kind == providermessages.KindDelivery {
+func (e *desktopCommsEngine) projectedJournalMessagesLocked() []providermessages.Record {
+	if len(e.smsJournal) == 0 {
+		return nil
+	}
+	out := make([]providermessages.Record, 0, len(e.smsJournal))
+	for _, key := range e.smsJournalOrder {
+		entry := e.smsJournal[key]
+		if entry == nil || strings.TrimSpace(entry.LineID) == "" || strings.TrimSpace(entry.Recipient) == "" || strings.TrimSpace(entry.Body) == "" {
 			continue
 		}
+		if entry.State != "failed" && e.smsJournalEntryReconciledLocked(entry) {
+			continue
+		}
+		ts := entry.UpdatedAt
+		if ts.IsZero() {
+			ts = entry.CreatedAt
+		}
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		tr := firstNonEmpty(entry.Transport, "vowifi")
+		out = append(out, providermessages.Record{
+			Event: providermessages.Event{
+				EventID:       "journal-" + firstNonEmpty(entry.OperationID, entry.MessageID, entry.Key),
+				LineID:        entry.LineID,
+				Kind:          providermessages.KindSubmitted,
+				ObservedAt:    ts,
+				MessageID:     entry.MessageID,
+				Recipient:     entry.Recipient,
+				Body:          entry.Body,
+				State:         entry.State,
+				DeliveryState: entry.State,
+				Error:         entry.Error,
+				OperationID:   entry.OperationID,
+			},
+			ReceivedAt: ts,
+			Transport:  tr,
+			Source:     "core",
+			CardID:     e.resolveCoreMessageCardIDLocked(entry.LineID, tr, entry.Recipient, entry.CardID),
+		})
+	}
+	return out
+}
+
+func buildConversations(messages []providermessages.Record) []smsConversation {
+	merged := mergeDeliveryReceipts(messages)
+	grouped := make(map[string]*smsConversation)
+	for _, m := range merged {
 		peer := m.Sender
 		if m.Kind == providermessages.KindSubmitted {
 			peer = m.Recipient

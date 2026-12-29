@@ -63,7 +63,89 @@ function factSummary(projection) {
     blockers: [], unknown }
 }
 
-function lineStatus(projection) {
+export function isHostOnlyLine(line) {
+  if (!line || typeof line !== 'object') return false
+  const management = text(line.management || line.go_line?.management || line.go_projection?.management).trim().toLowerCase()
+  const executionMode = text(line.execution_mode || line.go_line?.execution_mode || line.go_projection?.execution_mode).trim().toLowerCase()
+  return management === 'host_only' || executionMode === 'agent_hosted'
+}
+
+export function isHostedLine(line) {
+  return isHostOnlyLine(line)
+}
+
+export function isPhoneLinkHostedLine(line) {
+  if (!isHostedLine(line)) return false
+  const providerKind = text(line?.provider_kind || line?.go_projection?.provider_kind || line?.go_line?.provider_kind || line?.voice_route?.provider_kind).trim().toLowerCase()
+  return providerKind === 'phonelink_internal_sim'
+}
+
+export function hostedLineLabel(line, agents = []) {
+  const direct = text(line?.host_label || line?.go_projection?.host_label || line?.go_line?.host_label).trim()
+  if (direct) return direct
+  const hostAgentID = text(line?.host_agent_id || line?.go_projection?.host_agent_id || line?.go_line?.host_agent_id).trim()
+  if (hostAgentID && Array.isArray(agents)) {
+    const agent = agents.find(item => text(item?.agent_id || item?.id) === hostAgentID)
+    const label = text(agent?.label || agent?.meta?.hostname || agent?.topology?.host?.hostname).trim()
+    if (label) return label
+  }
+  return hostAgentID || 'Agent'
+}
+
+function lineStatus(projection, line = null, voiceRoute = null) {
+  const executionMode = text(projection?.execution_mode || line?.execution_mode || voiceRoute?.execution_kind).trim().toLowerCase()
+  const management = text(projection?.management || line?.management || voiceRoute?.management_mode).trim().toLowerCase()
+  const hosted = executionMode === 'agent_hosted' || management === 'host_only'
+  const presence = text(projection?.presence_state || line?.presence_state || voiceRoute?.presence_state).trim().toLowerCase()
+  const quarantined = voiceRoute?.quarantined === true || projection?.quarantined === true
+  const blocking = text(
+    (quarantined ? 'hosted_line_quarantined' : '') ||
+    voiceRoute?.blocking_reason ||
+    projection?.blocking_reason ||
+    line?.blocking_reason
+  ).trim()
+  const smsReady = projection?.sms_ready === true || projection?.operations?.vowifi_sms?.ready === true
+  const voiceReady = !quarantined && (voiceRoute?.voice_ready === true || projection?.voice_ready === true || projection?.operations?.vowifi_call?.ready === true)
+  if (hosted) {
+    if (presence === 'conflict' || blocking.toLowerCase().includes('conflict')) {
+      return {
+        state: 'ERROR',
+        label: blocking || 'card_identity_ambiguous',
+        reason: blocking || 'Duplicate ICCID conflict',
+        activity: { current: blocking || 'conflict', next: '' },
+      }
+    }
+    if (quarantined) {
+      return {
+        state: 'DEGRADED',
+        label: 'hosted_line_quarantined',
+        reason: 'Termination reconciliation in progress',
+        activity: { current: 'hosted_line_quarantined', next: '' },
+      }
+    }
+    if (presence === 'offline' || blocking.toLowerCase() === 'host_offline') {
+      return {
+        state: 'STOPPED',
+        label: blocking || 'host_offline',
+        reason: blocking || 'Host offline',
+        activity: { current: blocking || 'host_offline', next: '' },
+      }
+    }
+    if (smsReady || voiceReady) {
+      return {
+        state: 'OK',
+        label: 'hosted_ready',
+        reason: '',
+        activity: { current: 'hosted_ready', next: '' },
+      }
+    }
+    return {
+      state: blocking ? 'DEGRADED' : 'STOPPED',
+      label: blocking || 'hosted_unavailable',
+      reason: blocking || '',
+      activity: { current: blocking || 'hosted_unavailable', next: '' },
+    }
+  }
   const facts = factsByLayer(projection)
   const summary = factSummary(projection)
   const runtime = facts.vowifi_runtime
@@ -82,30 +164,105 @@ function lineStatus(projection) {
   }
 }
 
-export function mapCatalogLine(line, projection) {
+export function mapCatalogLine(line, projection, voiceRoute = null) {
   const facts = factsByLayer(projection)
   const summary = factSummary(projection)
+  const rawMode = text(projection?.execution_mode || line?.execution_mode || voiceRoute?.execution_kind).trim().toLowerCase()
+  const rawMgmt = text(projection?.management || line?.management || voiceRoute?.management_mode).trim().toLowerCase()
+  const hosted = rawMode === 'agent_hosted' || rawMgmt === 'host_only'
+  const executionMode = hosted ? 'agent_hosted' : (rawMode || 'core_managed')
+  const management = hosted ? 'host_only' : (rawMgmt || 'core_managed')
+  const providerKind = text(voiceRoute?.provider_kind || projection?.provider_kind || line?.provider_kind).trim()
+  const hostAgentID = text(voiceRoute?.host_agent_id || projection?.host_agent_id || line?.host_agent_id).trim()
+  const hostLabel = text(voiceRoute?.host_label || projection?.host_label || line?.host_label).trim()
+  const presenceState = text(voiceRoute?.presence_state || projection?.presence_state || line?.presence_state).trim()
+  const quarantined = voiceRoute?.quarantined === true || projection?.quarantined === true
+  const blockingReason = text(
+    (quarantined ? 'hosted_line_quarantined' : '') ||
+    voiceRoute?.blocking_reason ||
+    projection?.blocking_reason ||
+    line?.blocking_reason
+  ).trim()
+  const executionRevision = Math.max(
+    Number(voiceRoute?.execution_revision || 0) || 0,
+    Number(projection?.execution_revision || line?.execution_revision || 0) || 0,
+  )
+  const msisdn = text(projection?.msisdn || line?.msisdn || line?.sim?.msisdn)
+  const rawOps = projection?.operations || {}
+  const smsReadyExplicit = typeof projection?.sms_ready === 'boolean'
+    ? projection.sms_ready
+    : (typeof line?.sms_ready === 'boolean' ? line.sms_ready : null)
+  const smsReady = smsReadyExplicit !== null
+    ? smsReadyExplicit
+    : rawOps.vowifi_sms?.ready === true
+  const voiceReadyExplicit = typeof voiceRoute?.voice_ready === 'boolean'
+    ? voiceRoute.voice_ready
+    : (typeof projection?.voice_ready === 'boolean'
+      ? projection.voice_ready
+      : (typeof line?.voice_ready === 'boolean' ? line.voice_ready : null))
+  const voiceReady = !quarantined && presenceState !== 'offline' && presenceState !== 'conflict' && (
+    voiceReadyExplicit !== null ? voiceReadyExplicit : rawOps.vowifi_call?.ready === true
+  )
+  const operations = hosted
+    ? {
+      ...rawOps,
+      vowifi_sms: rawOps.vowifi_sms || {
+        ready: smsReady && presenceState !== 'offline' && presenceState !== 'conflict',
+        code: blockingReason || (smsReady ? 'ready' : 'unavailable'),
+      },
+      vowifi_call: {
+        ...(rawOps.vowifi_call || {}),
+        ready: voiceReady,
+        code: blockingReason || (voiceReady ? 'ready' : 'unavailable'),
+      },
+    }
+    : rawOps
+  const grantID = text(projection?.grant_id || line?.grant_id).trim()
+  const rawCaps = projection?.capabilities || line?.capabilities || null
+  const mediaPrivacyPolicy = text(
+    projection?.media_privacy_policy ||
+    rawCaps?.media_privacy_policy ||
+    line?.media_privacy_policy ||
+    '',
+  ).trim().toLowerCase()
   return {
     id: text(line?.id),
     name: line?.name || text(line?.id),
     enabled: line?.enabled === true,
     provisioning_state: line?.hardware_provision_state === 'draft' ? 'draft' : 'ready',
+    execution_mode: executionMode,
+    management,
+    provider_kind: providerKind,
+    host_agent_id: hostAgentID,
+    host_label: hostLabel,
+    presence_state: presenceState,
+    ...(grantID ? { grant_id: grantID } : {}),
+    ...(rawCaps && typeof rawCaps === 'object' ? { capabilities: { ...rawCaps } } : {}),
+    ...(mediaPrivacyPolicy ? { media_privacy_policy: mediaPrivacyPolicy } : {}),
+    sms_ready: smsReady && presenceState !== 'offline' && presenceState !== 'conflict',
+    voice_ready: voiceReady,
+    quarantined,
+    blocking_reason: blockingReason,
+    execution_revision: executionRevision,
+    voice_route: voiceRoute || null,
+    signaling_url: text(voiceRoute?.signaling_url),
+    transport_tiers: Array.isArray(voiceRoute?.transport_tiers) ? [...voiceRoute.transport_tiers] : [],
     iccid: text(line?.card_id),
     card_id: text(line?.card_id),
     imsi: text(line?.sim?.imsi),
     mcc: text(line?.sim?.mcc),
     mnc: text(line?.sim?.mnc),
     imei: text(line?.sim?.imei),
-    msisdn: text(line?.sim?.msisdn),
-    number: text(line?.sim?.msisdn),
+    msisdn,
+    number: msisdn,
     smsc: text(line?.sim?.smsc),
     proxy_country: text(line?.network?.egress_country),
     proxy_country_effective: text(line?.network?.egress_country),
     network: line?.network || {},
     ims: line?.ims || {},
-    operations: projection?.operations || {},
+    operations,
     facts: { facts, summary, raw: projection || null },
-    status: lineStatus(projection),
+    status: lineStatus(projection, line, voiceRoute),
     runtime_health: runtimeHealthView(projection),
     go_line: line,
     go_projection: projection || null,
@@ -220,6 +377,8 @@ export function mapDevice(device, catalogLines = [], projections = [], egress = 
       ? ['reader-readback-v1','reader-sim-identity-v1'].every(feature => (agent.capabilities || []).includes(feature)) : null,
     stable_path: modem?.attachment_id || (device?.reader?.usb_port_path ? `${device.reader.reader_name} (${device.reader.usb_port_path})` : device?.reader?.reader_name) || device?.id || '',
     instance_id: lineID,
+    execution_mode: line ? (isHostOnlyLine(line) ? 'agent_hosted' : (text(line.execution_mode) || 'core_managed')) : 'core_managed',
+    management: line ? (isHostOnlyLine(line) ? 'host_only' : (text(line.management) || 'core_managed')) : 'core_managed',
     line_configuration: line ? {enabled:line.enabled === true, provisioning_state:line.hardware_provision_state || ''} : null,
     runtime_intent_target: intentLine ? {line_id:text(intentLine.id),card_id:intentLine.card_id} : null,
     endpoints: device?.endpoints || [],
@@ -393,18 +552,70 @@ function egressMap(payload) {
 export function mapGoSnapshot(input = {}) {
   const catalogLines = input.catalog?.lines || []
   const projections = input.lines || []
+  const hostedExtras = Array.isArray(input.hosted_lines) ? input.hosted_lines : []
+  const voiceRoutes = Array.isArray(input.voice_routes) ? input.voice_routes : []
+  const hostedCalls = Array.isArray(input.hosted_calls) ? input.hosted_calls : []
+  const hostedVoiceRouteByLine = new Map()
+  for (const vr of voiceRoutes) {
+    const lid = text(vr?.line_id)
+    if (!lid) continue
+    if (vr.execution_kind === 'agent_hosted') hostedVoiceRouteByLine.set(lid, vr)
+    else if (!hostedVoiceRouteByLine.has(lid)) hostedVoiceRouteByLine.set(lid, vr)
+  }
   const liveEgress = egressMap(input.egress)
   const removedCards = new Set((input.confirmed_removed_cards || []).map(v => text(v)).filter(Boolean))
+  const seenLineIDs = new Set()
+  const instances = catalogLines.map(line => {
+    const lineID = text(line?.id)
+    if (lineID) seenLineIDs.add(lineID)
+    const proj = projections.find(value => text(value?.line_id) === lineID)
+      || hostedExtras.find(value => text(value?.line_id || value?.id) === lineID)
+    const vr = hostedVoiceRouteByLine.get(lineID) || null
+    const mapped = mapCatalogLine(line, proj, vr && vr.execution_kind === 'agent_hosted' ? vr : null)
+    if (removedCards.has(mapped.card_id)) mapped.confirmed_removed = true
+    return mapped
+  })
+  for (const projection of [...projections, ...hostedExtras]) {
+    const lineID = text(projection?.line_id || projection?.id)
+    if (!lineID || seenLineIDs.has(lineID)) continue
+    if (!isHostOnlyLine(projection)) continue
+    seenLineIDs.add(lineID)
+    const vr = hostedVoiceRouteByLine.get(lineID) || null
+    const syntheticLine = {
+      id: lineID,
+      name: projection.name || projection.line_name || projection.display_name || lineID,
+      enabled: projection.enabled !== false,
+      card_id: text(projection.card_id || projection.iccid),
+      execution_mode: projection.execution_mode || 'agent_hosted',
+      management: projection.management || 'host_only',
+      provider_kind: projection.provider_kind || vr?.provider_kind || '',
+      host_agent_id: projection.host_agent_id || vr?.host_agent_id || '',
+      host_label: projection.host_label || vr?.host_label || '',
+      presence_state: projection.presence_state || vr?.presence_state || '',
+      sms_ready: projection.sms_ready,
+      voice_ready: vr?.voice_ready ?? projection.voice_ready,
+      blocking_reason: projection.blocking_reason || vr?.blocking_reason || '',
+      execution_revision: projection.execution_revision || vr?.execution_revision || 0,
+      msisdn: projection.msisdn || projection.number || '',
+      sim: { msisdn: projection.msisdn || projection.number || '' },
+    }
+    const mapped = mapCatalogLine(syntheticLine, projection, vr)
+    if (removedCards.has(mapped.card_id)) mapped.confirmed_removed = true
+    instances.push(mapped)
+  }
   return {
     schema_version: 1,
     at: input.at || '',
+    projection: text(input.projection || 'admin'),
+    principal_id: text(input.principal_id || ''),
+    role: text(input.role || 'owner'),
+    grant_revision: Number(input.grant_revision || 0) || 0,
+    complete: input.complete !== false,
     devices_available: Array.isArray(input.devices),
     confirmed_removed_cards: [...removedCards],
-    instances: catalogLines.map(line => {
-      const mapped = mapCatalogLine(line, projections.find(value => text(value?.line_id) === text(line?.id)))
-      if (removedCards.has(mapped.card_id)) mapped.confirmed_removed = true
-      return mapped
-    }),
+    instances,
+    voice_routes: voiceRoutes,
+    hosted_calls: hostedCalls,
     cards: mapReaderCards(input.devices || [], input.euiccs || []),
     devices: (input.devices || []).map(device => mapDevice(device, catalogLines, projections, liveEgress,
 		(input.agents || []).find(agent => agent.agent_id === device.agent_id))),
@@ -412,6 +623,9 @@ export function mapGoSnapshot(input = {}) {
     discovering: false,
     go: {
       lines: projections,
+      hosted_lines: hostedExtras,
+      voice_routes: voiceRoutes,
+      hosted_calls: hostedCalls,
       catalog: input.catalog || { schema_version: 1, revision: 0, lines: [] },
       devices: input.devices || [],
       egress: input.egress || { exits: [] },
@@ -421,11 +635,109 @@ export function mapGoSnapshot(input = {}) {
   }
 }
 
+// Dedicated communication-only snapshot mapper for member sessions
+// (projection === "communication"). Consumes authorized /v1/lines and
+// /v1/browser/ws payloads without ever expecting owner-only catalog/devices/agents.
+export function mapCommunicationSnapshot(input = {}) {
+  const projections = Array.isArray(input.lines) ? input.lines : []
+  const hostedExtras = Array.isArray(input.hosted_lines) ? input.hosted_lines : []
+  const voiceRoutes = Array.isArray(input.voice_routes) ? input.voice_routes : []
+  const hostedCalls = Array.isArray(input.hosted_calls) ? input.hosted_calls : []
+  const voiceRouteByLine = new Map()
+  for (const vr of voiceRoutes) {
+    const lid = text(vr?.line_id)
+    if (!lid) continue
+    if (vr.execution_kind === 'agent_hosted') voiceRouteByLine.set(lid, vr)
+    else if (!voiceRouteByLine.has(lid)) voiceRouteByLine.set(lid, vr)
+  }
+  const seen = new Set()
+  const instances = []
+  for (const projection of [...projections, ...hostedExtras]) {
+    const lineID = text(projection?.line_id || projection?.id)
+    if (!lineID || seen.has(lineID)) continue
+    seen.add(lineID)
+    const vr = voiceRouteByLine.get(lineID) || null
+    const hosted = isHostOnlyLine(projection) || vr?.execution_kind === 'agent_hosted'
+    const syntheticLine = {
+      id: lineID,
+      name: projection.name || projection.line_name || projection.display_name || lineID,
+      enabled: projection.enabled !== false,
+      card_id: text(projection.card_id || projection.iccid),
+      execution_mode: hosted ? 'agent_hosted' : (projection.execution_mode || 'core_managed'),
+      management: hosted ? 'host_only' : (projection.management || 'core_managed'),
+      provider_kind: projection.provider_kind || vr?.provider_kind || '',
+      host_label: projection.host_label || vr?.host_label || '',
+      presence_state: projection.presence_state || vr?.presence_state || '',
+      sms_ready: projection.sms_ready,
+      voice_ready: vr?.voice_ready ?? projection.voice_ready,
+      blocking_reason: projection.blocking_reason || vr?.blocking_reason || '',
+      execution_revision: projection.execution_revision || vr?.execution_revision || 0,
+      msisdn: projection.msisdn || projection.number || '',
+      sim: { msisdn: projection.msisdn || projection.number || '' },
+      grant_id: projection.grant_id || '',
+      capabilities: projection.capabilities || null,
+      media_privacy_policy: projection.media_privacy_policy || projection.capabilities?.media_privacy_policy || 'relay_only',
+    }
+    instances.push(mapCatalogLine(syntheticLine, projection, vr))
+  }
+  return {
+    schema_version: 1,
+    at: input.at || '',
+    projection: 'communication',
+    principal_id: text(input.principal_id || ''),
+    role: text(input.role || 'member'),
+    grant_revision: Number(input.grant_revision || 0) || 0,
+    complete: input.complete === true,
+    devices_available: false,
+    confirmed_removed_cards: [],
+    instances,
+    voice_routes: voiceRoutes,
+    hosted_calls: hostedCalls,
+    cards: [],
+    devices: [],
+    agents: [],
+    discovering: false,
+    go: {
+      lines: projections,
+      hosted_lines: hostedExtras,
+      voice_routes: voiceRoutes,
+      hosted_calls: hostedCalls,
+      catalog: { schema_version: 1, revision: 0, lines: [] },
+      devices: [],
+      egress: { exits: [] },
+      euiccs: [],
+      confirmed_removed_cards: [],
+    },
+  }
+}
+
 export function mapBrowserSnapshot(snapshot, previous = null) {
+  if (snapshot?.projection === 'communication' || String(snapshot?.role || '').toLowerCase() === 'member') {
+    return mapCommunicationSnapshot({
+      at: snapshot?.at,
+      projection: 'communication',
+      principal_id: snapshot?.principal_id,
+      role: snapshot?.role || 'member',
+      grant_revision: snapshot?.grant_revision,
+      complete: snapshot?.complete !== false,
+      lines: snapshot?.lines,
+      hosted_lines: snapshot?.hosted_lines,
+      voice_routes: Array.isArray(snapshot?.voice_routes) ? snapshot.voice_routes : [],
+      hosted_calls: Array.isArray(snapshot?.hosted_calls) ? snapshot.hosted_calls : [],
+    })
+  }
   const devicesAvailable = Array.isArray(snapshot?.devices)
   const result = mapGoSnapshot({
     at: snapshot?.at,
+    projection: snapshot?.projection || 'admin',
+    principal_id: snapshot?.principal_id || previous?.principal_id || '',
+    role: snapshot?.role || previous?.role || 'owner',
+    grant_revision: snapshot?.grant_revision ?? previous?.grant_revision ?? 0,
+    complete: snapshot?.complete !== false,
     lines: snapshot?.lines,
+    hosted_lines: snapshot?.hosted_lines,
+    voice_routes: Array.isArray(snapshot?.voice_routes) ? snapshot.voice_routes : (previous?.voice_routes || []),
+    hosted_calls: Array.isArray(snapshot?.hosted_calls) ? snapshot.hosted_calls : (previous?.hosted_calls || []),
     catalog: snapshot?.catalog,
     devices: devicesAvailable ? snapshot.devices : previous?.go?.devices,
     agents: snapshot?.agents,

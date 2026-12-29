@@ -164,12 +164,29 @@ public class UiJourneyDualModeUsbTest {
                             && a.findViewById(R.id.reader_items) != null
                             && containsText(a, "ACS ACR39U Dual")
                             && containsText(a, context.getString(R.string.usb_owner_local))
-                            && containsText(a, "3B9F96801FC700");
+                            && !containsText(a, "3B9F96801FC700")
+                            && findInfoButton(a, "ACS ACR39U Dual") != null;
                     scene.onActivity(a -> a.openScreenForTest("readers"));
                     await(scene, readersReady);
 
                     // Capture Readers Dual-Mode Light & Dark
                     screenshots.captureBothThemes(scene, "06_readers_dual_mode", "readers", R.id.reader_items, readersReady);
+
+                    // Verify R2 technical detail disclosure: raw ATR & USB path moved into the ℹ️ InfoPopover
+                    scene.onActivity(a -> {
+                        android.widget.ImageButton infoBtn = findInfoButton(a, "ACS ACR39U Dual");
+                        assertNotNull(infoBtn);
+                        infoBtn.performClick();
+                    });
+                    await(scene, a -> {
+                        android.view.View pop = com.lovitus.mddagent.ui.common.InfoPopoverHelper.activePopoverContentView();
+                        return pop != null
+                            && containsTextInView(pop, "3B9F96801FC700")
+                            && containsTextInView(pop, READER_KEY);
+                    });
+                    scene.onActivity(a -> com.lovitus.mddagent.ui.common.InfoPopoverHelper.dismissActivePopover());
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+                    assertNull(com.lovitus.mddagent.ui.common.InfoPopoverHelper.activePopoverContentView());
 
                     // Verify Guided Card Lifecycle & inline Local VoWiFi Quick Config are visible in LOCAL_OWNED
                     await(scene, a ->
@@ -283,6 +300,28 @@ public class UiJourneyDualModeUsbTest {
             }
         }
         return false;
+    }
+
+    private static android.widget.ImageButton findInfoButton(MainActivity a, String contentDesc) {
+        return findInfoButtonInView(a.getWindow().getDecorView(), contentDesc);
+    }
+
+    private static android.widget.ImageButton findInfoButtonInView(android.view.View view, String contentDesc) {
+        if (view == null || view.getVisibility() != android.view.View.VISIBLE) return null;
+        if (view instanceof android.widget.ImageButton) {
+            CharSequence desc = view.getContentDescription();
+            if (desc != null && contentDesc.contentEquals(desc)) {
+                return (android.widget.ImageButton) view;
+            }
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                android.widget.ImageButton match = findInfoButtonInView(vg.getChildAt(i), contentDesc);
+                if (match != null) return match;
+            }
+        }
+        return null;
     }
 
     private static void await(ActivityScenario<MainActivity> scene, java.util.function.Predicate<MainActivity> pred) {

@@ -79,6 +79,8 @@ func (api *BrokerAPI) ServeHTTP(response http.ResponseWriter, request *http.Requ
 		return
 	}
 	switch {
+	case errors.Is(err, ErrHostOnly):
+		writeBrokerError(response, http.StatusForbidden, RemoteError{Kind: "rejected", Code: "host_only"})
 	case errors.Is(err, ErrCardOffline):
 		writeBrokerError(response, http.StatusServiceUnavailable, RemoteError{Kind: "not_ready", Code: "card_offline", Retryable: true})
 	case errors.Is(err, ErrCardAmbiguous):

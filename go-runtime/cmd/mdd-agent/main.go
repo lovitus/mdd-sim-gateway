@@ -731,6 +731,13 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 			readerCoord.EnableLineageRequirement()
 		}
 	}
+	hostedHub := newHostedRendezvousHub(settings.Agent.ID)
+	hostedHub.SetSessionMediaManager(newHostedSessionMediaManager(hostedSessionMediaConfig{
+		ServerURL:  settings.Agent.ServerURL,
+		Token:      settings.Agent.ServerToken,
+		AgentID:    settings.Agent.ID,
+		HTTPClient: httpClient,
+	}))
 	worker, err := agenthost.New(agenthost.Config{
 		ServerURL: settings.Agent.ServerURL, ServerToken: settings.Agent.ServerToken,
 		AgentID: settings.Agent.ID, HTTPClient: httpClient,
@@ -747,6 +754,10 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 		HostHealth:        hostHealth.Snapshot,
 		RestartHost:       hostRestartCallback(settings, hostMode),
 		ReaderSharePolicy: readerCoord,
+		HostedLines:       hostedHub,
+		HostedTelephony:   hostedHub,
+		HostedEvents:      hostedHub,
+		MediaSignals:      hostedHub,
 		ScanEvery:         time.Duration(settings.ScanIntervalMS) * time.Millisecond,
 		Recovery:          recovery.Policy{Base: time.Duration(settings.RetryBaseMS) * time.Millisecond, Cap: time.Duration(settings.RetryCapMS) * time.Millisecond},
 	})
@@ -763,6 +774,7 @@ func buildWorker(settings config, hostMode string) (*agenthost.Worker, error) {
 	if err == nil {
 		readerCoord.BindWorker(worker)
 		registerLocalReaderCoordinator(settings.configPath, readerCoord)
+		registerHostedRendezvousHub(settings.configPath, hostedHub)
 		registerWorkerRescanner(worker, rescanMonitors)
 	}
 	return worker, err

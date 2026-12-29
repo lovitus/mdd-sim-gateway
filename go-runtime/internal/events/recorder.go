@@ -1,10 +1,13 @@
 package events
 
 import (
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxTrackedGenerations = 64
 
 type generationClock struct {
 	Current string            `json:"current"`
@@ -101,7 +104,42 @@ func assignEpoch(clock *generationClock, fingerprint string) (uint64, error) {
 		epoch = clock.Epoch
 		clock.Seen[fingerprint] = epoch
 	}
+	pruneGenerationClock(clock)
 	return epoch, nil
+}
+
+func pruneGenerationClock(clock *generationClock) bool {
+	if clock == nil || len(clock.Seen) <= maxTrackedGenerations {
+		return false
+	}
+	type seenEntry struct {
+		fingerprint string
+		epoch       uint64
+	}
+	entries := make([]seenEntry, 0, len(clock.Seen))
+	for fp, epoch := range clock.Seen {
+		if fp == clock.Current {
+			continue
+		}
+		entries = append(entries, seenEntry{fingerprint: fp, epoch: epoch})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].epoch != entries[j].epoch {
+			return entries[i].epoch > entries[j].epoch
+		}
+		return entries[i].fingerprint > entries[j].fingerprint
+	})
+	keep := make(map[string]uint64, maxTrackedGenerations)
+	limit := maxTrackedGenerations
+	if epoch, ok := clock.Seen[clock.Current]; ok {
+		keep[clock.Current] = epoch
+		limit--
+	}
+	for i := 0; i < len(entries) && i < limit; i++ {
+		keep[entries[i].fingerprint] = entries[i].epoch
+	}
+	clock.Seen = keep
+	return true
 }
 
 func bindingKey(lineID string, role ProducerRole) string {

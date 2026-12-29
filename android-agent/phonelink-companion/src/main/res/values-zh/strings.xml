@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="companion_app_name">MDD PhoneLink 伴侣</string>
+    <string name="companion_title">MDD PhoneLink 伴侣（可选）</string>
+    <string name="companion_subtitle">仅供 MDD Android 代理本地使用的特权电话辅助组件。无网络权限，不保存网关凭据。</string>
+    <string name="companion_status_activated">特权桥接已激活（可供 MDD 代理连接）</string>
+    <string name="companion_status_not_activated">尚未激活（每次重启手机后需执行 ADB 激活命令）</string>
+    <string name="companion_adb_hint">请在此备用托管手机上通过 ADB 执行：\nadb shell am startservice -n %1$s/.PrivilegeAnchor\nadb shell am instrument --no-restart -w %1$s/.HostInstrumentation</string>
+    <string name="companion_notification_channel">伴侣运行状态</string>
+    <string name="companion_notification_running">内置 SIM 本地桥接运行中</string>
+    <string name="companion_oem_sms_warning_title">需要配置系统短信与后台权限</string>
+    <string name="companion_oem_sms_warning_body">MIUI / HyperOS / ColorOS / OriginOS 等定制系统会在后台或双卡发送短信时弹出安全确认框，除非为 PhoneLink 伴侣将「通知类短信 / 后台发送短信」、自启动与无限制省电策略设为「始终允许」。</string>
+    <string name="companion_oem_sms_missing_line">检测到未放行项：%1$s</string>
+    <string name="companion_oem_sms_configure_action">配置系统短信与后台权限</string>
+</resources>

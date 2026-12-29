@@ -31,16 +31,48 @@ var (
 )
 
 type Record struct {
-	ID         string     `json:"id"`
-	CallID     string     `json:"call_id"`
-	LineID     string     `json:"line_id"`
-	Transport  string     `json:"transport"`
-	Direction  string     `json:"direction"`
-	Peer       string     `json:"peer,omitempty"`
-	Status     string     `json:"status"`
-	StartedAt  time.Time  `json:"started_at"`
-	AnsweredAt *time.Time `json:"answered_at,omitempty"`
-	EndedAt    *time.Time `json:"ended_at,omitempty"`
+	ID               string     `json:"id"`
+	CallID           string     `json:"call_id"`
+	LineID           string     `json:"line_id"`
+	Transport        string     `json:"transport"`
+	ExecutionKind    string     `json:"execution_kind,omitempty"`
+	ProviderKind     string     `json:"provider_kind,omitempty"`
+	ActorPrincipalID string     `json:"actor_principal_id,omitempty"`
+	GrantID          string     `json:"grant_id,omitempty"`
+	Direction        string     `json:"direction"`
+	Peer             string     `json:"peer,omitempty"`
+	Status           string     `json:"status"`
+	StartedAt        time.Time  `json:"started_at"`
+	AnsweredAt       *time.Time `json:"answered_at,omitempty"`
+	EndedAt          *time.Time `json:"ended_at,omitempty"`
+}
+
+// LineAccess defines per-line visibility for call history pre-LIMIT filtering.
+type LineAccess struct {
+	ViewHistory         string // "own_only" | "line_all"
+	ReceiveIncomingRing bool
+}
+
+// AccessFilter filters call history records INSIDE the BoltDB scan BEFORE
+// applying limit so unauthorized records never starve a member's view.
+type AccessFilter struct {
+	PrincipalID string
+	Lines       map[string]LineAccess
+}
+
+func (f AccessFilter) allows(r Record) bool {
+	la, ok := f.Lines[r.LineID]
+	if !ok {
+		return false
+	}
+	if la.ViewHistory == "line_all" {
+		if r.Direction == "in" && !la.ReceiveIncomingRing && r.ActorPrincipalID != f.PrincipalID {
+			return false
+		}
+		return true
+	}
+	// Default fail-closed own_only: only calls placed/answered by this principal.
+	return f.PrincipalID != "" && r.ActorPrincipalID == f.PrincipalID
 }
 
 const NotificationSourceSchemaVersion = 1
@@ -62,10 +94,10 @@ type CellularCallSource struct {
 	LastEventID          string    `json:"last_event_id"`
 	Revision             uint64    `json:"revision"`
 	LineID               string    `json:"line_id"`
-	AgentID              string    `json:"agent_id"`
-	ProcessGeneration    string    `json:"process_generation"`
-	AttachmentID         string    `json:"attachment_id"`
-	EquipmentID          string    `json:"equipment_id"`
+	AgentID              string    `json:"agent_id,omitempty"`
+	ProcessGeneration    string    `json:"process_generation,omitempty"`
+	AttachmentID         string    `json:"attachment_id,omitempty"`
+	EquipmentID          string    `json:"equipment_id,omitempty"`
 	CardID               string    `json:"card_id"`
 	SIMSessionGeneration string    `json:"sim_session_generation"`
 	Occurrence           uint64    `json:"occurrence"`
@@ -106,10 +138,57 @@ func (source NotificationSource) validate() error {
 }
 
 type Store struct {
-	db        *bolt.DB
-	closeOnce sync.Once
-	closeErr  error
-	onChange  atomic.Pointer[func()]
+	db             *bolt.DB
+	closeOnce      sync.Once
+	closeErr       error
+	onChange       atomic.Pointer[func()]
+	onCallFinished atomic.Pointer[func(Record)]
+}
+
+// SetOnCallFinished registers an authoritative observer invoked whenever a call
+// record transitions to a terminal state (including Provider-observed remote
+// hangups via ObserveVoWiFiSnapshot and cellular idle transitions).
+func (store *Store) SetOnCallFinished(fn func(Record)) {
+	if store == nil {
+		return
+	}
+	if fn == nil {
+		store.onCallFinished.Store(nil)
+		return
+	}
+	store.onCallFinished.Store(&fn)
+}
+
+func (store *Store) notifyFinished(records ...Record) {
+	if store == nil || len(records) == 0 {
+		return
+	}
+	fn := store.onCallFinished.Load()
+	if fn == nil || *fn == nil {
+		return
+	}
+	for _, rec := range records {
+		(*fn)(rec)
+	}
+}
+
+// ActorForCall returns the durable actor_principal_id and current status for
+// one exact (line_id, transport, call_id) record via an O(1) point lookup.
+func (store *Store) ActorForCall(lineID, transport, callID string) (actorPrincipalID, status string, found bool) {
+	if store == nil || strings.TrimSpace(lineID) == "" || strings.TrimSpace(transport) == "" || strings.TrimSpace(callID) == "" {
+		return "", "", false
+	}
+	_ = store.db.View(func(tx *bolt.Tx) error {
+		rec, ok, err := decodeRecord(tx.Bucket(recordsBucket).Get(recordKey(strings.TrimSpace(lineID), strings.TrimSpace(transport), strings.TrimSpace(callID))))
+		if err != nil || !ok {
+			return nil
+		}
+		actorPrincipalID = rec.ActorPrincipalID
+		status = rec.Status
+		found = true
+		return nil
+	})
+	return actorPrincipalID, status, found
 }
 
 func (store *Store) SetOnChange(fn func()) {
@@ -162,6 +241,161 @@ func Open(path string, timeout time.Duration) (*Store, error) {
 
 func (store *Store) Start(lineID, transport, callID, direction, peer string, at time.Time) error {
 	return store.start(lineID, transport, callID, direction, peer, at, "", time.Time{})
+}
+
+// SetActor records durable actor_principal_id and grant_id provenance on an
+// existing call record so own_only call history filtering works accurately.
+func (store *Store) SetActor(lineID, transport, callID, actorPrincipalID, grantID string, at time.Time) error {
+	actorPrincipalID = strings.TrimSpace(actorPrincipalID)
+	grantID = strings.TrimSpace(grantID)
+	if actorPrincipalID == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	return store.update(lineID, transport, callID, at, func(record *Record) {
+		// Never let a losing race or duplicate request overwrite an existing
+		// different actor on an active or already-answered call.
+		if record.ActorPrincipalID != "" && record.ActorPrincipalID != actorPrincipalID &&
+			(record.Status == "answered" || record.AnsweredAt != nil || record.EndedAt == nil) {
+			return
+		}
+		record.ActorPrincipalID = actorPrincipalID
+		if grantID != "" {
+			record.GrantID = grantID
+		}
+	})
+}
+
+// StartHostedWithActor records an Agent-hosted voice call with durable
+// actor_principal_id and grant_id provenance.
+func (store *Store) StartHostedWithActor(lineID, callID, direction, peer, providerKind, actorPrincipalID, grantID string, at time.Time) error {
+	if err := store.StartHosted(lineID, callID, direction, peer, providerKind, at); err != nil {
+		return err
+	}
+	return store.SetActor(lineID, "vowifi", callID, actorPrincipalID, grantID, at)
+}
+
+// StartHosted records an Agent-hosted voice call using transport="vowifi"
+// while stamping execution_kind="agent_hosted" and optional provider_kind
+// provenance so Core VoWiFi snapshot heartbeats never bulk-close hosted calls.
+func (store *Store) StartHosted(lineID, callID, direction, peer, providerKind string, at time.Time) error {
+	providerKind = strings.TrimSpace(providerKind)
+	if !validRecordIdentity(lineID, "vowifi", callID, direction) || at.IsZero() || len(peer) > 512 || len(providerKind) > 64 {
+		return errors.New("invalid hosted call history start")
+	}
+	at = at.UTC()
+	changed := false
+	err := store.db.Update(func(tx *bolt.Tx) error {
+		if tx.Bucket(purgedLinesBucket).Get([]byte(lineID)) != nil {
+			return errors.New("call line was permanently deleted")
+		}
+		bucket := tx.Bucket(recordsBucket)
+		key := recordKey(lineID, "vowifi", callID)
+		current, found, err := decodeRecord(bucket.Get(key))
+		if err != nil {
+			return err
+		}
+		if !found {
+			status := "dialing"
+			if direction == "in" {
+				status = "ringing"
+			}
+			current = Record{
+				ID:            string(key),
+				CallID:        callID,
+				LineID:        lineID,
+				Transport:     "vowifi",
+				ExecutionKind: "agent_hosted",
+				ProviderKind:  providerKind,
+				Direction:     direction,
+				Peer:          strings.TrimSpace(peer),
+				Status:        status,
+				StartedAt:     at,
+			}
+		} else {
+			if current.EndedAt != nil {
+				return nil
+			}
+			if current.ExecutionKind == "" {
+				current.ExecutionKind = "agent_hosted"
+			}
+			if current.ProviderKind == "" && providerKind != "" {
+				current.ProviderKind = providerKind
+			}
+			if current.Peer == "" {
+				current.Peer = strings.TrimSpace(peer)
+			}
+			if current.Direction == "unknown" {
+				current.Direction = direction
+			}
+		}
+		if err := putRecord(bucket, key, current); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
+	return err
+}
+
+// ActiveHosted marks a hosted call as answered while preserving its
+// agent_hosted provenance.
+func (store *Store) ActiveHosted(lineID, callID, providerKind string, at time.Time) error {
+	if at.IsZero() {
+		return errors.New("invalid active hosted call time")
+	}
+	providerKind = strings.TrimSpace(providerKind)
+	return store.update(lineID, "vowifi", callID, at, func(record *Record) {
+		record.ExecutionKind = "agent_hosted"
+		if record.ProviderKind == "" && providerKind != "" {
+			record.ProviderKind = providerKind
+		}
+		if record.EndedAt != nil {
+			record.EndedAt = nil
+		}
+		answer := at.UTC()
+		record.Status = "answered"
+		if record.AnsweredAt == nil {
+			record.AnsweredAt = &answer
+		}
+	})
+}
+
+// FinishHosted marks a hosted call terminal without allowing a losing incoming
+// claimant's "failed" write to overwrite an already-answered or ended call.
+// An "ending_unknown" record may still transition cleanly to a reconciled
+// terminal status ("ended", "interrupted", etc.) once the host proves idle.
+func (store *Store) FinishHosted(lineID, callID, status string, at time.Time) error {
+	if !terminalStatus(status) || at.IsZero() {
+		return errors.New("invalid hosted call history terminal state")
+	}
+	var finished *Record
+	err := store.update(lineID, "vowifi", callID, at, func(record *Record) {
+		if record.ExecutionKind == "" {
+			record.ExecutionKind = "agent_hosted"
+		}
+		if record.EndedAt != nil && record.Status != "ending_unknown" {
+			return
+		}
+		// Never let a losing incoming-answer claimant overwrite an active/answered
+		// call record with "failed".
+		if status == "failed" && (record.Status == "answered" || record.AnsweredAt != nil) {
+			return
+		}
+		ended := at.UTC()
+		record.Status, record.EndedAt = status, &ended
+		cp := *record
+		finished = &cp
+	})
+	if err == nil && finished != nil {
+		store.notifyFinished(*finished)
+	}
+	return err
 }
 
 func (store *Store) start(lineID, transport, callID, direction, peer string, at time.Time,
@@ -292,12 +526,24 @@ func (store *Store) Finish(lineID, transport, callID, status string, at time.Tim
 	if !terminalStatus(status) || at.IsZero() {
 		return errors.New("invalid call history terminal state")
 	}
-	return store.update(lineID, transport, callID, at, func(record *Record) {
+	var finished *Record
+	err := store.update(lineID, transport, callID, at, func(record *Record) {
+		// Mirror FinishHosted: a failed race attempt MUST NEVER overwrite an
+		// already-answered active call record with "failed".
+		if status == "failed" && (record.Status == "answered" || record.AnsweredAt != nil) {
+			return
+		}
 		if record.EndedAt == nil {
 			ended := at.UTC()
 			record.Status, record.EndedAt = status, &ended
+			cp := *record
+			finished = &cp
 		}
 	})
+	if err == nil && finished != nil {
+		store.notifyFinished(*finished)
+	}
+	return err
 }
 
 func (store *Store) update(lineID, transport, callID string, at time.Time, mutate func(*Record)) error {
@@ -379,6 +625,7 @@ func (store *Store) AcceptCellularEvent(source CellularCallSource) (bool, error)
 	source.ObservedAt = source.ObservedAt.UTC()
 	source.ReceivedAt = source.ReceivedAt.UTC()
 	stored := false
+	var finished []Record
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		if tx.Bucket(purgedLinesBucket).Get([]byte(source.LineID)) != nil {
 			return errors.New("call line was permanently deleted")
@@ -470,6 +717,7 @@ func (store *Store) AcceptCellularEvent(source CellularCallSource) (bool, error)
 								record.Status = "ended"
 							}
 							record.EndedAt = &ended
+							finished = append(finished, *record)
 						}); err != nil {
 						return err
 					}
@@ -488,6 +736,9 @@ func (store *Store) AcceptCellularEvent(source CellularCallSource) (bool, error)
 	})
 	if err == nil && stored {
 		store.notifyChanged()
+	}
+	if err == nil && len(finished) > 0 {
+		store.notifyFinished(finished...)
 	}
 	return stored, err
 }
@@ -555,6 +806,7 @@ func (store *Store) markCellularAction(incomingEventID, sourceState, historyStat
 		return errors.New("invalid cellular call action time")
 	}
 	at = at.UTC()
+	var finished *Record
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(cellularSourceBucket)
 		wire := bucket.Get([]byte(strings.TrimSpace(incomingEventID)))
@@ -586,11 +838,16 @@ func (store *Store) markCellularAction(incomingEventID, sourceState, historyStat
 			if record.EndedAt == nil {
 				ended := at
 				record.Status, record.EndedAt = historyState, &ended
+				cp := *record
+				finished = &cp
 			}
 		})
 	})
 	if err == nil {
 		store.notifyChanged()
+		if finished != nil {
+			store.notifyFinished(*finished)
+		}
 	}
 	return err
 }
@@ -667,6 +924,7 @@ func (store *Store) AckNotificationSource(sourceID string) error {
 
 func (store *Store) finishOpenExcept(lineID, transport, keepCallID, status string, at time.Time) error {
 	changed := false
+	var finished []Record
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(recordsBucket)
 		return bucket.ForEach(func(key, value []byte) error {
@@ -674,7 +932,7 @@ func (store *Store) finishOpenExcept(lineID, transport, keepCallID, status strin
 			if err != nil || !found {
 				return err
 			}
-			if record.LineID != lineID || record.Transport != transport || record.CallID == keepCallID || record.EndedAt != nil {
+			if record.LineID != lineID || record.Transport != transport || record.ExecutionKind == "agent_hosted" || record.CallID == keepCallID || record.EndedAt != nil {
 				return nil
 			}
 			ended := at.UTC()
@@ -682,18 +940,21 @@ func (store *Store) finishOpenExcept(lineID, transport, keepCallID, status strin
 			if err := putRecord(bucket, key, record); err != nil {
 				return err
 			}
+			finished = append(finished, record)
 			changed = true
 			return nil
 		})
 	})
 	if err == nil && changed {
 		store.notifyChanged()
+		store.notifyFinished(finished...)
 	}
 	return err
 }
 
 func (store *Store) finishOpen(lineID, transport string, status func(Record) string, at time.Time) error {
 	changed := false
+	var finished []Record
 	err := store.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(recordsBucket)
 		return bucket.ForEach(func(key, value []byte) error {
@@ -701,7 +962,7 @@ func (store *Store) finishOpen(lineID, transport string, status func(Record) str
 			if err != nil || !found {
 				return err
 			}
-			if record.LineID != lineID || record.Transport != transport || record.EndedAt != nil {
+			if record.LineID != lineID || record.Transport != transport || record.ExecutionKind == "agent_hosted" || record.EndedAt != nil {
 				return nil
 			}
 			terminal := status(record)
@@ -713,12 +974,14 @@ func (store *Store) finishOpen(lineID, transport string, status func(Record) str
 			if err := putRecord(bucket, key, record); err != nil {
 				return err
 			}
+			finished = append(finished, record)
 			changed = true
 			return nil
 		})
 	})
 	if err == nil && changed {
 		store.notifyChanged()
+		store.notifyFinished(finished...)
 	}
 	return err
 }
@@ -728,6 +991,13 @@ func (store *Store) List(lineID string, limit int) ([]Record, error) {
 }
 
 func (store *Store) ListTransport(lineID, transport string, limit int) ([]Record, error) {
+	return store.ListTransportFiltered(lineID, transport, limit, nil)
+}
+
+// ListTransportFiltered applies an optional AccessFilter INSIDE the BoltDB
+// scan BEFORE sorting and truncating to limit, preventing unauthorized records
+// from starving a member's call history view.
+func (store *Store) ListTransportFiltered(lineID, transport string, limit int, filter *AccessFilter) ([]Record, error) {
 	if transport != "" && transport != "vowifi" && transport != "cellular" {
 		return nil, errors.New("invalid call transport")
 	}
@@ -742,6 +1012,9 @@ func (store *Store) ListTransport(lineID, transport string, limit int) ([]Record
 				return err
 			}
 			if (lineID == "" || record.LineID == lineID) && (transport == "" || record.Transport == transport) {
+				if filter != nil && !filter.allows(record) {
+					return nil
+				}
 				result = append(result, record)
 			}
 			return nil
@@ -1007,7 +1280,7 @@ func validCardID(value string) bool {
 }
 
 func terminalStatus(status string) bool {
-	return status == "ended" || status == "failed" || status == "missed" || status == "rejected" || status == "interrupted"
+	return status == "ended" || status == "failed" || status == "missed" || status == "rejected" || status == "interrupted" || status == "ending_unknown"
 }
 
 func oneOfCallState(value string) bool {

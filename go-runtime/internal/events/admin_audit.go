@@ -49,7 +49,7 @@ func (store *BoltStore) AppendAdminAudit(record AdminAuditRecord) error {
 	if err != nil {
 		return err
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	return store.update(func(tx *bolt.Tx) error {
 		bucket, err := tx.CreateBucketIfNotExists(adminAuditBucket)
 		if err != nil {
 			return err
@@ -73,7 +73,7 @@ func (store *BoltStore) AdminAudit(limit int) ([]AdminAuditRecord, error) {
 		return nil, errors.New("invalid audit limit")
 	}
 	result := []AdminAuditRecord{}
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(adminAuditBucket)
 		if bucket == nil {
 			return nil

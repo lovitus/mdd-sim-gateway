@@ -223,12 +223,18 @@ func (ws *windowsDesktopWorkspace) buildCommsTab() fyne.CanvasObject {
 
 	newSMSBtn := widget.NewButtonWithIcon("新短信", theme.ContentAddIcon(), ws.resetSMSCompose)
 	markReadBtn := widget.NewButton("全部标为已读", func() {
-		if _, err := ws.getAttentionStore().ClearAllSMS(); err != nil {
+		var st desktopCommsState
+		if ws.comms != nil {
+			st = ws.comms.Snapshot()
+		}
+		if _, err := ws.getAttentionStore().ClearAllSMSForOwner(st.Authenticated, st.CoreOwnerKey); err != nil {
 			ws.smsStatusLabel.SetText("未读短信存储异常，无法标记已读：" + err.Error())
 			ws.renderNow()
 			return
 		}
-		ws.comms.MarkAllSMSRead()
+		if st.Authenticated && ws.comms != nil {
+			ws.comms.MarkAllSMSRead()
+		}
 		ws.renderNow()
 	})
 	smsCard := container.NewVBox(
@@ -1692,6 +1698,7 @@ func (ws *windowsDesktopWorkspace) confirmDeleteSingleSMS(convo smsConversation,
 	if ws.ctrl == nil || ws.ctrl.window == nil || msg.EventID == "" {
 		return
 	}
+	confirmScope := ws.comms.CoreScope()
 	dialog.ShowConfirm("删除此条短信记录", "确认删除该条历史短信记录？（仅删除网关/本机历史记录，不影响运营商记录）", func(ok bool) {
 		if !ok {
 			return
@@ -1703,7 +1710,10 @@ func (ws *windowsDesktopWorkspace) confirmDeleteSingleSMS(convo smsConversation,
 			if convo.Source == "local" || isLocalVoWiFiLineID(convo.LineID) {
 				_, err = ws.getLocalJournalsStore().DeleteMessages([]string{msg.EventID}, convo.LineID, convo.Transport, convo.Peer, false)
 			} else {
-				_, err = ws.comms.DeleteCoreMessages(ctx, convo.LineID, convo.Transport, convo.Peer, []string{msg.EventID}, false)
+				_, err = ws.comms.DeleteCoreMessagesForScope(ctx, confirmScope, convo.LineID, convo.Transport, "", []string{msg.EventID}, false)
+				if err == nil {
+					_, _ = ws.getAttentionStore().PruneCoreSMSByDeleteForOwner(confirmScope.OwnerKey, []string{msg.EventID}, convo.LineID, convo.Transport, "", false)
+				}
 			}
 			doFyneUI(func() {
 				if err != nil {
@@ -1721,6 +1731,7 @@ func (ws *windowsDesktopWorkspace) confirmDeleteSMSThread(convo smsConversation)
 	if ws.ctrl == nil || ws.ctrl.window == nil {
 		return
 	}
+	confirmScope := ws.comms.CoreScope()
 	dialog.ShowConfirm("清空会话短信历史", fmt.Sprintf("确认清空与 %s (%s) 的全部历史短信记录吗？此操作不可撤销。", convo.Peer, convo.LineID), func(ok bool) {
 		if !ok {
 			return
@@ -1732,7 +1743,10 @@ func (ws *windowsDesktopWorkspace) confirmDeleteSMSThread(convo smsConversation)
 			if convo.Source == "local" || isLocalVoWiFiLineID(convo.LineID) {
 				_, err = ws.getLocalJournalsStore().DeleteMessages(nil, convo.LineID, convo.Transport, convo.Peer, true)
 			} else {
-				_, err = ws.comms.DeleteCoreMessages(ctx, convo.LineID, convo.Transport, convo.Peer, nil, true)
+				_, err = ws.comms.DeleteCoreMessagesForScope(ctx, confirmScope, convo.LineID, convo.Transport, convo.Peer, nil, false)
+				if err == nil {
+					_, _ = ws.getAttentionStore().PruneCoreSMSByDeleteForOwner(confirmScope.OwnerKey, nil, convo.LineID, convo.Transport, convo.Peer, false)
+				}
 			}
 			doFyneUI(func() {
 				if err != nil {
@@ -1826,6 +1840,7 @@ func (ws *windowsDesktopWorkspace) showFullCallHistoryModal() {
 				)
 			}
 			delBtn := widget.NewButton("删除记录", func() {
+				confirmScope := ws.comms.CoreScope()
 				dialog.ShowConfirm("删除通话记录", "确认删除该条通话记录？", func(ok bool) {
 					if !ok {
 						return
@@ -1837,7 +1852,10 @@ func (ws *windowsDesktopWorkspace) showFullCallHistoryModal() {
 						if isLocalVoWiFiLineID(rec.LineID) || strings.HasPrefix(rec.ID, "local-call:") {
 							_, err = ws.getLocalJournalsStore().DeleteCalls([]string{rec.ID, rec.CallID}, "", false)
 						} else {
-							_, err = ws.comms.DeleteCoreCallHistory(ctx, []string{rec.ID}, "", "", false)
+							_, err = ws.comms.DeleteCoreCallHistoryForScope(ctx, confirmScope, []string{rec.ID}, "", "", false)
+							if err == nil {
+								_, _ = ws.getAttentionStore().PruneCoreMissedByDeleteForOwner(confirmScope.OwnerKey, []string{rec.ID, rec.CallID}, false)
+							}
 						}
 						doFyneUI(func() {
 							if err != nil {

@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -23,12 +22,14 @@ import (
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/buildidentity"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientcore/hosted"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientnotify"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/redactedlog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -44,6 +45,7 @@ type desktopUIPrefs struct {
 	CaptureID              string `json:"capture_id,omitempty"`
 	AutoReleaseIdleMinutes int    `json:"auto_release_idle_minutes"`
 	AutoReleaseConfigured  bool   `json:"auto_release_configured,omitempty"`
+	PublishLocalLines      bool   `json:"publish_local_lines,omitempty"`
 }
 
 type desktopGateDTO struct {
@@ -78,6 +80,11 @@ type desktopSvcAccessDTO struct {
 type desktopCoreAuthDTO struct {
 	Authenticated   bool       `json:"authenticated"`
 	Username        string     `json:"username,omitempty"`
+	AccountID       string     `json:"account_id,omitempty"`
+	PrincipalID     string     `json:"principal_id,omitempty"`
+	Role            string     `json:"role,omitempty"`
+	GrantRevision   uint64     `json:"grant_revision,omitempty"`
+	AuthSessionGen  uint64     `json:"auth_session_gen,omitempty"`
 	BaseURL         string     `json:"base_url,omitempty"`
 	TLSMode         string     `json:"tls_mode,omitempty"`
 	TLSPin          string     `json:"tls_pin,omitempty"`
@@ -107,29 +114,46 @@ type desktopAttentionDTO struct {
 }
 
 type desktopLineDTO struct {
-	Source            string `json:"source"` // "core" | "local"
-	ReaderName        string `json:"reader_name,omitempty"`
-	LineID            string `json:"line_id"`
-	Name              string `json:"name"`
-	CardID            string `json:"card_id,omitempty"`
-	MSISDN            string `json:"msisdn,omitempty"`
-	EgressCountry     string `json:"egress_country,omitempty"`
-	BlockedSummary    string `json:"blocked_summary,omitempty"`
-	Enabled           bool   `json:"enabled"`
-	PresenceState     string `json:"presence_state,omitempty"`
-	AgentID           string `json:"agent_id,omitempty"`
-	PreviousAgentID   string `json:"previous_agent_id,omitempty"`
-	VoWiFiReady       bool   `json:"vowifi_ready"`
-	VoWiFiSMS         bool   `json:"vowifi_sms"`
-	CellularCall      bool   `json:"cellular_call"`
-	CellularSMS       bool   `json:"cellular_sms"`
-	LocalState        string `json:"local_state,omitempty"`
-	LocalCode         string `json:"local_code,omitempty"`
-	LocalDetail       string `json:"local_detail,omitempty"`
-	IMEI              string `json:"imei,omitempty"`
-	ProxyID           string `json:"proxy_id,omitempty"`
-	ProxyLabel        string `json:"proxy_label,omitempty"`
-	SessionGeneration string `json:"session_generation,omitempty"`
+	Source             string                   `json:"source"` // "core" | "local"
+	ReaderName         string                   `json:"reader_name,omitempty"`
+	LineID             string                   `json:"line_id"`
+	Name               string                   `json:"name"`
+	CardID             string                   `json:"card_id,omitempty"`
+	MSISDN             string                   `json:"msisdn,omitempty"`
+	EgressCountry      string                   `json:"egress_country,omitempty"`
+	BlockedSummary     string                   `json:"blocked_summary,omitempty"`
+	Enabled            bool                     `json:"enabled"`
+	PresenceState      string                   `json:"presence_state,omitempty"`
+	AgentID            string                   `json:"agent_id,omitempty"`
+	PreviousAgentID    string                   `json:"previous_agent_id,omitempty"`
+	VoWiFiReady        bool                     `json:"vowifi_ready"`
+	VoWiFiSMS          bool                     `json:"vowifi_sms"`
+	CellularCall       bool                     `json:"cellular_call"`
+	CellularSMS        bool                     `json:"cellular_sms"`
+	LocalState         string                   `json:"local_state,omitempty"`
+	LocalCode          string                   `json:"local_code,omitempty"`
+	LocalDetail        string                   `json:"local_detail,omitempty"`
+	Carrier            string                   `json:"carrier,omitempty"`
+	ServingNetwork     string                   `json:"serving_network,omitempty"`
+	ProfileName        string                   `json:"profile_name,omitempty"`
+	MCCMNC             string                   `json:"mcc_mnc,omitempty"`
+	DeviceLabel        string                   `json:"device_label,omitempty"`
+	AgentLabel         string                   `json:"agent_label,omitempty"`
+	IMEI               string                   `json:"imei,omitempty"`
+	ProxyID            string                   `json:"proxy_id,omitempty"`
+	ProxyLabel         string                   `json:"proxy_label,omitempty"`
+	SessionGeneration  string                   `json:"session_generation,omitempty"`
+	ExecutionMode      string                   `json:"execution_mode,omitempty"`
+	Management         string                   `json:"management,omitempty"`
+	ProviderKind       string                   `json:"provider_kind,omitempty"`
+	HostAgentID        string                   `json:"host_agent_id,omitempty"`
+	HostLabel          string                   `json:"host_label,omitempty"`
+	SMSReady           bool                     `json:"sms_ready,omitempty"`
+	BlockingReason     string                   `json:"blocking_reason,omitempty"`
+	ExecutionRevision  uint64                   `json:"execution_revision,omitempty"`
+	GrantID            string                   `json:"grant_id,omitempty"`
+	Capabilities       *desktopLineCapabilities `json:"capabilities,omitempty"`
+	MediaPrivacyPolicy string                   `json:"media_privacy_policy,omitempty"`
 }
 
 type desktopActiveCallDTO struct {
@@ -142,6 +166,7 @@ type desktopActiveCallDTO struct {
 	Direction                 string    `json:"direction"`
 	Peer                      string    `json:"peer"`
 	Phase                     string    `json:"phase"`
+	TransportTier             string    `json:"transport_tier,omitempty"`
 	Message                   string    `json:"message,omitempty"`
 	Muted                     bool      `json:"muted"`
 	StartedAt                 time.Time `json:"started_at,omitempty"`
@@ -202,14 +227,18 @@ type desktopLocalReaderDTO struct {
 }
 
 type desktopLocalHardwareDTO struct {
-	StatusError      string                    `json:"status_error,omitempty"`
-	AgentState       string                    `json:"agent_state,omitempty"`
-	ConnectionState  string                    `json:"connection_state,omitempty"`
-	Readers          []desktopLocalReaderDTO   `json:"readers"`
-	Modems           []localModemStatus        `json:"modems"`
-	DataGuard        localDataGuardStatus      `json:"data_guard"`
-	DataGuardSummary string                    `json:"data_guard_summary"`
-	VoWiFiOverrides  localVoWiFiOverridesState `json:"vowifi_overrides"`
+	StatusError               string                    `json:"status_error,omitempty"`
+	AgentState                string                    `json:"agent_state,omitempty"`
+	ConnectionState           string                    `json:"connection_state,omitempty"`
+	Readers                   []desktopLocalReaderDTO   `json:"readers"`
+	Modems                    []localModemStatus        `json:"modems"`
+	DataGuard                 localDataGuardStatus      `json:"data_guard"`
+	DataGuardSummary          string                    `json:"data_guard_summary"`
+	VoWiFiOverrides           localVoWiFiOverridesState `json:"vowifi_overrides"`
+	PublishLocalLines         bool                      `json:"publish_local_lines"`
+	CanPublishLocalLines      bool                      `json:"can_publish_local_lines"`
+	PublishBlockedReason      string                    `json:"publish_blocked_reason,omitempty"`
+	PendingInboundOutboxCount int                       `json:"pending_inbound_outbox_count,omitempty"`
 }
 
 type desktopProxyProfileDTO struct {
@@ -337,10 +366,10 @@ type desktopAudioDTO struct {
 }
 
 type desktopFleetDTO struct {
-	Agents          []agentlink.ConnectionStatus   `json:"agents"`
-	Devices         []coreDeviceProjection         `json:"devices"`
-	LineProjections []browserLineProjection        `json:"line_projections"`
-	VoWiFiStatuses  map[string]vowifiipc.Snapshot  `json:"vowifi_statuses"`
+	Agents          []agentlink.ConnectionStatus  `json:"agents"`
+	Devices         []coreDeviceProjection        `json:"devices"`
+	LineProjections []browserLineProjection       `json:"line_projections"`
+	VoWiFiStatuses  map[string]vowifiipc.Snapshot `json:"vowifi_statuses"`
 }
 
 type desktopNotifyDTO struct {
@@ -368,23 +397,23 @@ type desktopNotifyDTO struct {
 }
 
 type desktopESIMDTO struct {
-	LocalState       *localESIMState                `json:"local_state,omitempty"`
-	LocalLoading     bool                           `json:"local_loading"`
-	LocalError       string                         `json:"local_error,omitempty"`
-	ActiveDownloadOp string                         `json:"active_download_op,omitempty"`
-	RemoteEUICCs     []coreEUICCInventoryEntry      `json:"remote_euiccs"`
-	RemoteLoading    bool                           `json:"remote_loading"`
-	RemoteError      string                         `json:"remote_error,omitempty"`
-	RemoteDetails    map[string]*desktopRemoteEID   `json:"remote_details,omitempty"`
+	LocalState       *localESIMState              `json:"local_state,omitempty"`
+	LocalLoading     bool                         `json:"local_loading"`
+	LocalError       string                       `json:"local_error,omitempty"`
+	ActiveDownloadOp string                       `json:"active_download_op,omitempty"`
+	RemoteEUICCs     []coreEUICCInventoryEntry    `json:"remote_euiccs"`
+	RemoteLoading    bool                         `json:"remote_loading"`
+	RemoteError      string                       `json:"remote_error,omitempty"`
+	RemoteDetails    map[string]*desktopRemoteEID `json:"remote_details,omitempty"`
 }
 
 type desktopRemoteEID struct {
-	EID           string                           `json:"eid"`
+	EID           string                             `json:"eid"`
 	Notifications []agentlink.EUICCNotificationEntry `json:"notifications,omitempty"`
-	Archives      []coreEUICCNotificationArchive   `json:"archives,omitempty"`
-	Deletions     []coreEUICCDeletionEntry         `json:"deletions,omitempty"`
-	LastError     string                           `json:"last_error,omitempty"`
-	UpdatedAt     time.Time                        `json:"updated_at"`
+	Archives      []coreEUICCNotificationArchive     `json:"archives,omitempty"`
+	Deletions     []coreEUICCDeletionEntry           `json:"deletions,omitempty"`
+	LastError     string                             `json:"last_error,omitempty"`
+	UpdatedAt     time.Time                          `json:"updated_at"`
 }
 
 type desktopRuntimeTelemetryDTO struct {
@@ -405,7 +434,9 @@ type desktopRuntimeTelemetryDTO struct {
 
 type desktopCallHistoryDTO struct {
 	callhistory.Record
-	Source string `json:"source"`
+	Source       string `json:"source"`
+	CardID       string `json:"card_id,omitempty"`
+	UnreadMissed bool   `json:"unread_missed,omitempty"`
 }
 
 type desktopSnapshotDTO struct {
@@ -504,21 +535,28 @@ type desktopAppCore struct {
 	prefsPath           string
 
 	// Resident backend engines
-	comms           *desktopCommsEngine
-	localVoWiFi     *localVoWiFiManager
-	proxyPool       *dpapiProxyPoolStore
-	vowifiOverrides *dpapiVoWiFiOverridesStore
-	esimStore       *dpapiESIMStore
-	localJournals   *dpapiLocalJournalsStore
-	attentionStore  *dpapiAttentionStore
-	notifyEngine    *desktopNotifyEngine
+	comms             *desktopCommsEngine
+	localVoWiFi       *localVoWiFiManager
+	proxyPool         *dpapiProxyPoolStore
+	vowifiOverrides   *dpapiVoWiFiOverridesStore
+	esimStore         *dpapiESIMStore
+	localJournals     *dpapiLocalJournalsStore
+	hostedOutbox      *hostedInboundOutboxStore
+	hostedOpStore     *hostedOperationJournalStore
+	hostedVoice       *hostedVoiceController
+	hostedWebRTCHost  *hostedWebRTCHostManager
+	hostedPublisher   *hostedRendezvousClient
+	hostRuntimeID     string
+	attentionStore    *dpapiAttentionStore
+	pendingCoreMissed *corePendingMissedTracker
+	notifyEngine      *desktopNotifyEngine
 
-	mu                  sync.Mutex
-	settings            config
-	serviceClient       guiServiceClient
-	serviceState        *localManagementState
-	localOps            localOpsPipeClient
-	standaloneOps       *standaloneInProcessLocalOpsClient
+	mu                         sync.Mutex
+	settings                   config
+	serviceClient              guiServiceClient
+	serviceState               *localManagementState
+	localOps                   localOpsPipeClient
+	standaloneOps              *standaloneInProcessLocalOpsClient
 	localStatus                *localStatusResponse
 	localStatusErr             string
 	localStatusSeq             uint64
@@ -570,9 +608,9 @@ type desktopAppCore struct {
 	reconcilingDownloadOps  map[string]bool
 	downloadPollInterval    time.Duration
 	remoteEUICCs            []coreEUICCInventoryEntry
-	remoteESIMLoading     bool
-	remoteESIMErr         string
-	remoteDetails         map[string]*desktopRemoteEID
+	remoteESIMLoading       bool
+	remoteESIMErr           string
+	remoteDetails           map[string]*desktopRemoteEID
 
 	// WebView2 lifecycle telemetry & UI state
 	webview2Active         bool
@@ -581,6 +619,7 @@ type desktopAppCore struct {
 	lastReleaseReason      string
 	lastActiveRoute        string
 	autoReleaseIdleMinutes int
+	publishLocalLines      bool
 	uiBusy                 bool
 	runtimeVersion         string
 	lastCallStatus         string
@@ -612,40 +651,44 @@ func newDesktopAppCore(parentCtx context.Context, settings config, requestedConf
 	}
 
 	c := &desktopAppCore{
-		bgCtx:                  bgCtx,
-		bgCancel:               bgCancel,
-		requestedConfigPath:    strings.TrimSpace(requestedConfigPath),
-		hooks:                  defaultInstalledServiceGUIHooks(),
-		prefsPath:              prefsPath,
-		settings:               settings,
-		gateState:              "connecting",
-		gateMessage:            "正在连接本机 Agent 服务…",
-		autoReleaseIdleMinutes: defaultAutoReleaseIdleMinutes,
+		bgCtx:                    bgCtx,
+		bgCancel:                 bgCancel,
+		requestedConfigPath:      strings.TrimSpace(requestedConfigPath),
+		hooks:                    defaultInstalledServiceGUIHooks(),
+		prefsPath:                prefsPath,
+		settings:                 settings,
+		gateState:                "connecting",
+		gateMessage:              "正在连接本机 Agent 服务…",
+		autoReleaseIdleMinutes:   defaultAutoReleaseIdleMinutes,
 		lastActiveRoute:          "overview",
 		readerStatusPublishedSeq: make(map[string]uint64),
 		pendingReconcileByReader: make(map[string]localVoWiFiSessionState),
 		reconcileLeaseWakeSeq:    make(map[string]uint64),
 		observedSIMByReader:      make(map[string]observedLocalSIM),
-		simReadInFlight:         make(map[string]bool),
-		autoStartedGen:          make(map[string]string),
-		autoStartInFlight:       make(map[string]string),
-		autoStartRetries:        make(map[string]int),
-		autoStartRetryKey:       make(map[string]string),
-		autoStartRetryUntil:     make(map[string]time.Time),
-		manualStoppedGen:        make(map[string]string),
-		lastAutoStartErr:        make(map[string]string),
-		autoStartRetryDelay:     3 * time.Second,
-		activeDownloadBridges:   make(map[string]func()),
-		pendingDownloadReceipts: make(map[string]localESIMDownloadReceipt),
-		reconcilingDownloadOps:  make(map[string]bool),
-		downloadPollInterval:    1500 * time.Millisecond,
-		remoteDetails:           make(map[string]*desktopRemoteEID),
-		subs:                   make(map[uint64]chan struct{}),
-		proxyPool:              defaultDPAPIProxyPoolStore(),
-		vowifiOverrides:        defaultDPAPIVoWiFiOverridesStore(),
-		esimStore:              defaultDPAPIESIMStore(),
-		localJournals:          defaultDPAPILocalJournalsStore(),
-		attentionStore:         defaultDPAPIAttentionStore(),
+		simReadInFlight:          make(map[string]bool),
+		autoStartedGen:           make(map[string]string),
+		autoStartInFlight:        make(map[string]string),
+		autoStartRetries:         make(map[string]int),
+		autoStartRetryKey:        make(map[string]string),
+		autoStartRetryUntil:      make(map[string]time.Time),
+		manualStoppedGen:         make(map[string]string),
+		lastAutoStartErr:         make(map[string]string),
+		autoStartRetryDelay:      3 * time.Second,
+		activeDownloadBridges:    make(map[string]func()),
+		pendingDownloadReceipts:  make(map[string]localESIMDownloadReceipt),
+		reconcilingDownloadOps:   make(map[string]bool),
+		downloadPollInterval:     1500 * time.Millisecond,
+		remoteDetails:            make(map[string]*desktopRemoteEID),
+		subs:                     make(map[uint64]chan struct{}),
+		proxyPool:                defaultDPAPIProxyPoolStore(),
+		vowifiOverrides:          defaultDPAPIVoWiFiOverridesStore(),
+		esimStore:                defaultDPAPIESIMStore(),
+		localJournals:            defaultDPAPILocalJournalsStore(),
+		hostedOutbox:             defaultDPAPIHostedInboundOutboxStore(),
+		hostedOpStore:            defaultDPAPIHostedOperationStore(),
+		hostRuntimeID:            newHostedRandomToken("winhost"),
+		attentionStore:           defaultDPAPIAttentionStore(),
+		pendingCoreMissed:        newCorePendingMissedTracker(2500 * time.Millisecond),
 	}
 
 	c.notifyEngine = defaultDesktopNotifyEngine(func(proxyID string) (*clientproxy.Profile, error) {
@@ -666,6 +709,8 @@ func newDesktopAppCore(parentCtx context.Context, settings config, requestedConf
 	c.comms.SetOnChange(c.scheduleRender)
 	c.comms.SetOnDesktopNotify(c.handleDesktopCommsNotify)
 	c.comms.SetCoreAttentionHooks(c.handleCoreNewSMS, c.handleCoreIncomingSnapshot)
+	c.comms.SetOnCoreCallsRefreshed(c.handleCoreCallsRefreshed)
+	c.comms.SetLocalOriginEchoMatcher(c.matchLocalOriginSMSEcho)
 	c.comms.SetOnCoreAuthChange(func(scope coreNotifyScope) {
 		c.mu.Lock()
 		c.remoteEUICCs = nil
@@ -673,6 +718,8 @@ func newDesktopAppCore(parentCtx context.Context, settings config, requestedConf
 		c.remoteESIMErr = ""
 		c.remoteDetails = make(map[string]*desktopRemoteEID)
 		c.mu.Unlock()
+		c.pendingCoreMissed.ApplyAuthScope(scope)
+		syncAttentionOnCoreAuthChange(c.attentionStore, scope)
 		c.notifyEngine.SyncCoreScope(scope)
 		c.scheduleRender()
 	})
@@ -788,11 +835,31 @@ func (c *desktopAppCore) Close() {
 		return
 	}
 	c.bgCancel()
+	c.mu.Lock()
+	pub := c.hostedPublisher
+	c.hostedPublisher = nil
+	hVoice := c.hostedVoice
+	c.hostedVoice = nil
+	hWebRTC := c.hostedWebRTCHost
+	c.hostedWebRTCHost = nil
+	c.mu.Unlock()
+	if pub != nil {
+		pub.Close()
+	}
+	if hWebRTC != nil {
+		hWebRTC.Close()
+	}
+	if hVoice != nil {
+		hVoice.Close()
+	}
 	if c.localVoWiFi != nil {
 		c.localVoWiFi.Close()
 	}
 	if c.comms != nil {
 		c.comms.Close()
+	}
+	if c.pendingCoreMissed != nil {
+		c.pendingCoreMissed.Close()
 	}
 	if c.notifyEngine != nil {
 		c.notifyEngine.Close()
@@ -871,11 +938,143 @@ func (c *desktopAppCore) setCallStatus(msg string) {
 	c.scheduleRender()
 }
 
-func (c *desktopAppCore) getProxyPoolStore() *dpapiProxyPoolStore           { return c.proxyPool }
-func (c *desktopAppCore) getVoWiFiOverridesStore() *dpapiVoWiFiOverridesStore { return c.vowifiOverrides }
+func (c *desktopAppCore) getProxyPoolStore() *dpapiProxyPoolStore { return c.proxyPool }
+func (c *desktopAppCore) getVoWiFiOverridesStore() *dpapiVoWiFiOverridesStore {
+	return c.vowifiOverrides
+}
 func (c *desktopAppCore) getLocalJournalsStore() *dpapiLocalJournalsStore   { return c.localJournals }
+func (c *desktopAppCore) getHostedInboundOutbox() *hostedInboundOutboxStore { return c.hostedOutbox }
 func (c *desktopAppCore) getAttentionStore() *dpapiAttentionStore           { return c.attentionStore }
-func (c *desktopAppCore) getComms() *desktopCommsEngine                     { return c.comms }
+
+func (c *desktopAppCore) matchLocalOriginSMSEcho(rec providermessages.Record, originEventID string) bool {
+	if c == nil || c.hostedOutbox == nil {
+		return false
+	}
+	matched, _ := c.hostedOutbox.BindCoreEcho(rec, originEventID)
+	return matched
+}
+
+func (c *desktopAppCore) onLocalHostedStateChanged() {
+	c.wakeHostedPublisher()
+}
+
+func (c *desktopAppCore) ensureHostedPublisher() {
+	if c == nil || c.closed.Load() {
+		return
+	}
+	c.mu.Lock()
+	if c.hostedPublisher != nil {
+		pub := c.hostedPublisher
+		c.mu.Unlock()
+		pub.NotifyChange()
+		return
+	}
+	if c.standaloneMode || c.remoteOnlyMode {
+		c.mu.Unlock()
+		return
+	}
+	transport, ok := c.localOps.(hostedRendezvousTransport)
+	if !ok || transport == nil {
+		c.mu.Unlock()
+		return
+	}
+	hostLabel, _ := os.Hostname()
+	hostLabel = strings.TrimSpace(hostLabel)
+	if hostLabel == "" {
+		hostLabel = firstNonEmpty(c.settings.Agent.ID, "Windows Desktop")
+	}
+	var pub *hostedRendezvousClient
+	voiceCtrl := newHostedVoiceController(hostedVoiceControllerConfig{
+		Carrier:  c.localVoWiFi,
+		DialPipe: defaultHostedPCMPipeDial,
+		EmitEvent: func(ev agentlink.TelephonyEvent) {
+			if pub != nil {
+				pub.EnqueueVoiceEvent(ev)
+			}
+		},
+		OnQuarantineDelta: c.wakeHostedPublisher,
+	})
+	webrtcHost := newHostedWebRTCHostManager(hostedWebRTCHostConfig{
+		NetGuard: newPlatformWebRTCNetGuard(),
+		SendSignal: func(ctx context.Context, sig agentlink.MediaSignalMessage) error {
+			if pub == nil {
+				return errors.New("hosted publisher unavailable")
+			}
+			return pub.SendMediaSignal(ctx, sig)
+		},
+		EnsureSwitchable: voiceCtrl.EnsureSwitchableEndpoint,
+		OnPeerMedia:      voiceCtrl.recordLivePeerMediaAt,
+		OnFallbackWSS:    voiceCtrl.SwitchSessionToPipe,
+	})
+	voiceCtrl.SetWebRTCHostManager(webrtcHost)
+	pub = newHostedRendezvousClient(hostedRendezvousClientConfig{
+		ProcessRuntimeID:  c.hostRuntimeID,
+		HostLabel:         hostLabel,
+		Transport:         transport,
+		Outbox:            newHostedClientCoreOutbox(c.hostedOutbox),
+		Operations:        c.hostedOpStore,
+		Voice:             voiceCtrl,
+		HandleMediaSignal: webrtcHost.HandleMediaSignal,
+		SnapshotInputs: func() (bool, []hosted.LocalRuntimeInput) {
+			c.mu.Lock()
+			enabled := c.publishLocalLines && !c.standaloneMode && !c.remoteOnlyMode && c.serviceRunning
+			c.mu.Unlock()
+			if !enabled || c.localVoWiFi == nil {
+				return false, nil
+			}
+			return true, c.localVoWiFi.HostedRuntimeInputs(hostLabel)
+		},
+		ExecuteSMS: func(ctx context.Context, req agentlink.TelephonyRequest) (telephony.SMSResult, error) {
+			if c.localVoWiFi == nil {
+				return telephony.SMSResult{OperationID: telephony.OperationID(req.OperationID)}, preDispatchRejectionError{err: errors.New("local_vowifi_unavailable")}
+			}
+			return c.localVoWiFi.ExecuteHostedSMS(ctx, req)
+		},
+		OnStatusChange: c.scheduleRender,
+	})
+	c.hostedVoice = voiceCtrl
+	c.hostedWebRTCHost = webrtcHost
+	c.hostedPublisher = pub
+	bgCtx := c.bgCtx
+	c.mu.Unlock()
+	if c.localVoWiFi != nil {
+		c.localVoWiFi.SetHostedVoiceController(voiceCtrl)
+	}
+	voiceCtrl.Start(bgCtx)
+	pub.Start(bgCtx)
+}
+
+func (c *desktopAppCore) wakeHostedPublisher() {
+	if c == nil || c.closed.Load() {
+		return
+	}
+	c.mu.Lock()
+	pub := c.hostedPublisher
+	c.mu.Unlock()
+	if pub != nil {
+		pub.NotifyChange()
+		return
+	}
+	c.ensureHostedPublisher()
+}
+
+// SetPublishLocalLines updates the user's independent hosted-line publication
+// preference without ever calling SetReaderMode or mutating readerModeStore.
+func (c *desktopAppCore) SetPublishLocalLines(enabled bool) error {
+	if c == nil {
+		return errors.New("desktop core unavailable")
+	}
+	c.mu.Lock()
+	c.publishLocalLines = enabled
+	c.mu.Unlock()
+	if err := c.saveUIPrefsChecked(); err != nil {
+		return err
+	}
+	c.wakeHostedPublisher()
+	c.scheduleRender()
+	return nil
+}
+func (c *desktopAppCore) getComms() *desktopCommsEngine { return c.comms }
 
 func (c *desktopAppCore) dispatchLocalFaultAlert(readerName, code, detail string) {
 	c.dispatchDesktopNotification(desktopNotifyEvent{
@@ -917,8 +1116,18 @@ func (c *desktopAppCore) handleDesktopCommsNotify(kind, title, body string) {
 }
 
 func (c *desktopAppCore) handleCoreNewSMS(scope coreNotifyScope, msg providermessages.Record) {
+	if c.comms != nil && !c.comms.MatchesNotifyScope(scope) {
+		return
+	}
+	originID := ""
+	if c.comms != nil {
+		originID = c.comms.CoreMessageOrigin(msg.EventID)
+	}
+	if c.matchLocalOriginSMSEcho(msg, originID) {
+		return
+	}
 	threadKey := conversationThreadKey("core", msg.LineID, msg.CardID, msg.Transport, firstNonEmpty(msg.Sender, msg.Recipient, "unknown"))
-	added, err := c.attentionStore.RecordIncomingSMS("core", msg.EventID, threadKey)
+	added, err := c.attentionStore.RecordIncomingSMSForSession("core", scope, msg.EventID, threadKey)
 	if err == nil && added {
 		c.dispatchDesktopNotification(desktopNotifyEvent{
 			DedupKey:  "core:sms:" + msg.EventID,
@@ -931,24 +1140,23 @@ func (c *desktopAppCore) handleCoreNewSMS(scope coreNotifyScope, msg providermes
 	}
 }
 
+func (c *desktopAppCore) onCoreMissedCommitted(scope coreNotifyScope, m incomingCallItem) {
+	c.dispatchDesktopNotification(desktopNotifyEvent{
+		DedupKey:  "core:missed:" + firstNonEmpty(m.CallID, m.EventKey),
+		Source:    "core",
+		CoreScope: scope,
+		Kind:      "missed_call",
+		Title:     "[Core] 未接来电 · " + firstNonEmpty(m.Caller, "未知号码"),
+		Body:      fmt.Sprintf("线路：%s (%s)", firstNonEmpty(m.LineName, m.LineID), m.Mode),
+	})
+}
+
 func (c *desktopAppCore) handleCoreIncomingSnapshot(scope coreNotifyScope, incoming []incomingCallItem) {
-	handled := map[string]bool{}
-	if c.comms != nil {
-		handled = c.comms.HandledCallsSnapshot()
-	}
-	missed, err := c.attentionStore.TrackRingingAndDetectMissed("core", incoming, handled)
-	if err == nil {
-		for _, m := range missed {
-			c.dispatchDesktopNotification(desktopNotifyEvent{
-				DedupKey:  "core:missed:" + firstNonEmpty(m.EventKey, m.CallID),
-				Source:    "core",
-				CoreScope: scope,
-				Kind:      "missed_call",
-				Title:     "[Core] 未接来电 · " + firstNonEmpty(m.Caller, "未知号码"),
-				Body:      fmt.Sprintf("线路：%s (%s)", firstNonEmpty(m.LineName, m.LineID), m.Mode),
-			})
-		}
-	}
+	c.pendingCoreMissed.ObserveIncoming(scope, incoming, c.comms, c.attentionStore, c.onCoreMissedCommitted, c.scheduleRender)
+}
+
+func (c *desktopAppCore) handleCoreCallsRefreshed(scope coreNotifyScope, callsRefreshedOK bool, callsReqStartedAt time.Time) {
+	c.pendingCoreMissed.ReconcileAfterCallsRefresh(scope, callsRefreshedOK, callsReqStartedAt, c.comms, c.attentionStore, c.onCoreMissedCommitted, c.scheduleRender)
 }
 
 // --- Subscriber bus (for ephemeral SSE bridge) ---
@@ -1087,17 +1295,14 @@ func (c *desktopAppCore) loadUIPrefs() {
 	if c.prefsPath == "" {
 		return
 	}
-	raw, err := os.ReadFile(c.prefsPath)
+	p, err := loadHostedDesktopPrefs(c.prefsPath)
 	if err != nil {
-		return
-	}
-	var p desktopUIPrefs
-	if err := json.Unmarshal(raw, &p); err != nil {
 		return
 	}
 	c.mu.Lock()
 	c.selectedPlayID = strings.TrimSpace(p.PlaybackID)
 	c.selectedCapID = strings.TrimSpace(p.CaptureID)
+	c.publishLocalLines = p.PublishLocalLines
 	if p.AutoReleaseConfigured {
 		if p.AutoReleaseIdleMinutes >= 0 && p.AutoReleaseIdleMinutes <= maxAutoReleaseIdleMinutes {
 			c.autoReleaseIdleMinutes = p.AutoReleaseIdleMinutes
@@ -1112,26 +1317,23 @@ func (c *desktopAppCore) loadUIPrefs() {
 }
 
 func (c *desktopAppCore) saveUIPrefs() {
+	_ = c.saveUIPrefsChecked()
+}
+
+func (c *desktopAppCore) saveUIPrefsChecked() error {
 	if c.prefsPath == "" {
-		return
+		return nil
 	}
 	c.mu.Lock()
-	p := desktopUIPrefs{
+	p := hostedDesktopPrefs{
 		PlaybackID:             c.selectedPlayID,
 		CaptureID:              c.selectedCapID,
 		AutoReleaseIdleMinutes: c.autoReleaseIdleMinutes,
 		AutoReleaseConfigured:  true,
+		PublishLocalLines:      c.publishLocalLines,
 	}
 	c.mu.Unlock()
-	raw, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = os.MkdirAll(filepath.Dir(c.prefsPath), 0o700)
-	tmp := c.prefsPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, c.prefsPath)
-	}
+	return saveHostedDesktopPrefs(c.prefsPath, p)
 }
 
 // --- Service Bootstrap Gate (fail-closed) ---
@@ -1250,6 +1452,7 @@ func (c *desktopAppCore) RefreshBootstrap(ctx context.Context) {
 		c.maybeRestoreCoreSession(ctx)
 		c.RefreshLocalStatus(ctx)
 		c.StartESIMDownloadRecovery()
+		c.ensureHostedPublisher()
 		return
 	}
 
@@ -3792,13 +3995,13 @@ func (c *desktopAppCore) LoadRemoteEIDDetails(ctx context.Context, eid string) *
 func (c *desktopAppCore) BuildRedactedDiagnosticsZip(ctx context.Context) ([]byte, error) {
 	snap := c.BuildSnapshot()
 	diagPayload := map[string]any{
-		"gate":           snap.Gate.State,
-		"agent_id":       snap.Gate.AgentID,
-		"local_version":  snap.Gate.LocalVersion,
+		"gate":            snap.Gate.State,
+		"agent_id":        snap.Gate.AgentID,
+		"local_version":   snap.Gate.LocalVersion,
 		"service_version": snap.Gate.ServiceVersion,
-		"standalone":     snap.Gate.StandaloneMode,
-		"core_auth":      snap.Core.Authenticated,
-		"core_ws":        snap.Core.WSState,
+		"standalone":      snap.Gate.StandaloneMode,
+		"core_auth":       snap.Core.Authenticated,
+		"core_ws":         snap.Core.WSState,
 		"runtime": map[string]any{
 			"webview2_active":           snap.Runtime.WebView2Active,
 			"webview2_load_count":       snap.Runtime.WebView2LoadCount,
@@ -3810,9 +4013,9 @@ func (c *desktopAppCore) BuildRedactedDiagnosticsZip(ctx context.Context) ([]byt
 			"go_heap_mb":                snap.Runtime.GoHeapMB,
 			"runtime_version":           snap.Runtime.RuntimeVersion,
 		},
-		"local_readers_count": len(snap.LocalHardware.Readers),
+		"local_readers_count":  len(snap.LocalHardware.Readers),
 		"proxy_profiles_count": len(snap.ProxyPool.Config.Profiles),
-		"subscriptions_count": len(snap.ProxyPool.Config.Subscriptions),
+		"subscriptions_count":  len(snap.ProxyPool.Config.Subscriptions),
 	}
 	if c.comms != nil {
 		diagPayload["comms"] = c.comms.DiagnosticExtras()
@@ -3940,6 +4143,7 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 	lastReleaseReason := c.lastReleaseReason
 	lastRoute := c.lastActiveRoute
 	idleMins := c.autoReleaseIdleMinutes
+	publishLocalLines := c.publishLocalLines
 	uiBusy := c.uiBusy
 	runtimeVer := c.runtimeVersion
 	lastCallStatus := c.lastCallStatus
@@ -4121,29 +4325,65 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 		}
 	}
 
+	agentLabelByID := make(map[string]string, len(commsSnap.Agents))
+	for _, ag := range commsSnap.Agents {
+		if ag.AgentID != "" {
+			agentLabelByID[ag.AgentID] = compactAgentDisplayLabel(ag.Label, agentTopologyHostname(ag), ag.AgentID)
+		}
+	}
+
+	coreMetaByCard := make(map[string]desktopLineOption, len(commsSnap.Lines))
 	lines := make([]desktopLineDTO, 0, len(commsSnap.Lines)+len(localVoWiFiStates))
 	for _, l := range commsSnap.Lines {
 		cid := strings.TrimSpace(l.CardID)
+		if cid != "" {
+			if _, exists := coreMetaByCard[cid]; !exists || (coreMetaByCard[cid].MSISDN == "" && l.MSISDN != "") {
+				coreMetaByCard[cid] = l
+			}
+		}
 		if _, removed := removedCards[cid]; removed {
 			continue
 		}
 		pres := cardPresence[cid]
+		presenceState := firstNonEmpty(l.PresenceState, pres.state)
+		agentID := firstNonEmpty(l.HostAgentID, pres.agentID)
+		agentLabel := l.AgentLabel
+		if agentID != "" {
+			agentLabel = firstNonEmpty(agentLabelByID[agentID], compactAgentDisplayLabel("", "", agentID))
+		}
 		lines = append(lines, desktopLineDTO{
-			Source:          "core",
-			LineID:          l.LineID,
-			Name:            l.Name,
-			CardID:          l.CardID,
-			MSISDN:          l.MSISDN,
-			EgressCountry:   l.EgressCountry,
-			BlockedSummary:  l.BlockedSummary,
-			Enabled:         l.Enabled,
-			PresenceState:   pres.state,
-			AgentID:         pres.agentID,
-			PreviousAgentID: pres.previousAgentID,
-			VoWiFiReady:     l.VoWiFiReady,
-			VoWiFiSMS:       l.VoWiFiSMS,
-			CellularCall:    l.CellularCall,
-			CellularSMS:     l.CellularSMS,
+			Source:             "core",
+			LineID:             l.LineID,
+			Name:               l.Name,
+			CardID:             l.CardID,
+			MSISDN:             l.MSISDN,
+			EgressCountry:      l.EgressCountry,
+			BlockedSummary:     l.BlockedSummary,
+			Enabled:            l.Enabled,
+			PresenceState:      presenceState,
+			AgentID:            agentID,
+			PreviousAgentID:    pres.previousAgentID,
+			VoWiFiReady:        l.VoWiFiReady,
+			VoWiFiSMS:          l.VoWiFiSMS,
+			CellularCall:       l.CellularCall,
+			CellularSMS:        l.CellularSMS,
+			Carrier:            l.Carrier,
+			ServingNetwork:     l.ServingNetwork,
+			ProfileName:        l.ProfileName,
+			MCCMNC:             l.MCCMNC,
+			DeviceLabel:        l.DeviceLabel,
+			AgentLabel:         agentLabel,
+			ExecutionMode:      l.ExecutionMode,
+			Management:         l.Management,
+			ProviderKind:       l.ProviderKind,
+			HostAgentID:        l.HostAgentID,
+			HostLabel:          l.HostLabel,
+			SMSReady:           l.SMSReady,
+			BlockingReason:     l.BlockingReason,
+			ExecutionRevision:  l.ExecutionRevision,
+			GrantID:            l.GrantID,
+			Capabilities:       l.Capabilities,
+			MediaPrivacyPolicy: l.MediaPrivacyPolicy,
 		})
 	}
 	liveReaderByName := make(map[string]localReaderStatus)
@@ -4157,28 +4397,78 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			liveReaderByName[r.ReaderName] = rCheck
 		}
 	}
+	findLocalEUICCProfile := func(cardID string) (nickname, profileName, spn string) {
+		cardID = strings.TrimSpace(cardID)
+		if localESIMCopy == nil || cardID == "" {
+			return "", "", ""
+		}
+		check := func(eu *agentlink.EUICCFact) bool {
+			if eu == nil {
+				return false
+			}
+			for _, p := range eu.Profiles {
+				if strings.TrimSpace(p.ICCID) == cardID {
+					nickname = strings.TrimSpace(p.Nickname)
+					profileName = strings.TrimSpace(p.ProfileName)
+					spn = strings.TrimSpace(p.ServiceProviderName)
+					return true
+				}
+			}
+			return false
+		}
+		if check(localESIMCopy.EUICC) {
+			return nickname, profileName, spn
+		}
+		for i := range localESIMCopy.SecureElements {
+			if check(&localESIMCopy.SecureElements[i].EUICC) {
+				return nickname, profileName, spn
+			}
+		}
+		return "", "", ""
+	}
 	for _, vw := range localVoWiFiStates {
 		effCard := vw.ICCID
-		if effCard == "" {
-			if obs, ok := obsSIMs[vw.ReaderName]; ok && obs.matchesRuntime(vw) {
-				effCard = obs.Identity.ICCID
+		obsMatched := false
+		var obsID agentsim.LocalSIMIdentity
+		if obs, ok := obsSIMs[vw.ReaderName]; ok && obs.matchesRuntime(vw) {
+			obsMatched = true
+			obsID = obs.Identity
+			if effCard == "" {
+				effCard = obsID.ICCID
 			}
 		}
+		coreMatch := coreMetaByCard[strings.TrimSpace(effCard)]
+		euNick, euProf, euSPN := findLocalEUICCProfile(effCard)
 		msisdn := vw.MSISDN
-		if msisdn == "" {
-			if obs, ok := obsSIMs[vw.ReaderName]; ok && obs.matchesRuntime(vw) {
-				msisdn = obs.Identity.MSISDN
-			}
+		if msisdn == "" && obsMatched {
+			msisdn = firstNonEmpty(obsID.MSISDN, extractE164FromURIs(obsID.IMPU))
 		}
+		if msisdn == "" {
+			msisdn = firstNonEmpty(extractE164FromURIs(vw.AssociatedURIs), coreMatch.MSISDN)
+		}
+		mccMNC := ""
+		if obsMatched && obsID.MCC != "" && obsID.MNC != "" {
+			mccMNC = obsID.MCC + "-" + obsID.MNC
+		} else {
+			mccMNC = coreMatch.MCCMNC
+		}
+		obsCarrier := ""
+		if obsMatched {
+			obsCarrier = firstNonEmpty(obsID.SPN, knownCarrierFromMCCMNC(obsID.MCC, obsID.MNC))
+		}
+		carrier := firstNonEmpty(obsCarrier, euSPN, coreMatch.Carrier)
+		profileName := firstNonEmpty(euNick, euProf, coreMatch.ProfileName)
 		matchesLive := true
 		if localStCopy != nil {
 			liveR, exists := liveReaderByName[vw.ReaderName]
 			matchesLive = exists && runtimeMatchesReader(vw, liveR)
 		}
-		ready := vw.State == "registered" && matchesLive
-		lineName := "[本机] " + vw.ReaderName
+		voiceReady := localVoWiFiVoiceReady(vw.State, matchesLive, vw.VoiceAvailable, vw.StatusCapabilitiesReported)
+		smsReady := localVoWiFiMessagingReady(vw.State, matchesLive, vw.MessagingAvailable)
+		baseLabel := firstNonEmpty(profileName, vw.ReaderName)
+		lineName := "[本机] " + baseLabel
 		if !matchesLive {
-			lineName = "[本机·旧卡会话] " + vw.ReaderName
+			lineName = "[本机·旧卡会话] " + baseLabel
 		}
 		lines = append(lines, desktopLineDTO{
 			Source:            "local",
@@ -4188,19 +4478,38 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			CardID:            effCard,
 			MSISDN:            msisdn,
 			Enabled:           matchesLive,
-			VoWiFiReady:       ready,
-			VoWiFiSMS:         ready,
+			VoWiFiReady:       voiceReady,
+			VoWiFiSMS:         smsReady,
+			SMSReady:          smsReady,
 			LocalState:        vw.State,
 			LocalCode:         vw.Code,
 			LocalDetail:       vw.Detail,
+			Carrier:           carrier,
+			ProfileName:       profileName,
+			MCCMNC:            mccMNC,
+			DeviceLabel:       vw.ReaderName,
 			IMEI:              vw.IMEI,
 			ProxyLabel:        firstNonEmpty(vw.ProxyLabel, "直连"),
 			SessionGeneration: vw.SessionGeneration,
 		})
 	}
 
-	// Merge Incoming Calls + Active Calls
-	incoming := append([]incomingCallItem(nil), commsSnap.IncomingCalls...)
+	// Merge Incoming Calls + Active Calls (suppress duplicate remote hosted echo
+	// on the exact hosting machine when localVoWiFi already shows the local ring).
+	localIncomingIDs := make(map[string]bool)
+	for _, vw := range localVoWiFiStates {
+		if vw.IncomingCall != nil && vw.IncomingCall.CallID != "" {
+			localIncomingIDs[vw.IncomingCall.CallID] = true
+		}
+	}
+	localAgentID := strings.TrimSpace(settingsCopy.Agent.ID)
+	incoming := make([]incomingCallItem, 0, len(commsSnap.IncomingCalls)+len(localVoWiFiStates))
+	for _, item := range commsSnap.IncomingCalls {
+		if item.Mode == "hosted" && localAgentID != "" && item.HostAgentID == localAgentID && localIncomingIDs[item.CallID] {
+			continue
+		}
+		incoming = append(incoming, item)
+	}
 	var activeCalls []desktopActiveCallDTO
 	if commsSnap.CoreActiveCall != nil {
 		ac := commsSnap.CoreActiveCall
@@ -4213,6 +4522,7 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			Direction:      ac.Direction,
 			Peer:           ac.Peer,
 			Phase:          ac.Phase,
+			TransportTier:  ac.TransportTier,
 			Message:        ac.Message,
 			Muted:          ac.Muted,
 			StartedAt:      ac.StartedAt,
@@ -4222,7 +4532,10 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 	}
 	for _, vw := range localVoWiFiStates {
 		if vw.IncomingCall != nil {
-			incoming = append(incoming, *vw.IncomingCall)
+			localInc := *vw.IncomingCall
+			localInc.CanAnswer = true
+			localInc.CanReject = true
+			incoming = append(incoming, localInc)
 		}
 		if vw.ActiveCall != nil || vw.EndingUnknown || vw.PendingLeaseConfirmCallID != "" {
 			dto := desktopActiveCallDTO{
@@ -4258,24 +4571,67 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 
 	// Merge Core + Local Messages & Call History (retaining authoritative source identity)
 	localMsgs, localCalls, _ := c.localJournals.Snapshot()
-	allCalls := make([]desktopCallHistoryDTO, 0, len(commsSnap.Calls)+len(localCalls))
-	for _, rec := range commsSnap.Calls {
-		allCalls = append(allCalls, desktopCallHistoryDTO{Record: rec, Source: "core"})
+	localCallCards := c.localJournals.CallCardsSnapshot()
+	var outboxEntries []hostedInboundSMSOutboxEntry
+	pendingOutboxCount := 0
+	if c.hostedOutbox != nil {
+		if entries, outErr := c.hostedOutbox.SnapshotEntries(); outErr == nil {
+			outboxEntries = entries
+			for _, entry := range entries {
+				if !entry.Acked {
+					pendingOutboxCount++
+				}
+			}
+		}
 	}
-	for _, rec := range localCalls {
-		allCalls = append(allCalls, desktopCallHistoryDTO{Record: rec, Source: "local"})
+	var coreOrigins map[string]string
+	if c.comms != nil {
+		coreOrigins = c.comms.CoreMessageOriginsSnapshot()
 	}
-	sort.Slice(allCalls, func(i, j int) bool {
-		return allCalls[i].StartedAt.After(allCalls[j].StartedAt)
-	})
+	localMsgs = filterEchoedLocalMessages(localMsgs, commsSnap.Messages, coreOrigins, outboxEntries)
+	localConvs := buildConversations(localMsgs)
 
-	unreadSMS, unreadMissed, perThread := c.attentionStore.Counts()
+	unreadSMS, unreadMissed, perThread, visibleMissedKeys := c.attentionStore.ProjectAndPrune(
+		buildCoreAttentionHydration(commsSnap),
+	)
 	attHealth := ""
 	if err := c.attentionStore.HealthError(); err != nil {
 		attHealth = err.Error()
 	}
 
-	localConvs := buildConversations(localMsgs)
+	isCallUnreadMissed := func(src string, rec callhistory.Record) bool {
+		if cid := strings.TrimSpace(rec.CallID); cid != "" && visibleMissedKeys["missed:"+src+":"+cid] {
+			return true
+		}
+		if rid := strings.TrimSpace(rec.ID); rid != "" && visibleMissedKeys["missed:"+src+":"+rid] {
+			return true
+		}
+		return false
+	}
+	allCalls := make([]desktopCallHistoryDTO, 0, len(commsSnap.Calls)+len(localCalls))
+	for _, rec := range commsSnap.Calls {
+		allCalls = append(allCalls, desktopCallHistoryDTO{
+			Record:       rec,
+			Source:       "core",
+			UnreadMissed: isCallUnreadMissed("core", rec),
+		})
+	}
+	for _, rec := range localCalls {
+		cardID := ""
+		if localCallCards != nil {
+			cardID = firstNonEmpty(localCallCards[strings.TrimSpace(rec.CallID)], localCallCards[strings.TrimSpace(rec.ID)])
+		}
+		allCalls = append(allCalls, desktopCallHistoryDTO{
+			Record:       rec,
+			Source:       "local",
+			CardID:       cardID,
+			UnreadMissed: isCallUnreadMissed("local", rec),
+		})
+	}
+	sort.Slice(allCalls, func(i, j int) bool {
+		return allCalls[i].StartedAt.After(allCalls[j].StartedAt)
+	})
+
 	mergedConvs := make([]desktopConversationDTO, 0, len(commsSnap.Conversations)+len(localConvs))
 	appendConv := func(cv smsConversation) {
 		u := perThread[cv.Key]
@@ -4354,6 +4710,34 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 		}
 	}
 
+	svcAccessDTO := c.buildServiceAccessDTO()
+	coreConfigured := strings.TrimSpace(settingsCopy.Agent.ServerURL) != ""
+	canPublishLocalLines, publishBlockedReason := evaluateLocalLinePublishEligibility(
+		standalone,
+		remoteOnly,
+		svcInstalled,
+		svcRunning,
+		elevated,
+		svcAccessDTO.HardwareControl,
+		coreConfigured,
+	)
+	c.mu.Lock()
+	pubRef := c.hostedPublisher
+	c.mu.Unlock()
+	if pubRef != nil && publishLocalLines && publishBlockedReason == "" {
+		pubSt := pubRef.StatusSnapshot()
+		if pubSt.LastError != "" {
+			publishBlockedReason = pubSt.LastError
+		} else if pubSt.LastAck != nil {
+			for _, item := range pubSt.LastAck.Lines {
+				if item.PresenceState == string(hosted.PresenceConflict) || item.PresenceState == "rejected" || !item.Accepted {
+					publishBlockedReason = firstNonEmpty(item.Code, item.PresenceState)
+					break
+				}
+			}
+		}
+	}
+
 	return desktopSnapshotDTO{
 		Revision:    c.revision.Load(),
 		GeneratedAt: time.Now().UTC(),
@@ -4372,11 +4756,16 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			VersionSkew:       svcVer != "" && localVersion != "" && svcVer != localVersion,
 			PipeCapabilities:  pipeCaps,
 			ServiceState:      svcStateCopy,
-			ServiceAccess:     c.buildServiceAccessDTO(),
+			ServiceAccess:     svcAccessDTO,
 		},
 		Core: desktopCoreAuthDTO{
 			Authenticated:   commsSnap.Authenticated,
 			Username:        commsSnap.Username,
+			AccountID:       commsSnap.AccountID,
+			PrincipalID:     commsSnap.PrincipalID,
+			Role:            commsSnap.Role,
+			GrantRevision:   commsSnap.GrantRevision,
+			AuthSessionGen:  commsSnap.AuthSessionGen,
 			BaseURL:         commsSnap.BaseURL,
 			TLSMode:         commsSnap.TLSMode,
 			TLSPin:          commsSnap.TLSPin,
@@ -4417,14 +4806,18 @@ func (c *desktopAppCore) BuildSnapshot() desktopSnapshotDTO {
 			LastError:        audioErr,
 		},
 		LocalHardware: desktopLocalHardwareDTO{
-			StatusError:      localStErr,
-			AgentState:       agentState,
-			ConnectionState:  connState,
-			Readers:          enrichedReaders,
-			Modems:           modems,
-			DataGuard:        dg,
-			DataGuardSummary: dataGuardSummaryText(dg),
-			VoWiFiOverrides:  c.vowifiOverrides.Snapshot(),
+			StatusError:               localStErr,
+			AgentState:                agentState,
+			ConnectionState:           connState,
+			Readers:                   enrichedReaders,
+			Modems:                    modems,
+			DataGuard:                 dg,
+			DataGuardSummary:          dataGuardSummaryText(dg),
+			VoWiFiOverrides:           c.vowifiOverrides.Snapshot(),
+			PublishLocalLines:         publishLocalLines,
+			CanPublishLocalLines:      canPublishLocalLines,
+			PublishBlockedReason:      publishBlockedReason,
+			PendingInboundOutboxCount: pendingOutboxCount,
 		},
 		ProxyPool: desktopProxyPoolDTO{
 			Config:            redactProxyPoolConfig(poolCfg),

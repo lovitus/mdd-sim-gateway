@@ -36,10 +36,15 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmessages"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/state"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/providercontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 )
 
@@ -3147,6 +3152,58 @@ func TestGuiWindowsCommsAttentionBadgesMissedCallAndOTPButton(t *testing.T) {
 	if !strings.Contains(ws.commsTab.Text, "(1)") || ws.unreadSMSBtn.Text != "未读短信: 0" || ws.missedCallsBtn.Text != "未接来电: 1" {
 		t.Fatalf("after per-thread clear: tab=%q sms=%q missed=%q", ws.commsTab.Text, ws.unreadSMSBtn.Text, ws.missedCallsBtn.Text)
 	}
+
+	// M4: Mixed owned Core (including legacy 3-part empty-CardID thread) + local unread state while unauthenticated:
+	// Fyne header clear buttons MUST clear ONLY local items and preserve owned hidden Core records for subsequent authenticated readback.
+	fyneOwnerKey := desktopCoreOwnerKey("https://core.invalid:8443", "acct-1", "usr-owner", "owner", "owner")
+	fyneScope := coreNotifyScope{
+		BaseURL:        "https://core.invalid:8443",
+		Operator:       "owner",
+		AccountID:      "acct-1",
+		PrincipalID:    "usr-owner",
+		Role:           "owner",
+		OwnerKey:       fyneOwnerKey,
+		AuthSessionGen: 1,
+	}
+	if err := attn.ApplyCoreAuthTransition(fyneScope); err != nil {
+		t.Fatalf("ApplyCoreAuthTransition(login): %v", err)
+	}
+	coreLegacyThread := conversationThreadKey("core", "hosted-fyne", "", "vowifi", "+447700900555")
+	if _, err := attn.RecordIncomingSMSForSession("core", fyneScope, "core-fyne-sms-1", coreLegacyThread); err != nil {
+		t.Fatalf("RecordIncomingSMSForSession(core): %v", err)
+	}
+	if _, err := attn.RecordMissedCallForSession("core", fyneScope, "core-fyne-missed-1", time.Now().UTC()); err != nil {
+		t.Fatalf("RecordMissedCallForSession(core): %v", err)
+	}
+	// Transition to session-expired / logged-out (preserves owned Core records on disk while hiding them in UI).
+	if err := attn.ApplyCoreAuthTransition(coreNotifyScope{AuthSessionGen: 2}); err != nil {
+		t.Fatalf("ApplyCoreAuthTransition(expired): %v", err)
+	}
+	if _, err := attn.RecordIncomingSMS("local", "local-fyne-sms-2", threadKey); err != nil {
+		t.Fatalf("RecordIncomingSMS(local 2): %v", err)
+	}
+	doFyneUIAndWait(func() {
+		ws.renderNow()
+	})
+	if ws.unreadSMSBtn.Text != "未读短信: 1" || ws.missedCallsBtn.Text != "未接来电: 1" {
+		t.Fatalf("unauthenticated Fyne badges leaked Core records: sms=%q missed=%q", ws.unreadSMSBtn.Text, ws.missedCallsBtn.Text)
+	}
+	doFyneUIAndWait(func() {
+		test.Tap(ws.unreadSMSBtn)
+		test.Tap(ws.missedCallsBtn)
+	})
+	if ws.unreadSMSBtn.Text != "未读短信: 0" || ws.missedCallsBtn.Text != "未接来电: 0" {
+		t.Fatalf("after unauthenticated Fyne clear: sms=%q missed=%q, want (0, 0)", ws.unreadSMSBtn.Text, ws.missedCallsBtn.Text)
+	}
+	// Re-authenticate same owner and confirm hidden Core items survived unauthenticated Fyne clear.
+	fyneScopeReauth := fyneScope
+	fyneScopeReauth.AuthSessionGen = 3
+	if err := attn.ApplyCoreAuthTransition(fyneScopeReauth); err != nil {
+		t.Fatalf("ApplyCoreAuthTransition(reauth): %v", err)
+	}
+	if smsAuth, missedAuth, _ := attn.CountsForAuth(true); smsAuth != 1 || missedAuth != 1 {
+		t.Fatalf("unauthenticated Fyne clear wiped hidden Core items: auth counts=(sms=%d missed=%d), want (1, 1)", smsAuth, missedAuth)
+	}
 }
 
 func TestGuiWindowsCommsNotifyDedupCooldownAndSessionRemoteOptIn(t *testing.T) {
@@ -3288,5 +3345,246 @@ func TestGuiWindowsFormatMediaStartErrorPreservesNonTimeoutHandshakeFailure(t *t
 	})
 	if !strings.Contains(timeoutSilent.Error(), "未检测到麦克风有效输入信号，峰值 3") || !errors.Is(timeoutSilent, desktopmedia.ErrReadyTimeout) {
 		t.Fatalf("silent-mic timeout not classified: %v", timeoutSilent)
+	}
+}
+
+func TestGuiWindowsCommsHostedAndCellularSMSStrictCoreContract(t *testing.T) {
+	catalog, err := linecatalog.Open(filepath.Join(t.TempDir(), "catalog.db"), time.Second)
+	if err != nil {
+		t.Fatalf("linecatalog.Open() = %v", err)
+	}
+	defer catalog.Close()
+
+	hostedCard := "89860123801493160866"
+	hostedLine, _, err := catalog.UpsertHostedLineFromReport(linecatalog.HostedLineUpsert{
+		CardID:       hostedCard,
+		ProviderKind: string(telephony.ProviderPhoneLinkInternalSIM),
+		HostAgentID:  "android-25b581a7-28b4-4704-9a4d-d5d6121abbcb",
+		DisplayName:  "小米移动",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHostedLineFromReport() = %v", err)
+	}
+
+	dispatcher := &stubCoreHostedSMSDispatcher{}
+	pcHandler, err := providercontrol.NewHandler(
+		mediaauth.NewProviderDirectory(),
+		catalog,
+		nil,
+		providercontrol.WithHostedSMSDispatcher(dispatcher),
+	)
+	if err != nil {
+		t.Fatalf("providercontrol.NewHandler() = %v", err)
+	}
+
+	var cellularCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/lines/{lineID}/vowifi/{operation...}", pcHandler)
+	mux.HandleFunc("POST /v1/lines/{lineID}/cellular/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req cellularmessages.SendRequest
+		if err := httpx.DecodeStrictJSONContentType(w, r, 20<<10, &req); err != nil {
+			httpx.WriteErrorCode(w, http.StatusBadRequest, "invalid_cellular_sms_submit")
+			return
+		}
+		cellularCalls.Add(1)
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"code": "cellular_sms_submitted", "message_id": req.MessageID})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{})
+	})
+
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	_, ws, _, cleanup := newTestWindowsWorkspace(t, srv, &testHeadlessAudioFactory{}, &testLocalPipeStub{})
+	defer cleanup()
+
+	smsReady := true
+	ws.comms.mu.Lock()
+	ws.comms.authenticated = true
+	ws.comms.authSessionGen = 1
+	ws.comms.baseURL = srv.URL
+	ws.comms.origin = srv.URL
+	ws.comms.httpClient = srv.Client()
+	ws.comms.sessionToken = "test-session-token"
+	ws.comms.csrfToken = "test-csrf-token"
+	ws.comms.catalog = linecatalog.Snapshot{
+		Lines: []linecatalog.Line{
+			{ID: hostedLine.ID, Name: "小米移动", CardID: hostedCard, Enabled: true},
+			{ID: "line-cell-1", Name: "HK 4G", CardID: "8985230000000003089", Enabled: true},
+		},
+	}
+	ws.comms.hostedLineMeta = map[string]hostedLineMetadata{
+		hostedLine.ID: {
+			LineID:            hostedLine.ID,
+			CardID:            hostedCard,
+			ExecutionMode:     "agent_hosted",
+			Management:        "host_only",
+			HostAgentID:       "android-25b581a7-28b4-4704-9a4d-d5d6121abbcb",
+			ProviderKind:      string(telephony.ProviderPhoneLinkInternalSIM),
+			ExecutionRevision: 3,
+			PresenceState:     "ready",
+			SMSReady:          &smsReady,
+		},
+		"line-cell-1": {
+			LineID:            "line-cell-1",
+			CardID:            "8985230000000003089",
+			ExecutionMode:     "core_managed",
+			ExecutionRevision: 4,
+		},
+	}
+	ws.comms.mu.Unlock()
+
+	// 1. Mismatched local expected_host_agent_id must fail closed locally without hitting Core.
+	if err := ws.comms.SendSMSWithFence(context.Background(), hostedLine.ID, "vowifi", "+8615970220828", "blocked", desktopCoreSMSSendFence{
+		ExpectedCardID:            hostedCard,
+		ExpectedExecutionMode:     "agent_hosted",
+		ExpectedExecutionRevision: 3,
+		ExpectedHostAgentID:       "android-wrong-host",
+	}); !errors.Is(err, errHostedSMSHostMismatch) {
+		t.Fatalf("expected local errHostedSMSHostMismatch, got %v", err)
+	}
+	if called, _ := dispatcher.snapshot(); called != 0 {
+		t.Fatalf("expected 0 Core calls on local host mismatch, got %d", called)
+	}
+
+	// 2. Valid agent_hosted PhoneLink SMS must succeed against real providercontrol.Handler
+	//    without triggering HTTP 400 invalid_request, and immediately project into
+	//    Snapshot().Conversations at ResolveCoreSMSThreadKey before /v1/messages delta runs.
+	if err := ws.comms.SendSMSWithFence(context.Background(), hostedLine.ID, "auto", "+8615970220828", "8939 2 0828", desktopCoreSMSSendFence{
+		ExpectedCardID:            hostedCard,
+		ExpectedExecutionMode:     "agent_hosted",
+		ExpectedExecutionRevision: 3,
+		ExpectedHostAgentID:       "android-25b581a7-28b4-4704-9a4d-d5d6121abbcb",
+	}); err != nil {
+		t.Fatalf("hosted SendSMSWithFence failed against real strict Core handler: %v", err)
+	}
+	if called, last := dispatcher.snapshot(); called != 1 || last.ExpectedExecutionRevision != 3 || last.Recipient != "+8615970220828" {
+		t.Fatalf("unexpected hosted SMS dispatch: called=%d last=%+v", called, last)
+	}
+	hostedThreadKey := ws.comms.ResolveCoreSMSThreadKey(hostedLine.ID, "auto", "+8615970220828", hostedCard)
+	snapAfterSend := ws.comms.Snapshot()
+	var foundHostedConv *smsConversation
+	for i := range snapAfterSend.Conversations {
+		if snapAfterSend.Conversations[i].Key == hostedThreadKey {
+			foundHostedConv = &snapAfterSend.Conversations[i]
+			break
+		}
+	}
+	if foundHostedConv == nil || len(foundHostedConv.Messages) != 1 || foundHostedConv.Messages[0].State != "submitted" || foundHostedConv.Messages[0].Body != "8939 2 0828" {
+		t.Fatalf("expected immediate projected hosted thread %q with submitted bubble, got %+v", hostedThreadKey, foundHostedConv)
+	}
+
+	// 2b. When Core /v1/messages later arrives with submitted (empty State + DeliveryState=submitted)
+	//     and a KindDelivery delivered receipt, Snapshot().Conversations must reconcile without
+	//     duplicating the bubble and show State="delivered".
+	nowRec := time.Now().UTC()
+	ws.comms.mu.Lock()
+	ws.comms.messages = []providermessages.Record{
+		{
+			Event: providermessages.Event{
+				EventID:       "core-sub-1",
+				LineID:        hostedLine.ID,
+				Kind:          providermessages.KindSubmitted,
+				MessageID:     "core-hosted-msg-1",
+				Part:          1,
+				Recipient:     "+8615970220828",
+				Body:          "8939 2 0828",
+				DeliveryState: "submitted",
+				ObservedAt:    nowRec,
+			},
+			Transport:  "vowifi",
+			ReceivedAt: nowRec,
+			CardID:     hostedCard,
+		},
+		{
+			Event: providermessages.Event{
+				EventID:       "core-del-1",
+				LineID:        hostedLine.ID,
+				Kind:          providermessages.KindDelivery,
+				MessageID:     "core-hosted-msg-1",
+				Part:          1,
+				State:         "delivered",
+				DeliveryState: "delivered",
+				ObservedAt:    nowRec.Add(5 * time.Second),
+			},
+			Transport:  "vowifi",
+			ReceivedAt: nowRec.Add(5 * time.Second),
+			CardID:     hostedCard,
+		},
+	}
+	ws.comms.pruneSMSJournalLocked()
+	ws.comms.mu.Unlock()
+	snapDelivered := ws.comms.Snapshot()
+	foundHostedConv = nil
+	for i := range snapDelivered.Conversations {
+		if snapDelivered.Conversations[i].Key == hostedThreadKey {
+			foundHostedConv = &snapDelivered.Conversations[i]
+			break
+		}
+	}
+	if foundHostedConv == nil || len(foundHostedConv.Messages) != 1 || foundHostedConv.Messages[0].State != "delivered" {
+		t.Fatalf("expected reconciled delivered bubble on %q, got %+v", hostedThreadKey, foundHostedConv)
+	}
+
+	// 3. Cellular SMS must succeed against strict cellularmessages.SendRequest decoding
+	//    even when metadata carries a non-zero ExecutionRevision, and project on the
+	//    Core-managed thread key matching /v1/messages (no CardID split).
+	if err := ws.comms.SendSMSWithFence(context.Background(), "line-cell-1", "cellular", "+8615970220828", "hello 4g", desktopCoreSMSSendFence{
+		ExpectedCardID:        "8985230000000003089",
+		ExpectedExecutionMode: "core_managed",
+	}); err != nil {
+		t.Fatalf("cellular SendSMSWithFence failed against strict cellularmessages decoder: %v", err)
+	}
+	if cellularCalls.Load() != 1 {
+		t.Fatalf("expected 1 cellular SMS call, got %d", cellularCalls.Load())
+	}
+	cellThreadKey := ws.comms.ResolveCoreSMSThreadKey("line-cell-1", "cellular", "+8615970220828", "8985230000000003089")
+	if want := conversationThreadKey("core", "line-cell-1", "", "cellular", "+8615970220828"); cellThreadKey != want {
+		t.Fatalf("cellular thread key = %q, want %q", cellThreadKey, want)
+	}
+
+	// 4. Definite Core rejection (e.g. HTTP 400) projects a visible failed bubble into
+	//    Snapshot().Conversations, and a subsequent retry mints a fresh OperationID.
+	ws.comms.mu.Lock()
+	ws.comms.hostedLineMeta["line-fail-1"] = hostedLineMetadata{
+		LineID:        "line-fail-1",
+		CardID:        "8985230000000009999",
+		ExecutionMode: "core_managed",
+	}
+	ws.comms.catalog.Lines = append(ws.comms.catalog.Lines, linecatalog.Line{
+		ID: "line-fail-1", Name: "Fail Line", CardID: "8985230000000009999", Enabled: true,
+	})
+	ws.comms.mu.Unlock()
+	if err := ws.comms.SendSMSWithFence(context.Background(), "line-fail-1", "vowifi", "+8615970220828", "will fail", desktopCoreSMSSendFence{
+		ExpectedCardID:        "8985230000000009999",
+		ExpectedExecutionMode: "core_managed",
+	}); err == nil {
+		t.Fatal("expected unregistered line-fail-1 to fail against Core handler")
+	}
+	failThreadKey := ws.comms.ResolveCoreSMSThreadKey("line-fail-1", "vowifi", "+8615970220828", "8985230000000009999")
+	snapFailed := ws.comms.Snapshot()
+	var foundFailConv *smsConversation
+	for i := range snapFailed.Conversations {
+		if snapFailed.Conversations[i].Key == failThreadKey {
+			foundFailConv = &snapFailed.Conversations[i]
+			break
+		}
+	}
+	if foundFailConv == nil || len(foundFailConv.Messages) != 1 || foundFailConv.Messages[0].State != "failed" || strings.TrimSpace(foundFailConv.Messages[0].Error) == "" {
+		t.Fatalf("expected failed projected bubble with error on %q, got %+v", failThreadKey, foundFailConv)
+	}
+	firstFailOpID := foundFailConv.Messages[0].OperationID
+	_ = ws.comms.SendSMSWithFence(context.Background(), "line-fail-1", "vowifi", "+8615970220828", "will fail", desktopCoreSMSSendFence{
+		ExpectedCardID:        "8985230000000009999",
+		ExpectedExecutionMode: "core_managed",
+	})
+	snapRetry := ws.comms.Snapshot()
+	for i := range snapRetry.Conversations {
+		if snapRetry.Conversations[i].Key == failThreadKey && len(snapRetry.Conversations[i].Messages) > 0 {
+			if snapRetry.Conversations[i].Messages[0].OperationID == firstFailOpID {
+				t.Fatalf("retry after definite failure reused stale OperationID %q", firstFailOpID)
+			}
+		}
 	}
 }

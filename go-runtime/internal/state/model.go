@@ -184,6 +184,51 @@ func (r *Reducer) Confirm(lineID, source, producerID, generation string, layers 
 	return nil
 }
 
+// RefreshDetail updates only the presentation Detail, ObservedAt, and Sequence
+// of an already-observed fact from the exact matching producer generation. It
+// cannot create facts or alter Condition, Available, Code, Epoch, or ReceivedAt.
+func (r *Reducer) RefreshDetail(lineID, source, producerID, generation string, layer Layer, sequence uint64, observedAt time.Time, detail string) (bool, error) {
+	lineID = strings.TrimSpace(lineID)
+	source = strings.TrimSpace(source)
+	producerID = strings.TrimSpace(producerID)
+	generation = strings.TrimSpace(generation)
+	detail = strings.TrimSpace(detail)
+	if lineID == "" || source == "" || producerID == "" || generation == "" || sequence == 0 || observedAt.IsZero() {
+		return false, ErrInvalidFact
+	}
+	definition, ok := r.definitions[layer]
+	if !ok {
+		return false, fmt.Errorf("%w: %q", ErrUnknownLayer, layer)
+	}
+	if source != definition.Owner {
+		return false, fmt.Errorf("%w: %s is owned by %s, got %s", ErrWrongOwner, layer, definition.Owner, source)
+	}
+	if len(detail) > 1024 || strings.ContainsAny(detail, "\x00") {
+		return false, ErrInvalidFact
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	line := r.facts[lineID]
+	if line == nil {
+		return false, nil
+	}
+	observation, exists := line[layer]
+	if !exists {
+		return false, nil
+	}
+	if observation.Source != source || observation.ProducerID != producerID || observation.Generation != generation {
+		return false, nil
+	}
+	if sequence <= observation.Sequence {
+		return false, nil
+	}
+	observation.Detail = detail
+	observation.ObservedAt = observedAt
+	observation.Sequence = sequence
+	line[layer] = observation
+	return true, nil
+}
+
 func ValidCondition(condition Condition) bool {
 	switch condition {
 	case ConditionUnknown, ConditionInactive, ConditionStarting, ConditionReady,

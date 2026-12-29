@@ -1,6 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import DialogHost from '../../DialogHost.jsx'
-import { createDesktopBridge, parseDesktopRoute } from './desktopBridge.js'
+import InfoPopover from '../views/InfoPopover.jsx'
+import { useI18n } from '../i18n.jsx'
+import {
+  buildDesktopLineTechDetails,
+  createDesktopBridge,
+  formatDesktopCompactVersion,
+  formatDesktopPolicyError,
+  formatDesktopReadableLineSummary,
+  formatDesktopTransportLabel,
+  isDesktopPhoneLinkLine,
+  isReadableDesktopHostLabel,
+  parseDesktopRoute,
+  resolveDesktopRecordLine,
+} from './desktopBridge.js'
 import DesktopLoginModal from './DesktopLoginModal.jsx'
 import DesktopOverview from './DesktopOverview.jsx'
 import DesktopCalls from './DesktopCalls.jsx'
@@ -24,6 +37,7 @@ const NAV_ITEMS = [
 ]
 
 export default function DesktopApp() {
+  const { t } = useI18n()
   const [route, setRoute] = useState(() => parseDesktopRoute(typeof window !== 'undefined' ? window.location.hash : ''))
   const [state, setState] = useState(null)
   const [connStatus, setConnStatus] = useState('connecting')
@@ -109,8 +123,23 @@ export default function DesktopApp() {
   const bridge = bridgeRef.current
   const gate = state?.gate || { state: 'connecting', message: '正在连接本机 Agent 服务…' }
   const core = state?.core || {}
+  const isCoreMember = String(core?.role || '').trim().toLowerCase() === 'member'
+  const remoteOnlyMember = isCoreMember && Boolean(gate?.remote_only_mode)
+  const visibleNavItems = remoteOnlyMember
+    ? NAV_ITEMS.filter(item => ['overview', 'calls', 'messages', 'system'].includes(item.id))
+    : isCoreMember
+      // Keep local-exclusive readers, proxy pool, and local eSIM intact for member; hide remote Core fleet.
+      ? NAV_ITEMS.filter(item => item.id !== 'fleet')
+      : NAV_ITEMS
   const attention = state?.attention || {}
   const incomingCalls = state?.incoming_calls || []
+
+  useEffect(() => {
+    if (!state || gate.state !== 'ready') return
+    if (!visibleNavItems.some(item => item.id === route)) {
+      navigate('overview')
+    }
+  }, [state, gate.state, route, visibleNavItems, navigate])
 
   // Fail-closed Service Bootstrapper Gate (matches gui_management_windows.go invariants)
   if (!state || gate.state !== 'ready') {
@@ -149,7 +178,19 @@ export default function DesktopApp() {
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => bridge?.request('/gate/refresh', { body: {} }).catch(e => setBootErr(e.message))}
+              onClick={() => {
+                setBootErr('')
+                const req = bridge?.getCsrfToken()
+                  ? bridge.request('/gate/refresh', { body: {} })
+                  : bridge?.start()?.then(data => {
+                      if (data?.initial_route && !window.location.hash) {
+                        const r = parseDesktopRoute(data.initial_route)
+                        setRoute(r)
+                        window.location.hash = `#${r}`
+                      }
+                    })
+                req?.catch(e => setBootErr(e?.message || '连接本机桌面桥接服务失败'))
+              }}
             >
               重新读取服务
             </button>
@@ -200,7 +241,7 @@ export default function DesktopApp() {
     )
   }
 
-  const activeNav = NAV_ITEMS.find(n => n.id === route) || NAV_ITEMS[0]
+  const activeNav = visibleNavItems.find(n => n.id === route) || visibleNavItems[0] || NAV_ITEMS[0]
 
   return (
     <div className="dt-shell">
@@ -223,7 +264,7 @@ export default function DesktopApp() {
         </div>
 
         <nav className="dt-nav" aria-label="主导航">
-          {NAV_ITEMS.map(item => {
+          {visibleNavItems.map(item => {
             const badge =
               item.id === 'calls'
                 ? (attention.unread_missed || 0)
@@ -263,9 +304,11 @@ export default function DesktopApp() {
           >
             释放界面内存（退回托盘）
           </button>
-          <div style={{ fontSize: 11, color: 'var(--text-mute)', display: 'flex', justifyContent: 'space-between' }}>
-            <span>v{gate.local_version || 'dev'}</span>
-            <span>{connStatus === 'connected' ? '实时已连接' : connStatus}</span>
+          <div className="dt-sidebar-meta">
+            <span className="dt-sidebar-ver mono" title={gate.local_version || 'dev'}>
+              v{formatDesktopCompactVersion(gate.local_version || 'dev')}
+            </span>
+            <span className="dt-sidebar-conn">{connStatus === 'connected' ? '实时已连接' : connStatus}</span>
           </div>
         </div>
       </aside>
@@ -274,10 +317,23 @@ export default function DesktopApp() {
         <header className="dt-header">
           <div className="dt-header-title">
             <h1>{activeNav.label}</h1>
-            <p>
-              {gate.agent_id ? `Agent ${gate.agent_id}` : '本机桌面控制台'}
-              {gate.version_skew ? ' · ⚠️ GUI 与服务版本不一致' : ''}
-            </p>
+            <div className="dt-row" style={{ gap: 6 }}>
+              <p>
+                {isReadableDesktopHostLabel(gate.agent_label, gate.agent_id) || '本机桌面控制台'}
+                {gate.version_skew ? ' · ⚠️ GUI 与服务版本不一致' : ''}
+              </p>
+              <InfoPopover
+                compact
+                ariaLabel="查看本机桌面节点信息"
+                title="桌面控制台运行信息"
+                items={[
+                  { label: 'Agent ID', value: gate.agent_id || '', mono: true },
+                  { label: '本地版本', value: gate.local_version || 'dev', mono: true },
+                  { label: 'Core 地址', value: core.base_url || '未连接 (仅本机)' },
+                  { label: '实时连接', value: core.ws_state || connStatus },
+                ]}
+              />
+            </div>
           </div>
           <div className="dt-header-actions">
             {attention.pending_setup_count > 0 && (
@@ -300,40 +356,67 @@ export default function DesktopApp() {
               className={`dt-pill dt-pill-btn ${core.authenticated ? 'ok' : ''}`}
               onClick={() => setLoginOpen(true)}
             >
-              {core.authenticated ? `Core: ${core.username}` : '登录 Core (Local-Only)'}
+              {core.authenticated ? `Core: ${core.username}${isCoreMember ? ' (成员)' : ''}` : '登录 Core (Local-Only)'}
             </button>
           </div>
         </header>
 
-        {incomingCalls.length > 0 && (
-          <div className="dt-incoming-bar" role="alert">
-            <div className="dt-incoming-info">
-              <strong>
-                来电响铃（{incomingCalls[0].source === 'local' ? '本机 VoWiFi' : `Core ${incomingCalls[0].mode}`}）· {incomingCalls[0].caller || '未知号码'}
-              </strong>
-              <span style={{ fontSize: 12, opacity: 0.92 }}>
-                线路：{incomingCalls[0].line_name || incomingCalls[0].line_id}
-                {incomingCalls.length > 1 ? `（另有 ${incomingCalls.length - 1} 路来电）` : ''}
-              </span>
+        {incomingCalls.length > 0 && (() => {
+          const inc = incomingCalls[0]
+          const incLine = resolveDesktopRecordLine(inc, state?.lines || [])
+          const incReadableLine = formatDesktopReadableLineSummary(incLine, inc, inc.mode)
+          const incChannelTitle = inc.source === 'local'
+            ? '本机 VoWiFi'
+            : (inc.mode === 'hosted'
+              ? (isDesktopPhoneLinkLine(incLine) || isDesktopPhoneLinkLine(inc) ? '手机蜂窝' : '远端托管')
+              : formatDesktopTransportLabel({ source: inc.source, mode: inc.mode }, incLine))
+          return (
+            <div className="dt-incoming-bar" role="alert">
+              <div className="dt-incoming-info">
+                <div className="dt-row" style={{ gap: 6 }}>
+                  <strong>
+                    来电响铃（{incChannelTitle}）· {inc.caller || '未知号码'}
+                  </strong>
+                  <InfoPopover
+                    compact
+                    ariaLabel="查看来电技术详情"
+                    title="来电技术详情"
+                    items={[
+                      { label: '来电 Call ID', value: inc.call_id || '', mono: true },
+                      ...buildDesktopLineTechDetails(incLine, inc),
+                    ]}
+                  />
+                </div>
+                <span style={{ fontSize: 12, opacity: 0.92 }}>
+                  本方：{incReadableLine}
+                  {inc.can_answer === false ? ' · 仅来电提醒' : ''}
+                  {inc.blocked ? ` · ${inc.blocked}` : ''}
+                  {incomingCalls.length > 1 ? `（另有 ${incomingCalls.length - 1} 路来电）` : ''}
+                </span>
+              </div>
+              <div className="dt-incoming-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={incomingCalls[0].can_answer === false || ((incomingCalls[0].mode === 'cellular' || incomingCalls[0].mode === 'hosted') && incomingCalls[0].actionable === false)}
+                  title={incomingCalls[0].can_answer === false ? t('Answering incoming calls is not granted for this line.') : ''}
+                  onClick={() => bridge.request('/calls/answer', { body: incomingCalls[0] }).then(() => navigate('calls')).catch(e => notify(formatDesktopPolicyError(e, t), 'error'))}
+                >
+                  接听
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={incomingCalls[0].can_reject === false}
+                  title={incomingCalls[0].can_reject === false ? t('Declining incoming calls is not granted for this line.') : ''}
+                  onClick={() => bridge.request('/calls/reject', { body: incomingCalls[0] }).catch(e => notify(formatDesktopPolicyError(e, t), 'error'))}
+                >
+                  拒接
+                </button>
+              </div>
             </div>
-            <div className="dt-incoming-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => bridge.request('/calls/answer', { body: incomingCalls[0] }).then(() => navigate('calls')).catch(e => notify(e.message, 'error'))}
-              >
-                接听
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => bridge.request('/calls/reject', { body: incomingCalls[0] }).catch(e => notify(e.message, 'error'))}
-              >
-                拒接
-              </button>
-            </div>
-          </div>
-        )}
+          )
+        })()}
 
         {core.session_expired && (
           <div style={{ padding: '8px 22px', background: '#dc262618', borderBottom: '1px solid #dc262644', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

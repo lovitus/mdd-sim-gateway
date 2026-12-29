@@ -135,6 +135,7 @@ func (s *Server) currentDevices() (DeviceSnapshot, error) {
 
 func (s *Server) currentDevicesFromSnapshot(at time.Time, statuses []agentlink.ConnectionStatus,
 	catalog linecatalog.Snapshot, lines []events.LineProjection, rawBindings linecatalog.RawModemSnapshot) (DeviceSnapshot, error) {
+	catalog = filterCoexistingCatalogSnapshot(catalog, s.liveCardClaims(at))
 	rawSnapshot := s.buildDeviceSnapshot(at, statuses, catalog, lines, rawBindings)
 	if s.devicePresentation == nil {
 		return rawSnapshot, nil
@@ -167,7 +168,7 @@ func (s *Server) currentDevicesFromSnapshot(at time.Time, statuses []agentlink.C
 
 func (s *Server) buildDeviceSnapshot(at time.Time, statuses []agentlink.ConnectionStatus,
 	catalog linecatalog.Snapshot, lines []events.LineProjection, rawBindings linecatalog.RawModemSnapshot) DeviceSnapshot {
-	snapshot := projectDevices(at, statuses, catalog, lines, rawBindings)
+	snapshot := projectDevicesWithClaims(at, statuses, catalog, lines, rawBindings, s.liveCardClaims(at))
 	s.overlayCachedPolicies(snapshot.Devices)
 	for index := range snapshot.Devices {
 		for _, status := range statuses {
@@ -217,6 +218,12 @@ func (s *Server) overlayCachedPolicies(devices []DeviceProjection) {
 
 func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog linecatalog.Snapshot,
 	lines []events.LineProjection, rawBindings linecatalog.RawModemSnapshot) DeviceSnapshot {
+	return projectDevicesWithClaims(at, statuses, catalog, lines, rawBindings, nil)
+}
+
+func projectDevicesWithClaims(at time.Time, statuses []agentlink.ConnectionStatus, catalog linecatalog.Snapshot,
+	lines []events.LineProjection, rawBindings linecatalog.RawModemSnapshot, claims map[string]agentlink.CardClaimSummary) DeviceSnapshot {
+	catalog = filterCoexistingCatalogSnapshot(catalog, claims)
 	lineByID := make(map[string]linecatalog.Line, len(catalog.Lines))
 	linesByCard := make(map[string][]linecatalog.Line)
 	for _, line := range catalog.Lines {
@@ -443,6 +450,11 @@ func projectDevices(at time.Time, statuses []agentlink.ConnectionStatus, catalog
 	}
 
 	occurrences := make(map[string]int)
+	for cardID, summary := range claims {
+		if len(summary.HostedClaims) > 0 {
+			occurrences[cardID] += len(summary.HostedClaims)
+		}
+	}
 	for index := range devices {
 		for endpointIndex := range devices[index].Endpoints {
 			endpoint := &devices[index].Endpoints[endpointIndex]
@@ -603,6 +615,10 @@ func associateEndpoint(endpoint *EndpointProjection, mode string, occurrences ma
 		return
 	}
 	line := candidates[0]
+	if line.IsHostOnly() {
+		endpoint.Association, endpoint.Code = "ambiguous", "card_identity_ambiguous"
+		return
+	}
 	if endpoint.rawBindingLineID != "" && endpoint.rawBindingLineID != line.ID {
 		endpoint.Association, endpoint.Code = "mismatch", "raw_binding_line_mismatch"
 		return

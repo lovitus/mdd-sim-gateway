@@ -106,6 +106,9 @@ func (store *Store) PrepareDeletionExpected(lineID, operationID string, deleteHi
 		if json.Unmarshal(wire, &line) != nil || line.normalizeAndValidate() != nil {
 			return errors.New("stored line is corrupt")
 		}
+		if line.IsHostOnly() {
+			return ErrHostOnly
+		}
 		if tx.Bucket(lifecycleBucket).Get([]byte(lineID)) == nil {
 			return ErrLineNotDeleted
 		}
@@ -231,6 +234,9 @@ func (store *Store) FinalizeDeletion(operationID string, now time.Time) (Deletio
 			return ErrDeletionConflict
 		}
 		if err := tx.Bucket(cardsBucket).Delete([]byte(line.CardID)); err != nil {
+			return err
+		}
+		if err := restoreHostedCardOwner(tx.Bucket(linesBucket), tx.Bucket(cardsBucket), line.CardID); err != nil {
 			return err
 		}
 		var provisionKeys [][]byte

@@ -5,20 +5,29 @@ import { recordedUnixSeconds } from '../goV1Adapter.js'
 // remain in the Go APIs. No legacy HTTP endpoint is called here.
 export function messageRows(records) {
   const reports = new Map()
+  const fallbackReports = new Map()
   const reportKey = item => JSON.stringify([item.line_id, item.transport, item.message_id, item.part || 0])
+  const baseKey = item => JSON.stringify([item.line_id, item.transport, item.message_id])
   for (const item of records) if (item.kind === 'delivery' && item.message_id) {
-    const prior = reports.get(reportKey(item))
-    if (!prior || recordedUnixSeconds(item.received_at) >= recordedUnixSeconds(prior.received_at)) reports.set(reportKey(item), item)
+    const rk = reportKey(item)
+    const prior = reports.get(rk)
+    if (!prior || recordedUnixSeconds(item.received_at) >= recordedUnixSeconds(prior.received_at)) reports.set(rk, item)
+    const bk = baseKey(item)
+    const priorBase = fallbackReports.get(bk)
+    if (!priorBase || recordedUnixSeconds(item.received_at) >= recordedUnixSeconds(priorBase.received_at)) fallbackReports.set(bk, item)
   }
   return records.filter(item => item.kind !== 'delivery').map(item => {
     const report = reports.get(reportKey(item))
-    const status = report?.state || item.state || (item.kind === 'received' ? 'received' : item.kind === 'submitted' ? 'submitted' : 'unknown')
+      || reports.get(JSON.stringify([item.line_id, item.transport, item.message_id, 0]))
+      || (!item.part ? fallbackReports.get(baseKey(item)) : null)
+    const status = report?.state || report?.delivery_state || item.state || item.delivery_state
+      || (item.kind === 'received' ? 'received' : item.kind === 'submitted' ? 'submitted' : 'unknown')
     return { ...item, id: item.event_id, instance: item.line_id,
       direction: item.kind === 'received' ? 'in' : 'out',
       peer: item.sender || item.recipient || '', body: item.body || '',
       status: status === 'submitted' ? 'sent' : status,
       ts: recordedUnixSeconds(item.observed_at || item.received_at),
-      error: report?.error || item.error || item.error_code || '',
+      error: report?.error || report?.error_code || item.error || item.error_code || '',
     }
   }).sort((left, right) => left.ts - right.ts || String(left.id).localeCompare(String(right.id)))
 }

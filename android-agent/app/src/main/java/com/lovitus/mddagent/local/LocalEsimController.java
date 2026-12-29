@@ -162,6 +162,7 @@ public final class LocalEsimController {
     private final UsbReaderArbiter arbiter;
     private final UsbReaderArbiter.CoreBridgeClient bridge;
     private final LocalEsimNotificationStore notificationStore;
+    private final InternalSlotEsimPort internalSlotPort;
     private final Object runtimeLock = new Object();
     private final Object operationLock = new Object();
 
@@ -169,19 +170,37 @@ public final class LocalEsimController {
     private volatile UsbReaderArbiter.ApduClass activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
     private volatile DownloadProgressListener progressListener;
     private long runtimeHandle;
+    private InternalSlotApduTranslator activeInternalTranslator;
 
     public LocalEsimController(Context context,
                                UsbReaderArbiter arbiter,
                                UsbReaderArbiter.CoreBridgeClient bridge,
                                LocalEsimNotificationStore notificationStore) {
+        this(context, arbiter, bridge, notificationStore, null);
+    }
+
+    public LocalEsimController(Context context,
+                               UsbReaderArbiter arbiter,
+                               UsbReaderArbiter.CoreBridgeClient bridge,
+                               LocalEsimNotificationStore notificationStore,
+                               InternalSlotEsimPort internalSlotPort) {
         this.appContext = context == null ? null : context.getApplicationContext();
         this.arbiter = arbiter;
         this.bridge = bridge;
         this.notificationStore = notificationStore;
+        this.internalSlotPort = internalSlotPort;
     }
 
     public LocalEsimNotificationStore notificationStore() {
         return notificationStore;
+    }
+
+    public InternalSlotEsimPort internalSlotPort() {
+        return internalSlotPort;
+    }
+
+    public List<InternalSlotEsimPort.InternalSlotInfo> listInternalEsimSlots() {
+        return internalSlotPort == null ? Collections.emptyList() : internalSlotPort.listInternalSlots();
     }
 
     public void updateDnsServers() {
@@ -200,23 +219,30 @@ public final class LocalEsimController {
 
     public void closeRuntimeForReader(String readerKey) {
         long old = 0;
+        InternalSlotApduTranslator oldTranslator = null;
         synchronized (runtimeLock) {
             if (runtimeHandle > 0 && (readerKey == null || readerKey.isEmpty() || readerKey.equals(activeReaderKey))) {
                 old = runtimeHandle;
                 runtimeHandle = 0;
                 activeReaderKey = "";
+                oldTranslator = activeInternalTranslator;
+                activeInternalTranslator = null;
             }
         }
         if (old > 0) {
             bridge.destroyRuntime(old);
         }
+        if (oldTranslator != null) {
+            oldTranslator.close();
+        }
     }
 
     public InventorySnapshot loadInventory(String readerKey) throws Exception {
         synchronized (operationLock) {
+            clearInternalDiagnostic(readerKey);
             long handle = ensureRuntime(readerKey);
             activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
-            JSONObject inv = parseOkJson(bridge.esimListProfiles(handle), "Unable to read local eSIM profiles");
+            JSONObject inv = parseOkJson(readerKey, bridge.esimListProfiles(handle), "Unable to read local eSIM profiles");
             String eid = inv.optString("eid");
             String defaultSmdp = inv.optString("default_smdp");
             long freeNvm = inv.optLong("free_nvm_bytes", 0L);
@@ -245,7 +271,7 @@ public final class LocalEsimController {
 
             // Also sync card notifications into LocalEsimNotificationStore
             try {
-                JSONObject notifResp = parseOkJson(bridge.esimListNotifications(handle), "Unable to list eSIM notifications");
+                JSONObject notifResp = parseOkJson(readerKey, bridge.esimListNotifications(handle), "Unable to list eSIM notifications");
                 JSONArray cardNotifs = notifResp.optJSONArray("notifications");
                 if (cardNotifs != null) {
                     long now = System.currentTimeMillis();
@@ -289,11 +315,12 @@ public final class LocalEsimController {
 
     public void setProfileEnabled(String readerKey, String iccid, boolean enabled) throws Exception {
         synchronized (operationLock) {
+            clearInternalDiagnostic(readerKey);
             long handle = ensureRuntime(readerKey);
-            try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-state", 45000L)) {
+            try (AutoCloseable ignored = beginWriteBarrier(readerKey, "esim-state", 45000L)) {
                 activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                 try {
-                    parseOkJson(bridge.esimSetProfileState(handle, iccid, enabled),
+                    parseOkJson(readerKey, bridge.esimSetProfileState(handle, iccid, enabled),
                         enabled ? "Failed to enable eSIM profile" : "Failed to disable eSIM profile");
                 } finally {
                     activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
@@ -311,6 +338,7 @@ public final class LocalEsimController {
             throw new IllegalArgumentException("Nickname must be 64 characters or fewer");
         }
         synchronized (operationLock) {
+            clearInternalDiagnostic(readerKey);
             long handle = ensureRuntime(readerKey);
             JSONObject req = new JSONObject();
             req.put("iccid", iccid.trim());
@@ -318,10 +346,10 @@ public final class LocalEsimController {
             if (aidHex != null && !aidHex.trim().isEmpty()) {
                 req.put("aid_hex", aidHex.trim());
             }
-            try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-rename", 45000L)) {
+            try (AutoCloseable ignored = beginWriteBarrier(readerKey, "esim-rename", 45000L)) {
                 activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                 try {
-                    parseOkJson(bridge.esimSetNickname(handle, req.toString()),
+                    parseOkJson(readerKey, bridge.esimSetNickname(handle, req.toString()),
                         "Failed to rename eSIM profile");
                 } finally {
                     activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
@@ -332,11 +360,12 @@ public final class LocalEsimController {
 
     public LocalEsimNotificationStore.RetainedNotification deleteProfile(String readerKey, String iccid, String knownEid) throws Exception {
         synchronized (operationLock) {
+            clearInternalDiagnostic(readerKey);
             long handle = ensureRuntime(readerKey);
-            try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-delete", 60000L)) {
+            try (AutoCloseable ignored = beginWriteBarrier(readerKey, "esim-delete", 60000L)) {
                 activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                 try {
-                    JSONObject res = parseOkJson(bridge.esimDeleteProfile(handle, iccid), "Failed to physically delete eSIM profile");
+                    JSONObject res = parseOkJson(readerKey, bridge.esimDeleteProfile(handle, iccid), "Failed to physically delete eSIM profile");
                     JSONObject n = res.optJSONObject("notification");
                     if (n != null) {
                         LocalEsimNotificationStore.RetainedNotification retained =
@@ -376,6 +405,7 @@ public final class LocalEsimController {
         }
 
         synchronized (operationLock) {
+            clearInternalDiagnostic(readerKey);
             long handle = ensureRuntime(readerKey);
             updateDnsServers();
 
@@ -387,10 +417,10 @@ public final class LocalEsimController {
             }
 
             progressListener = listener;
-            try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-download", 130000L)) {
+            try (AutoCloseable ignored = beginWriteBarrier(readerKey, "esim-download", 130000L)) {
                 activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                 try {
-                    JSONObject res = parseDownloadOkJson(bridge.esimDownloadProfile(handle, req.toString()), "Failed to download eSIM profile");
+                    JSONObject res = parseDownloadOkJson(readerKey, bridge.esimDownloadProfile(handle, req.toString()), "Failed to download eSIM profile");
                     DownloadResult out = new DownloadResult(
                         res.optString("iccid"),
                         res.optString("service_provider_name"),
@@ -416,6 +446,7 @@ public final class LocalEsimController {
     public void replayNotification(String readerKey, LocalEsimNotificationStore.RetainedNotification item) throws Exception {
         if (item == null) throw new IllegalArgumentException("Notification missing");
         synchronized (operationLock) {
+            clearInternalDiagnostic(readerKey);
             long handle = ensureRuntime(readerKey);
             updateDnsServers();
 
@@ -431,27 +462,38 @@ public final class LocalEsimController {
                 req.put("pending_notification_json", item.pendingNotificationJson);
             }
 
-            if (readerKey != null && !readerKey.isEmpty()
+            if (InternalSlotEsimPort.isInternalSlotKey(readerKey) && internalSlotPort != null) {
+                try (AutoCloseable ignored = internalSlotPort.beginSlotWriteBarrier(
+                        InternalSlotEsimPort.parseSlotIndex(readerKey), 65000L)) {
+                    activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
+                    try {
+                        performReplay(readerKey, handle, item, req);
+                    } finally {
+                        activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
+                    }
+                }
+            } else if (readerKey != null && !readerKey.isEmpty()
+                    && arbiter != null
                     && arbiter.snapshot(readerKey) != null
                     && arbiter.snapshot(readerKey).state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
                 try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-replay", 65000L)) {
                     activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                     try {
-                        performReplay(handle, item, req);
+                        performReplay(readerKey, handle, item, req);
                     } finally {
                         activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
                     }
                 }
             } else {
                 // Replay using retained offline payload when card is not attached
-                performReplay(handle, item, req);
+                performReplay(readerKey, handle, item, req);
             }
         }
     }
 
-    private void performReplay(long handle, LocalEsimNotificationStore.RetainedNotification item, JSONObject req) throws Exception {
+    private void performReplay(String readerKey, long handle, LocalEsimNotificationStore.RetainedNotification item, JSONObject req) throws Exception {
         try {
-            JSONObject res = parseOkJson(bridge.esimReplayNotification(handle, req.toString()), "Notification replay rejected");
+            JSONObject res = parseOkJson(readerKey, bridge.esimReplayNotification(handle, req.toString()), "Notification replay rejected");
             if (res.optBoolean("acknowledged")) {
                 notificationStore.removeNotification(item.eid, item.sequenceNumber);
             } else {
@@ -466,14 +508,26 @@ public final class LocalEsimController {
 
     public void removeNotification(String readerKey, String eid, long sequenceNumber) throws Exception {
         synchronized (operationLock) {
-            if (readerKey != null && !readerKey.isEmpty()) {
+            if (InternalSlotEsimPort.isInternalSlotKey(readerKey) && internalSlotPort != null) {
+                clearInternalDiagnostic(readerKey);
+                long handle = ensureRuntime(readerKey);
+                try (AutoCloseable ignored = internalSlotPort.beginSlotWriteBarrier(
+                        InternalSlotEsimPort.parseSlotIndex(readerKey), 35000L)) {
+                    activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
+                    try {
+                        parseOkJson(readerKey, bridge.esimRemoveNotification(handle, sequenceNumber), "Failed to remove eSIM notification");
+                    } finally {
+                        activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
+                    }
+                }
+            } else if (readerKey != null && !readerKey.isEmpty() && arbiter != null) {
                 UsbReaderArbiter.ReaderSnapshot snap = arbiter.snapshot(readerKey);
                 if (snap != null && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
                     long handle = ensureRuntime(readerKey);
                     try (UsbReaderArbiter.BarrierLease ignored = arbiter.beginEuiccWriteBarrier(readerKey, "esim-notif-remove", 35000L)) {
                         activeOperationApduClass = UsbReaderArbiter.ApduClass.EUICC_WRITE;
                         try {
-                            parseOkJson(bridge.esimRemoveNotification(handle, sequenceNumber), "Failed to remove eSIM notification");
+                            parseOkJson(readerKey, bridge.esimRemoveNotification(handle, sequenceNumber), "Failed to remove eSIM notification");
                         } finally {
                             activeOperationApduClass = UsbReaderArbiter.ApduClass.READ_INFO;
                         }
@@ -482,6 +536,19 @@ public final class LocalEsimController {
             }
             notificationStore.removeNotification(eid, sequenceNumber);
         }
+    }
+
+    private AutoCloseable beginWriteBarrier(String readerKey, String owner, long ttlMs) throws Exception {
+        if (InternalSlotEsimPort.isInternalSlotKey(readerKey)) {
+            if (internalSlotPort == null) {
+                throw new IOException("Internal SIM eSIM port unavailable");
+            }
+            return internalSlotPort.beginSlotWriteBarrier(InternalSlotEsimPort.parseSlotIndex(readerKey), ttlMs);
+        }
+        if (arbiter == null) {
+            throw new IOException("USB reader arbiter unavailable");
+        }
+        return arbiter.beginEuiccWriteBarrier(readerKey, owner, ttlMs);
     }
 
     private List<LocalEsimNotificationStore.RetainedNotification> mergeNotifications(String eid) {
@@ -501,14 +568,31 @@ public final class LocalEsimController {
                 bridge.destroyRuntime(runtimeHandle);
                 runtimeHandle = 0;
             }
+            if (activeInternalTranslator != null) {
+                activeInternalTranslator.close();
+                activeInternalTranslator = null;
+            }
             activeReaderKey = readerKey == null ? "" : readerKey;
             final String boundReader = activeReaderKey;
-            MddCoreBridge.ApduCallbacks apdu = command -> {
-                if (boundReader.isEmpty()) {
-                    throw new IOException("No LOCAL_OWNED USB reader active");
+            final MddCoreBridge.ApduCallbacks apdu;
+            InternalSlotApduTranslator createdTranslator = null;
+            if (InternalSlotEsimPort.isInternalSlotKey(boundReader)) {
+                if (internalSlotPort == null) {
+                    activeReaderKey = "";
+                    throw new IOException("Internal SIM eSIM port unavailable");
                 }
-                return arbiter.transmitLocalApdu(boundReader, "local-esim", activeOperationApduClass, command);
-            };
+                int slotIndex = InternalSlotEsimPort.parseSlotIndex(boundReader);
+                createdTranslator = internalSlotPort.newTranslator(slotIndex);
+                final InternalSlotApduTranslator slotTranslator = createdTranslator;
+                apdu = slotTranslator::transmit;
+            } else {
+                apdu = command -> {
+                    if (boundReader.isEmpty()) {
+                        throw new IOException("No LOCAL_OWNED USB reader active");
+                    }
+                    return arbiter.transmitLocalApdu(boundReader, "local-esim", activeOperationApduClass, command);
+                };
+            }
             MddCoreBridge.AudioCallbacks audio = new MddCoreBridge.AudioCallbacks() {
                 @Override public void onAudioFormat(int sampleRate, int channels) {}
                 @Override public void onDownlinkPcm(byte[] pcm) {}
@@ -528,22 +612,45 @@ public final class LocalEsimController {
             };
             MddCoreBridge.DnsCallbacks dns = appContext != null ? MddCoreBridge.defaultDnsCallbacks(appContext) : host -> new String[0];
             String dnsJson = appContext != null ? MddCoreBridge.activeDnsServersJson(appContext) : "[]";
-            long h = bridge.initRuntime(apdu, audio, events, dns, dnsJson);
+            long h;
+            try {
+                h = bridge.initRuntime(apdu, audio, events, dns, dnsJson);
+            } catch (RuntimeException ex) {
+                if (createdTranslator != null) createdTranslator.close();
+                activeReaderKey = "";
+                throw ex;
+            }
             if (h <= 0) {
+                if (createdTranslator != null) createdTranslator.close();
+                activeReaderKey = "";
                 throw new IOException("Failed to initialize local eSIM runtime");
             }
+            activeInternalTranslator = createdTranslator;
             runtimeHandle = h;
             return h;
         }
     }
 
-    private static JSONObject parseDownloadOkJson(String raw, String fallbackError) throws Exception {
+    private void clearInternalDiagnostic(String readerKey) {
+        if (internalSlotPort != null && InternalSlotEsimPort.isInternalSlotKey(readerKey)) {
+            internalSlotPort.clearSlotDiagnostic(InternalSlotEsimPort.parseSlotIndex(readerKey));
+        }
+    }
+
+    private String enrichInternalError(String readerKey, String message) {
+        if (internalSlotPort != null && InternalSlotEsimPort.isInternalSlotKey(readerKey)) {
+            return internalSlotPort.enrichInternalSlotError(readerKey, message);
+        }
+        return message;
+    }
+
+    private JSONObject parseDownloadOkJson(String readerKey, String raw, String fallbackError) throws Exception {
         if (raw == null || raw.trim().isEmpty()) {
             throw new EsimDownloadException(fallbackError, "", "");
         }
         JSONObject obj = new JSONObject(raw);
         if (obj.has("ok") && !obj.optBoolean("ok", true)) {
-            String msg = obj.optString("error", fallbackError);
+            String msg = enrichInternalError(readerKey, obj.optString("error", fallbackError));
             String code = obj.optString("error_code");
             String details = obj.optString("details");
             if (!code.isEmpty() || !details.isEmpty()) {
@@ -564,13 +671,13 @@ public final class LocalEsimController {
         return out;
     }
 
-    private static JSONObject parseOkJson(String raw, String fallbackError) throws Exception {
+    private JSONObject parseOkJson(String readerKey, String raw, String fallbackError) throws Exception {
         if (raw == null || raw.trim().isEmpty()) {
             throw new IOException(fallbackError);
         }
         JSONObject obj = new JSONObject(raw);
         if (obj.has("ok") && !obj.optBoolean("ok", true)) {
-            throw new IOException(obj.optString("error", fallbackError));
+            throw new IOException(enrichInternalError(readerKey, obj.optString("error", fallbackError)));
         }
         return obj;
     }

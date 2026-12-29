@@ -194,3 +194,52 @@ func TestOperationReadinessUsesOnlyItsRequiredLayers(t *testing.T) {
 		t.Fatalf("VoWiFi operation unexpectedly ready: %+v", got)
 	}
 }
+
+func TestRefreshDetailUpdatesOnlyMatchingGenerationAndMonotonicSequence(t *testing.T) {
+	reducer, err := NewReducer(map[Layer]Definition{
+		LayerVoWiFiRuntime: {Owner: "mdd-vowifi", TTL: 30 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Must never create a fact when none exists.
+	if updated, err := reducer.RefreshDetail("line-1", "mdd-vowifi", "provider-1", "gen-1", LayerVoWiFiRuntime, 2, now, "detail-2"); err != nil || updated {
+		t.Fatalf("RefreshDetail on missing fact = (%t, %v), want (false, nil)", updated, err)
+	}
+
+	initial := Observation{
+		Layer: LayerVoWiFiRuntime, Condition: ConditionReady, Available: true,
+		Code: "ready", Detail: "ims_expires_at=2026-12-29T01:00:00Z",
+		Source: "mdd-vowifi", ProducerID: "provider-1", Generation: "gen-1",
+		Epoch: 1, Sequence: 1, ObservedAt: now, ReceivedAt: now,
+	}
+	if _, err := reducer.Apply("line-1", initial); err != nil {
+		t.Fatal(err)
+	}
+
+	// Matching generation + higher sequence refreshes Detail, ObservedAt, and Sequence without altering ReceivedAt/Condition.
+	nextObs := now.Add(5 * time.Second)
+	nextDetail := "ims_expires_at=2026-12-29T02:00:00Z"
+	if updated, err := reducer.RefreshDetail("line-1", "mdd-vowifi", "provider-1", "gen-1", LayerVoWiFiRuntime, 2, nextObs, nextDetail); err != nil || !updated {
+		t.Fatalf("RefreshDetail = (%t, %v), want (true, nil)", updated, err)
+	}
+	fact := factForLayer(reducer.View("line-1", now.Add(10*time.Second)), LayerVoWiFiRuntime)
+	if fact.Detail != nextDetail || fact.Sequence != 2 || !fact.ObservedAt.Equal(nextObs) || !fact.ReceivedAt.Equal(now) || fact.Condition != ConditionReady || !fact.Available {
+		t.Fatalf("unexpected refreshed fact: %+v", fact)
+	}
+
+	// Duplicate or older sequence is ignored.
+	if updated, err := reducer.RefreshDetail("line-1", "mdd-vowifi", "provider-1", "gen-1", LayerVoWiFiRuntime, 2, nextObs.Add(time.Second), "stale-detail"); err != nil || updated {
+		t.Fatalf("duplicate sequence RefreshDetail = (%t, %v), want (false, nil)", updated, err)
+	}
+	// Mismatched generation is ignored.
+	if updated, err := reducer.RefreshDetail("line-1", "mdd-vowifi", "provider-1", "gen-old", LayerVoWiFiRuntime, 99, nextObs.Add(time.Second), "old-gen-detail"); err != nil || updated {
+		t.Fatalf("wrong generation RefreshDetail = (%t, %v), want (false, nil)", updated, err)
+	}
+	// Wrong owner is rejected with ErrWrongOwner.
+	if _, err := reducer.RefreshDetail("line-1", "mdd-agent", "agent-1", "gen-1", LayerVoWiFiRuntime, 3, nextObs.Add(time.Second), "wrong-owner"); !errors.Is(err, ErrWrongOwner) {
+		t.Fatalf("wrong owner error = %v, want ErrWrongOwner", err)
+	}
+}

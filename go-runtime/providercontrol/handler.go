@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/accesscontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/usageledger"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/mediaauth"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 )
@@ -31,10 +33,43 @@ type Handler struct {
 	catalog     PaidActionCatalog
 	cardRoutes  CardRouteResolver
 	allowance   AllowanceDispatchAuthorizer
+	hostedSMS   HostedSMSDispatcher
 	calls       CallRecorder
+	policy      *accesscontrol.PolicyGate
 	requestMu   sync.RWMutex
 	requester   RuntimeIntentRequester
 	callTimeout func() (time.Duration, error)
+	callOpsMu   sync.Mutex
+	callOps     map[string]string // lineID+"\x00"+callID -> operationID for ledger settlement
+	callActors  map[string]string // lineID+"\x00"+callID -> actor principal_id mirror
+}
+
+// HostedSMSRequest carries a validated outbound SMS dispatch for an
+// agent_hosted line before Core touches the Core-managed provider directory.
+type HostedSMSRequest struct {
+	LineID                    string
+	CardID                    string
+	OperationID               string
+	MessageID                 string
+	Recipient                 string
+	Body                      string
+	PrincipalID               string
+	GrantID                   string
+	AllowanceQueryID          string
+	ExpectedExecutionRevision uint64
+}
+
+// HostedSMSResponse carries the HTTP status and JSON body produced by Core's
+// hosted SMS dispatcher.
+type HostedSMSResponse struct {
+	StatusCode int
+	Body       any
+}
+
+// HostedSMSDispatcher handles POST /v1/lines/{lineID}/vowifi/messages/send
+// for agent_hosted lines before Core looks up any local VoWiFi provider.
+type HostedSMSDispatcher interface {
+	DispatchHostedSMS(ctx context.Context, req HostedSMSRequest) HostedSMSResponse
 }
 
 type CallRecorder interface {
@@ -68,6 +103,20 @@ type Option func(*Handler) error
 
 func WithAdmission(admit func() (func(), error)) Option {
 	return func(handler *Handler) error { handler.admit = admit; return nil }
+}
+
+// WithPolicyGate attaches durable LineGrant, numberpolicy, and usageledger
+// enforcement to /v1/lines/{lineID}/vowifi/{operation...}.
+func WithPolicyGate(gate *accesscontrol.PolicyGate) Option {
+	return func(handler *Handler) error { handler.policy = gate; return nil }
+}
+
+// SetPolicyGate binds or updates the PolicyGate after construction.
+func (handler *Handler) SetPolicyGate(gate *accesscontrol.PolicyGate) {
+	if handler == nil {
+		return
+	}
+	handler.policy = gate
 }
 
 func (handler *Handler) operationDuration(prepared preparedOperation) (time.Duration, error) {
@@ -112,6 +161,35 @@ func WithCardRouteResolver(resolver CardRouteResolver) Option {
 		handler.cardRoutes = resolver
 		return nil
 	}
+}
+
+func WithHostedSMSDispatcher(dispatcher HostedSMSDispatcher) Option {
+	return func(handler *Handler) error {
+		if dispatcher == nil {
+			return errors.New("hosted SMS dispatcher is required")
+		}
+		handler.hostedSMS = dispatcher
+		return nil
+	}
+}
+
+func (handler *Handler) BindHostedSMSDispatcher(dispatcher HostedSMSDispatcher) error {
+	if handler == nil || dispatcher == nil {
+		return errors.New("hosted SMS dispatcher is required")
+	}
+	handler.requestMu.Lock()
+	defer handler.requestMu.Unlock()
+	if handler.hostedSMS != nil {
+		return errors.New("hosted SMS dispatcher is already bound")
+	}
+	handler.hostedSMS = dispatcher
+	return nil
+}
+
+func (handler *Handler) hostedSMSDispatcher() HostedSMSDispatcher {
+	handler.requestMu.RLock()
+	defer handler.requestMu.RUnlock()
+	return handler.hostedSMS
 }
 
 func (handler *Handler) BindAllowanceDispatchAuthorizer(authorizer AllowanceDispatchAuthorizer) error {
@@ -178,6 +256,12 @@ func (handler *Handler) Observe(ctx context.Context, lineID string) (vowifiipc.S
 
 func (handler *Handler) Status(ctx context.Context, lineID string) (vowifiipc.Snapshot, error) {
 	lineID = strings.TrimSpace(lineID)
+	if line, catalogErr := handler.catalog.Get(lineID); catalogErr == nil && line.IsAgentHosted() {
+		return vowifiipc.Snapshot{}, &vowifiipc.OperationError{
+			Kind: vowifiipc.ErrorRejected, Code: "host_only", Layer: "card_route",
+			Detail: "agent_hosted line has no Core VoWiFi provider runtime",
+		}
+	}
 	status, fence, err := handler.Observe(ctx, lineID)
 	if err != nil {
 		return status, err
@@ -304,7 +388,7 @@ func NewHandler(providers *mediaauth.ProviderDirectory, catalog PaidActionCatalo
 		clone := *client
 		client = &clone
 	}
-	handler := &Handler{providers: providers, catalog: catalog, http: client}
+	handler := &Handler{providers: providers, catalog: catalog, http: client, callOps: make(map[string]string)}
 	for _, option := range options {
 		if option == nil {
 			return nil, errors.New("nil provider control option")
@@ -327,6 +411,19 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.writeError(response, errUnknownOperation)
 		return
 	}
+	pc := accesscontrol.PrincipalFromRequest(request)
+	// Phase 4 split inside wildcard /v1/lines/{lineID}/vowifi/{operation...}:
+	// status, runtime/start, runtime/stop, and register are strictly owner-only!
+	switch operation {
+	case "status", "runtime/start", "runtime/stop", "register":
+		if !pc.IsOwner() {
+			writeJSON(response, http.StatusForbidden, map[string]string{
+				"code":  "owner_required",
+				"layer": "authorization",
+			})
+			return
+		}
+	}
 	prepared, err := prepareOperation(request, operation)
 	if err != nil {
 		handler.writeError(response, err)
@@ -340,28 +437,230 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		}
 		defer done()
 	}
-	if prepared.expectedCardID != "" {
-		line, catalogErr := handler.catalog.Get(lineID)
-		if catalogErr != nil {
-			if errors.Is(catalogErr, linecatalog.ErrNotFound) {
-				writeFailure(response, http.StatusNotFound, vowifiipc.OperationError{
-					Kind: vowifiipc.ErrorNotFound, Code: "line_not_found", Layer: "card_route",
-				})
-				return
-			}
-			writeFailure(response, http.StatusInternalServerError, vowifiipc.OperationError{
-				Kind: vowifiipc.ErrorFailed, Code: "paid_action_identity_unavailable", Layer: "card_route",
+	var catalogLine linecatalog.Line
+	var hasCatalogLine bool
+	if line, catalogErr := handler.catalog.Get(lineID); catalogErr == nil {
+		catalogLine = line
+		hasCatalogLine = true
+	} else if prepared.expectedCardID != "" {
+		if errors.Is(catalogErr, linecatalog.ErrNotFound) {
+			writeFailure(response, http.StatusNotFound, vowifiipc.OperationError{
+				Kind: vowifiipc.ErrorNotFound, Code: "line_not_found", Layer: "card_route",
 			})
 			return
 		}
-		if line.CardID != prepared.expectedCardID {
+		writeFailure(response, http.StatusInternalServerError, vowifiipc.OperationError{
+			Kind: vowifiipc.ErrorFailed, Code: "paid_action_identity_unavailable", Layer: "card_route",
+		})
+		return
+	}
+
+	// Phase 4: Authorize exact LineGrant, numberpolicy, and usageledger pre-dispatch!
+	var activeGrantID string
+	var reservedSMSOpID string
+	var reservedCallOpID string
+	if handler.policy != nil {
+		switch operation {
+		case "messages/send":
+			cardForPolicy := prepared.expectedCardID
+			if cardForPolicy == "" && hasCatalogLine {
+				cardForPolicy = catalogLine.CardID
+			}
+			provKind := "core_vowifi"
+			hostAgent := ""
+			if hasCatalogLine && catalogLine.IsAgentHosted() {
+				provKind = catalogLine.ProviderKind
+				hostAgent = catalogLine.HostAgentID
+			}
+			adm, admErr := handler.policy.AdmitPaidDispatch(
+				pc, usageledger.KindSMS, lineID, cardForPolicy,
+				prepared.messageRequest.OperationID, prepared.messageRequest.Recipient,
+				provKind, hostAgent, "", prepared.messageRequest.MessageID, 1,
+			)
+			if admErr != nil {
+				accesscontrol.WritePolicyError(response, admErr)
+				return
+			}
+			activeGrantID = adm.Grant.ID
+			reservedSMSOpID = prepared.messageRequest.OperationID
+		case "calls/start":
+			if prepared.call != nil {
+				if actor, status, exists := handler.callStateFor(lineID, prepared.call.callID); exists && isActiveCallStatus(status) {
+					if actor != "" && actor != pc.PrincipalID {
+						writeCallOwnerMismatch(response, lineID)
+						return
+					}
+					writeCallAlreadyActive(response, lineID)
+					return
+				}
+			}
+			cardForPolicy := prepared.expectedCardID
+			if cardForPolicy == "" && hasCatalogLine {
+				cardForPolicy = catalogLine.CardID
+			}
+			adm, admErr := handler.policy.AdmitPaidDispatch(
+				pc, usageledger.KindCall, lineID, cardForPolicy,
+				prepared.call.operationID, prepared.call.peer,
+				"core_vowifi", "", "", prepared.call.callID, 1,
+			)
+			if admErr != nil {
+				accesscontrol.WritePolicyError(response, admErr)
+				return
+			}
+			activeGrantID = adm.Grant.ID
+			reservedCallOpID = prepared.call.operationID
+		case "calls/incoming/answer":
+			grant, grantErr := handler.policy.AuthorizeLineCapability(pc, lineID, accesscontrol.CapAnswerIncoming)
+			if grantErr != nil {
+				accesscontrol.WritePolicyError(response, grantErr)
+				return
+			}
+			if prepared.call != nil {
+				if actor, status, exists := handler.callStateFor(lineID, prepared.call.callID); exists && isActiveCallStatus(status) {
+					if actor != "" && actor != pc.PrincipalID {
+						writeCallOwnerMismatch(response, lineID)
+						return
+					}
+					if status == "answered" {
+						writeCallAlreadyActive(response, lineID)
+						return
+					}
+				}
+			}
+			activeGrantID = grant.ID
+		case "calls/incoming/reject":
+			grant, grantErr := handler.policy.AuthorizeLineCapability(pc, lineID, accesscontrol.CapAnswerIncoming)
+			if grantErr != nil {
+				accesscontrol.WritePolicyError(response, grantErr)
+				return
+			}
+			if prepared.call != nil {
+				if actor, status, exists := handler.callStateFor(lineID, prepared.call.callID); exists && isActiveCallStatus(status) {
+					if actor != "" && actor != pc.PrincipalID {
+						writeCallOwnerMismatch(response, lineID)
+						return
+					}
+					if status == "answered" {
+						writeCallAlreadyActive(response, lineID)
+						return
+					}
+				}
+			}
+			activeGrantID = grant.ID
+		case "calls/end", "calls/dtmf":
+			if !pc.IsOwner() {
+				_, dialErr := handler.policy.AuthorizeLineCapability(pc, lineID, accesscontrol.CapDialOutbound)
+				_, ansErr := handler.policy.AuthorizeLineCapability(pc, lineID, accesscontrol.CapAnswerIncoming)
+				if dialErr != nil && ansErr != nil {
+					accesscontrol.WritePolicyError(response, dialErr)
+					return
+				}
+				callID := ""
+				if prepared.call != nil {
+					callID = strings.TrimSpace(prepared.call.callID)
+				}
+				actor := handler.callActorFor(lineID, callID)
+				if actor == "" || actor != pc.PrincipalID {
+					writeCallOwnerMismatch(response, lineID)
+					return
+				}
+			}
+		}
+	}
+
+	if hasCatalogLine && catalogLine.IsAgentHosted() {
+		switch operation {
+		case "messages/send":
+			if catalogLine.CardID != prepared.expectedCardID {
+				handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "paid_action_card_mismatch")
+				writeFailure(response, http.StatusConflict, vowifiipc.OperationError{
+					Kind: vowifiipc.ErrorConflict, Code: "paid_action_card_mismatch", Layer: "card_route",
+					Detail: "the selected SIM identity changed before the carrier action",
+				})
+				return
+			}
+			if !catalogLine.Enabled {
+				handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "line_disabled")
+				writeFailure(response, http.StatusPreconditionFailed, vowifiipc.OperationError{
+					Kind: vowifiipc.ErrorNotReady, Code: "line_disabled", Layer: "intent",
+				})
+				return
+			}
+			if prepared.allowanceQueryID != "" {
+				authorizer := handler.allowanceDispatchAuthorizer()
+				if authorizer == nil || prepared.messageRequest == nil {
+					handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "allowance_query_unavailable")
+					writeFailure(response, http.StatusPreconditionFailed, vowifiipc.OperationError{
+						Kind: vowifiipc.ErrorNotReady, Code: "allowance_query_unavailable", Layer: "messaging",
+					})
+					return
+				}
+				message := prepared.messageRequest
+				if err := authorizer.AuthorizeDispatch(prepared.allowanceQueryID, "vowifi", lineID, prepared.expectedCardID,
+					message.OperationID, message.MessageID, message.Recipient, message.Body); err != nil {
+					handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "allowance_query_changed")
+					writeFailure(response, http.StatusConflict, vowifiipc.OperationError{
+						Kind: vowifiipc.ErrorConflict, Code: "allowance_query_changed", Layer: "messaging",
+					})
+					return
+				}
+			}
+			dispatcher := handler.hostedSMSDispatcher()
+			if dispatcher == nil {
+				handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "host_offline")
+				writeFailure(response, http.StatusServiceUnavailable, vowifiipc.OperationError{
+					Kind: vowifiipc.ErrorNotReady, Code: "host_offline", Layer: "messaging",
+				})
+				return
+			}
+			operationContext, cancel := context.WithTimeout(request.Context(), maximumOperationDuration)
+			defer cancel()
+			callerPrincipalID := pc.PrincipalID
+			if callerPrincipalID == "" {
+				callerPrincipalID = catalogLine.OwnerPrincipalID
+			}
+			hostedResp := dispatcher.DispatchHostedSMS(operationContext, HostedSMSRequest{
+				LineID:                    lineID,
+				CardID:                    catalogLine.CardID,
+				OperationID:               prepared.messageRequest.OperationID,
+				MessageID:                 prepared.messageRequest.MessageID,
+				Recipient:                 prepared.messageRequest.Recipient,
+				Body:                      prepared.messageRequest.Body,
+				PrincipalID:               callerPrincipalID,
+				GrantID:                   activeGrantID,
+				AllowanceQueryID:          prepared.allowanceQueryID,
+				ExpectedExecutionRevision: prepared.expectedExecutionRevision,
+			})
+			status := hostedResp.StatusCode
+			if status == 0 {
+				status = http.StatusOK
+			}
+			handler.settleHostedSMSLedger(reservedSMSOpID, prepared.messageRequest.MessageID, status, hostedResp.Body)
+			writeJSON(response, status, hostedResp.Body)
+			return
+		case "status", "runtime/start", "runtime/stop", "register":
+			writeJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
+			return
+		default:
+			writeFailure(response, http.StatusServiceUnavailable, vowifiipc.OperationError{
+				Kind: vowifiipc.ErrorNotReady, Code: "hosted_voice_not_enabled", Layer: "voice",
+			})
+			return
+		}
+	}
+	if prepared.expectedCardID != "" {
+		if catalogLine.CardID != prepared.expectedCardID {
+			handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "paid_action_card_mismatch")
+			handler.settleCallLedger(reservedCallOpID, "", usageledger.StateRejected, "paid_action_card_mismatch", nil, nil)
 			writeFailure(response, http.StatusConflict, vowifiipc.OperationError{
 				Kind: vowifiipc.ErrorConflict, Code: "paid_action_card_mismatch", Layer: "card_route",
 				Detail: "the selected SIM identity changed before the carrier action",
 			})
 			return
 		}
-		if !line.Enabled {
+		if !catalogLine.Enabled {
+			handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "line_disabled")
+			handler.settleCallLedger(reservedCallOpID, "", usageledger.StateRejected, "line_disabled", nil, nil)
 			writeFailure(response, http.StatusPreconditionFailed, vowifiipc.OperationError{
 				Kind: vowifiipc.ErrorNotReady, Code: "line_disabled", Layer: "intent",
 			})
@@ -371,6 +670,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	if prepared.allowanceQueryID != "" {
 		authorizer := handler.allowanceDispatchAuthorizer()
 		if authorizer == nil || prepared.messageRequest == nil {
+			handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "allowance_query_unavailable")
 			writeFailure(response, http.StatusPreconditionFailed, vowifiipc.OperationError{
 				Kind: vowifiipc.ErrorNotReady, Code: "allowance_query_unavailable", Layer: "messaging",
 			})
@@ -379,6 +679,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		message := prepared.messageRequest
 		if err := authorizer.AuthorizeDispatch(prepared.allowanceQueryID, "vowifi", lineID, prepared.expectedCardID,
 			message.OperationID, message.MessageID, message.Recipient, message.Body); err != nil {
+			handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, "allowance_query_changed")
 			writeFailure(response, http.StatusConflict, vowifiipc.OperationError{
 				Kind: vowifiipc.ErrorConflict, Code: "allowance_query_changed", Layer: "messaging",
 			})
@@ -416,9 +717,23 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		writeJSON(response, http.StatusOK, result)
 		return
 	}
-	if prepared.call != nil && prepared.call.action == "start" && handler.calls != nil {
-		_ = handler.calls.Start(lineID, "vowifi", prepared.call.callID,
-			prepared.call.direction, prepared.call.peer, time.Now().UTC())
+	if prepared.call != nil && prepared.call.action == "start" {
+		now := time.Now().UTC()
+		if handler.calls != nil {
+			_ = handler.calls.Start(lineID, "vowifi", prepared.call.callID,
+				prepared.call.direction, prepared.call.peer, now)
+		}
+		if pc.PrincipalID != "" && prepared.call.callID != "" {
+			handler.recordCallActor(lineID, prepared.call.callID, pc.PrincipalID, activeGrantID, now)
+		}
+	}
+	if reservedCallOpID != "" && prepared.call != nil && prepared.call.callID != "" {
+		handler.callOpsMu.Lock()
+		key := lineID + "\x00" + prepared.call.callID
+		if handler.callOps[key] == "" {
+			handler.callOps[key] = reservedCallOpID
+		}
+		handler.callOpsMu.Unlock()
 	}
 
 	var result any
@@ -445,42 +760,244 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		return validateIdentity(result, lineID, provider.ProviderID, provider.Generation)
 	})
 	if err != nil {
-		if prepared.call != nil && prepared.call.action == "start" && handler.calls != nil {
-			_ = handler.calls.Finish(lineID, "vowifi", prepared.call.callID, "failed", time.Now().UTC())
+		now := time.Now().UTC()
+		if prepared.call != nil && prepared.call.action == "start" {
+			existingActor := handler.callActorFor(lineID, prepared.call.callID)
+			if existingActor == "" || existingActor == pc.PrincipalID {
+				if handler.calls != nil {
+					_ = handler.calls.Finish(lineID, "vowifi", prepared.call.callID, "failed", now)
+				}
+				handler.clearCallTracking(lineID, prepared.call.callID)
+			}
+		}
+		if reservedSMSOpID != "" {
+			if isPreDispatchFailure(err) {
+				handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateRejected, err.Error())
+			} else {
+				handler.settleSMSLedger(reservedSMSOpID, "", 0, usageledger.StateUncertain, err.Error())
+			}
+		}
+		if reservedCallOpID != "" {
+			if isPreDispatchFailure(err) {
+				handler.settleCallLedger(reservedCallOpID, "", usageledger.StateRejected, err.Error(), nil, &now)
+			} else {
+				handler.settleCallLedger(reservedCallOpID, "", usageledger.StateUncertain, err.Error(), nil, nil)
+			}
 		}
 		handler.writeError(response, err)
 		return
 	}
-	if prepared.call != nil && handler.calls != nil {
-		now := time.Now().UTC()
+	now := time.Now().UTC()
+	if reservedSMSOpID != "" {
+		msgID := ""
+		if prepared.messageRequest != nil {
+			msgID = prepared.messageRequest.MessageID
+		}
+		handler.settleSMSLedger(reservedSMSOpID, msgID, 1, usageledger.StateCompleted, "")
+	}
+	if prepared.call != nil {
 		switch prepared.call.action {
 		case "start":
-			_ = handler.calls.Active(lineID, "vowifi", prepared.call.callID, now)
+			if handler.calls != nil {
+				_ = handler.calls.Active(lineID, "vowifi", prepared.call.callID, now)
+			}
+			if reservedCallOpID != "" && handler.policy != nil && handler.policy.Ledger != nil {
+				_ = handler.policy.Ledger.MarkActive(reservedCallOpID, prepared.call.callID, "core_wss", now)
+			}
+		case "answer":
+			if handler.calls != nil {
+				_ = handler.calls.Start(lineID, "vowifi", prepared.call.callID, "in", "", now)
+				_ = handler.calls.Active(lineID, "vowifi", prepared.call.callID, now)
+			}
+			if pc.PrincipalID != "" && prepared.call.callID != "" {
+				handler.recordCallActor(lineID, prepared.call.callID, pc.PrincipalID, activeGrantID, now)
+			}
 		case "end":
-			_ = handler.calls.Finish(lineID, "vowifi", prepared.call.callID, "ended", now)
+			if handler.calls != nil {
+				_ = handler.calls.Finish(lineID, "vowifi", prepared.call.callID, "ended", now)
+			}
+			opID := handler.clearCallTracking(lineID, prepared.call.callID)
+			if opID != "" {
+				handler.settleCallLedger(opID, prepared.call.callID, usageledger.StateCompleted, "", nil, &now)
+			} else if handler.policy != nil && handler.policy.Ledger != nil {
+				_, _ = handler.policy.Ledger.SettleCallByCarrierID(lineID, prepared.call.callID, usageledger.StateCompleted, "", nil, &now, now)
+			}
 		case "reject":
-			_ = handler.calls.Start(lineID, "vowifi", prepared.call.callID, "in", prepared.call.peer, now)
-			_ = handler.calls.Finish(lineID, "vowifi", prepared.call.callID, "rejected", now)
+			if handler.calls != nil {
+				_ = handler.calls.Start(lineID, "vowifi", prepared.call.callID, "in", prepared.call.peer, now)
+				_ = handler.calls.Finish(lineID, "vowifi", prepared.call.callID, "rejected", now)
+			}
 		}
 	}
 	writeJSON(response, http.StatusOK, result)
 }
 
+func (handler *Handler) recordCallActor(lineID, callID, principalID, grantID string, at time.Time) {
+	if strings.TrimSpace(lineID) == "" || strings.TrimSpace(callID) == "" || strings.TrimSpace(principalID) == "" {
+		return
+	}
+	handler.callOpsMu.Lock()
+	if handler.callActors == nil {
+		handler.callActors = make(map[string]string)
+	}
+	key := lineID + "\x00" + callID
+	if existing := handler.callActors[key]; existing == "" || existing == principalID {
+		handler.callActors[key] = principalID
+	}
+	handler.callOpsMu.Unlock()
+	if actorSetter, ok := handler.calls.(interface {
+		SetActor(lineID, transport, callID, actorPrincipalID, grantID string, at time.Time) error
+	}); ok {
+		_ = actorSetter.SetActor(lineID, "vowifi", callID, principalID, grantID, at)
+	}
+}
+
+func isActiveCallStatus(status string) bool {
+	return status == "dialing" || status == "ringing" || status == "answered"
+}
+
+func writeCallOwnerMismatch(response http.ResponseWriter, lineID string) {
+	writeJSON(response, http.StatusForbidden, map[string]any{
+		"code":           "call_owner_mismatch",
+		"layer":          "authorization",
+		"line_id":        lineID,
+		"dispatch_state": "not_dispatched",
+		"dispatched":     false,
+		"retryable":      false,
+	})
+}
+
+func writeCallAlreadyActive(response http.ResponseWriter, lineID string) {
+	writeJSON(response, http.StatusConflict, map[string]any{
+		"code":           "call_already_active",
+		"layer":          "voice",
+		"line_id":        lineID,
+		"dispatch_state": "not_dispatched",
+		"dispatched":     false,
+		"retryable":      false,
+	})
+}
+
+func (handler *Handler) callStateFor(lineID, callID string) (actor, status string, exists bool) {
+	lineID = strings.TrimSpace(lineID)
+	callID = strings.TrimSpace(callID)
+	if lineID == "" || callID == "" {
+		return "", "", false
+	}
+	if lookup, ok := handler.calls.(interface {
+		ActorForCall(lineID, transport, callID string) (string, string, bool)
+	}); ok {
+		if a, st, found := lookup.ActorForCall(lineID, "vowifi", callID); found {
+			actor, status, exists = a, st, true
+		}
+	}
+	if actor == "" {
+		handler.callOpsMu.Lock()
+		a := handler.callActors[lineID+"\x00"+callID]
+		handler.callOpsMu.Unlock()
+		if a != "" {
+			actor = a
+			if !exists {
+				status = "dialing"
+				exists = true
+			}
+		}
+	}
+	return actor, status, exists
+}
+
+func (handler *Handler) callActorFor(lineID, callID string) string {
+	actor, _, _ := handler.callStateFor(lineID, callID)
+	return actor
+}
+
+func (handler *Handler) clearCallTracking(lineID, callID string) string {
+	key := strings.TrimSpace(lineID) + "\x00" + strings.TrimSpace(callID)
+	handler.callOpsMu.Lock()
+	opID := handler.callOps[key]
+	delete(handler.callOps, key)
+	delete(handler.callActors, key)
+	handler.callOpsMu.Unlock()
+	return opID
+}
+
+func isPreDispatchFailure(err error) bool {
+	if errors.Is(err, mediaauth.ErrProviderUnavailable) || errors.Is(err, errPaidCardMismatch) {
+		return true
+	}
+	var opErr *vowifiipc.OperationError
+	if errors.As(err, &opErr) && (opErr.Kind == vowifiipc.ErrorNotReady || opErr.Kind == vowifiipc.ErrorInvalid || opErr.Kind == vowifiipc.ErrorConflict) {
+		return true
+	}
+	return false
+}
+
+func (handler *Handler) settleSMSLedger(opID, carrierID string, parts int, state, reason string) {
+	if handler == nil || handler.policy == nil || handler.policy.Ledger == nil || opID == "" {
+		return
+	}
+	_ = handler.policy.Ledger.SettleSMS(opID, carrierID, parts, state, reason, time.Now().UTC())
+}
+
+func (handler *Handler) settleHostedSMSLedger(opID, msgID string, status int, body any) {
+	if handler == nil || handler.policy == nil || handler.policy.Ledger == nil || opID == "" {
+		return
+	}
+	parts := 0
+	state := usageledger.StateCompleted
+	reason := ""
+	if m, ok := body.(map[string]any); ok {
+		if ps, ok := m["parts_submitted"].(int); ok {
+			parts = ps
+		}
+		if code, ok := m["code"].(string); ok {
+			reason = code
+		}
+		if st, ok := m["state"].(string); ok {
+			switch st {
+			case "submitted":
+				state = usageledger.StateCompleted
+				if parts <= 0 {
+					parts = 1
+				}
+			case "rejected":
+				state = usageledger.StateRejected
+				parts = 0
+			default:
+				state = usageledger.StateUncertain
+			}
+		} else if status >= 400 {
+			state = usageledger.StateRejected
+		}
+	} else if status >= 400 {
+		state = usageledger.StateRejected
+	}
+	_ = handler.policy.Ledger.SettleSMS(opID, msgID, parts, state, reason, time.Now().UTC())
+}
+
+func (handler *Handler) settleCallLedger(opID, carrierID, state, reason string, answeredAt, endedAt *time.Time) {
+	if handler == nil || handler.policy == nil || handler.policy.Ledger == nil || opID == "" {
+		return
+	}
+	_ = handler.policy.Ledger.SettleCall(opID, carrierID, "core_wss", state, reason, answeredAt, endedAt, time.Now().UTC())
+}
+
 type invocation func(context.Context, *vowifiipc.Client) (any, error)
 
 type preparedOperation struct {
-	invoke           invocation
-	expectedCardID   string
-	message          bool
-	allowanceQueryID string
-	messageRequest   *vowifiipc.SendMessageRequest
-	call             *callMutation
-	runtime          *runtimeMutation
-	status           bool
+	invoke                    invocation
+	expectedCardID            string
+	expectedExecutionRevision uint64
+	message                   bool
+	allowanceQueryID          string
+	messageRequest            *vowifiipc.SendMessageRequest
+	call                      *callMutation
+	runtime                   *runtimeMutation
+	status                    bool
 }
 
 type callMutation struct {
-	action, callID, direction, peer string
+	action, callID, direction, peer, operationID string
 }
 
 type runtimeMutation struct {
@@ -569,7 +1086,7 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 		}
 		return preparedOperation{
 			expectedCardID: strings.TrimSpace(input.ExpectedCardID),
-			call:           &callMutation{action: "start", callID: input.CallID, direction: "out", peer: input.Callee},
+			call:           &callMutation{action: "start", callID: input.CallID, direction: "out", peer: input.Callee, operationID: input.OperationID},
 			invoke: func(ctx context.Context, client *vowifiipc.Client) (any, error) {
 				return client.StartCall(ctx, providerRequest)
 			},
@@ -591,7 +1108,7 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 		if err := decodeRequest(request, &input); err != nil || input.Validate() != nil {
 			return preparedOperation{}, errInvalidRequest
 		}
-		return preparedOperation{invoke: func(ctx context.Context, client *vowifiipc.Client) (any, error) {
+		return preparedOperation{call: &callMutation{action: "dtmf", callID: input.CallID}, invoke: func(ctx context.Context, client *vowifiipc.Client) (any, error) {
 			return client.SendDTMF(ctx, input)
 		}}, nil
 	case "calls/incoming/answer":
@@ -602,7 +1119,7 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 		if err := decodeRequest(request, &input); err != nil || input.Validate() != nil {
 			return preparedOperation{}, errInvalidRequest
 		}
-		return preparedOperation{call: &callMutation{action: "start", callID: input.CallID, direction: "in"}, invoke: func(ctx context.Context, client *vowifiipc.Client) (any, error) {
+		return preparedOperation{call: &callMutation{action: "answer", callID: input.CallID, direction: "in"}, invoke: func(ctx context.Context, client *vowifiipc.Client) (any, error) {
 			return client.AnswerIncomingCall(ctx, input)
 		}}, nil
 	case "calls/incoming/reject":
@@ -621,12 +1138,13 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 			return preparedOperation{}, errInvalidRequest
 		}
 		var input struct {
-			OperationID      string `json:"operation_id"`
-			MessageID        string `json:"message_id"`
-			Recipient        string `json:"recipient"`
-			Body             string `json:"body"`
-			ExpectedCardID   string `json:"expected_card_id"`
-			AllowanceQueryID string `json:"allowance_query_id,omitempty"`
+			OperationID               string `json:"operation_id"`
+			MessageID                 string `json:"message_id"`
+			Recipient                 string `json:"recipient"`
+			Body                      string `json:"body"`
+			ExpectedCardID            string `json:"expected_card_id"`
+			AllowanceQueryID          string `json:"allowance_query_id,omitempty"`
+			ExpectedExecutionRevision uint64 `json:"expected_execution_revision,omitempty"`
 		}
 		if err := decodeRequest(request, &input); err != nil {
 			return preparedOperation{}, errInvalidRequest
@@ -637,7 +1155,8 @@ func prepareOperation(request *http.Request, operation string) (preparedOperatio
 		if providerRequest.Validate() != nil || !validCardID(input.ExpectedCardID) {
 			return preparedOperation{}, errInvalidRequest
 		}
-		return preparedOperation{expectedCardID: strings.TrimSpace(input.ExpectedCardID), message: true,
+		return preparedOperation{expectedCardID: strings.TrimSpace(input.ExpectedCardID),
+			expectedExecutionRevision: input.ExpectedExecutionRevision, message: true,
 			allowanceQueryID: strings.TrimSpace(input.AllowanceQueryID), messageRequest: &providerRequest,
 			invoke: func(ctx context.Context, client *vowifiipc.Client) (any, error) {
 				return client.SendMessage(ctx, providerRequest)

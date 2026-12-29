@@ -23,11 +23,12 @@ import (
 )
 
 type windowsDesktopWorkspace struct {
-	ctrl          *guiController
-	comms         *desktopCommsEngine
-	localOps      localOpsPipeClient
-	standaloneOps *standaloneInProcessLocalOpsClient
-	localVoWiFi   *localVoWiFiManager
+	ctrl              *guiController
+	comms             *desktopCommsEngine
+	localOps          localOpsPipeClient
+	standaloneOps     *standaloneInProcessLocalOpsClient
+	localVoWiFi       *localVoWiFiManager
+	pendingCoreMissed *corePendingMissedTracker
 
 	mu                      sync.Mutex
 	bgOnce                  sync.Once
@@ -262,11 +263,13 @@ func buildPlatformTabs(ctrl *guiController) ([]*container.TabItem, desktopViewHo
 		lineOptionByLabel: make(map[string]desktopLineOption),
 		playbackIDByLabel: make(map[string]string),
 		captureIDByLabel:  make(map[string]string),
+		pendingCoreMissed: newCorePendingMissedTracker(2500 * time.Millisecond),
 	}
 	ws.localVoWiFi = newLocalVoWiFiManager(ws)
 	ws.initWidgets()
 	ws.comms = newDesktopCommsEngine(bgCtx, ctrl.settings, appInstance, nil, nil, nil)
 	ws.comms.SetCoreAttentionHooks(ws.handleCoreNewSMS, ws.handleCoreIncomingSnapshot)
+	ws.comms.SetOnCoreCallsRefreshed(ws.handleCoreCallsRefreshed)
 	ws.comms.SetOnCoreAuthChange(func(scope coreNotifyScope) {
 		ws.mu.Lock()
 		ws.remoteESIM = nil
@@ -275,6 +278,8 @@ func buildPlatformTabs(ctrl *guiController) ([]*container.TabItem, desktopViewHo
 		ws.remoteESIMReqSeq++
 		ws.remoteESIMDetailSeq = make(map[string]uint64)
 		ws.mu.Unlock()
+		ws.pendingCoreMissed.ApplyAuthScope(scope)
+		syncAttentionOnCoreAuthChange(ws.getAttentionStore(), scope)
 		ws.getNotifyEngine().SyncCoreScope(scope)
 	})
 
@@ -371,7 +376,11 @@ func (ws *windowsDesktopWorkspace) initWidgets() {
 	ws.operatorChip = guiStatus("未登录（Local-Only）", widget.MediumImportance)
 	ws.operatorChip.Wrapping = fyne.TextWrapOff
 	ws.missedCallsBtn = widget.NewButton("未接来电: 0", func() {
-		if _, err := ws.getAttentionStore().ClearAllMissed(); err != nil {
+		var st desktopCommsState
+		if ws.comms != nil {
+			st = ws.comms.Snapshot()
+		}
+		if _, err := ws.getAttentionStore().ClearAllMissedForOwner(st.Authenticated, st.CoreOwnerKey); err != nil {
 			ws.setCallStatus("未接来电存储异常，拒绝清除计数：" + err.Error())
 			ws.renderNow()
 			return
@@ -380,12 +389,16 @@ func (ws *windowsDesktopWorkspace) initWidgets() {
 		ws.renderNow()
 	})
 	ws.unreadSMSBtn = widget.NewButton("未读短信: 0", func() {
-		if _, err := ws.getAttentionStore().ClearAllSMS(); err != nil {
+		var st desktopCommsState
+		if ws.comms != nil {
+			st = ws.comms.Snapshot()
+		}
+		if _, err := ws.getAttentionStore().ClearAllSMSForOwner(st.Authenticated, st.CoreOwnerKey); err != nil {
 			ws.smsStatusLabel.SetText("未读短信存储异常，拒绝清除计数：" + err.Error())
 			ws.renderNow()
 			return
 		}
-		if ws.comms != nil {
+		if st.Authenticated && ws.comms != nil {
 			ws.comms.markAllSMSReadSilent()
 		}
 		ws.selectCommsTab()
@@ -440,13 +453,14 @@ func (ws *windowsDesktopWorkspace) headerBanner() fyne.CanvasObject {
 func (ws *windowsDesktopWorkspace) setTabs(tabs *container.AppTabs) {
 	ws.tabsRef = tabs
 	att := ws.getAttentionStore()
-	unreadSMS, unreadMissed, _ := att.Counts()
-	attErr := att.HealthError()
+	var st desktopCommsState
 	if ws.comms != nil {
-		st := ws.comms.Snapshot()
-		if st.UnreadSMSCount > unreadSMS {
-			unreadSMS = st.UnreadSMSCount
-		}
+		st = ws.comms.Snapshot()
+	}
+	unreadSMS, unreadMissed, _, _ := att.ProjectAndPrune(buildCoreAttentionHydration(st))
+	attErr := att.HealthError()
+	if st.Authenticated && st.UnreadSMSCount > unreadSMS {
+		unreadSMS = st.UnreadSMSCount
 	}
 	ws.syncCommsTabBadge(unreadSMS, unreadMissed, attErr != nil)
 }
@@ -512,6 +526,9 @@ func (ws *windowsDesktopWorkspace) onClosed() {
 	}
 	if notify != nil {
 		notify.Close()
+	}
+	if ws.pendingCoreMissed != nil {
+		ws.pendingCoreMissed.Close()
 	}
 	if lv != nil {
 		lv.Close()
@@ -710,14 +727,14 @@ func (ws *windowsDesktopWorkspace) renderNow() {
 
 	att := ws.getAttentionStore()
 	attErr := att.HealthError()
-	unreadSMS, unreadMissed, _ := att.Counts()
+	unreadSMS, unreadMissed, _, _ := att.ProjectAndPrune(buildCoreAttentionHydration(st))
 	if attErr != nil {
 		ws.missedCallsBtn.SetText("未接来电: ! (存储异常)")
 		ws.missedCallsBtn.Importance = widget.DangerImportance
 		ws.unreadSMSBtn.SetText("未读短信: ! (存储异常)")
 		ws.unreadSMSBtn.Importance = widget.DangerImportance
 	} else {
-		if st.UnreadSMSCount > unreadSMS {
+		if st.Authenticated && st.UnreadSMSCount > unreadSMS {
 			unreadSMS = st.UnreadSMSCount
 		}
 		ws.missedCallsBtn.SetText(fmt.Sprintf("未接来电: %d", unreadMissed))
@@ -982,8 +999,11 @@ func (ws *windowsDesktopWorkspace) dispatchLocalFaultAlert(readerName, code, det
 }
 
 func (ws *windowsDesktopWorkspace) handleCoreNewSMS(scope coreNotifyScope, msg providermessages.Record) {
+	if ws.comms != nil && !ws.comms.MatchesNotifyScope(scope) {
+		return
+	}
 	threadKey := conversationThreadKey("core", msg.LineID, msg.CardID, msg.Transport, firstNonEmpty(msg.Sender, "unknown"))
-	added, attErr := ws.getAttentionStore().RecordIncomingSMS("core", msg.EventID, threadKey)
+	added, attErr := ws.getAttentionStore().RecordIncomingSMSForSession("core", scope, msg.EventID, threadKey)
 	if attErr != nil {
 		ws.scheduleRender()
 		return
@@ -1000,24 +1020,29 @@ func (ws *windowsDesktopWorkspace) handleCoreNewSMS(scope coreNotifyScope, msg p
 	}
 }
 
+func (ws *windowsDesktopWorkspace) onCoreMissedCommitted(scope coreNotifyScope, m incomingCallItem) {
+	ws.dispatchDesktopNotification(desktopNotifyEvent{
+		DedupKey:  "core:missed:" + firstNonEmpty(m.CallID, m.EventKey),
+		Source:    "core",
+		CoreScope: scope,
+		Kind:      "missed_call",
+		Title:     "[Core] 未接来电",
+		Body:      fmt.Sprintf("线路：%s\n来电号码：%s", m.LineName, m.Caller),
+	})
+}
+
 func (ws *windowsDesktopWorkspace) handleCoreIncomingSnapshot(scope coreNotifyScope, current []incomingCallItem) {
 	if ws == nil || ws.comms == nil {
 		return
 	}
-	missed, attErr := ws.getAttentionStore().TrackRingingAndDetectMissed("core", current, ws.comms.HandledCallsSnapshot())
-	if attErr != nil {
-		ws.scheduleRender()
+	ws.pendingCoreMissed.ObserveIncoming(scope, current, ws.comms, ws.getAttentionStore(), ws.onCoreMissedCommitted, ws.scheduleRender)
+}
+
+func (ws *windowsDesktopWorkspace) handleCoreCallsRefreshed(scope coreNotifyScope, callsRefreshedOK bool, callsReqStartedAt time.Time) {
+	if ws == nil || ws.comms == nil {
+		return
 	}
-	for _, m := range missed {
-		ws.dispatchDesktopNotification(desktopNotifyEvent{
-			DedupKey:  "core:missed:" + firstNonEmpty(m.CallID, m.EventKey),
-			Source:    "core",
-			CoreScope: scope,
-			Kind:      "missed_call",
-			Title:     "[Core] 未接来电",
-			Body:      fmt.Sprintf("线路：%s\n来电号码：%s", m.LineName, m.Caller),
-		})
-	}
+	ws.pendingCoreMissed.ReconcileAfterCallsRefresh(scope, callsRefreshedOK, callsReqStartedAt, ws.comms, ws.getAttentionStore(), ws.onCoreMissedCommitted, ws.scheduleRender)
 }
 
 func (ws *windowsDesktopWorkspace) mergedCommsState(coreSt desktopCommsState) desktopCommsState {
@@ -1120,7 +1145,7 @@ func (ws *windowsDesktopWorkspace) mergedCommsState(coreSt desktopCommsState) de
 	}
 
 	// Attach per-thread unread counts to conversations.
-	_, _, perThread := att.Counts()
+	_, _, perThread, _ := att.ProjectAndPrune(buildCoreAttentionHydration(coreSt))
 	for i := range merged.Conversations {
 		merged.Conversations[i].Unread = perThread[merged.Conversations[i].Key]
 	}

@@ -1,6 +1,9 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useI18n } from '../i18n.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 function normalizeQuery(text) {
   return String(text || '').trim().toLowerCase()
@@ -48,18 +51,21 @@ export default function RichSelect({
   className = '',
   style,
   compact = false,
+  portal = false,
 }) {
   const { t } = useI18n()
   const baseId = useId()
   const listboxId = `${baseId}-listbox`
   const rootRef = useRef(null)
   const triggerRef = useRef(null)
+  const popoverRef = useRef(null)
   const searchRef = useRef(null)
   const listRef = useRef(null)
 
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(-1)
+  const [portalStyle, setPortalStyle] = useState(null)
 
   const selectedOption = useMemo(
     () => options.find(opt => String(opt.value) === String(value)) || null,
@@ -103,21 +109,83 @@ export default function RichSelect({
     }
   }
 
+  const updatePortalPosition = useCallback(() => {
+    if (!portal || !triggerRef.current) return
+    const rect = triggerRef.current.getBoundingClientRect()
+    const vw = window.innerWidth || 1280
+    const vh = window.innerHeight || 800
+    const margin = 8
+    const gap = 5
+    const desiredWidth = Math.max(rect.width, Math.min(340, vw - margin * 2))
+    const width = Math.min(desiredWidth, vw - margin * 2)
+    let left = rect.left
+    if (left + width > vw - margin) {
+      left = Math.max(margin, vw - width - margin)
+    }
+    left = Math.max(margin, left)
+    const spaceBelow = vh - rect.bottom - margin - gap
+    const spaceAbove = rect.top - margin - gap
+    const openAbove = spaceBelow < 200 && spaceAbove > spaceBelow
+    const maxHeight = Math.max(140, Math.min(380, openAbove ? spaceAbove : spaceBelow))
+    if (openAbove) {
+      setPortalStyle({
+        position: 'fixed',
+        left: Math.round(left),
+        bottom: Math.round(vh - rect.top + gap),
+        top: 'auto',
+        width: Math.round(width),
+        maxHeight: Math.round(maxHeight),
+      })
+    } else {
+      setPortalStyle({
+        position: 'fixed',
+        left: Math.round(left),
+        top: Math.round(rect.bottom + gap),
+        bottom: 'auto',
+        width: Math.round(width),
+        maxHeight: Math.round(maxHeight),
+      })
+    }
+  }, [portal])
+
+  useIsomorphicLayoutEffect(() => {
+    if (!open || !portal) {
+      setPortalStyle(null)
+      return undefined
+    }
+    updatePortalPosition()
+    return undefined
+  }, [open, portal, updatePortalPosition, options.length])
+
   useEffect(() => {
     if (!open) return undefined
     const onPointerDown = event => {
-      if (rootRef.current && !rootRef.current.contains(event.target)) {
-        setOpen(false)
-        setQuery('')
+      if (rootRef.current?.contains(event.target) || popoverRef.current?.contains(event.target)) {
+        return
       }
+      setOpen(false)
+      setQuery('')
+    }
+    const onScrollOrResize = event => {
+      if (!portal) return
+      if (event.type === 'scroll' && popoverRef.current?.contains(event.target)) return
+      updatePortalPosition()
     }
     document.addEventListener('mousedown', onPointerDown)
     document.addEventListener('touchstart', onPointerDown, { passive: true })
+    if (portal) {
+      window.addEventListener('scroll', onScrollOrResize, true)
+      window.addEventListener('resize', onScrollOrResize)
+    }
     return () => {
       document.removeEventListener('mousedown', onPointerDown)
       document.removeEventListener('touchstart', onPointerDown)
+      if (portal) {
+        window.removeEventListener('scroll', onScrollOrResize, true)
+        window.removeEventListener('resize', onScrollOrResize)
+      }
     }
-  }, [open])
+  }, [open, portal, updatePortalPosition])
 
   useEffect(() => {
     if (!open) return
@@ -291,78 +359,85 @@ export default function RichSelect({
         <span className="u-rs-chevron" aria-hidden="true">{open ? '▴' : '▾'}</span>
       </button>
 
-      {open && (
-        <div className="u-rs-popover">
-          {showSearch && (
-            <div className="u-rs-search-wrap">
-              <input
-                ref={searchRef}
-                type="search"
-                className="u-rs-search"
-                aria-label={t('Filter options')}
-                aria-controls={listboxId}
-                aria-activedescendant={activeDescendant}
-                placeholder={searchPlaceholder || t('Search nickname, phone, ICCID, carrier or host…')}
-                value={query}
-                onChange={event => {
-                  const next = event.target.value
-                  setQuery(next)
-                  const nextFiltered = next ? options.filter(opt => matchesOption(opt, next)) : options
-                  setActiveIndex(firstEnabledIndex(nextFiltered))
-                }}
-                onKeyDown={handleOpenKeyDown}
-              />
-            </div>
-          )}
-          <div ref={listRef} id={listboxId} role="listbox" tabIndex={-1} aria-label={ariaLabel} className="u-rs-listbox">
-            {filtered.length === 0 ? (
-              <div className="u-rs-empty">{t('No matching options')}</div>
-            ) : (
-              filtered.map((opt, idx) => {
-                const prevGroup = idx > 0 ? filtered[idx - 1].group : null
-                const showGroup = opt.group && opt.group !== prevGroup
-                const isSelected = String(opt.value) === String(value)
-                const hasRow2 = Boolean(opt.iccid || (opt.badges && opt.badges.length) || opt.secondary)
-                return (
-                  <React.Fragment key={String(opt.value)}>
-                    {showGroup && <div className="u-rs-group" role="presentation">{opt.group}</div>}
-                    <div
-                      id={`${baseId}-opt-${idx}`}
-                      role="option"
-                      aria-selected={isSelected}
-                      aria-disabled={opt.disabled || undefined}
-                      className={`u-rs-option ${isSelected ? 'is-selected' : ''} ${idx === activeIndex ? 'is-active' : ''} ${opt.disabled ? 'is-disabled' : ''}`}
-                      onMouseEnter={() => { if (!opt.disabled) setActiveIndex(idx) }}
-                      onMouseDown={event => event.preventDefault()}
-                      onClick={() => commitOption(opt)}
-                    >
-                      <div className="u-rs-row1">
-                        {opt.statusTone && <span className={`u-rs-dot tone-${opt.statusTone}`} aria-hidden="true" />}
-                        <span className="u-rs-title">{opt.renderTitle || opt.title}</span>
-                        {opt.phone && <span className="mono u-rs-phone">{opt.phone}</span>}
-                        {opt.status && <span className={`u-rs-badge tone-${opt.statusTone || 'muted'}`}>{opt.status}</span>}
-                      </div>
-                      {hasRow2 && (
-                        <div className="u-rs-row2">
-                          {opt.iccid && (
-                            <code className="mono u-rs-iccid" title={opt.iccid}>
-                              ICCID {formatMiddleEllipsis(opt.iccid)}
-                            </code>
-                          )}
-                          {(opt.badges || []).map((badge, bi) => (
-                            <span key={bi} className="u-rs-pill">{badge}</span>
-                          ))}
-                          {opt.secondary && <span className="u-rs-secondary">{opt.secondary}</span>}
-                        </div>
-                      )}
-                    </div>
-                  </React.Fragment>
-                )
-              })
+      {open && (() => {
+        const popoverNode = (
+          <div
+            ref={popoverRef}
+            className={`u-rs-popover ${portal ? 'is-portal' : ''}`.trim()}
+            style={portal && portalStyle ? portalStyle : undefined}
+          >
+            {showSearch && (
+              <div className="u-rs-search-wrap">
+                <input
+                  ref={searchRef}
+                  type="search"
+                  className="u-rs-search"
+                  aria-label={t('Filter options')}
+                  aria-controls={listboxId}
+                  aria-activedescendant={activeDescendant}
+                  placeholder={searchPlaceholder || t('Search nickname, phone, ICCID, carrier or host…')}
+                  value={query}
+                  onChange={event => {
+                    const next = event.target.value
+                    setQuery(next)
+                    const nextFiltered = next ? options.filter(opt => matchesOption(opt, next)) : options
+                    setActiveIndex(firstEnabledIndex(nextFiltered))
+                  }}
+                  onKeyDown={handleOpenKeyDown}
+                />
+              </div>
             )}
+            <div ref={listRef} id={listboxId} role="listbox" tabIndex={-1} aria-label={ariaLabel} className="u-rs-listbox">
+              {filtered.length === 0 ? (
+                <div className="u-rs-empty">{t('No matching options')}</div>
+              ) : (
+                filtered.map((opt, idx) => {
+                  const prevGroup = idx > 0 ? filtered[idx - 1].group : null
+                  const showGroup = opt.group && opt.group !== prevGroup
+                  const isSelected = String(opt.value) === String(value)
+                  const hasRow2 = Boolean(opt.iccid || (opt.badges && opt.badges.length) || opt.secondary)
+                  return (
+                    <React.Fragment key={String(opt.value)}>
+                      {showGroup && <div className="u-rs-group" role="presentation">{opt.group}</div>}
+                      <div
+                        id={`${baseId}-opt-${idx}`}
+                        role="option"
+                        aria-selected={isSelected}
+                        aria-disabled={opt.disabled || undefined}
+                        className={`u-rs-option ${isSelected ? 'is-selected' : ''} ${idx === activeIndex ? 'is-active' : ''} ${opt.disabled ? 'is-disabled' : ''}`}
+                        onMouseEnter={() => { if (!opt.disabled) setActiveIndex(idx) }}
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => commitOption(opt)}
+                      >
+                        <div className="u-rs-row1">
+                          {opt.statusTone && <span className={`u-rs-dot tone-${opt.statusTone}`} aria-hidden="true" />}
+                          <span className="u-rs-title">{opt.renderTitle || opt.title}</span>
+                          {opt.phone && <span className="mono u-rs-phone">{opt.phone}</span>}
+                          {opt.status && <span className={`u-rs-badge tone-${opt.statusTone || 'muted'}`}>{opt.status}</span>}
+                        </div>
+                        {hasRow2 && (
+                          <div className="u-rs-row2">
+                            {opt.iccid && (
+                              <code className="mono u-rs-iccid" title={opt.iccid}>
+                                ICCID {formatMiddleEllipsis(opt.iccid)}
+                              </code>
+                            )}
+                            {(opt.badges || []).map((badge, bi) => (
+                              <span key={bi} className="u-rs-pill">{badge}</span>
+                            ))}
+                            {opt.secondary && <span className="u-rs-secondary">{opt.secondary}</span>}
+                          </div>
+                        )}
+                      </div>
+                    </React.Fragment>
+                  )
+                })
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )
+        return portal && typeof document !== 'undefined' ? createPortal(popoverNode, document.body) : popoverNode
+      })()}
     </div>
   )
 }

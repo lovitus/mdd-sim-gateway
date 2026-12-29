@@ -73,8 +73,23 @@ public final class MessageJournal {
         for(int i=0;i<records.length();i++){
             JSONObject row=records.getJSONObject(i);
             if(id.equals(row.optString("operation_id"))&&scope.equals(row.optString("scope"))){
-                // A failed response does not prove that no SMS part was delivered.
+                // A failed response does not prove that no SMS part was delivered unless explicitly marked not_dispatched.
                 row.put("failure_detail",RemoteCall.safe(failure));
+                if(failure instanceof GatewayApi.Failure){
+                    GatewayApi.Failure gf=(GatewayApi.Failure)failure;
+                    if(!gf.code.isEmpty())row.put("error_code",gf.code);
+                    if(!gf.layer.isEmpty())row.put("error_layer",gf.layer);
+                    if(!gf.dispatchState.isEmpty())row.put("dispatch_state",gf.dispatchState);
+                    if(!gf.reason.isEmpty())row.put("reason",gf.reason);
+                    if(!gf.destCountry.isEmpty())row.put("dest_country",gf.destCountry);
+                    if(!gf.numberClass.isEmpty())row.put("number_class",gf.numberClass);
+                    if(!gf.window.isEmpty())row.put("window",gf.window);
+                    if(!gf.metric.isEmpty())row.put("metric",gf.metric);
+                    if(gf.limit>0)row.put("limit",gf.limit);
+                    if(gf.used>0)row.put("used",gf.used);
+                    if(!gf.resetsAt.isEmpty())row.put("resets_at",gf.resetsAt);
+                    if(!gf.capability.isEmpty())row.put("capability",gf.capability);
+                }
                 return;
             }
         }
@@ -153,18 +168,36 @@ public final class MessageJournal {
         return row.optString("state").equals("submitted")?"confirmed":row.optString("state").equals("not_dispatched")?"not_dispatched":"unknown";
     }
     public static boolean resolved(JSONObject row){String state=submissionState(row);return state.equals("confirmed")||state.equals("not_dispatched");}
-    static boolean confirmed(JSONObject row,JSONObject result){return row.optString("message_id").equals(result.optString("message_id"))&&(row.optString("transport").equals("cellular")?result.optString("code").equals("cellular_sms_submitted"):row.optString("operation_id").equals(result.optString("operation_id"))&&result.optBoolean("accepted")&&result.optString("code").equals("sent"));}
+    static boolean confirmed(JSONObject row,JSONObject result){
+        if(!row.optString("message_id").equals(result.optString("message_id")))return false;
+        if(row.optString("transport").equals("cellular"))return result.optString("code").equals("cellular_sms_submitted");
+        if(!row.optString("operation_id").equals(result.optString("operation_id"))||!result.optBoolean("accepted"))return false;
+        if(result.optString("code").equals("sent"))return true;
+        return result.optString("state").equals("submitted")
+            &&!result.optBoolean("partial_failure",false)
+            &&result.optInt("parts_submitted",0)>0;
+    }
     static JSONObject find(JSONObject config,String scope,String id)throws JSONException{JSONArray records=rows(config);for(int i=0;i<records.length();i++){JSONObject row=records.getJSONObject(i);if(scope.equals(row.optString("scope"))&&id.equals(row.optString("operation_id")))return new JSONObject(row.toString());}throw new IllegalStateException("原短信记录不属于当前登录");}
     static void adoptConfirmedTrustChange(JSONObject config,String origin,String pin,String authenticatedUser)throws JSONException{
+        adoptConfirmedTrustChange(config,origin,pin,"","",authenticatedUser);
+    }
+    static void adoptConfirmedTrustChange(JSONObject config,String origin,String pin,String accountId,String principalId,String authenticatedUser)throws JSONException{
         JSONObject transitions=config.optJSONObject("pin_transitions");if(transitions==null||!pin.equals(LoginProfile.pin(config,origin)))return;
         JSONArray edges=transitions.optJSONArray(origin);if(edges==null){JSONObject legacy=transitions.optJSONObject(origin);if(legacy==null)return;edges=new JSONArray().put(legacy);}
         java.util.Map<String,java.util.Set<String>> predecessors=new java.util.HashMap<>();
         for(int i=0;i<edges.length();i++){JSONObject edge=edges.getJSONObject(i);predecessors.computeIfAbsent(edge.optString("to"),key->new java.util.LinkedHashSet<>()).add(edge.optString("from"));}
         java.util.LinkedHashSet<String> trusted=new java.util.LinkedHashSet<>();java.util.ArrayDeque<String> pending=new java.util.ArrayDeque<>();trusted.add(pin);pending.add(pin);
         while(!pending.isEmpty())for(String prior:predecessors.getOrDefault(pending.remove(),java.util.Collections.emptySet()))if(trusted.add(prior))pending.add(prior);
-        String newScope=GatewayApi.scope(origin,pin,authenticatedUser);JSONArray records=rows(config);
-        for(String priorPin:trusted){if(priorPin.equals(pin))continue;String oldScope=GatewayApi.scope(origin,priorPin,authenticatedUser);
-            for(int i=0;i<records.length();i++){JSONObject row=records.getJSONObject(i);if(oldScope.equals(row.optString("scope"))&&origin.equals(row.optString("gateway_origin"))&&priorPin.equals(row.optString("gateway_pin")))row.put("scope",newScope).put("gateway_pin",pin);}
+        String newScope=GatewayApi.principalScope(origin,pin,accountId,principalId,authenticatedUser);
+        JSONArray records=rows(config);
+        for(String priorPin:trusted){if(priorPin.equals(pin))continue;
+            String oldPrincipalScope=GatewayApi.principalScope(origin,priorPin,accountId,principalId,authenticatedUser);
+            String oldLegacyScope=GatewayApi.scope(origin,priorPin,authenticatedUser);
+            for(int i=0;i<records.length();i++){JSONObject row=records.getJSONObject(i);
+                String rowScope=row.optString("scope");
+                if((oldPrincipalScope.equals(rowScope)||oldLegacyScope.equals(rowScope))&&origin.equals(row.optString("gateway_origin"))&&priorPin.equals(row.optString("gateway_pin")))
+                    row.put("scope",newScope).put("gateway_pin",pin);
+            }
         }
     }
 }

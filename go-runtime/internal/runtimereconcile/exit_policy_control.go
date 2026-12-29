@@ -45,7 +45,8 @@ func (reconciler *Reconciler) exitPolicyPaused(line linecatalog.Line, observatio
 		return true
 	}
 	ledger := current.Ledger
-	if !ledger.GivenUp && (!ledger.Exhausted || (!ledger.RetryAfter.IsZero() && !reconciler.now().Before(ledger.RetryAfter))) {
+	retryDue := !ledger.RetryAfter.IsZero() && !reconciler.now().Before(ledger.RetryAfter)
+	if (!ledger.GivenUp && !ledger.Exhausted) || retryDue {
 		return false
 	}
 	exits, err := config.Config.Snapshot()

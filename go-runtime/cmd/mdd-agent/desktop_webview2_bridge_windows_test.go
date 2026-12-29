@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -20,10 +21,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/jchv/go-webview2/webviewloader"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientnotify"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientproxy"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/agentsim"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/hostedmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 	"golang.org/x/sys/windows"
 )
 
@@ -2400,6 +2407,21 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	}
 	core.mu.Unlock()
 
+	waitSimReadIdle := func(readerName string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			core.mu.Lock()
+			inFlight := core.simReadInFlight[readerName]
+			core.mu.Unlock()
+			if !inFlight {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for background ReadLocalSIMIdentity idle on %q", readerName)
+	}
+
 	// Refresh sees SIM B replacing SIM A -> queues reconcileMismatchedRuntime targeting rtA.
 	ops.mu.Lock()
 	ops.cardIDOnMode = otherICCID
@@ -2412,6 +2434,7 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("delayed reconcileMismatchedRuntime did not pause as expected")
 	}
+	waitSimReadIdle("Test Reader 0")
 
 	// Now SIM C replaces SIM B and starts a brand-new runtime rtC while B's cleanup of rtA is paused.
 	rtCDone := make(chan struct{})
@@ -2436,10 +2459,11 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	ops.sessGen = "sess-c-r4"
 	ops.simIdentity = agentsim.LocalSIMIdentity{ICCID: simCICCID, IMSI: "234308888888888", SessionGeneration: "sess-c-r4"}
 	ops.mu.Unlock()
+	core.RefreshLocalStatus(context.Background())
+	waitSimReadIdle("Test Reader 0")
 	core.localVoWiFi.mu.Lock()
 	core.localVoWiFi.sessions["Test Reader 0"] = rtC
 	core.localVoWiFi.mu.Unlock()
-	core.RefreshLocalStatus(context.Background())
 
 	// Release delayed B-cleanup targeting rtA and wait for ACTUAL worker completion: MUST leave rtC untouched!
 	close(reconcileRelease)
@@ -2459,16 +2483,25 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	core.localVoWiFi.mu.Lock()
 	delete(core.localVoWiFi.sessions, "Test Reader 0")
 	core.localVoWiFi.mu.Unlock()
+	waitSimReadIdle("Test Reader 0")
 
 	// 14. Round-4 Finding #2: Delayed verifyLiveLocalReader for SIM A finishing AFTER a newer
 	// RefreshLocalStatus published SIM B MUST fail closed and MUST NOT overwrite SIM B.
 	verifyEntered := make(chan struct{}, 1)
 	verifyRelease := make(chan struct{})
 	ops.mu.Lock()
+	prevOwnGen := ops.ownGen
+	ops.ownGen = 14
 	ops.cardIDOnMode = testICCID
 	ops.sessGen = "sess-a-verify"
 	ops.simIdentity = agentsim.LocalSIMIdentity{ICCID: testICCID, IMSI: "234301234567890", SessionGeneration: "sess-a-verify"}
 	ops.readIDFn = func(req localSIMIdentityRequest) (agentsim.LocalSIMIdentity, error) {
+		if req.OwnershipGeneration != 14 {
+			ops.mu.Lock()
+			id := ops.simIdentity
+			ops.mu.Unlock()
+			return id, nil
+		}
 		select {
 		case verifyEntered <- struct{}{}:
 		default:
@@ -2502,6 +2535,10 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	if startErr := <-verifyStartErrCh; startErr == nil {
 		t.Fatal("delayed verifyLiveLocalReader for SIM A unexpectedly succeeded after SIM B published")
 	}
+	ops.mu.Lock()
+	ops.ownGen = prevOwnGen
+	ops.mu.Unlock()
+	waitSimReadIdle("Test Reader 0")
 	if gotCard := core.BuildSnapshot().LocalHardware.Readers[0].EffectiveCardID; gotCard != otherICCID {
 		t.Fatalf("delayed verifyLiveLocalReader overwrote SIM B with %q", gotCard)
 	}
@@ -3459,5 +3496,1298 @@ func TestDesktopCoreVoWiFiAutoStartApplyAndRetrySemantics(t *testing.T) {
 	}
 	if _, exists := core.localVoWiFi.SessionStateForReader(transientReader); exists {
 		t.Fatalf("delayed verification started VoWiFi runtime for unplugged reader %q", transientReader)
+	}
+}
+
+func TestDesktopAttentionLoggedOutIsolationAnsweredElsewhereAndPerRowMissed(t *testing.T) {
+	ops := &stubBridgeLocalOps{}
+	core := newTestDesktopCore(t, ops)
+	core.attentionStore = newDPAPIAttentionStore(
+		filepath.Join(t.TempDir(), "unread-attention.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+
+	deliveredCh := make(chan clientnotify.DeliverRequest, 16)
+	testNotify := newDesktopNotifyEngine(
+		filepath.Join(t.TempDir(), "notify.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+		func(_ context.Context, req clientnotify.DeliverRequest, _ clientnotify.DeliverOptions) clientnotify.DeliverResult {
+			deliveredCh <- req
+			return clientnotify.DeliverResult{OK: true, Channel: req.Channel, Code: "ok", HTTPStatus: 200}
+		},
+		nil,
+	)
+	t.Cleanup(testNotify.Close)
+	notifyCfg := defaultDesktopNotifyConfig()
+	notifyCfg.Enabled = true
+	notifyCfg.TelegramEnabled = true
+	notifyCfg.Telegram = clientnotify.TelegramConfig{BotToken: "123:TEST", ChatID: "1"}
+	if err := testNotify.SaveConfig(notifyCfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	core.notifyEngine = testNotify
+
+	// Bind an authenticated owner first, record owned Core unread SMS (BOTH 5-part core| AND legacy 3-part empty-CardID!)
+	// + Core missed calls alongside local unread SMS & missed call, then transition to logged-out/expired state.
+	ownerKey := desktopCoreOwnerKey("https://core.example:8443", "acct-1", "usr-owner", "owner", "owner")
+	ownerScope := coreNotifyScope{
+		BaseURL:        "https://core.example:8443",
+		Operator:       "owner",
+		AccountID:      "acct-1",
+		PrincipalID:    "usr-owner",
+		Role:           "owner",
+		OwnerKey:       ownerKey,
+		AuthSessionGen: 1,
+	}
+	if err := core.attentionStore.ApplyCoreAuthTransition(ownerScope); err != nil {
+		t.Fatalf("ApplyCoreAuthTransition(owner): %v", err)
+	}
+	coreThread := conversationThreadKey("core", "hosted-1", "8944001", "vowifi", "+4412345")
+	coreLegacyThread := conversationThreadKey("core", "hosted-legacy", "", "vowifi", "+44555666")
+	localThread := conversationThreadKey("local", localVoWiFiLineID("Reader 1"), "8944002", "vowifi", "+4499999")
+	if _, err := core.attentionStore.RecordIncomingSMSForSession("core", ownerScope, "core-sms-1", coreThread); err != nil {
+		t.Fatalf("RecordIncomingSMSForSession(core): %v", err)
+	}
+	if _, err := core.attentionStore.RecordIncomingSMSForSession("core", ownerScope, "core-sms-legacy", coreLegacyThread); err != nil {
+		t.Fatalf("RecordIncomingSMSForSession(core legacy): %v", err)
+	}
+	if _, err := core.attentionStore.RecordIncomingSMS("local", "local-sms-1", localThread); err != nil {
+		t.Fatalf("RecordIncomingSMS(local): %v", err)
+	}
+	if _, err := core.attentionStore.RecordMissedCallForSession("core", ownerScope, "plcall-answered-elsewhere", time.Now().UTC().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordMissedCallForSession(answered): %v", err)
+	}
+	if _, err := core.attentionStore.RecordMissedCallForSession("core", ownerScope, "plcall-true-missed", time.Now().UTC().Add(-45*time.Second)); err != nil {
+		t.Fatalf("RecordMissedCallForSession(missed): %v", err)
+	}
+	if _, err := core.attentionStore.RecordMissedCall("local", "local-missed-1"); err != nil {
+		t.Fatalf("RecordMissedCall(local): %v", err)
+	}
+	// Expire Core session so UI is unauthenticated while owned Core records remain persisted on disk.
+	if err := core.attentionStore.ApplyCoreAuthTransition(coreNotifyScope{AuthSessionGen: 2}); err != nil {
+		t.Fatalf("ApplyCoreAuthTransition(expired): %v", err)
+	}
+
+	// 1. Logged out of Core: MUST NOT expose phantom Core unread/missed counts (including legacy 3-part empty-CardID Core thread).
+	snapOut := core.BuildSnapshot()
+	if snapOut.Core.Authenticated {
+		t.Fatalf("expected unauthenticated test desktop core")
+	}
+	if snapOut.Attention.UnreadSMS != 1 || snapOut.Attention.UnreadMissed != 1 {
+		t.Fatalf("logged-out snapshot leaked Core attention: sms=%d missed=%d, want (1, 1)",
+			snapOut.Attention.UnreadSMS, snapOut.Attention.UnreadMissed)
+	}
+	if _, leaked := snapOut.Attention.PerThread[coreLegacyThread]; leaked {
+		t.Fatalf("logged-out snapshot leaked legacy empty-CardID Core thread %q: %v", coreLegacyThread, snapOut.Attention.PerThread)
+	}
+
+	// 2. Strict Bridge validation while logged out (M3/M4):
+	// Rejects type errors, unknown fields (callId/threadKey), JSON null, null/whitespace IDs without wiping attention!
+	bridge, client, hostCookie, csrf := launchTestBridgeSession(t, core)
+	postBridgeRaw := func(path, rawBody string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, bridge.origin+"/api/desktop"+path, strings.NewReader(rawBody))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", bridge.origin)
+		req.Header.Set(desktopCSRFHeader, csrf)
+		req.AddCookie(hostCookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		return resp
+	}
+
+	for _, bad := range []struct {
+		path string
+		body string
+	}{
+		{"/calls/clear-missed", `{"source":"core","call_id":123}`},
+		{"/calls/clear-missed", `{"callId":"local-missed-1"}`},
+		{"/calls/clear-missed", `{"source":"core","CALL_ID":"local-missed-1"}`},
+		{"/calls/clear-missed", `{"source":"core","call_id":null}`},
+		{"/calls/clear-missed", `{"source":"local","call_id":"   "}`},
+		{"/calls/clear-missed", `{"source":null}`},
+		{"/calls/clear-missed", `null`},
+		{"/calls/clear-missed", ``},
+		{"/calls/clear-missed", `{"call_id":"local-missed-1"}`},
+		{"/messages/clear-unread", `{"threadKey":"` + localThread + `"}`},
+		{"/messages/clear-unread", `{"THREAD_KEY":"` + localThread + `"}`},
+		{"/messages/clear-unread", `{"thread_key":null}`},
+		{"/messages/clear-unread", `{"thread_key":"   "}`},
+		{"/messages/clear-unread", `null`},
+		{"/messages/clear-unread", ``},
+	} {
+		resp := postBridgeRaw(bad.path, bad.body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST %s %s status = %d, want 400", bad.path, bad.body, resp.StatusCode)
+		}
+	}
+	if smsLocal, missedLocal, _ := core.attentionStore.CountsForAuth(false); smsLocal != 1 || missedLocal != 1 {
+		t.Fatalf("rejected malformed clear requests mutated local attention: sms=%d missed=%d, want (1, 1)", smsLocal, missedLocal)
+	}
+
+	respCoreOut := postBridgeRaw("/calls/clear-missed", `{"source":"core","call_id":"plcall-true-missed"}`)
+	_ = respCoreOut.Body.Close()
+	if respCoreOut.StatusCode != http.StatusConflict {
+		t.Fatalf("logged-out Core /calls/clear-missed status = %d, want 409", respCoreOut.StatusCode)
+	}
+	respCoreThreadOut := postBridgeRaw("/messages/clear-unread", `{"thread_key":"`+coreLegacyThread+`"}`)
+	_ = respCoreThreadOut.Body.Close()
+	if respCoreThreadOut.StatusCode != http.StatusConflict {
+		t.Fatalf("logged-out legacy Core /messages/clear-unread status = %d, want 409", respCoreThreadOut.StatusCode)
+	}
+
+	respBulkLocalMissed := postBridgeRaw("/calls/clear-missed", `{}`)
+	_ = respBulkLocalMissed.Body.Close()
+	if respBulkLocalMissed.StatusCode != http.StatusOK {
+		t.Fatalf("logged-out bulk /calls/clear-missed status = %d, want 200", respBulkLocalMissed.StatusCode)
+	}
+	respBulkLocalSMS := postBridgeRaw("/messages/clear-unread", `{}`)
+	_ = respBulkLocalSMS.Body.Close()
+	if respBulkLocalSMS.StatusCode != http.StatusOK {
+		t.Fatalf("logged-out bulk /messages/clear-unread status = %d, want 200", respBulkLocalSMS.StatusCode)
+	}
+
+	// 3. Re-authenticate the same owner with remote notification consent ENABLED (M5):
+	// Verify hidden Core records survived logged-out local clear, AND test independent live suppression
+	// with consent active + positive control delivery barrier!
+	now := time.Now().UTC()
+	ansAt := now.Add(-1 * time.Minute)
+	endAt := now.Add(-30 * time.Second)
+	ownerScope3 := ownerScope
+	ownerScope3.AuthSessionGen = 3
+	if err := core.attentionStore.ApplyCoreAuthTransition(ownerScope3); err != nil {
+		t.Fatalf("ApplyCoreAuthTransition(reauth): %v", err)
+	}
+	testNotify.SyncCoreScope(ownerScope3)
+	if !testNotify.SetForwardRemoteEvents(ownerScope3, true) {
+		t.Fatal("expected SetForwardRemoteEvents(ownerScope3, true) to succeed")
+	}
+
+	core.comms.mu.Lock()
+	core.comms.authenticated = true
+	core.comms.baseURL = "https://core.example:8443"
+	core.comms.accountID = "acct-1"
+	core.comms.username = "owner"
+	core.comms.principalID = "usr-owner"
+	core.comms.role = "owner"
+	core.comms.authSessionGen = 3
+	core.comms.convsHydratedBefore = now.Add(10 * time.Second)
+	core.comms.callsHydratedBefore = now.Add(10 * time.Second)
+	core.comms.callsPageTruncated = false
+	core.comms.lastRefreshAt = now.Add(10 * time.Second)
+	core.comms.lastRefreshErr = ""
+	core.comms.messages = []providermessages.Record{
+		{
+			Event: providermessages.Event{
+				EventID:    "core-sms-1",
+				LineID:     "hosted-1",
+				Kind:       providermessages.KindReceived,
+				Sender:     "+4412345",
+				Body:       "hello",
+				ObservedAt: now.Add(-20 * time.Second),
+			},
+			CardID:     "8944001",
+			Transport:  "vowifi",
+			ReceivedAt: now.Add(-20 * time.Second),
+		},
+		{
+			Event: providermessages.Event{
+				EventID:    "core-sms-legacy",
+				LineID:     "hosted-legacy",
+				Kind:       providermessages.KindReceived,
+				Sender:     "+44555666",
+				Body:       "legacy empty card id",
+				ObservedAt: now.Add(-15 * time.Second),
+			},
+			CardID:     "",
+			Transport:  "vowifi",
+			ReceivedAt: now.Add(-15 * time.Second),
+		},
+	}
+	core.comms.calls = []callhistory.Record{
+		{
+			ID:         "rec-answered",
+			CallID:     "plcall-answered-elsewhere",
+			LineID:     "hosted-1",
+			Direction:  "in",
+			Peer:       "+4412345",
+			Transport:  "vowifi",
+			Status:     "ended",
+			StartedAt:  now.Add(-2 * time.Minute),
+			AnsweredAt: &ansAt,
+			EndedAt:    &endAt,
+		},
+		{
+			ID:        "rec-missed",
+			CallID:    "plcall-true-missed",
+			LineID:    "hosted-1",
+			Direction: "in",
+			Peer:      "+4467890",
+			Transport: "vowifi",
+			Status:    "missed",
+			StartedAt: now.Add(-45 * time.Second),
+			EndedAt:   &endAt,
+		},
+	}
+	core.comms.mu.Unlock()
+
+	// Hidden Core SMS (both 5-part & legacy 3-part) and Core missed calls must have survived logged-out local clear.
+	if smsAll, missedAll, _ := core.attentionStore.Counts(); smsAll != 2 || missedAll != 2 {
+		t.Fatalf("logged-out local clear damaged hidden Core items: all=(sms=%d missed=%d), want (2, 2)", smsAll, missedAll)
+	}
+
+	// 3a. ringing_in -> ringing_in + AnsweredElsewhere=true (state remains ringing_in!) while authenticated + consent active.
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now,
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID: "inc-elsewhere-flag",
+			CallID:          "plcall-elsewhere-flag",
+			LineID:          "hosted-1",
+			Caller:          "+447700111222",
+			State:           "ringing_in",
+		}},
+	})
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(1 * time.Second),
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID:   "inc-elsewhere-flag",
+			CallID:            "plcall-elsewhere-flag",
+			LineID:            "hosted-1",
+			Caller:            "+447700111222",
+			State:             "ringing_in",
+			AnsweredElsewhere: true,
+		}},
+	})
+	if _, missedNow, _ := core.attentionStore.Counts(); missedNow != 2 {
+		t.Fatalf("ringing_in + AnsweredElsewhere=true immediately recorded false missed call: count=%d, want 2", missedNow)
+	}
+
+	// 3b. ringing_in -> active (AnsweredElsewhere=false)
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(2 * time.Second),
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID: "inc-active-only",
+			CallID:          "plcall-active-only",
+			LineID:          "hosted-1",
+			Caller:          "+447700111333",
+			State:           "ringing_in",
+		}},
+	})
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(3 * time.Second),
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID:   "inc-active-only",
+			CallID:            "plcall-active-only",
+			LineID:            "hosted-1",
+			Caller:            "+447700111333",
+			State:             "active",
+			AnsweredElsewhere: false,
+		}},
+	})
+	if _, missedNow, _ := core.attentionStore.Counts(); missedNow != 2 {
+		t.Fatalf("ringing_in -> active immediately recorded false missed call: count=%d, want 2", missedNow)
+	}
+
+	// 3c. Cellular ringing_in -> held (M1)
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(4 * time.Second),
+		CellularCalls: []cellularmedia.IncomingCallView{{
+			CellularCallSource: callhistory.CellularCallSource{
+				IncomingEventID: "cell-held-1",
+				LineID:          "cell-1",
+				Number:          "+8613800001111",
+				State:           "ringing_in",
+			},
+		}},
+	})
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(5 * time.Second),
+		CellularCalls: []cellularmedia.IncomingCallView{{
+			CellularCallSource: callhistory.CellularCallSource{
+				IncomingEventID: "cell-held-1",
+				LineID:          "cell-1",
+				Number:          "+8613800001111",
+				State:           "held",
+			},
+		}},
+	})
+	if _, missedNow, _ := core.attentionStore.Counts(); missedNow != 2 {
+		t.Fatalf("cellular ringing_in -> held immediately recorded false missed call: count=%d, want 2", missedNow)
+	}
+
+	// 3d. Positive control on the exact same notification engine (M5):
+	// A confirmed missed call MUST deliver over deliveredCh, AND the first delivered item MUST be this control (proving 3a-3c queued 0 notifications!).
+	core.comms.mu.Lock()
+	core.comms.calls = append(core.comms.calls, callhistory.Record{
+		ID:        "rec-positive-ctrl",
+		CallID:    "plcall-positive-ctrl",
+		LineID:    "hosted-1",
+		Direction: "in",
+		Peer:      "+447700999888",
+		Transport: "vowifi",
+		Status:    "missed",
+		StartedAt: now.Add(-10 * time.Second),
+		EndedAt:   &endAt,
+	})
+	core.comms.mu.Unlock()
+	core.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(6 * time.Second),
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID: "inc-positive-ctrl",
+			CallID:          "plcall-positive-ctrl",
+			LineID:          "hosted-1",
+			Caller:          "+447700999888",
+			State:           "ringing_in",
+		}},
+	})
+	core.comms.applyBrowserSnapshot(browserSnapshot{At: now.Add(7 * time.Second)})
+	select {
+	case req := <-deliveredCh:
+		if !strings.Contains(req.Title, "+447700999888") {
+			t.Fatalf("unexpected notification delivered ahead of positive control (suppression leaked): %+v", req)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("positive control missed-call notification was not delivered")
+	}
+
+	// 4. Verify sameCalls detects AnsweredAt-only AND StartedAt updates (B1/M1).
+	beforeAns := []callhistory.Record{{ID: "r1", CallID: "c1", Status: "ended", StartedAt: now.Add(-2 * time.Minute), EndedAt: &endAt}}
+	afterAns := []callhistory.Record{{ID: "r1", CallID: "c1", Status: "ended", StartedAt: now.Add(-2 * time.Minute), AnsweredAt: &ansAt, EndedAt: &endAt}}
+	if sameCalls(beforeAns, afterAns) {
+		t.Fatal("sameCalls must return false when AnsweredAt changes on the same record")
+	}
+	afterStart := []callhistory.Record{{ID: "r1", CallID: "c1", Status: "ended", StartedAt: now.Add(-3 * time.Minute), EndedAt: &endAt}}
+	if sameCalls(beforeAns, afterStart) {
+		t.Fatal("sameCalls must return false when StartedAt changes on the same record")
+	}
+
+	// 5. Hydrated snapshot prunes plcall-answered-elsewhere, retains plcall-true-missed & plcall-positive-ctrl with UnreadMissed=true.
+	snapIn := core.BuildSnapshot()
+	if snapIn.Attention.UnreadSMS != 2 || snapIn.Attention.UnreadMissed != 2 {
+		t.Fatalf("authenticated hydrated attention = (sms=%d missed=%d), want (2, 2)",
+			snapIn.Attention.UnreadSMS, snapIn.Attention.UnreadMissed)
+	}
+	foundMissedFlag := false
+	for _, c := range snapIn.Calls {
+		if c.CallID == "plcall-true-missed" && c.UnreadMissed {
+			foundMissedFlag = true
+		}
+		if c.CallID == "plcall-answered-elsewhere" && c.UnreadMissed {
+			t.Fatalf("answered call must NOT carry UnreadMissed=true: %+v", c)
+		}
+	}
+	if !foundMissedFlag {
+		t.Fatalf("expected plcall-true-missed call row to carry UnreadMissed=true, calls=%+v", snapIn.Calls)
+	}
+
+	// 6. Single-row /calls/clear-missed via bridge clears plcall-true-missed cleanly.
+	respSingle := postBridgeRaw("/calls/clear-missed", `{"source":"core","call_id":"plcall-true-missed"}`)
+	_ = respSingle.Body.Close()
+	if respSingle.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated single-row /calls/clear-missed status = %d, want 200", respSingle.StatusCode)
+	}
+	snapAfterClear := core.BuildSnapshot()
+	if snapAfterClear.Attention.UnreadMissed != 1 {
+		t.Fatalf("after single-row /calls/clear-missed: UnreadMissed=%d, want 1", snapAfterClear.Attention.UnreadMissed)
+	}
+}
+
+func TestDesktopAttentionAccountRestartStaleLogoutAndPendingMissedReconcile(t *testing.T) {
+	var callsMu sync.Mutex
+	var mockCalls []callhistory.Record
+	var callsDelay time.Duration
+	var smsDelMu sync.Mutex
+	var smsDelPayloads []map[string]any
+	var hookMu sync.Mutex
+	var fetchCallsEntered chan struct{}
+	var releaseFetchCalls chan struct{}
+	var fetchCallsOnce sync.Once
+	var devicesBlockedEntered chan struct{}
+	var releaseDevicesBlocked chan struct{}
+	var devicesBlockedOnce sync.Once
+	var callsGetCount atomic.Int32
+
+	logoutEntered := make(chan struct{})
+	releaseLogout := make(chan struct{})
+	var releaseLogoutOnce sync.Once
+	closeReleaseLogout := func() {
+		releaseLogoutOnce.Do(func() { close(releaseLogout) })
+	}
+	t.Cleanup(closeReleaseLogout)
+
+	wsStop := make(chan struct{})
+	var wsStopOnce sync.Once
+	t.Cleanup(func() { wsStopOnce.Do(func() { close(wsStop) }) })
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			var body struct {
+				Username string `json:"username"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":            true,
+				"authenticated": true,
+				"username":      body.Username,
+				"account_id":    "acct-" + body.Username,
+				"principal_id":  "usr-" + body.Username,
+				"role":          "owner",
+				"token":         "tok-" + body.Username,
+				"csrf":          "csrf-" + body.Username,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout":
+			select {
+			case <-logoutEntered:
+			default:
+				close(logoutEntered)
+			}
+			select {
+			case <-releaseLogout:
+			case <-r.Context().Done():
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/v1/browser/ws":
+			sock, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+			if err != nil {
+				return
+			}
+			defer sock.CloseNow()
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				for {
+					if _, _, err := sock.Read(r.Context()); err != nil {
+						return
+					}
+				}
+			}()
+			select {
+			case <-readDone:
+			case <-wsStop:
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/messages":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			smsDelMu.Lock()
+			smsDelPayloads = append(smsDelPayloads, body)
+			smsDelMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": 1})
+		case r.URL.Path == "/v1/messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+		case r.URL.Path == "/v1/messages/conversations":
+			_ = json.NewEncoder(w).Encode(map[string]any{"conversations": []any{}})
+		case r.URL.Path == "/v1/devices":
+			hookMu.Lock()
+			devEntered := devicesBlockedEntered
+			devRelease := releaseDevicesBlocked
+			hookMu.Unlock()
+			if devEntered != nil {
+				devicesBlockedOnce.Do(func() { close(devEntered) })
+				select {
+				case <-devRelease:
+				case <-r.Context().Done():
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []any{}})
+		case r.URL.Path == "/v1/calls":
+			callsGetCount.Add(1)
+			hookMu.Lock()
+			fcEntered := fetchCallsEntered
+			fcRelease := releaseFetchCalls
+			hookMu.Unlock()
+			if r.URL.Query().Get("limit") == "200" && fcEntered != nil {
+				fetchCallsOnce.Do(func() { close(fcEntered) })
+				select {
+				case <-fcRelease:
+				case <-r.Context().Done():
+				}
+			}
+			callsMu.Lock()
+			d := callsDelay
+			cp := append([]callhistory.Record(nil), mockCalls...)
+			callsMu.Unlock()
+			if d > 0 {
+				select {
+				case <-time.After(d):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"calls": cp})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+	pin := serverCertPin(srv)
+
+	// 0. Legacy v1 ownerless DPAPI upgrade test (H3):
+	// Write previous schema JSON WITHOUT CoreOwnerKey or UnreadSMSSources containing core| + legacy 3-part Core + local entries.
+	// When Alice logs in first, unowned legacy Core entries MUST be purged/excluded while local items survive!
+	legacyUpgradePath := filepath.Join(t.TempDir(), "legacy-upgrade.dpapi")
+	legacyJSON := `{"schema_version":1,"unread_sms":{"leg-core-1":"core|h1|c1|vowifi|+441","leg-core-3part":"h2|vowifi|+442","leg-local-1":"local|local:R1|cL|vowifi|+449"},"unread_missed":{"missed:core:leg-call-1":{},"missed:local:leg-local-call-1":{}}}`
+	legacyCipher, err := protectUserDPAPI([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("protectUserDPAPI(legacy): %v", err)
+	}
+	if err := os.WriteFile(legacyUpgradePath, []byte(base64.StdEncoding.EncodeToString(legacyCipher)), 0o600); err != nil {
+		t.Fatalf("write legacy attention: %v", err)
+	}
+	ops := &stubBridgeLocalOps{}
+	coreLegacy := newTestDesktopCore(t, ops)
+	coreLegacy.attentionStore = newDPAPIAttentionStore(legacyUpgradePath, protectUserDPAPI, unprotectUserDPAPI)
+	coreLegacy.comms.dpapi = &dpapiSessionStore{path: filepath.Join(t.TempDir(), "sess-leg.dpapi"), protect: protectUserDPAPI, unprotect: unprotectUserDPAPI}
+	if err := coreLegacy.comms.ConfigureOperatorEndpoint(srv.URL, "pin", pin, true); err != nil {
+		t.Fatalf("ConfigureOperatorEndpoint(legacy): %v", err)
+	}
+	if err := coreLegacy.comms.Login(t.Context(), "alice", "pw", false); err != nil {
+		t.Fatalf("Login(alice on legacy): %v", err)
+	}
+	snapLegacy := coreLegacy.BuildSnapshot()
+	if snapLegacy.Attention.UnreadSMS != 1 || snapLegacy.Attention.UnreadMissed != 1 {
+		t.Fatalf("ownerless legacy Core records leaked on first login: sms=%d missed=%d, want only local (1, 1)",
+			snapLegacy.Attention.UnreadSMS, snapLegacy.Attention.UnreadMissed)
+	}
+	coreLegacy.Close()
+
+	// 1. Disappearing ringing call reconciliation (H1, H2, M5):
+	attPath := filepath.Join(t.TempDir(), "unread-attention.dpapi")
+	core1 := newTestDesktopCore(t, ops)
+	core1.attentionStore = newDPAPIAttentionStore(attPath, protectUserDPAPI, unprotectUserDPAPI)
+	core1.comms.dpapi = &dpapiSessionStore{path: filepath.Join(t.TempDir(), "sess1.dpapi"), protect: protectUserDPAPI, unprotect: unprotectUserDPAPI}
+
+	deliveredCh := make(chan clientnotify.DeliverRequest, 16)
+	notify1 := newDesktopNotifyEngine(
+		filepath.Join(t.TempDir(), "notify1.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+		func(_ context.Context, req clientnotify.DeliverRequest, _ clientnotify.DeliverOptions) clientnotify.DeliverResult {
+			deliveredCh <- req
+			return clientnotify.DeliverResult{OK: true, Channel: req.Channel, Code: "ok", HTTPStatus: 200}
+		},
+		nil,
+	)
+	t.Cleanup(notify1.Close)
+	nCfg := defaultDesktopNotifyConfig()
+	nCfg.Enabled = true
+	nCfg.TelegramEnabled = true
+	nCfg.Telegram = clientnotify.TelegramConfig{BotToken: "123:TEST", ChatID: "1"}
+	if err := notify1.SaveConfig(nCfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	core1.notifyEngine = notify1
+
+	if err := core1.comms.ConfigureOperatorEndpoint(srv.URL, "pin", pin, true); err != nil {
+		t.Fatalf("ConfigureOperatorEndpoint: %v", err)
+	}
+	if err := core1.comms.Login(t.Context(), "alice", "pw", false); err != nil {
+		t.Fatalf("Login(alice): %v", err)
+	}
+	aliceScope := core1.comms.CoreScope()
+	notify1.SyncCoreScope(aliceScope)
+	if !notify1.SetForwardRemoteEvents(aliceScope, true) {
+		t.Fatal("SetForwardRemoteEvents(alice) failed")
+	}
+
+	now := time.Now().UTC()
+	ansAt := now.Add(-2 * time.Second)
+	endAt := now.Add(-1 * time.Second)
+
+	// 1a. Cached "ringing" history record -> WS ringing disappears -> delayed /v1/calls returns AnsweredAt != nil -> ZERO badge & ZERO notification (H1/H2)!
+	core1.comms.mu.Lock()
+	core1.comms.calls = []callhistory.Record{{
+		ID:        "rec-cached-ring",
+		CallID:    "plcall-cached-ring",
+		LineID:    "hosted-1",
+		Direction: "in",
+		Peer:      "+447700111999",
+		Transport: "vowifi",
+		Status:    "ringing",
+		StartedAt: now.Add(-5 * time.Second),
+	}}
+	core1.comms.mu.Unlock()
+	callsMu.Lock()
+	callsDelay = 120 * time.Millisecond
+	mockCalls = []callhistory.Record{{
+		ID:         "rec-cached-ring",
+		CallID:     "plcall-cached-ring",
+		LineID:     "hosted-1",
+		Direction:  "in",
+		Peer:       "+447700111999",
+		Transport:  "vowifi",
+		Status:     "ended",
+		StartedAt:  now.Add(-5 * time.Second),
+		AnsweredAt: &ansAt,
+		EndedAt:    &endAt,
+	}}
+	callsMu.Unlock()
+
+	core1.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now,
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID: "inc-cached-ring",
+			CallID:          "plcall-cached-ring",
+			LineID:          "hosted-1",
+			Caller:          "+447700111999",
+			State:           "ringing_in",
+		}},
+	})
+	core1.comms.applyBrowserSnapshot(browserSnapshot{At: now.Add(1 * time.Second)})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		outcome, _ := core1.comms.ClassifyCoreCallOutcome("plcall-cached-ring", "")
+		if outcome == "answered" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, missedNow, _ := core1.attentionStore.Counts(); missedNow != 0 {
+		t.Fatalf("cached ringing -> answered produced false missed badge: %d", missedNow)
+	}
+
+	// 1b. Remote "rejected" call AND empty /v1/calls response (member restricted history) -> ZERO missed badge & ZERO notification (H1/H2)!
+	callsMu.Lock()
+	callsDelay = 0
+	mockCalls = []callhistory.Record{{
+		ID:        "rec-rejected",
+		CallID:    "plcall-rejected",
+		LineID:    "hosted-1",
+		Direction: "in",
+		Peer:      "+447700111777",
+		Transport: "vowifi",
+		Status:    "rejected",
+		StartedAt: now.Add(-4 * time.Second),
+		EndedAt:   &endAt,
+	}}
+	callsMu.Unlock()
+	core1.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(2 * time.Second),
+		HostedCalls: []hostedmedia.IncomingCallView{
+			{IncomingEventID: "inc-rejected", CallID: "plcall-rejected", LineID: "hosted-1", Caller: "+447700111777", State: "ringing_in"},
+			{IncomingEventID: "inc-empty-hist", CallID: "plcall-empty-hist", LineID: "hosted-1", Caller: "+447700111666", State: "ringing_in"},
+		},
+	})
+	core1.comms.applyBrowserSnapshot(browserSnapshot{At: now.Add(3 * time.Second)})
+	if err := core1.comms.RefreshNow(t.Context()); err != nil {
+		t.Fatalf("RefreshNow(rejected/empty): %v", err)
+	}
+	if _, missedNow, _ := core1.attentionStore.Counts(); missedNow != 0 {
+		t.Fatalf("rejected or empty-history disappearing call produced false missed badge: %d", missedNow)
+	}
+
+	// 1c. Positive control: confirmed status="missed" call -> 1 missed badge AND 1 notification delivered on channel barrier!
+	callsMu.Lock()
+	mockCalls = append(mockCalls, callhistory.Record{
+		ID:        "rec-disappear-missed",
+		CallID:    "plcall-disappear-missed",
+		LineID:    "hosted-1",
+		Direction: "in",
+		Peer:      "+447700222888",
+		Transport: "vowifi",
+		Status:    "missed",
+		StartedAt: now.Add(-3 * time.Second),
+		EndedAt:   &endAt,
+	})
+	callsMu.Unlock()
+	core1.comms.applyBrowserSnapshot(browserSnapshot{
+		At: now.Add(4 * time.Second),
+		HostedCalls: []hostedmedia.IncomingCallView{{
+			IncomingEventID: "inc-disappear-missed",
+			CallID:          "plcall-disappear-missed",
+			LineID:          "hosted-1",
+			Caller:          "+447700222888",
+			State:           "ringing_in",
+		}},
+	})
+	core1.comms.applyBrowserSnapshot(browserSnapshot{At: now.Add(5 * time.Second)})
+	select {
+	case req := <-deliveredCh:
+		if !strings.Contains(req.Title, "+447700222888") {
+			t.Fatalf("false missed notification delivered ahead of confirmed missed call: %+v", req)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("confirmed missed call did not deliver notification")
+	}
+	if _, missedNow, _ := core1.attentionStore.Counts(); missedNow != 1 {
+		t.Fatalf("confirmed missed call badge = %d, want 1", missedNow)
+	}
+
+	// 2. Manual FetchCoreCalls older than a newer RefreshNow MUST NOT overwrite newer AnsweredAt history (M2).
+	fcEntered := make(chan struct{})
+	fcRelease := make(chan struct{})
+	var releaseFetchOnce sync.Once
+	t.Cleanup(func() { releaseFetchOnce.Do(func() { close(fcRelease) }) })
+	hookMu.Lock()
+	fetchCallsEntered = fcEntered
+	releaseFetchCalls = fcRelease
+	hookMu.Unlock()
+
+	callsMu.Lock()
+	mockCalls = []callhistory.Record{{ID: "rec-race", CallID: "plcall-race", LineID: "hosted-1", Direction: "in", Status: "ringing", StartedAt: now.Add(-10 * time.Second)}}
+	callsMu.Unlock()
+	fetchErrCh := make(chan error, 1)
+	go func() {
+		_, err := core1.comms.FetchCoreCalls(t.Context(), 200)
+		fetchErrCh <- err
+	}()
+	select {
+	case <-fcEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("FetchCoreCalls did not enter /v1/calls")
+	}
+	// While FetchCoreCalls(reqSeq=N) is stalled, a newer RefreshNow(reqSeq=N+1) receives AnsweredAt != nil!
+	callsMu.Lock()
+	mockCalls = []callhistory.Record{{ID: "rec-race", CallID: "plcall-race", LineID: "hosted-1", Direction: "in", Status: "ended", StartedAt: now.Add(-10 * time.Second), AnsweredAt: &ansAt, EndedAt: &endAt}}
+	callsMu.Unlock()
+	if err := core1.comms.RefreshNow(t.Context()); err != nil {
+		t.Fatalf("newer RefreshNow failed: %v", err)
+	}
+	releaseFetchOnce.Do(func() { close(fcRelease) })
+	if err := <-fetchErrCh; err != nil {
+		t.Fatalf("FetchCoreCalls failed: %v", err)
+	}
+	hookMu.Lock()
+	fetchCallsEntered = nil
+	releaseFetchCalls = nil
+	hookMu.Unlock()
+	if outcome, _ := core1.comms.ClassifyCoreCallOutcome("plcall-race", ""); outcome != "answered" {
+		t.Fatalf("older FetchCoreCalls overwrote newer answered history: outcome=%q", outcome)
+	}
+
+	// 2b. A RequestDeltaRefresh() triggered while RefreshNow holds deltaRefreshSem MUST NOT be lost when RefreshNow releases the semaphore!
+	devEntered := make(chan struct{})
+	devRelease := make(chan struct{})
+	var releaseDevicesOnce sync.Once
+	t.Cleanup(func() { releaseDevicesOnce.Do(func() { close(devRelease) }) })
+	hookMu.Lock()
+	devicesBlockedEntered = devEntered
+	releaseDevicesBlocked = devRelease
+	hookMu.Unlock()
+	refreshNowErrCh := make(chan error, 1)
+	go func() {
+		refreshNowErrCh <- core1.comms.RefreshNow(t.Context())
+	}()
+	select {
+	case <-devEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("RefreshNow did not reach blocked /v1/devices handler")
+	}
+	countBeforePending := callsGetCount.Load()
+	core1.comms.RequestDeltaRefresh()
+	releaseDevicesOnce.Do(func() { close(devRelease) })
+	if err := <-refreshNowErrCh; err != nil {
+		t.Fatalf("blocked RefreshNow failed: %v", err)
+	}
+	hookMu.Lock()
+	devicesBlockedEntered = nil
+	releaseDevicesBlocked = nil
+	hookMu.Unlock()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if callsGetCount.Load() > countBeforePending {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if callsGetCount.Load() <= countBeforePending {
+		t.Fatalf("RequestDeltaRefresh requested while RefreshNow held semaphore was dropped: callsGetCount=%d before=%d",
+			callsGetCount.Load(), countBeforePending)
+	}
+
+	// 3. Three-mode Core SMS deletion contract (H5):
+	// Seed 2 unread messages from peer A (+44111) and 1 unread message from peer B (+44222).
+	threadA := conversationThreadKey("core", "hosted-1", "c1", "vowifi", "+44111")
+	threadB := conversationThreadKey("core", "hosted-1", "c1", "vowifi", "+44222")
+	core1.comms.mu.Lock()
+	core1.comms.messages = []providermessages.Record{
+		{Event: providermessages.Event{EventID: "ev-a1", LineID: "hosted-1", Kind: providermessages.KindReceived, Sender: "+44111", Body: "msg 1", ObservedAt: now}, CardID: "c1", Transport: "vowifi"},
+		{Event: providermessages.Event{EventID: "ev-a2", LineID: "hosted-1", Kind: providermessages.KindReceived, Sender: "+44111", Body: "msg 2", ObservedAt: now}, CardID: "c1", Transport: "vowifi"},
+		{Event: providermessages.Event{EventID: "ev-b1", LineID: "hosted-1", Kind: providermessages.KindReceived, Sender: "+44222", Body: "other peer", ObservedAt: now}, CardID: "c1", Transport: "vowifi"},
+	}
+	core1.comms.mu.Unlock()
+	for _, item := range []struct{ id, tk string }{{"ev-a1", threadA}, {"ev-a2", threadA}, {"ev-b1", threadB}} {
+		if _, err := core1.attentionStore.RecordIncomingSMSForSession("core", aliceScope, item.id, item.tk); err != nil {
+			t.Fatalf("RecordIncomingSMSForSession(%s): %v", item.id, err)
+		}
+	}
+	// Ambiguous combinations MUST fail client-side before sending HTTP.
+	if _, err := core1.comms.DeleteCoreMessages(t.Context(), "hosted-1", "vowifi", "+44111", []string{"ev-a1"}, false); err == nil {
+		t.Fatal("expected DeleteCoreMessages(peer + event_ids) to be rejected")
+	}
+	if _, err := core1.comms.DeleteCoreMessages(t.Context(), "hosted-1", "vowifi", "+44111", nil, true); err == nil {
+		t.Fatal("expected DeleteCoreMessages(peer + all=true) to be rejected")
+	}
+	// Mode 1: single-message delete (peer="") retains sibling ev-a2 and ev-b1!
+	if _, err := core1.comms.DeleteCoreMessages(t.Context(), "hosted-1", "vowifi", "", []string{"ev-a1"}, false); err != nil {
+		t.Fatalf("Mode 1 single-message delete failed: %v", err)
+	}
+	_, _ = core1.attentionStore.PruneCoreSMSByDeleteForOwner(aliceScope.OwnerKey, []string{"ev-a1"}, "hosted-1", "vowifi", "", false)
+	if smsNow, _, _ := core1.attentionStore.Counts(); smsNow != 2 {
+		t.Fatalf("Mode 1 delete left unread=%d, want 2 (ev-a2 + ev-b1)", smsNow)
+	}
+	if gotMsgs := len(core1.comms.Snapshot().Messages); gotMsgs != 2 {
+		t.Fatalf("Mode 1 delete left cached messages=%d, want 2", gotMsgs)
+	}
+	// Mode 2: conversation delete (peer="+44111", all=false) removes ev-a2 while retaining peer B (ev-b1)!
+	if _, err := core1.comms.DeleteCoreMessages(t.Context(), "hosted-1", "vowifi", "+44111", nil, false); err != nil {
+		t.Fatalf("Mode 2 conversation delete failed: %v", err)
+	}
+	_, _ = core1.attentionStore.PruneCoreSMSByDeleteForOwner(aliceScope.OwnerKey, nil, "hosted-1", "vowifi", "+44111", false)
+	if smsNow, _, _ := core1.attentionStore.Counts(); smsNow != 1 {
+		t.Fatalf("Mode 2 conversation delete left unread=%d, want 1 (ev-b1 only)", smsNow)
+	}
+	smsDelMu.Lock()
+	if len(smsDelPayloads) != 2 {
+		t.Fatalf("expected 2 wire DELETE /v1/messages payloads (rejected invalid cases must not hit HTTP), got %d: %+v", len(smsDelPayloads), smsDelPayloads)
+	}
+	if _, hasPeer := smsDelPayloads[0]["peer"]; hasPeer {
+		t.Fatalf("Mode 1 single-message wire payload must NOT include peer: %+v", smsDelPayloads[0])
+	}
+	if smsDelPayloads[1]["peer"] != "+44111" {
+		t.Fatalf("Mode 2 conversation wire payload missing peer=+44111: %+v", smsDelPayloads[1])
+	}
+	if _, hasAll := smsDelPayloads[1]["all"]; hasAll {
+		t.Fatalf("Mode 2 conversation wire payload must NOT set all=true: %+v", smsDelPayloads[1])
+	}
+	smsDelMu.Unlock()
+	// Record shared dedup IDs under Alice before restart to test M3 cross-owner dedup isolation!
+	if _, err := core1.attentionStore.RecordIncomingSMSForSession("core", aliceScope, "dup-id-across-owners", threadB); err != nil {
+		t.Fatalf("RecordIncomingSMSForSession(dup): %v", err)
+	}
+	if _, err := core1.attentionStore.RecordMissedCallForSession("core", aliceScope, "dup-call-across-owners", now); err != nil {
+		t.Fatalf("RecordMissedCallForSession(dup call): %v", err)
+	}
+	core1.Close()
+
+	// 4. Restart + Account Switch (H3 Scenario A) + Cross-Owner Dedup Isolation (M3):
+	core2 := newTestDesktopCore(t, ops)
+	core2.attentionStore = newDPAPIAttentionStore(attPath, protectUserDPAPI, unprotectUserDPAPI)
+	core2.comms.dpapi = &dpapiSessionStore{path: filepath.Join(t.TempDir(), "sess2.dpapi"), protect: protectUserDPAPI, unprotect: unprotectUserDPAPI}
+	if err := core2.comms.ConfigureOperatorEndpoint(srv.URL, "pin", pin, true); err != nil {
+		t.Fatalf("core2 ConfigureOperatorEndpoint: %v", err)
+	}
+	if err := core2.comms.Login(t.Context(), "bob", "pw", false); err != nil {
+		t.Fatalf("core2 Login(bob): %v", err)
+	}
+	snapBob := core2.BuildSnapshot()
+	if snapBob.Attention.UnreadSMS != 0 || snapBob.Attention.UnreadMissed != 0 {
+		t.Fatalf("Bob inherited Alice's persisted Core attention across restart: sms=%d missed=%d",
+			snapBob.Attention.UnreadSMS, snapBob.Attention.UnreadMissed)
+	}
+	bobScope := core2.comms.CoreScope()
+	// Bob MUST be able to record the exact same event/call IDs that Alice previously saw (M3)!
+	bobThread := conversationThreadKey("core", "hosted-bob", "cbob", "vowifi", "+447700444555")
+	if added, err := core2.attentionStore.RecordIncomingSMSForSession("core", bobScope, "dup-id-across-owners", bobThread); err != nil || !added {
+		t.Fatalf("Bob's SMS was wrongly suppressed by Alice's SeenSMS: added=%v err=%v", added, err)
+	}
+	if added, err := core2.attentionStore.RecordMissedCallForSession("core", bobScope, "dup-call-across-owners", now); err != nil || !added {
+		t.Fatalf("Bob's missed call was wrongly suppressed by Alice's SeenMissed: added=%v err=%v", added, err)
+	}
+
+	// 5. Post-lock delayed logout callback race (H4 Scenario A) + stale-owner destructive guard (H4 Scenario B):
+	// Pause Bob's logout AFTER clearAuthStateGuarded releases e.mu & e.dpapiMu and BEFORE onAuth runs;
+	// meanwhile Charlie logs in, enables remote notify consent, and receives unread SMS + missed call!
+	closeReleaseLogout() // let /api/auth/logout HTTP finish immediately so we test the POST-LOCK window!
+	postLockEntered := make(chan struct{})
+	releasePostLock := make(chan struct{})
+	var releasePostLockOnce sync.Once
+	t.Cleanup(func() { releasePostLockOnce.Do(func() { close(releasePostLock) }) })
+	core2.comms.mu.Lock()
+	core2.comms.testAfterClearAuthLocks = func() {
+		select {
+		case <-postLockEntered:
+		default:
+			close(postLockEntered)
+		}
+		<-releasePostLock
+	}
+	core2.comms.mu.Unlock()
+
+	bridge2, client2, cookie2, csrf2 := launchTestBridgeSession(t, core2)
+	logoutDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, bridge2.origin+"/api/desktop/core/logout", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", bridge2.origin)
+		req.Header.Set(desktopCSRFHeader, csrf2)
+		req.AddCookie(cookie2)
+		resp, err := client2.Do(req)
+		if err != nil {
+			logoutDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		logoutDone <- resp.StatusCode
+	}()
+	select {
+	case <-postLockEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("logout did not reach post-lock testAfterClearAuthLocks hook")
+	}
+
+	// Remove hook so subsequent logins/logouts run freely, then log Charlie in while Bob's post-lock onAuth is paused!
+	core2.comms.mu.Lock()
+	core2.comms.testAfterClearAuthLocks = nil
+	core2.comms.mu.Unlock()
+	if err := core2.comms.Login(t.Context(), "charlie", "pw", false); err != nil {
+		t.Fatalf("Login(charlie) during post-lock logout: %v", err)
+	}
+	charlieScope := core2.comms.CoreScope()
+	core2.notifyEngine.SetForwardRemoteEvents(charlieScope, true)
+	charlieThread := conversationThreadKey("core", "hosted-charlie", "8944999", "vowifi", "+447700444555")
+	if _, err := core2.attentionStore.RecordIncomingSMSForSession("core", charlieScope, "charlie-sms-1", charlieThread); err != nil {
+		t.Fatalf("RecordIncomingSMSForSession(charlie): %v", err)
+	}
+	if _, err := core2.attentionStore.RecordMissedCallForSession("core", charlieScope, "charlie-missed-1", now); err != nil {
+		t.Fatalf("RecordMissedCallForSession(charlie): %v", err)
+	}
+
+	// Now release Bob's delayed post-lock onAuth callback!
+	releasePostLockOnce.Do(func() { close(releasePostLock) })
+	if code := <-logoutDone; code != http.StatusOK {
+		t.Fatalf("post-lock /core/logout status = %d, want 200", code)
+	}
+	if st := core2.comms.Snapshot(); !st.Authenticated || st.Username != "charlie" {
+		t.Fatalf("delayed logout disrupted Charlie's session: %+v", st)
+	}
+	if smsNow, missedNow, _ := core2.attentionStore.Counts(); smsNow != 1 || missedNow != 1 {
+		t.Fatalf("delayed post-lock logout callback wiped Charlie's unread state: sms=%d missed=%d, want (1, 1)", smsNow, missedNow)
+	}
+	if !core2.notifyEngine.ForwardRemoteEnabledFor(charlieScope) {
+		t.Fatal("delayed post-lock logout callback cleared Charlie's remote notification consent")
+	}
+	// Stale-owner destructive mutations using Bob's old owner key/session gen MUST return 409 core_session_changed with ZERO server DELETEs!
+	smsDelMu.Lock()
+	delCountBeforeStale := len(smsDelPayloads)
+	smsDelMu.Unlock()
+	_, staleMsgErr := core2.comms.DeleteCoreMessagesForScope(t.Context(), bobScope, "hosted-charlie", "vowifi", "", []string{"charlie-sms-1"}, false)
+	var apiErr *coreAPIError
+	if !errors.As(staleMsgErr, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != "core_session_changed" {
+		t.Fatalf("stale-scope DeleteCoreMessagesForScope = %v, want 409 core_session_changed", staleMsgErr)
+	}
+	_, staleCallErr := core2.comms.DeleteCoreCallHistoryForScope(t.Context(), bobScope, []string{"charlie-missed-1"}, "", "", false)
+	apiErr = nil
+	if !errors.As(staleCallErr, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != "core_session_changed" {
+		t.Fatalf("stale-scope DeleteCoreCallHistoryForScope = %v, want 409 core_session_changed", staleCallErr)
+	}
+	// Bridge-level /messages/delete with Bob's stale expected_auth_session_gen MUST return 409 without issuing DELETE to Core!
+	staleBridgeBody, _ := json.Marshal(map[string]any{
+		"line_id":                   "hosted-charlie",
+		"transport":                 "vowifi",
+		"peer":                      "+447700444555",
+		"all":                       false,
+		"expected_auth_session_gen": bobScope.AuthSessionGen,
+	})
+	staleDelReq, _ := http.NewRequest(http.MethodPost, bridge2.origin+"/api/desktop/messages/delete", bytes.NewReader(staleBridgeBody))
+	staleDelReq.Header.Set("Content-Type", "application/json")
+	staleDelReq.Header.Set("Origin", bridge2.origin)
+	staleDelReq.Header.Set(desktopCSRFHeader, csrf2)
+	staleDelReq.AddCookie(cookie2)
+	staleDelResp, err := client2.Do(staleDelReq)
+	if err != nil {
+		t.Fatalf("bridge stale /messages/delete: %v", err)
+	}
+	_ = staleDelResp.Body.Close()
+	if staleDelResp.StatusCode != http.StatusConflict {
+		t.Fatalf("bridge stale /messages/delete status = %d, want 409", staleDelResp.StatusCode)
+	}
+	smsDelMu.Lock()
+	if len(smsDelPayloads) != delCountBeforeStale {
+		t.Fatalf("stale delete sent HTTP DELETE to server: before=%d after=%d", delCountBeforeStale, len(smsDelPayloads))
+	}
+	smsDelMu.Unlock()
+	if _, err := core2.attentionStore.ClearMissedCallForOwner("core", bobScope.OwnerKey, "charlie-missed-1"); !errors.Is(err, errCoreAttentionOwnerMismatch) {
+		t.Fatalf("stale-owner ClearMissedCallForOwner = %v, want errCoreAttentionOwnerMismatch", err)
+	}
+	if _, err := core2.attentionStore.ClearThreadSMSForOwner(charlieThread, true, bobScope.OwnerKey); !errors.Is(err, errCoreAttentionOwnerMismatch) {
+		t.Fatalf("stale-owner ClearThreadSMSForOwner = %v, want errCoreAttentionOwnerMismatch", err)
+	}
+	_, _ = core2.attentionStore.PruneCoreSMSByDeleteForOwner(bobScope.OwnerKey, []string{"charlie-sms-1"}, "hosted-charlie", "vowifi", "", false)
+	_, _ = core2.attentionStore.PruneCoreMissedByDeleteForOwner(bobScope.OwnerKey, []string{"charlie-missed-1"}, false)
+	if smsNow, missedNow, _ := core2.attentionStore.Counts(); smsNow != 1 || missedNow != 1 {
+		t.Fatalf("stale-owner prune touched Charlie's unread state: sms=%d missed=%d, want (1, 1)", smsNow, missedNow)
+	}
+	core2.Close()
+
+	// 6. Fail-closed DPAPI write failure on account switch (H3/H4):
+	// When ApplyCoreAuthTransition fails to persist cleanup of Charlie's Core items, Dana MUST NOT see Charlie's counts,
+	// Attention.HealthError MUST be non-empty, AND bulk clear under Dana MUST NOT delete Charlie's hidden records!
+	var failProtect atomic.Bool
+	failProtect.Store(true)
+	core3 := newTestDesktopCore(t, ops)
+	core3.attentionStore = newDPAPIAttentionStore(
+		attPath,
+		func(b []byte) ([]byte, error) {
+			if failProtect.Load() {
+				return nil, errors.New("simulated DPAPI write failure")
+			}
+			return protectUserDPAPI(b)
+		},
+		unprotectUserDPAPI,
+	)
+	core3.comms.dpapi = &dpapiSessionStore{path: filepath.Join(t.TempDir(), "sess3.dpapi"), protect: protectUserDPAPI, unprotect: unprotectUserDPAPI}
+	if err := core3.comms.ConfigureOperatorEndpoint(srv.URL, "pin", pin, true); err != nil {
+		t.Fatalf("core3 ConfigureOperatorEndpoint: %v", err)
+	}
+	if err := core3.comms.Login(t.Context(), "dana", "pw", false); err != nil {
+		t.Fatalf("core3 Login(dana): %v", err)
+	}
+	snapDana := core3.BuildSnapshot()
+	if snapDana.Attention.UnreadSMS != 0 || snapDana.Attention.UnreadMissed != 0 {
+		t.Fatalf("failed account-switch cleanup leaked Charlie's attention to Dana: sms=%d missed=%d",
+			snapDana.Attention.UnreadSMS, snapDana.Attention.UnreadMissed)
+	}
+	if snapDana.Attention.HealthError == "" {
+		t.Fatal("expected non-empty Attention.HealthError when account-switch persistence fails")
+	}
+	danaScope := core3.comms.CoreScope()
+	// Bulk clear under Dana must not wipe Charlie's hidden Core records even if DPAPI becomes writable later.
+	failProtect.Store(false)
+	_, _ = core3.attentionStore.ClearAllSMSForOwner(true, danaScope.OwnerKey)
+	_, _ = core3.attentionStore.ClearAllMissedForOwner(true, danaScope.OwnerKey)
+	core3.attentionStore.mu.Lock()
+	charlieSMSStillThere := len(core3.attentionStore.state.UnreadSMS)
+	charlieMissedStillThere := len(core3.attentionStore.state.UnreadMissed)
+	core3.attentionStore.mu.Unlock()
+	if charlieSMSStillThere != 1 || charlieMissedStillThere != 1 {
+		t.Fatalf("bulk clear under mismatched owner wiped hidden foreign Core records: sms=%d missed=%d",
+			charlieSMSStillThere, charlieMissedStillThere)
+	}
+
+	// 7. Failed ownerless legacy migration MUST:
+	//    (a) keep HealthError sticky and hide/reject legacy Core items while storage fails;
+	//    (b) once storage recovers, atomically purge legacy Core records on the next Core event,
+	//        claim Erin's ownership, clear HealthError, AND record/notify Erin's new SMS & missed call!
+	legacyFailPath := filepath.Join(t.TempDir(), "legacy-fail-migrate.dpapi")
+	if err := os.WriteFile(legacyFailPath, []byte(base64.StdEncoding.EncodeToString(legacyCipher)), 0o600); err != nil {
+		t.Fatalf("write legacyFailPath: %v", err)
+	}
+	var failLegacyProtect atomic.Bool
+	failLegacyProtect.Store(true)
+	core4 := newTestDesktopCore(t, ops)
+	core4.attentionStore = newDPAPIAttentionStore(
+		legacyFailPath,
+		func(b []byte) ([]byte, error) {
+			if failLegacyProtect.Load() {
+				return nil, errors.New("simulated legacy migration write failure")
+			}
+			return protectUserDPAPI(b)
+		},
+		unprotectUserDPAPI,
+	)
+	core4.comms.dpapi = &dpapiSessionStore{path: filepath.Join(t.TempDir(), "sess4.dpapi"), protect: protectUserDPAPI, unprotect: unprotectUserDPAPI}
+	if err := core4.comms.ConfigureOperatorEndpoint(srv.URL, "pin", pin, true); err != nil {
+		t.Fatalf("core4 ConfigureOperatorEndpoint: %v", err)
+	}
+	if err := core4.comms.Login(t.Context(), "erin", "pw", false); err != nil {
+		t.Fatalf("core4 Login(erin): %v", err)
+	}
+	erinScope := core4.comms.CoreScope()
+	// While DPAPI is still failing, HealthError must be surfaced and legacy Core items hidden.
+	if err := core4.attentionStore.HealthError(); err == nil {
+		t.Fatal("expected sticky HealthError while legacy migration is pending")
+	}
+	snapErinFailing := core4.BuildSnapshot()
+	if snapErinFailing.Attention.UnreadSMS != 1 || snapErinFailing.Attention.UnreadMissed != 1 || snapErinFailing.Attention.HealthError == "" {
+		t.Fatalf("while legacy migration failing: sms=%d missed=%d health=%q, want (1, 1, non-empty)",
+			snapErinFailing.Attention.UnreadSMS, snapErinFailing.Attention.UnreadMissed, snapErinFailing.Attention.HealthError)
+	}
+	// Even if storage becomes writable and a local write succeeds BEFORE a Core write, pendingOwnerMigrationErr MUST keep HealthError visible!
+	failLegacyProtect.Store(false)
+	if _, err := core4.attentionStore.RecordIncomingSMS("local", "erin-local-2", conversationThreadKey("local", localVoWiFiLineID("Reader 1"), "cL", "vowifi", "+449")); err != nil {
+		t.Fatalf("local write during pending Core migration: %v", err)
+	}
+	if err := core4.attentionStore.HealthError(); err == nil {
+		t.Fatal("successful local write must NOT clear sticky pendingOwnerMigrationErr before Core migration finishes")
+	}
+	// Now Erin receives a new Core SMS and a new Core missed call: migration atomically purges legacy Core items, claims Erin, clears HealthError, and records Erin's events!
+	erinThread := conversationThreadKey("core", "hosted-erin", "c9", "vowifi", "+44900")
+	if added, err := core4.attentionStore.RecordIncomingSMSForSession("core", erinScope, "erin-sms-1", erinThread); err != nil || !added {
+		t.Fatalf("RecordIncomingSMSForSession(erin) after recovery failed: added=%v err=%v", added, err)
+	}
+	if added, err := core4.attentionStore.RecordMissedCallForSession("core", erinScope, "erin-call-1", now); err != nil || !added {
+		t.Fatalf("RecordMissedCallForSession(erin) after recovery failed: added=%v err=%v", added, err)
+	}
+	if err := core4.attentionStore.HealthError(); err != nil {
+		t.Fatalf("expected HealthError cleared after successful Core migration retry, got %v", err)
+	}
+	snapErinRecovered := core4.BuildSnapshot()
+	// 2 local SMS (leg-local-1 + erin-local-2) + 1 Erin Core SMS = 3 (0 legacy Core SMS!);
+	// 1 local missed (leg-local-call-1) + 1 Erin Core missed = 2 (0 legacy Core missed!).
+	if snapErinRecovered.Attention.UnreadSMS != 3 || snapErinRecovered.Attention.UnreadMissed != 2 {
+		t.Fatalf("after recovered legacy migration: sms=%d missed=%d, want (3, 2) with 0 legacy Core records",
+			snapErinRecovered.Attention.UnreadSMS, snapErinRecovered.Attention.UnreadMissed)
+	}
+	if _, leakedLegacy := snapErinRecovered.Attention.PerThread["h2|vowifi|+442"]; leakedLegacy {
+		t.Fatalf("legacy Core thread survived recovered migration: %v", snapErinRecovered.Attention.PerThread)
+	}
+}
+
+func TestDesktopBridgeLocalCallJournalAnsweredCardAndReload(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "local-journal.dpapi")
+	store := newDPAPILocalJournalsStore(journalPath, protectUserDPAPI, unprotectUserDPAPI)
+
+	startAt := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	ansAt := startAt.Add(5 * time.Second)
+	endAt := ansAt.Add(72 * time.Second)
+	cardA := "8944000000000001111"
+
+	// 1. Save answered local call with ICCID, end it, then simulate a racing late non-terminal
+	// "answered" write arriving AFTER call_ended (reversed order). EndedAt & terminal status MUST survive!
+	if err := store.UpsertCallWithCard(callhistory.Record{
+		ID:        "loc-call-1",
+		CallID:    "loc-call-1",
+		LineID:    localVoWiFiLineID("Test Reader 0"),
+		Direction: "out",
+		Peer:      "+447700900123",
+		Transport: "vowifi",
+		Status:    "ended",
+		StartedAt: startAt,
+		EndedAt:   &endAt,
+	}, cardA); err != nil {
+		t.Fatalf("UpsertCallWithCard(ended): %v", err)
+	}
+	if err := store.UpsertCallWithCard(callhistory.Record{
+		ID:         "loc-call-1",
+		CallID:     "loc-call-1",
+		LineID:     localVoWiFiLineID("Test Reader 0"),
+		Direction:  "out",
+		Peer:       "+447700900123",
+		Transport:  "vowifi",
+		Status:     "answered",
+		StartedAt:  startAt,
+		AnsweredAt: &ansAt,
+	}, cardA); err != nil {
+		t.Fatalf("UpsertCallWithCard(late answered): %v", err)
+	}
+
+	// 2. Also persist an open "answered" call (simulating app crash / PC reboot mid-call).
+	openAns := startAt.Add(2 * time.Minute)
+	if err := store.UpsertCallWithCard(callhistory.Record{
+		ID:         "loc-call-open",
+		CallID:     "loc-call-open",
+		LineID:     localVoWiFiLineID("Test Reader 0"),
+		Direction:  "in",
+		Peer:       "+447700900456",
+		Transport:  "vowifi",
+		Status:     "answered",
+		StartedAt:  openAns,
+		AnsweredAt: &openAns,
+	}, cardA); err != nil {
+		t.Fatalf("UpsertCallWithCard(open): %v", err)
+	}
+
+	// 3. Reload from DPAPI on disk and verify:
+	// - loc-call-1 stays terminal ("ended") with BOTH backfilled AnsweredAt and preserved EndedAt + CardID.
+	// - loc-call-open transitions to "interrupted", preserves AnsweredAt, and does NOT invent EndedAt.
+	reloaded := newDPAPILocalJournalsStore(journalPath, protectUserDPAPI, unprotectUserDPAPI)
+	_, calls, err := reloaded.Snapshot()
+	if err != nil {
+		t.Fatalf("reloaded Snapshot: %v", err)
+	}
+	cards := reloaded.CallCardsSnapshot()
+	if cards["loc-call-1"] != cardA || cards["loc-call-open"] != cardA {
+		t.Fatalf("reloaded CallCards missing ICCID bindings: %+v", cards)
+	}
+	byID := make(map[string]callhistory.Record, len(calls))
+	for _, c := range calls {
+		byID[c.CallID] = c
+	}
+	c1, ok1 := byID["loc-call-1"]
+	if !ok1 || c1.Status != "ended" || c1.EndedAt == nil || !c1.EndedAt.Equal(endAt) || c1.AnsweredAt == nil || !c1.AnsweredAt.Equal(ansAt) {
+		t.Fatalf("loc-call-1 violated terminal/answer preservation: %+v", c1)
+	}
+	cOpen, okOpen := byID["loc-call-open"]
+	if !okOpen || cOpen.Status != "interrupted" || cOpen.EndedAt != nil || cOpen.AnsweredAt == nil || !cOpen.AnsweredAt.Equal(openAns) {
+		t.Fatalf("loc-call-open violated crash-reload interrupted contract: %+v", cOpen)
+	}
+
+	// 4. Verify BuildSnapshot surfaces CardID on desktopCallHistoryDTO.
+	ops := &stubBridgeLocalOps{mode: "local", cardIDOnMode: cardA, sessGen: "sess-1", ownGen: 1}
+	core := newTestDesktopCore(t, ops)
+	core.localJournals = reloaded
+	snap := core.BuildSnapshot()
+	foundCard := false
+	for _, dto := range snap.Calls {
+		if dto.CallID == "loc-call-1" && dto.Source == "local" && dto.CardID == cardA && dto.AnsweredAt != nil && dto.EndedAt != nil {
+			foundCard = true
+			break
+		}
+	}
+	if !foundCard {
+		t.Fatalf("BuildSnapshot.Calls did not expose local CardID + AnsweredAt + EndedAt: %+v", snap.Calls)
+	}
+
+	// 5. DeleteCalls removes CallCards entries in the same persisted commit.
+	if deleted, err := reloaded.DeleteCalls([]string{"loc-call-1"}, "", false); err != nil || deleted != 1 {
+		t.Fatalf("DeleteCalls(loc-call-1): deleted=%d err=%v", deleted, err)
+	}
+	reloaded2 := newDPAPILocalJournalsStore(journalPath, protectUserDPAPI, unprotectUserDPAPI)
+	cardsAfterDel := reloaded2.CallCardsSnapshot()
+	if _, stillExists := cardsAfterDel["loc-call-1"]; stillExists {
+		t.Fatalf("DeleteCalls leaked CallCards entry for loc-call-1: %+v", cardsAfterDel)
+	}
+	if cardsAfterDel["loc-call-open"] != cardA {
+		t.Fatalf("DeleteCalls unexpectedly dropped CallCards entry for loc-call-open: %+v", cardsAfterDel)
+	}
+}
+
+func TestDesktopBridgeSnapshotHandlesNilTopologyHost(t *testing.T) {
+	ops := &stubBridgeLocalOps{mode: "local", cardIDOnMode: "8944300111111111111", sessGen: "sess-1", ownGen: 1}
+	core := newTestDesktopCore(t, ops)
+	androidID := "android-00001111-2222-4333-8444-555566667777"
+
+	core.comms.mu.Lock()
+	core.comms.agents = []agentlink.ConnectionStatus{
+		{
+			AgentID:  androidID,
+			Label:    androidID,
+			Topology: &agentlink.TopologySnapshot{Host: nil},
+		},
+	}
+	smsReady := true
+	core.comms.hostedLineMeta = map[string]hostedLineMetadata{
+		"hosted-8986010000000001234": {
+			LineID:        "hosted-8986010000000001234",
+			Name:          "CARD 2",
+			CardID:        "8986010000000001234",
+			MSISDN:        "+447700900123",
+			ExecutionMode: "agent_hosted",
+			Management:    "host_only",
+			HostAgentID:   androidID,
+			HostLabel:     androidID,
+			PresenceState: "ready",
+			SMSReady:      &smsReady,
+		},
+	}
+	core.comms.mu.Unlock()
+
+	commsSnap := core.comms.Snapshot()
+	if len(commsSnap.Lines) != 1 || commsSnap.Lines[0].HostLabel != "Android · 0000…7777" {
+		t.Fatalf("comms.Snapshot() unexpected lines with nil Topology.Host: %+v", commsSnap.Lines)
+	}
+
+	snap := core.BuildSnapshot()
+	found := false
+	for _, l := range snap.Lines {
+		if l.LineID == "hosted-8986010000000001234" {
+			found = true
+			if l.HostLabel != "Android · 0000…7777" || l.AgentLabel != "Android · 0000…7777" {
+				t.Fatalf("BuildSnapshot() line labels = (host=%q, agent=%q), want Android · 0000…7777", l.HostLabel, l.AgentLabel)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("BuildSnapshot() missing hosted line when agent Topology.Host is nil: %+v", snap.Lines)
 	}
 }

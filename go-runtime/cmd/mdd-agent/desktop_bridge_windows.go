@@ -271,6 +271,19 @@ func writeBridgeError(w http.ResponseWriter, status int, code, detail string) {
 	})
 }
 
+func writeBridgeCoreError(w http.ResponseWriter, fallbackStatus int, fallbackCode string, err error) {
+	var apiErr *coreAPIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		status := fallbackStatus
+		if apiErr.Status >= 400 && apiErr.Status < 600 {
+			status = apiErr.Status
+		}
+		writeBridgeJSON(w, status, apiErr.BridgeErrorPayload(fallbackCode))
+		return
+	}
+	writeBridgeError(w, fallbackStatus, fallbackCode, err.Error())
+}
+
 func decodeBridgeJSON(r *http.Request, out any) error {
 	if r.Body == nil {
 		return nil
@@ -284,6 +297,51 @@ func decodeBridgeJSON(r *http.Request, out any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// decodeStrictBridgeObject rejects empty bodies, non-objects (e.g. JSON null
+// or arrays), unknown or wrong-case field names, and trailing garbage so
+// malformed single-item payloads can never fall through into destructive
+// bulk-clear operations. Bulk clear requires an explicit "{}" JSON object.
+func decodeStrictBridgeObject(r *http.Request, out any, allowedKeys ...string) (map[string]json.RawMessage, error) {
+	if r.Body == nil {
+		return nil, errors.New("JSON object body '{}' required")
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, desktopMaxBodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return nil, errors.New("JSON object body '{}' required")
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawFields); err != nil {
+		return nil, err
+	}
+	if rawFields == nil {
+		return nil, errors.New("JSON object required")
+	}
+	allowed := make(map[string]struct{}, len(allowedKeys))
+	for _, k := range allowedKeys {
+		allowed[k] = struct{}{}
+	}
+	for k := range rawFields {
+		if _, ok := allowed[k]; !ok {
+			return nil, fmt.Errorf("unknown field %q", k)
+		}
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON content")
+	}
+	return rawFields, nil
 }
 
 func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) {
@@ -352,6 +410,22 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		(gateState == "standalone_setup" && (path == "/core/probe" || path == "/core/trust-pin" || path == "/core/login"))
 	if !gateAllowedBeforeReady && !b.core.IsGateReady() {
 		writeBridgeError(w, http.StatusConflict, "desktop_gate_not_ready", fmt.Sprintf("本机服务安全引导尚未就绪（当前状态：%s），已拒绝执行业务操作", gateState))
+		return
+	}
+
+	// Enforce Core member boundary for remote admin/fleet/eSIM/history-delete
+	// routes while preserving independent local-exclusive Windows VoWiFi,
+	// reader, proxy-pool, and local eSIM workflows without forcing remote-only mode.
+	if b.core != nil && b.core.comms != nil && isCoreMemberRole(b.core.comms.CoreRole()) && isMemberBlockedDesktopBridgePath(path) {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":             false,
+			"code":           "owner_required",
+			"layer":          "authorization",
+			"dispatch_state": "not_dispatched",
+			"dispatched":     false,
+			"retryable":      false,
+			"detail":         "该远程管理操作仅限线路所有者执行；本机独占 VoWiFi 与硬件控制不受影响",
+		})
 		return
 	}
 
@@ -563,7 +637,7 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		if err := b.core.comms.Login(ctx, req.Username, req.Password, req.Remember); err != nil {
-			writeBridgeError(w, http.StatusUnauthorized, "login_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusUnauthorized, "login_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
@@ -831,10 +905,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		var req struct {
-			ID               string `json:"id"`
-			Name             string `json:"name"`
-			URL              string `json:"url"`
-			DialViaProxyID   string `json:"dial_via_proxy_id"`
+			ID             string `json:"id"`
+			Name           string `json:"name"`
+			URL            string `json:"url"`
+			DialViaProxyID string `json:"dial_via_proxy_id"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -963,12 +1037,14 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 	// --- Calls & WASAPI Audio ---
 	case "/calls/start":
 		var req struct {
-			Source            string `json:"source"`
-			LineID            string `json:"line_id"`
-			Mode              string `json:"mode"`
-			Callee            string `json:"callee"`
-			ExpectedCardID    string `json:"expected_card_id"`
-			ExpectedSessGen   string `json:"expected_session_generation"`
+			Source                    string `json:"source"`
+			LineID                    string `json:"line_id"`
+			Mode                      string `json:"mode"`
+			Callee                    string `json:"callee"`
+			ExpectedCardID            string `json:"expected_card_id"`
+			ExpectedSessGen           string `json:"expected_session_generation"`
+			ExpectedExecutionRevision uint64 `json:"expected_execution_revision"`
+			ProviderKind              string `json:"provider_kind"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -978,10 +1054,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		if req.Source == "local" || isLocalVoWiFiLineID(req.LineID) {
 			err = b.core.localVoWiFi.DialWithExpected(ctx, req.LineID, req.ExpectedCardID, req.ExpectedSessGen, req.Callee)
 		} else {
-			err = b.core.comms.StartCall(ctx, req.LineID, firstNonEmpty(req.Mode, "vowifi"), req.Callee)
+			err = b.core.comms.StartCallWithOptions(ctx, req.LineID, firstNonEmpty(req.Mode, "vowifi"), req.Callee, req.ExpectedCardID, req.ExpectedExecutionRevision, req.ProviderKind)
 		}
 		if err != nil {
-			writeBridgeError(w, http.StatusConflict, "call_start_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusConflict, "call_start_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
@@ -999,7 +1075,7 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			err = b.core.comms.AnswerIncoming(ctx, inc)
 		}
 		if err != nil {
-			writeBridgeError(w, http.StatusConflict, "call_answer_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusConflict, "call_answer_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
@@ -1017,7 +1093,7 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			err = b.core.comms.RejectIncoming(ctx, inc)
 		}
 		if err != nil {
-			writeBridgeError(w, http.StatusConflict, "call_reject_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusConflict, "call_reject_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
@@ -1039,7 +1115,7 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			err = b.core.comms.HangupCall(ctx, req.LineID, req.CallID)
 		}
 		if err != nil {
-			writeBridgeError(w, http.StatusConflict, "call_hangup_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusConflict, "call_hangup_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
@@ -1086,7 +1162,7 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			err = b.core.comms.SendCallDTMF(ctx, req.LineID, req.CallID, req.Signal)
 		}
 		if err != nil {
-			writeBridgeError(w, http.StatusConflict, "dtmf_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusConflict, "dtmf_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1121,26 +1197,138 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 
 	case "/calls/history/delete":
 		var req struct {
-			IDs       []string `json:"ids"`
-			LineID    string   `json:"line_id"`
-			Transport string   `json:"transport"`
-			All       bool     `json:"all"`
+			IDs                    []string `json:"ids"`
+			LineID                 string   `json:"line_id"`
+			Transport              string   `json:"transport"`
+			All                    bool     `json:"all"`
+			ExpectedAuthSessionGen uint64   `json:"expected_auth_session_gen"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
-		deleted, err := b.core.comms.DeleteCoreCallHistory(ctx, req.IDs, req.LineID, req.Transport, req.All)
-		if err != nil {
-			writeBridgeError(w, http.StatusBadRequest, "calls_delete_failed", err.Error())
+		preSnap := b.core.comms.Snapshot()
+		if req.ExpectedAuthSessionGen > 0 && (!preSnap.Authenticated || preSnap.AuthSessionGen != req.ExpectedAuthSessionGen) {
+			writeBridgeError(w, http.StatusConflict, "core_session_changed", "Core session changed before deletion")
 			return
 		}
+		delScope := coreNotifyScope{
+			BaseURL:        preSnap.BaseURL,
+			Operator:       preSnap.Username,
+			AccountID:      preSnap.AccountID,
+			PrincipalID:    preSnap.PrincipalID,
+			Role:           preSnap.Role,
+			OwnerKey:       preSnap.CoreOwnerKey,
+			AuthSessionGen: preSnap.AuthSessionGen,
+		}
+		preDeleteCalls := preSnap.Calls
+		deleted, err := b.core.comms.DeleteCoreCallHistoryForScope(ctx, delScope, req.IDs, req.LineID, req.Transport, req.All)
+		if err != nil {
+			writeBridgeCoreError(w, http.StatusBadRequest, "calls_delete_failed", err)
+			return
+		}
+		pruneAll := req.All && strings.TrimSpace(req.LineID) == "" && strings.TrimSpace(req.Transport) == ""
+		var pruneCallIDs []string
+		if !pruneAll {
+			idSet := make(map[string]struct{}, len(req.IDs))
+			for _, id := range req.IDs {
+				if clean := strings.TrimSpace(id); clean != "" {
+					idSet[clean] = struct{}{}
+					pruneCallIDs = append(pruneCallIDs, clean)
+				}
+			}
+			for _, rec := range preDeleteCalls {
+				matched := false
+				if req.All {
+					matched = rec.LineID == strings.TrimSpace(req.LineID) &&
+						(strings.TrimSpace(req.Transport) == "" || rec.Transport == strings.TrimSpace(req.Transport))
+				} else {
+					_, matched = idSet[strings.TrimSpace(rec.ID)]
+				}
+				if matched {
+					if cid := strings.TrimSpace(rec.CallID); cid != "" {
+						pruneCallIDs = append(pruneCallIDs, cid)
+					}
+					if rid := strings.TrimSpace(rec.ID); rid != "" {
+						pruneCallIDs = append(pruneCallIDs, rid)
+					}
+				}
+			}
+		}
+		_, _ = b.core.attentionStore.PruneCoreMissedByDeleteForOwner(preSnap.CoreOwnerKey, pruneCallIDs, pruneAll)
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted, "state": b.core.BuildSnapshot()})
 
 	case "/calls/clear-missed":
-		if _, err := b.core.attentionStore.ClearAllMissed(); err != nil {
-			writeBridgeError(w, http.StatusInternalServerError, "clear_missed_failed", err.Error())
+		var req struct {
+			Source *string `json:"source"`
+			CallID *string `json:"call_id"`
+		}
+		rawFields, err := decodeStrictBridgeObject(r, &req, "source", "call_id")
+		if err != nil {
+			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
+		}
+		src := ""
+		if _, hasSource := rawFields["source"]; hasSource {
+			if req.Source == nil {
+				writeBridgeError(w, http.StatusBadRequest, "invalid_source", "source must be 'core' or 'local'")
+				return
+			}
+			src = strings.ToLower(strings.TrimSpace(*req.Source))
+			if src != "core" && src != "local" {
+				writeBridgeError(w, http.StatusBadRequest, "invalid_source", "source must be 'core' or 'local'")
+				return
+			}
+		}
+		callID := ""
+		if _, hasCallID := rawFields["call_id"]; hasCallID {
+			if req.CallID == nil || strings.TrimSpace(*req.CallID) == "" {
+				writeBridgeError(w, http.StatusBadRequest, "invalid_call_id", "call_id must be a non-empty string")
+				return
+			}
+			callID = strings.TrimSpace(*req.CallID)
+		}
+		st := b.core.comms.Snapshot()
+		if callID != "" {
+			if src == "" {
+				writeBridgeError(w, http.StatusBadRequest, "missing_source", "source is required when call_id is specified")
+				return
+			}
+			if src == "core" && !st.Authenticated {
+				writeBridgeError(w, http.StatusConflict, "core_not_authenticated", "Core session is not authenticated")
+				return
+			}
+			if _, err := b.core.attentionStore.ClearMissedCallForOwner(src, st.CoreOwnerKey, callID); err != nil {
+				if errors.Is(err, errCoreAttentionOwnerMismatch) {
+					writeBridgeError(w, http.StatusConflict, "core_session_changed", err.Error())
+					return
+				}
+				writeBridgeError(w, http.StatusInternalServerError, "clear_missed_failed", err.Error())
+				return
+			}
+		} else if src == "core" {
+			if !st.Authenticated {
+				writeBridgeError(w, http.StatusConflict, "core_not_authenticated", "Core session is not authenticated")
+				return
+			}
+			if _, err := b.core.attentionStore.ClearSourceMissedForOwner("core", st.CoreOwnerKey); err != nil {
+				if errors.Is(err, errCoreAttentionOwnerMismatch) {
+					writeBridgeError(w, http.StatusConflict, "core_session_changed", err.Error())
+					return
+				}
+				writeBridgeError(w, http.StatusInternalServerError, "clear_missed_failed", err.Error())
+				return
+			}
+		} else if src == "local" {
+			if _, err := b.core.attentionStore.ClearSourceMissedForOwner("local", ""); err != nil {
+				writeBridgeError(w, http.StatusInternalServerError, "clear_missed_failed", err.Error())
+				return
+			}
+		} else {
+			if _, err := b.core.attentionStore.ClearAllMissedForOwner(st.Authenticated, st.CoreOwnerKey); err != nil {
+				writeBridgeError(w, http.StatusInternalServerError, "clear_missed_failed", err.Error())
+				return
+			}
 		}
 		b.core.scheduleRender()
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1172,31 +1360,51 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 	// --- Messages ---
 	case "/messages/send":
 		var req struct {
-			Source             string `json:"source"`
-			LineID             string `json:"line_id"`
-			Transport          string `json:"transport"`
-			Recipient          string `json:"recipient"`
-			Body               string `json:"body"`
-			ExpectedCardID     string `json:"expected_card_id"`
-			ExpectedSessGen    string `json:"expected_session_generation"`
-			ComposeOpID        string `json:"compose_op_id"`
-			ConfirmedPriorOpID string `json:"confirmed_prior_op_id"`
+			Source                    string `json:"source"`
+			LineID                    string `json:"line_id"`
+			Transport                 string `json:"transport"`
+			Recipient                 string `json:"recipient"`
+			Body                      string `json:"body"`
+			ExpectedCardID            string `json:"expected_card_id"`
+			ExpectedSessGen           string `json:"expected_session_generation"`
+			ExpectedExecutionMode     string `json:"expected_execution_mode"`
+			ExpectedExecutionRevision uint64 `json:"expected_execution_revision"`
+			ExpectedHostAgentID       string `json:"expected_host_agent_id"`
+			ComposeOpID               string `json:"compose_op_id"`
+			ConfirmedPriorOpID        string `json:"confirmed_prior_op_id"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
 		var err error
+		var threadKey string
 		if req.Source == "local" || isLocalVoWiFiLineID(req.LineID) {
 			err = b.core.localVoWiFi.SendSMSWithConfirmedPrior(ctx, req.LineID, req.ExpectedCardID, req.ExpectedSessGen, req.Recipient, req.Body, req.ComposeOpID, req.ConfirmedPriorOpID)
+			if err == nil {
+				peer, normErr := normalizeDialTarget(req.Recipient)
+				if normErr != nil {
+					peer = strings.TrimSpace(req.Recipient)
+				}
+				threadKey = conversationThreadKey("local", req.LineID, req.ExpectedCardID, "vowifi", peer)
+			}
 		} else {
-			err = b.core.comms.SendSMS(ctx, req.LineID, req.Transport, req.Recipient, req.Body)
+			err = b.core.comms.SendSMSWithFence(ctx, req.LineID, req.Transport, req.Recipient, req.Body, desktopCoreSMSSendFence{
+				ExpectedCardID:            req.ExpectedCardID,
+				ExpectedExecutionMode:     req.ExpectedExecutionMode,
+				ExpectedExecutionRevision: req.ExpectedExecutionRevision,
+				ExpectedHostAgentID:       req.ExpectedHostAgentID,
+				ComposeOpID:               req.ComposeOpID,
+			})
+			if err == nil {
+				threadKey = b.core.comms.ResolveCoreSMSThreadKey(req.LineID, req.Transport, req.Recipient, req.ExpectedCardID)
+			}
 		}
 		if err != nil {
-			writeBridgeError(w, http.StatusConflict, "sms_send_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusConflict, "sms_send_failed", err)
 			return
 		}
-		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "thread_key": threadKey, "state": b.core.BuildSnapshot()})
 
 	case "/messages/page":
 		var req struct {
@@ -1211,46 +1419,76 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		page, err := b.core.comms.LoadCoreConversationPage(ctx, req.LineID, req.Transport, req.Peer, req.Before)
 		if err != nil {
-			writeBridgeError(w, http.StatusBadGateway, "sms_page_failed", err.Error())
+			writeBridgeCoreError(w, http.StatusBadGateway, "sms_page_failed", err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "page": page, "state": b.core.BuildSnapshot()})
 
 	case "/messages/delete":
 		var req struct {
-			LineID    string   `json:"line_id"`
-			Transport string   `json:"transport"`
-			Peer      string   `json:"peer"`
-			EventIDs  []string `json:"event_ids"`
-			All       bool     `json:"all"`
+			LineID                 string   `json:"line_id"`
+			Transport              string   `json:"transport"`
+			Peer                   string   `json:"peer"`
+			EventIDs               []string `json:"event_ids"`
+			All                    bool     `json:"all"`
+			ExpectedAuthSessionGen uint64   `json:"expected_auth_session_gen"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
-		deleted, err := b.core.comms.DeleteCoreMessages(ctx, req.LineID, req.Transport, req.Peer, req.EventIDs, req.All)
-		if err != nil {
-			writeBridgeError(w, http.StatusBadRequest, "sms_delete_failed", err.Error())
+		delScope := b.core.comms.CoreScope()
+		if req.ExpectedAuthSessionGen > 0 && (!delScope.Valid() || delScope.AuthSessionGen != req.ExpectedAuthSessionGen) {
+			writeBridgeError(w, http.StatusConflict, "core_session_changed", "Core session changed before deletion")
 			return
 		}
+		deleted, err := b.core.comms.DeleteCoreMessagesForScope(ctx, delScope, req.LineID, req.Transport, req.Peer, req.EventIDs, req.All)
+		if err != nil {
+			writeBridgeCoreError(w, http.StatusBadRequest, "sms_delete_failed", err)
+			return
+		}
+		_, _ = b.core.attentionStore.PruneCoreSMSByDeleteForOwner(delScope.OwnerKey, req.EventIDs, req.LineID, req.Transport, req.Peer, req.All)
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted, "state": b.core.BuildSnapshot()})
 
 	case "/messages/clear-unread":
 		var req struct {
-			ThreadKey string `json:"thread_key"`
+			ThreadKey *string `json:"thread_key"`
 		}
-		_ = decodeBridgeJSON(r, &req)
-		if strings.TrimSpace(req.ThreadKey) != "" {
-			if _, err := b.core.attentionStore.ClearThreadSMS(req.ThreadKey); err != nil {
+		rawFields, err := decodeStrictBridgeObject(r, &req, "thread_key")
+		if err != nil {
+			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		tk := ""
+		if _, hasTK := rawFields["thread_key"]; hasTK {
+			if req.ThreadKey == nil || strings.TrimSpace(*req.ThreadKey) == "" {
+				writeBridgeError(w, http.StatusBadRequest, "invalid_thread_key", "thread_key must be a non-empty string")
+				return
+			}
+			tk = strings.TrimSpace(*req.ThreadKey)
+		}
+		st := b.core.comms.Snapshot()
+		if tk != "" {
+			if _, err := b.core.attentionStore.ClearThreadSMSForOwner(tk, st.Authenticated, st.CoreOwnerKey); err != nil {
+				if errors.Is(err, errCoreAttentionAuthRequired) {
+					writeBridgeError(w, http.StatusConflict, "core_not_authenticated", "Core session is not authenticated")
+					return
+				}
+				if errors.Is(err, errCoreAttentionOwnerMismatch) {
+					writeBridgeError(w, http.StatusConflict, "core_session_changed", err.Error())
+					return
+				}
 				writeBridgeError(w, http.StatusInternalServerError, "clear_unread_failed", err.Error())
 				return
 			}
 		} else {
-			if _, err := b.core.attentionStore.ClearAllSMS(); err != nil {
+			if _, err := b.core.attentionStore.ClearAllSMSForOwner(st.Authenticated, st.CoreOwnerKey); err != nil {
 				writeBridgeError(w, http.StatusInternalServerError, "clear_unread_failed", err.Error())
 				return
 			}
-			b.core.comms.MarkAllSMSRead()
+			if st.Authenticated {
+				b.core.comms.MarkAllSMSRead()
+			}
 		}
 		b.core.scheduleRender()
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1289,11 +1527,11 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 
 	case "/esim/local/profile":
 		var req struct {
-			ICCID            string                      `json:"iccid"`
+			ICCID            string                       `json:"iccid"`
 			Action           agentlink.EUICCProfileAction `json:"action"`
-			ExpectedState    agentlink.EUICCProfileState `json:"expected_state"`
-			Nickname         string                      `json:"nickname"`
-			ExpectedNickname string                      `json:"expected_nickname"`
+			ExpectedState    agentlink.EUICCProfileState  `json:"expected_state"`
+			Nickname         string                       `json:"nickname"`
+			ExpectedNickname string                       `json:"expected_nickname"`
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -1451,6 +1689,20 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		_, _ = b.core.LoadLocalESIMInventory(ctx, st.ReaderName, st.EID, false)
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": resp, "state": b.core.BuildSnapshot()})
 
+	case "/hosted/publish-local-lines":
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodeBridgeJSON(r, &req); err != nil {
+			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.core.SetPublishLocalLines(req.Enabled); err != nil {
+			writeBridgeError(w, http.StatusBadRequest, "publish_local_lines_failed", err.Error())
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": b.core.BuildSnapshot()})
+
 	// --- Remote Core eSIM (ESIM_FINAL) ---
 	case "/esim/remote/list":
 		var req struct {
@@ -1469,6 +1721,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, ""); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		if _, err := b.core.comms.RefreshCoreEUICC(ctx, req.EID); err != nil {
@@ -1491,6 +1747,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, req.ICCID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+			return
+		}
 		resp, err := b.core.comms.MutateCoreEUICCProfile(ctx, req.EID, req.ICCID, req.Action, req.ExpectedState, req.Nickname, req.ExpectedNickname)
 		if err != nil {
 			writeBridgeError(w, http.StatusConflict, "esim_remote_profile_failed", err.Error())
@@ -1507,6 +1767,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, req.ICCID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		resp, err := b.core.comms.DeleteCoreEUICCProfile(ctx, req.EID, req.ICCID, req.OpID)
@@ -1526,6 +1790,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, ""); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+			return
+		}
 		resp, err := b.core.comms.RecoverCoreEUICCDeletion(ctx, req.EID, req.OpID)
 		if err != nil {
 			writeBridgeError(w, http.StatusConflict, "esim_remote_recover_failed", err.Error())
@@ -1541,6 +1809,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, ""); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		resp, err := b.core.comms.StartCoreEUICCDownload(ctx, req.EID, req.Req)
@@ -1575,6 +1847,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, ""); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+			return
+		}
 		resp, err := b.core.comms.CancelCoreEUICCDownload(ctx, req.EID, req.OpID)
 		if err != nil {
 			writeBridgeError(w, http.StatusConflict, "esim_remote_dl_cancel_failed", err.Error())
@@ -1592,6 +1868,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, req.ICCID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		if err := b.core.comms.DeliverCoreEUICCNotification(ctx, req.EID, req.Seq, req.Event, req.ICCID, req.Address); err != nil {
@@ -1613,6 +1893,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, req.ICCID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+			return
+		}
 		if err := b.core.comms.RemoveCoreEUICCNotification(ctx, req.EID, req.Seq, req.Event, req.ICCID, req.Address); err != nil {
 			writeBridgeError(w, http.StatusConflict, "esim_remote_remove_failed", err.Error())
 			return
@@ -1630,6 +1914,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteEIDHostOnly(req.EID, req.ConfirmICCID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		b.core.mu.Lock()
@@ -1664,6 +1952,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
+		if err := b.guardRemoteLineHostOnly(req.LineID, req.ExpectedCardID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+			return
+		}
 		if err := b.core.comms.SetCoreLineVoWiFiRuntime(ctx, req.LineID, req.Action, req.ExpectedCardID); err != nil {
 			writeBridgeError(w, http.StatusConflict, "vowifi_runtime_failed", err.Error())
 			return
@@ -1679,6 +1971,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
+		if err := b.guardRemoteLineHostOnly(req.LineID, req.ExpectedCardID); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+			return
+		}
 		if err := b.core.comms.TriggerCoreLineVoWiFiRegister(ctx, req.LineID, req.ExpectedCardID); err != nil {
 			writeBridgeError(w, http.StatusConflict, "vowifi_register_failed", err.Error())
 			return
@@ -1691,6 +1987,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteLineHostOnly(req.LineID, ""); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		if err := b.core.comms.RetryCoreLineExitRecovery(ctx, req.LineID); err != nil {
@@ -1708,6 +2008,10 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		}
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+		if err := b.guardRemoteLineHostOnly(req.LineID, ""); err != nil {
+			writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
 			return
 		}
 		err := b.core.comms.UpdateCoreCatalogLine(ctx, req.LineID, func(line *linecatalog.Line) {
@@ -1784,6 +2088,18 @@ func (b *desktopBridgeServer) handleAPI(w http.ResponseWriter, r *http.Request) 
 		if err := decodeBridgeJSON(r, &req); err != nil {
 			writeBridgeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+		case "cards":
+			if err := b.guardRemoteLineHostOnly("", req.ResourceID); err != nil {
+				writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+				return
+			}
+		case "lines":
+			if err := b.guardRemoteLineHostOnly(req.ResourceID, ""); err != nil {
+				writeBridgeError(w, http.StatusForbidden, "host_only", err.Error())
+				return
+			}
 		}
 		if err := b.core.comms.MutateCoreResourceLifecycle(ctx, req.Kind, req.ResourceID, req.Action, req.Label); err != nil {
 			writeBridgeError(w, http.StatusConflict, "resource_lifecycle_mutate_failed", err.Error())
@@ -2001,6 +2317,44 @@ func (b *desktopBridgeServer) handleSSE(w http.ResponseWriter, r *http.Request) 
 			flusher.Flush()
 		}
 	}
+}
+
+func (b *desktopBridgeServer) guardRemoteLineHostOnly(lineID, cardID string) error {
+	if b == nil || b.core == nil || b.core.comms == nil {
+		return nil
+	}
+	return guardRemoteHostOnlyTarget(lineID, cardID, b.core.comms.HostedLineMetadataSnapshot())
+}
+
+func (b *desktopBridgeServer) guardRemoteEIDHostOnly(eid, iccid string) error {
+	if b == nil || b.core == nil || b.core.comms == nil {
+		return nil
+	}
+	meta := b.core.comms.HostedLineMetadataSnapshot()
+	if err := guardRemoteHostOnlyTarget("", iccid, meta); err != nil {
+		return err
+	}
+	eid = strings.TrimSpace(eid)
+	if eid == "" {
+		return nil
+	}
+	b.core.mu.Lock()
+	euiccs := append([]coreEUICCInventoryEntry(nil), b.core.remoteEUICCs...)
+	b.core.mu.Unlock()
+	for _, entry := range euiccs {
+		if strings.TrimSpace(entry.EUICC.EID) != eid {
+			continue
+		}
+		if err := guardRemoteHostOnlyTarget("", entry.CardID, meta); err != nil {
+			return err
+		}
+		for _, prof := range entry.EUICC.Profiles {
+			if err := guardRemoteHostOnlyTarget("", prof.ICCID, meta); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func openExternalURLWindows(target string) error {

@@ -463,17 +463,31 @@ func (e *desktopCommsEngine) LoadCoreConversationPage(ctx context.Context, lineI
 }
 
 func (e *desktopCommsEngine) DeleteCoreMessages(ctx context.Context, lineID, transport, peer string, eventIDs []string, all bool) (int, error) {
+	return e.DeleteCoreMessagesForScope(ctx, e.CoreScope(), lineID, transport, peer, eventIDs, all)
+}
+
+func (e *desktopCommsEngine) DeleteCoreMessagesForScope(ctx context.Context, expectedScope coreNotifyScope, lineID, transport, peer string, eventIDs []string, all bool) (int, error) {
+	cleanLine := strings.TrimSpace(lineID)
+	cleanTransport := strings.TrimSpace(transport)
+	cleanPeer := strings.TrimSpace(peer)
+	cleanEventIDs := make([]string, 0, len(eventIDs))
+	for _, id := range eventIDs {
+		cleanEventIDs = append(cleanEventIDs, strings.TrimSpace(id))
+	}
+	if err := validateCoreSMSDeleteRequest(cleanLine, cleanTransport, cleanPeer, cleanEventIDs, all); err != nil {
+		return 0, err
+	}
 	body := map[string]any{
-		"line_id": strings.TrimSpace(lineID),
+		"line_id": cleanLine,
 	}
-	if strings.TrimSpace(transport) != "" {
-		body["transport"] = strings.TrimSpace(transport)
+	if cleanTransport != "" {
+		body["transport"] = cleanTransport
 	}
-	if strings.TrimSpace(peer) != "" {
-		body["peer"] = strings.TrimSpace(peer)
+	if cleanPeer != "" {
+		body["peer"] = cleanPeer
 	}
-	if len(eventIDs) > 0 {
-		body["event_ids"] = eventIDs
+	if len(cleanEventIDs) > 0 {
+		body["event_ids"] = cleanEventIDs
 	}
 	if all {
 		body["all"] = true
@@ -481,32 +495,53 @@ func (e *desktopCommsEngine) DeleteCoreMessages(ctx context.Context, lineID, tra
 	var out struct {
 		Deleted int `json:"deleted"`
 	}
-	if err := e.doCoreJSON(ctx, http.MethodDelete, "/v1/messages", body, &out, nil); err != nil {
+	e.mu.Lock()
+	if !e.authenticated || !expectedScope.Valid() || e.authSessionGen != expectedScope.AuthSessionGen || e.coreScopeLocked().OwnerKey != expectedScope.OwnerKey {
+		e.mu.Unlock()
+		return 0, &coreAPIError{Status: http.StatusConflict, Code: "core_session_changed", Detail: "Core session changed before deletion"}
+	}
+	ident := e.currentSessionIdentityLocked()
+	e.mu.Unlock()
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodDelete, "/v1/messages", body, &out, nil); err != nil {
 		return 0, err
 	}
-	// Prune deleted items locally right away before delta refresh completes.
-	idSet := make(map[string]bool, len(eventIDs))
-	for _, id := range eventIDs {
+	// Prune deleted items locally right away across all 3 authoritative Core modes
+	// before delta refresh completes, fenced to the issuing session identity.
+	idSet := make(map[string]bool, len(cleanEventIDs))
+	for _, id := range cleanEventIDs {
 		idSet[id] = true
 	}
 	e.mu.Lock()
+	if !e.matchesSessionLocked(ident) {
+		e.mu.Unlock()
+		return out.Deleted, nil
+	}
 	kept := make([]providermessages.Record, 0, len(e.messages))
 	for _, m := range e.messages {
-		if len(idSet) > 0 && idSet[m.EventID] {
-			continue
-		}
-		if all && m.LineID == lineID &&
-			(transport == "" || m.Transport == transport) &&
-			(peer == "" || m.Sender == peer || m.Recipient == peer) {
-			continue
+		if len(idSet) > 0 {
+			if idSet[m.EventID] && m.LineID == cleanLine && (cleanTransport == "" || m.Transport == cleanTransport) {
+				continue
+			}
+		} else if all {
+			if m.LineID == cleanLine && (cleanTransport == "" || m.Transport == cleanTransport) {
+				continue
+			}
+		} else if cleanPeer != "" {
+			if m.LineID == cleanLine &&
+				(cleanTransport == "" || m.Transport == cleanTransport) &&
+				(m.Sender == cleanPeer || m.Recipient == cleanPeer) {
+				continue
+			}
 		}
 		kept = append(kept, m)
 	}
 	e.messages = kept
-	if all {
+	if all || cleanPeer != "" {
 		keptConv := make([]providermessages.Conversation, 0, len(e.serverConversations))
 		for _, c := range e.serverConversations {
-			if c.LineID == lineID && (transport == "" || c.Transport == transport) && (peer == "" || c.Peer == peer) {
+			if c.LineID == cleanLine &&
+				(cleanTransport == "" || c.Transport == cleanTransport) &&
+				(cleanPeer == "" || c.Peer == cleanPeer) {
 				continue
 			}
 			keptConv = append(keptConv, c)
@@ -515,7 +550,7 @@ func (e *desktopCommsEngine) DeleteCoreMessages(ctx context.Context, lineID, tra
 	}
 	e.mu.Unlock()
 	e.emitChange()
-	e.triggerDeltaRefresh()
+	e.triggerDeltaRefreshFor(ident)
 	return out.Deleted, nil
 }
 
@@ -523,28 +558,67 @@ func (e *desktopCommsEngine) FetchCoreCalls(ctx context.Context, limit int) ([]c
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
+	e.mu.Lock()
+	ident := e.currentSessionIdentityLocked()
+	if !ident.valid {
+		e.mu.Unlock()
+		return nil, errors.New("Core operator session is not active")
+	}
+	e.refreshReqSeq++
+	reqSeq := e.refreshReqSeq
+	e.mu.Unlock()
+
+	callsReqStartedAt := time.Now().UTC()
 	var out struct {
 		Calls []callhistory.Record `json:"calls"`
 	}
-	if err := e.doCoreJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/calls?limit=%d", limit), nil, &out, nil); err != nil {
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodGet, fmt.Sprintf("/v1/calls?limit=%d", limit), nil, &out, nil); err != nil {
 		return nil, err
 	}
+	var onCallsRefreshed func(coreNotifyScope, bool, time.Time)
+	var scope coreNotifyScope
+	applied := false
 	e.mu.Lock()
-	if out.Calls != nil {
+	if e.matchesSessionLocked(ident) && reqSeq >= e.appliedCallsRefreshSeq && out.Calls != nil {
+		e.appliedCallsRefreshSeq = reqSeq
 		e.calls = append([]callhistory.Record(nil), out.Calls...)
+		e.callsHydratedBefore = callsReqStartedAt
+		e.callsPageTruncated = len(out.Calls) >= limit
+		var oldest time.Time
+		for _, rec := range out.Calls {
+			if !rec.StartedAt.IsZero() && (oldest.IsZero() || rec.StartedAt.Before(oldest)) {
+				oldest = rec.StartedAt
+			}
+		}
+		e.oldestCallStartedAt = oldest
+		e.markExternallyAnsweredCallsLocked()
+		onCallsRefreshed = e.onCoreCallsRefreshed
+		scope = e.coreScopeLocked()
+		applied = true
 	}
 	e.mu.Unlock()
-	e.emitChange()
+	if applied {
+		if onCallsRefreshed != nil {
+			onCallsRefreshed(scope, true, callsReqStartedAt)
+		}
+		e.emitChange()
+	}
 	return out.Calls, nil
 }
 
 func (e *desktopCommsEngine) DeleteCoreCallHistory(ctx context.Context, ids []string, lineID, transport string, all bool) (int, error) {
+	return e.DeleteCoreCallHistoryForScope(ctx, e.CoreScope(), ids, lineID, transport, all)
+}
+
+func (e *desktopCommsEngine) DeleteCoreCallHistoryForScope(ctx context.Context, expectedScope coreNotifyScope, ids []string, lineID, transport string, all bool) (int, error) {
+	cleanLine := strings.TrimSpace(lineID)
+	cleanTransport := strings.TrimSpace(transport)
 	body := map[string]any{}
 	if all {
 		body["all"] = true
-		body["line_id"] = strings.TrimSpace(lineID)
-		if strings.TrimSpace(transport) != "" {
-			body["transport"] = strings.TrimSpace(transport)
+		body["line_id"] = cleanLine
+		if cleanTransport != "" {
+			body["transport"] = cleanTransport
 		}
 	} else {
 		body["ids"] = ids
@@ -552,7 +626,14 @@ func (e *desktopCommsEngine) DeleteCoreCallHistory(ctx context.Context, ids []st
 	var out struct {
 		Deleted int `json:"deleted"`
 	}
-	if err := e.doCoreJSON(ctx, http.MethodDelete, "/v1/calls", body, &out, nil); err != nil {
+	e.mu.Lock()
+	if !e.authenticated || !expectedScope.Valid() || e.authSessionGen != expectedScope.AuthSessionGen || e.coreScopeLocked().OwnerKey != expectedScope.OwnerKey {
+		e.mu.Unlock()
+		return 0, &coreAPIError{Status: http.StatusConflict, Code: "core_session_changed", Detail: "Core session changed before deletion"}
+	}
+	ident := e.currentSessionIdentityLocked()
+	e.mu.Unlock()
+	if _, err := e.doCoreJSONForSession(ctx, ident, http.MethodDelete, "/v1/calls", body, &out, nil); err != nil {
 		return 0, err
 	}
 	idSet := make(map[string]bool, len(ids))
@@ -560,12 +641,16 @@ func (e *desktopCommsEngine) DeleteCoreCallHistory(ctx context.Context, ids []st
 		idSet[id] = true
 	}
 	e.mu.Lock()
+	if !e.matchesSessionLocked(ident) {
+		e.mu.Unlock()
+		return out.Deleted, nil
+	}
 	kept := make([]callhistory.Record, 0, len(e.calls))
 	for _, c := range e.calls {
 		if !all && idSet[c.ID] {
 			continue
 		}
-		if all && c.LineID == lineID && (transport == "" || c.Transport == transport) {
+		if all && (cleanLine == "" || c.LineID == cleanLine) && (cleanTransport == "" || c.Transport == cleanTransport) {
 			continue
 		}
 		kept = append(kept, c)
@@ -573,7 +658,7 @@ func (e *desktopCommsEngine) DeleteCoreCallHistory(ctx context.Context, ids []st
 	e.calls = kept
 	e.mu.Unlock()
 	e.emitChange()
-	e.triggerDeltaRefresh()
+	e.triggerDeltaRefreshFor(ident)
 	return out.Deleted, nil
 }
 

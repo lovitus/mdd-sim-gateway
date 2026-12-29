@@ -37,7 +37,7 @@ func (store *BoltStore) SaveEUICCNotification(eid string, entry agentlink.EUICCN
 	}
 	digest := sha256.Sum256(payload)
 	archive := EUICCNotificationArchive{EID: eid, Entry: entry, Payload: append([]byte(nil), payload...), SHA256: hex.EncodeToString(digest[:]), CreatedAt: time.Now().UTC()}
-	err := store.db.Update(func(tx *bolt.Tx) error {
+	err := store.update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketMetadata)
 		key := notificationArchiveKey(eid, entry.SequenceNumber)
 		if raw := bucket.Get(key); raw != nil {
@@ -61,7 +61,7 @@ func (store *BoltStore) SaveEUICCNotification(eid string, entry agentlink.EUICCN
 }
 func (store *BoltStore) EUICCNotificationArchive(eid string, seq int64) (EUICCNotificationArchive, error) {
 	var archive EUICCNotificationArchive
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		raw := tx.Bucket(bucketMetadata).Get(notificationArchiveKey(eid, seq))
 		if raw == nil {
 			return errors.New("signed notification not archived")
@@ -72,7 +72,7 @@ func (store *BoltStore) EUICCNotificationArchive(eid string, seq int64) (EUICCNo
 }
 func (store *BoltStore) EUICCNotificationArchives(eid string) ([]EUICCNotificationArchive, error) {
 	var all []EUICCNotificationArchive
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		cursor := tx.Bucket(bucketMetadata).Cursor()
 		prefix := []byte("euicc-notification-v1\x00" + eid + "\x00")
 		for k, v := cursor.Seek(prefix); k != nil && len(k) >= len(prefix) && string(k[:len(prefix)]) == string(prefix); k, v = cursor.Next() {
@@ -93,7 +93,7 @@ func (store *BoltStore) BeginEUICCReplay(eid string, seq int64, id, hash string)
 	if !validRecoveryLine(id) {
 		return a, false, errors.New("invalid replay identity")
 	}
-	err := store.db.Update(func(tx *bolt.Tx) error {
+	err := store.update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketMetadata)
 		key := notificationArchiveKey(eid, seq)
 		raw := bucket.Get(key)
@@ -131,7 +131,7 @@ func (store *BoltStore) FinishEUICCReplay(eid string, seq int64, id, state strin
 	if state != "acknowledged" && state != "failed" && state != "unknown" {
 		return errors.New("invalid replay result")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	return store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		k := notificationArchiveKey(eid, seq)
 		var a EUICCNotificationArchive

@@ -1,5 +1,5 @@
 // Thin REST + WebSocket client for the manager API (same origin).
-import { mapBrowserSnapshot, mapDeviceProfilesResponse, mapGoSnapshot, operationID, recordedUnixSeconds } from './goV1Adapter.js'
+import { mapBrowserSnapshot, mapCommunicationSnapshot, mapDeviceProfilesResponse, mapGoSnapshot, operationID, recordedUnixSeconds } from './goV1Adapter.js'
 import { normalizeCoreAgentHealth } from './agentHealthPresentation.js'
 export function getBasePrefix() {
   const pathname = window.location.pathname || '/'
@@ -12,8 +12,14 @@ export function getBasePrefix() {
 const base = getBasePrefix()
 let csrfToken = ''
 let authToken = ''
+let authRole = ''
 
 export function setCsrf(token) { csrfToken = token || '' }
+export function setAuthRole(role) { authRole = String(role || '').trim().toLowerCase() }
+export function resetClientCache() {
+  latestGoSnapshot = null
+  authRole = ''
+}
 
 export function setAuthToken(token) {
   authToken = token || ''
@@ -77,6 +83,21 @@ async function requestJSON(method, path, body, headers = {}, timeoutMs = 0) {
     code: data.code || data.detail?.code || '',
     kind: data.kind || data.detail?.kind || '',
     layer: data.layer || data.detail?.layer || '',
+    reason: data.reason || data.detail?.reason || '',
+    dispatch_state: data.dispatch_state || '',
+    dispatched: data.dispatched,
+    retryable: data.retryable,
+    normalized_e164: data.normalized_e164 || '',
+    dest_country: data.dest_country || '',
+    number_class: data.number_class || '',
+    window: data.window || '',
+    metric: data.metric || '',
+    limit: data.limit,
+    used: data.used,
+    reserved: data.reserved,
+    resets_at: data.resets_at || '',
+    capability: data.capability || '',
+    line_id: data.line_id || '',
     detail: typeof data.detail === 'string' ? data.detail : data.detail?.message || '',
   })
   return { data, response: r }
@@ -105,6 +126,29 @@ export const api = {
   updateProgress: () => j('GET', '/v1/system/update/progress'),
   hostAlerts: () => j('GET', '/v1/system/alerts'),
   acknowledgeHostAlert: alert => j('POST', '/v1/system/alerts/acknowledge', { key: alert.key, occurrence: alert.occurrence }),
+  accessPrincipals: () => j('GET', '/v1/access/principals'),
+  createPrincipal: body => j('POST', '/v1/access/principals', body),
+  updatePrincipal: (principalID, body) => j('PATCH', `/v1/access/principals/${encodeURIComponent(principalID)}`, body),
+  deletePrincipal: principalID => j('DELETE', `/v1/access/principals/${encodeURIComponent(principalID)}`),
+  accessGrants: () => j('GET', '/v1/access/grants'),
+  saveAccessGrant: (principalID, lineID, body) => j('PUT', `/v1/access/grants/${encodeURIComponent(principalID)}/${encodeURIComponent(lineID)}`, body),
+  deleteAccessGrant: (principalID, lineID) => j('DELETE', `/v1/access/grants/${encodeURIComponent(principalID)}/${encodeURIComponent(lineID)}`),
+  usageLedger: (params = {}) => {
+    const query = new URLSearchParams()
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== undefined && v !== null && String(v) !== '') query.set(k, String(v))
+    }
+    const qs = query.toString()
+    return j('GET', `/v1/usage/ledger${qs ? `?${qs}` : ''}`)
+  },
+  usageMe: (params = {}) => {
+    const query = new URLSearchParams()
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== undefined && v !== null && String(v) !== '') query.set(k, String(v))
+    }
+    const qs = query.toString()
+    return j('GET', `/v1/usage/me${qs ? `?${qs}` : ''}`)
+  },
 }
 
 let latestGoSnapshot = null
@@ -113,7 +157,26 @@ async function optionalGet(path, fallback) {
   try { return await j('GET', path) } catch { return fallback }
 }
 
-async function loadGoSnapshot({ includeEUICCs = false } = {}) {
+async function loadGoSnapshot({ includeEUICCs = false, role = '' } = {}) {
+  const effectiveRole = String(role || authRole || '').trim().toLowerCase()
+  if (effectiveRole === 'member') {
+    // Member-only communication bootstrap: NEVER issue owner-only admin calls
+    // (/v1/catalog/lines, /v1/devices, /v1/agents, /v1/egress/*, /v1/euiccs).
+    const lines = await j('GET', '/v1/lines')
+    latestGoSnapshot = mapCommunicationSnapshot({
+      at: lines.at || new Date().toISOString(),
+      projection: lines.projection || 'communication',
+      complete: lines.complete !== false,
+      principal_id: lines.principal_id || '',
+      role: lines.role || 'member',
+      grant_revision: Number(lines.grant_revision || 0) || 0,
+      lines: lines.lines || [],
+      hosted_lines: lines.hosted_lines || [],
+      voice_routes: lines.voice_routes || [],
+      hosted_calls: lines.hosted_calls || [],
+    })
+    return latestGoSnapshot
+  }
   const [lines, catalog, devices, agents, egress, euiccs] = await Promise.all([
     j('GET', '/v1/lines'),
     j('GET', '/v1/catalog/lines'),
@@ -125,7 +188,15 @@ async function loadGoSnapshot({ includeEUICCs = false } = {}) {
   if (!Array.isArray(devices.devices)) throw new Error('device_snapshot_unavailable')
   latestGoSnapshot = mapGoSnapshot({
     at: devices.at,
-    lines: lines.lines || [], catalog,
+    projection: lines.projection || 'admin',
+    complete: lines.complete !== false,
+    principal_id: lines.principal_id || '',
+    role: lines.role || effectiveRole || 'owner',
+    grant_revision: Number(lines.grant_revision || 0) || 0,
+    lines: lines.lines || [],
+    hosted_lines: lines.hosted_lines || [],
+    voice_routes: lines.voice_routes || [],
+    catalog,
     devices: devices.devices || [], agents: agents.agents || [], egress,
     euiccs: euiccs?.euiccs || [],
     confirmed_removed_cards: devices.confirmed_removed_cards || [],
@@ -278,9 +349,10 @@ async function goLineFacts(id) {
   const path = `/v1/lines/${encodeURIComponent(id)}`
   const [projected, observed, recovered] = await Promise.allSettled([j('GET', path), j('GET', `${path}/vowifi/status`), j('GET', `${path}/recovery`)])
   if (projected.status === 'rejected') throw projected.reason
-  if (observed.status === 'rejected' && [401,403].includes(observed.reason?.status)) throw observed.reason
-  if (recovered.status === 'rejected' && [401,403].includes(recovered.reason?.status)) throw recovered.reason
   const projection = projected.value
+  const hostOnly = projection?.management === 'host_only' || projection?.execution_mode === 'agent_hosted'
+  if (observed.status === 'rejected' && (observed.reason?.status === 401 || (observed.reason?.status === 403 && !hostOnly))) throw observed.reason
+  if (recovered.status === 'rejected' && (recovered.reason?.status === 401 || (recovered.reason?.status === 403 && !hostOnly))) throw recovered.reason
   const provider = observed.status === 'fulfilled' && String(observed.value.line_id) === String(id) ? observed.value : null
   return {
     recovery: recovered.status === 'fulfilled' && String(recovered.value.line_id) === String(id) ? recovered.value : null,
@@ -507,7 +579,7 @@ async function queryGoAllowance(lineID, transport, confirmed) {
 // contracts. Legacy methods remain only until their corresponding React view is replaced;
 // none of these overrides recreates the Python aggregate API on the server.
 Object.assign(api, {
-  snapshot: () => loadGoSnapshot(),
+  snapshot: options => loadGoSnapshot(options),
   instances: async () => ({ instances: (await loadGoSnapshot()).instances }),
   cards: async () => ({ cards: (await loadGoSnapshot({ includeEUICCs: true })).cards }),
   devices: async () => {
@@ -642,6 +714,11 @@ Object.assign(api, {
     mode === 'cellular' ? '/v1/cellular/media/leases' : '/v1/media/leases', body),
   releaseCallMediaLease: (mode, sessionID) => j('DELETE',
     mode === 'cellular' ? '/v1/cellular/media/leases' : '/v1/media/leases', { session_id: sessionID }),
+  createCallAdmission: body => j('POST', '/v1/calls/admissions', body, {}, 30000),
+  getCallAdmission: admissionID => j('GET', `/v1/calls/admissions/${encodeURIComponent(admissionID)}`),
+  commitCallAdmission: (admissionID, body) => j('POST', `/v1/calls/admissions/${encodeURIComponent(admissionID)}/commit`, body, {}, 45000),
+  callAdmissionAction: (admissionID, body) => j('POST', `/v1/calls/admissions/${encodeURIComponent(admissionID)}/actions`, body, {}, 45000),
+  releaseCallAdmission: admissionID => j('DELETE', `/v1/calls/admissions/${encodeURIComponent(admissionID)}`),
   callTransportStatus: (lineID, mode) => j('GET', mode === 'cellular'
     ? `/v1/lines/${encodeURIComponent(lineID)}/cellular/calls/status`
     : `/v1/lines/${encodeURIComponent(lineID)}/vowifi/status`),

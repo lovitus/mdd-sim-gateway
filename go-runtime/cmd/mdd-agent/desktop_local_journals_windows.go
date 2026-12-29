@@ -45,6 +45,7 @@ type localCommsJournalState struct {
 	SchemaVersion int                       `json:"schema_version"`
 	Messages      []providermessages.Record `json:"messages,omitempty"`
 	Calls         []callhistory.Record      `json:"calls,omitempty"`
+	CallCards     map[string]string         `json:"call_cards,omitempty"`
 	SMSIntents    []localSMSIntent          `json:"sms_intents,omitempty"`
 }
 
@@ -73,6 +74,36 @@ func defaultDPAPILocalJournalsStore() *dpapiLocalJournalsStore {
 	}
 	return newDPAPILocalJournalsStore(
 		filepath.Join(baseDir, "MDD", "local-comms-journal.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+}
+
+func defaultDPAPIHostedInboundOutboxStore() *hostedInboundOutboxStore {
+	baseDir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(baseDir) == "" {
+		return &hostedInboundOutboxStore{
+			loaded:        true,
+			unreadableErr: fmt.Errorf("hosted inbound outbox config directory unavailable: %v", err),
+		}
+	}
+	return newHostedInboundOutboxStore(
+		filepath.Join(baseDir, "MDD", "hosted-inbound-outbox.dpapi"),
+		protectUserDPAPI,
+		unprotectUserDPAPI,
+	)
+}
+
+func defaultDPAPIHostedOperationStore() *hostedOperationJournalStore {
+	baseDir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(baseDir) == "" {
+		return &hostedOperationJournalStore{
+			loaded:        true,
+			unreadableErr: fmt.Errorf("hosted operation store config directory unavailable: %v", err),
+		}
+	}
+	return newHostedOperationJournalStore(
+		filepath.Join(baseDir, "MDD", "hosted-sms-ops.dpapi"),
 		protectUserDPAPI,
 		unprotectUserDPAPI,
 	)
@@ -137,6 +168,17 @@ func (s *dpapiLocalJournalsStore) ensureLoadedLocked() error {
 	if loaded.SchemaVersion == 0 {
 		loaded.SchemaVersion = 1
 	}
+	// Mark any leftover open (non-terminal) call rows from a prior process exit
+	// as interrupted while preserving AnsweredAt and without inventing EndedAt.
+	for i := range loaded.Calls {
+		if loaded.Calls[i].EndedAt != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(loaded.Calls[i].Status)) {
+		case "answered", "active", "in_call", "connected", "dialing", "dialing_intent", "answering_intent", "ringing", "ending":
+			loaded.Calls[i].Status = "interrupted"
+		}
+	}
 	canonical, _ := json.Marshal(loaded)
 	s.state = loaded
 	s.lastCanonical = string(canonical)
@@ -195,11 +237,38 @@ func (s *dpapiLocalJournalsStore) Snapshot() ([]providermessages.Record, []callh
 		append([]callhistory.Record(nil), s.state.Calls...), nil
 }
 
+func (s *dpapiLocalJournalsStore) CallCardsSnapshot() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return nil
+	}
+	if len(s.state.CallCards) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(s.state.CallCards))
+	for k, v := range s.state.CallCards {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneJournalState(st localCommsJournalState) localCommsJournalState {
+	var callCards map[string]string
+	if len(st.CallCards) > 0 {
+		callCards = make(map[string]string, len(st.CallCards))
+		for k, v := range st.CallCards {
+			callCards[k] = v
+		}
+	}
 	return localCommsJournalState{
 		SchemaVersion: st.SchemaVersion,
 		Messages:      append([]providermessages.Record(nil), st.Messages...),
 		Calls:         append([]callhistory.Record(nil), st.Calls...),
+		CallCards:     callCards,
 		SMSIntents:    append([]localSMSIntent(nil), st.SMSIntents...),
 	}
 }
@@ -316,6 +385,10 @@ func (s *dpapiLocalJournalsStore) UpdateMessageDelivery(messageID, state, detail
 }
 
 func (s *dpapiLocalJournalsStore) UpsertCall(rec callhistory.Record) error {
+	return s.UpsertCallWithCard(rec, "")
+}
+
+func (s *dpapiLocalJournalsStore) UpsertCallWithCard(rec callhistory.Record, cardID string) error {
 	if s == nil {
 		return errors.New("local comms journal store unavailable")
 	}
@@ -331,13 +404,39 @@ func (s *dpapiLocalJournalsStore) UpsertCall(rec callhistory.Record) error {
 	for i := range s.state.Calls {
 		if (rec.ID != "" && s.state.Calls[i].ID == rec.ID) ||
 			(rec.CallID != "" && s.state.Calls[i].CallID == rec.CallID) {
-			s.state.Calls[i] = rec
+			existing := s.state.Calls[i]
+			// Never let a late non-terminal write (e.g. Dial/Answer writing "answered"
+			// after call_ended already committed) overwrite a terminal row or clear EndedAt.
+			if existing.EndedAt != nil && rec.EndedAt == nil {
+				if existing.AnsweredAt == nil && rec.AnsweredAt != nil {
+					t := *rec.AnsweredAt
+					existing.AnsweredAt = &t
+				}
+				s.state.Calls[i] = existing
+			} else {
+				if rec.AnsweredAt == nil && existing.AnsweredAt != nil {
+					t := *existing.AnsweredAt
+					rec.AnsweredAt = &t
+				}
+				s.state.Calls[i] = rec
+			}
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
 		s.state.Calls = append(s.state.Calls, rec)
+	}
+	if cid := strings.TrimSpace(cardID); cid != "" {
+		if s.state.CallCards == nil {
+			s.state.CallCards = make(map[string]string)
+		}
+		if strings.TrimSpace(rec.CallID) != "" {
+			s.state.CallCards[strings.TrimSpace(rec.CallID)] = cid
+		}
+		if strings.TrimSpace(rec.ID) != "" {
+			s.state.CallCards[strings.TrimSpace(rec.ID)] = cid
+		}
 	}
 	sort.Slice(s.state.Calls, func(i, j int) bool {
 		if !s.state.Calls[i].StartedAt.Equal(s.state.Calls[j].StartedAt) {
@@ -347,6 +446,22 @@ func (s *dpapiLocalJournalsStore) UpsertCall(rec callhistory.Record) error {
 	})
 	if len(s.state.Calls) > maxLocalJournalCalls {
 		s.state.Calls = s.state.Calls[:maxLocalJournalCalls]
+		if len(s.state.CallCards) > 0 {
+			liveKeys := make(map[string]struct{}, len(s.state.Calls)*2)
+			for _, c := range s.state.Calls {
+				if strings.TrimSpace(c.CallID) != "" {
+					liveKeys[strings.TrimSpace(c.CallID)] = struct{}{}
+				}
+				if strings.TrimSpace(c.ID) != "" {
+					liveKeys[strings.TrimSpace(c.ID)] = struct{}{}
+				}
+			}
+			for k := range s.state.CallCards {
+				if _, ok := liveKeys[k]; !ok {
+					delete(s.state.CallCards, k)
+				}
+			}
+		}
 	}
 	return s.commitLocked()
 }
@@ -546,5 +661,24 @@ func (s *dpapiLocalJournalsStore) DeleteCalls(ids []string, lineID string, allLi
 		return 0, nil
 	}
 	s.state.Calls = kept
+	if len(s.state.CallCards) > 0 {
+		liveKeys := make(map[string]struct{}, len(kept)*2)
+		for _, c := range kept {
+			if strings.TrimSpace(c.CallID) != "" {
+				liveKeys[strings.TrimSpace(c.CallID)] = struct{}{}
+			}
+			if strings.TrimSpace(c.ID) != "" {
+				liveKeys[strings.TrimSpace(c.ID)] = struct{}{}
+			}
+		}
+		for k := range s.state.CallCards {
+			if _, ok := liveKeys[k]; !ok {
+				delete(s.state.CallCards, k)
+			}
+		}
+		if len(s.state.CallCards) == 0 {
+			s.state.CallCards = nil
+		}
+	}
 	return deleted, s.commitLocked()
 }

@@ -157,6 +157,8 @@ func (reconciler *Reconciler) observeExitRecovery(ctx context.Context, catalog l
 	ledger.LastSequence, ledger.LastDecision = status.Sequence, action
 	if action == recovery.ExitBackOff {
 		ledger.RetryAfter = now.Add(recovery.ExhaustedRetry)
+	} else if action == recovery.ExitGiveUp || ledger.GivenUp {
+		ledger.RetryAfter = now.Add(recovery.PinnedRetryInterval)
 	}
 	if action == recovery.ExitGiveUp || action == recovery.ExitReport || (action == recovery.ExitBackOff && !current.Ledger.Exhausted) {
 		text := fmt.Sprintf("当前账本记录 %d 次异常样本；未切换共享出口。请检查线路、ePDG/IMS 和出口状态。", ledger.Failures)
@@ -164,7 +166,7 @@ func (reconciler *Reconciler) observeExitRecovery(ctx context.Context, catalog l
 			text += " 同一出口有其他已注册线路，已保留该出口。"
 		}
 		if action == recovery.ExitGiveUp {
-			text = "锁定节点连续建隧道失败，已暂停自动恢复。请人工更换节点、解除锁定或明确重试。"
+			text = "锁定节点连续建隧道失败，恢复进入约每 15 分钟一次的低频自动重探。也可人工更换节点、解除锁定或明确重试。"
 		}
 		if action == recovery.ExitBackOff {
 			text = "当前候选出口已全部尝试，恢复进入约每小时一次的慢速重试。请检查出口和本机网络。"
@@ -186,7 +188,7 @@ func (reconciler *Reconciler) observeExitRecovery(ctx context.Context, catalog l
 			break
 		}
 	}
-	latestCatalog, err := reconciler.catalog.Snapshot()
+	latestCatalog, err := reconciler.managedCatalogSnapshot()
 	if err != nil || latestCatalog.Revision != catalog.Revision {
 		return errors.New("catalog changed during recovery observation")
 	}

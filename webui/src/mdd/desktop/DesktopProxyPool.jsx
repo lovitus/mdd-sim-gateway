@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
+import InfoPopover from '../views/InfoPopover.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
 import { deriveLocalReaderGuide } from './cardLifecycle.js'
@@ -511,13 +512,24 @@ export default function DesktopProxyPool({ state, bridge, notify, onNavigate, on
                     return (
                       <tr key={p.id}>
                         <td>
-                          <b>{p.name}</b>
-                          <div className="mono" style={{ fontSize: 11, color: 'var(--text-mute)' }}>{p.id}</div>
+                          <div className="dt-row" style={{ gap: 6 }}>
+                            <b>{p.name}</b>
+                            <InfoPopover
+                              compact
+                              ariaLabel={`查看 ${p.name} 节点技术详情`}
+                              title={p.name}
+                              items={[
+                                { label: '节点 ID', value: p.id, mono: true },
+                                { label: '协议类型', value: p.type?.toUpperCase() || '' },
+                                { label: '订阅 ID', value: p.subscription_id || '', mono: true },
+                                { label: '摘要', value: p.redacted_summary || '', mono: true },
+                              ]}
+                            />
+                          </div>
                         </td>
                         <td>
                           <span className="dt-pill">{p.type.toUpperCase()}</span>{' '}
                           {p.subscription_id && <span className="dt-pill">订阅</span>}
-                          {p.redacted_summary && <span className="mono" style={{ fontSize: 12, marginLeft: 6, color: 'var(--text-dim)' }}>{p.redacted_summary}</span>}
                         </td>
                         <td>
                           {pr ? (
@@ -738,7 +750,21 @@ export default function DesktopProxyPool({ state, bridge, notify, onNavigate, on
                     const attachedStopped = Boolean(attachedLocal && (!attached.vowifi_state || attached.vowifi_state === 'stopped'))
                     return (
                       <tr key={cid}>
-                        <td className="mono">{cid}</td>
+                        <td>
+                          <div className="dt-row" style={{ gap: 6 }}>
+                            <span className="mono">{formatMiddleEllipsis(cid, 6, 4)}</span>
+                            <InfoPopover
+                              compact
+                              ariaLabel="查看 ICCID 绑定详情"
+                              title="SIM 绑定详情"
+                              items={[
+                                { label: '完整 ICCID', value: cid, mono: true },
+                                { label: '代理 ID', value: b.proxy_id || 'direct', mono: true },
+                                { label: '注册 IMEI', value: b.imei || presetDefaultIMEI, mono: true },
+                              ]}
+                            />
+                          </div>
+                        </td>
                         <td>{!b.proxy_id || b.proxy_id === 'direct' ? '直连（本机网络/VPN）' : (prof?.name || b.proxy_id)}</td>
                         <td className="mono">{b.imei || `${presetDefaultIMEI} (默认预置)`}</td>
                         <td>

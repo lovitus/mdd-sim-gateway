@@ -13,9 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientcore/hosted"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -48,7 +51,20 @@ var (
 	ErrRawModemBindingInUse          = errors.New("raw modem source binding belongs to another line")
 	ErrIMEIBindingManaged            = errors.New("presentation IMEI is managed by the IMEI pool")
 	ErrHardwareProvisionStateManaged = errors.New("hardware provision state is lifecycle managed")
+	ErrHostOnly                      = errors.New("line is host_only and cannot be mutated remotely")
+	ErrManagedOwnershipConflict      = errors.New("card or line is already owned by a core_managed line")
 )
+
+// HostedLineUpsert carries durable fields derived from a validated
+// agentlink hosted_line_report. Transient liveness/expiry stay out of bbolt.
+type HostedLineUpsert struct {
+	CardID           string
+	ProviderKind     string
+	HostAgentID      string
+	OwnerPrincipalID string
+	DisplayName      string
+	MSISDN           string
+}
 
 type ImportReceipt struct {
 	SourceSHA256       string    `json:"source_sha256"`
@@ -249,6 +265,9 @@ func (store *Store) PutExpectedManaged(input Line, expectedRevision uint64) (Lin
 // never turn a bootstrap request into an update of an existing line.
 func (store *Store) CreateExpected(input Line, expectedRevision uint64) (Line, uint64, error) {
 	line := cloneLine(input)
+	if line.IsHostOnly() {
+		return Line{}, 0, ErrHostOnly
+	}
 	if err := line.normalizeAndValidate(); err != nil {
 		return Line{}, 0, err
 	}
@@ -268,8 +287,8 @@ func (store *Store) CreateExpected(input Line, expectedRevision uint64) (Line, u
 		} else if deleted {
 			return ErrAlreadyExists
 		}
-		if cards.Get([]byte(line.CardID)) != nil {
-			return ErrCardInUse
+		if err := ensureCardAvailableForManaged(lines, cards, line.CardID); err != nil {
+			return err
 		}
 		if err := consumePendingIMEI(transaction, &line, false); err != nil {
 			return err
@@ -298,6 +317,9 @@ func (store *Store) CreateExpected(input Line, expectedRevision uint64) (Line, u
 // not execute Provider, Agent, or runtime work.
 func (store *Store) CreateExpectedWithOperation(input Line, expectedRevision uint64, receipt OperationReceipt) (Line, OperationReceipt, error) {
 	line := cloneLine(input)
+	if line.IsHostOnly() {
+		return Line{}, OperationReceipt{}, ErrHostOnly
+	}
 	if err := line.normalizeAndValidate(); err != nil {
 		return Line{}, OperationReceipt{}, err
 	}
@@ -323,8 +345,8 @@ func (store *Store) CreateExpectedWithOperation(input Line, expectedRevision uin
 		if lines.Get([]byte(line.ID)) != nil {
 			return ErrAlreadyExists
 		}
-		if cards.Get([]byte(line.CardID)) != nil {
-			return ErrCardInUse
+		if err := ensureCardAvailableForManaged(lines, cards, line.CardID); err != nil {
+			return err
 		}
 		if err := consumePendingIMEI(transaction, &line, receipt.Kind != OperationClaim); err != nil {
 			return err
@@ -551,6 +573,9 @@ func (store *Store) FinalizeExistingProvision(input Line, operationID, requestDi
 			if err := cards.Delete([]byte(current.CardID)); err != nil {
 				return err
 			}
+			if err := restoreHostedCardOwner(lines, cards, current.CardID); err != nil {
+				return err
+			}
 			if err := cards.Put([]byte(line.CardID), []byte(line.ID)); err != nil {
 				return err
 			}
@@ -726,6 +751,9 @@ func (store *Store) FinalizeProvision(lineID, operationID, requestDigest string,
 
 func (store *Store) put(input Line, expectedRevision *uint64, managedIMEI bool) (Line, uint64, error) {
 	line := cloneLine(input)
+	if managedIMEI && line.IsHostOnly() {
+		return Line{}, 0, ErrHostOnly
+	}
 	if err := line.normalizeAndValidate(); err != nil {
 		return Line{}, 0, err
 	}
@@ -739,9 +767,27 @@ func (store *Store) put(input Line, expectedRevision *uint64, managedIMEI bool) 
 			return ErrRevision
 		}
 		if owner := cards.Get([]byte(line.CardID)); owner != nil && string(owner) != line.ID {
+			if managedIMEI {
+				if ownerPayload := lines.Get(owner); ownerPayload != nil {
+					var existing Line
+					if json.Unmarshal(ownerPayload, &existing) == nil && existing.IsHostOnly() {
+						return ErrHostOnly
+					}
+				}
+			}
 			return ErrCardInUse
 		}
 		if previous := lines.Get([]byte(line.ID)); previous != nil {
+			var old Line
+			if json.Unmarshal(previous, &old) != nil {
+				return errors.New("stored line is corrupt")
+			}
+			if managedIMEI && old.IsHostOnly() {
+				return ErrHostOnly
+			}
+			if old.IsAgentHosted() != line.IsAgentHosted() {
+				return ErrManagedOwnershipConflict
+			}
 			activeDeletion, deletionErr := activeDeletionOperation(transaction.Bucket(deletionOperationBucket), line.ID)
 			if deletionErr != nil {
 				return deletionErr
@@ -756,10 +802,6 @@ func (store *Store) put(input Line, expectedRevision *uint64, managedIMEI bool) 
 			if active {
 				return ErrLineOperationActive
 			}
-			var old Line
-			if json.Unmarshal(previous, &old) != nil {
-				return errors.New("stored line is corrupt")
-			}
 			if managedIMEI && old.SIM.IMEI != line.SIM.IMEI {
 				return ErrIMEIBindingManaged
 			}
@@ -770,6 +812,9 @@ func (store *Store) put(input Line, expectedRevision *uint64, managedIMEI bool) 
 				if err := cards.Delete([]byte(old.CardID)); err != nil {
 					return err
 				}
+				if err := restoreHostedCardOwner(lines, cards, old.CardID); err != nil {
+					return err
+				}
 			}
 		} else if managedIMEI && line.SIM.IMEI != "" {
 			return ErrIMEIBindingManaged
@@ -778,8 +823,10 @@ func (store *Store) put(input Line, expectedRevision *uint64, managedIMEI bool) 
 		} else if deleted {
 			return ErrAlreadyExists
 		}
-		if err := consumePendingIMEI(transaction, &line, false); err != nil {
-			return err
+		if !line.IsAgentHosted() {
+			if err := consumePendingIMEI(transaction, &line, false); err != nil {
+				return err
+			}
 		}
 		payload, err := json.Marshal(line)
 		if err != nil {
@@ -823,18 +870,229 @@ func (store *Store) GetWithRevision(id string) (Line, uint64, error) {
 	return cloneLine(line), revision, err
 }
 
+// ensureCardAvailableForManaged enforces the cardsBucket invariant for new
+// core_managed lines: cardsBucket[cardID] points to the core_managed line ID
+// whenever one exists, so another core_managed owner returns ErrCardInUse while
+// a coexisting agent_hosted line allows the new core_managed line to take over
+// the card index.
+func ensureCardAvailableForManaged(lines, cards *bolt.Bucket, cardID string) error {
+	owner := cards.Get([]byte(cardID))
+	if owner == nil {
+		return nil
+	}
+	ownerPayload := lines.Get(owner)
+	if ownerPayload == nil {
+		return errors.New("stored card index is corrupt")
+	}
+	var existing Line
+	if json.Unmarshal(ownerPayload, &existing) != nil {
+		return errors.New("stored line is corrupt")
+	}
+	if !existing.IsAgentHosted() {
+		return ErrCardInUse
+	}
+	return nil
+}
+
+// restoreHostedCardOwner re-points cardsBucket[cardID] to a coexisting
+// hosted-<cardID> line after a core_managed line releases cardID.
+func restoreHostedCardOwner(lines, cards *bolt.Bucket, cardID string) error {
+	hostedID, err := hosted.CanonicalLineID(cardID)
+	if err != nil || lines.Get([]byte(hostedID)) == nil {
+		return nil
+	}
+	return cards.Put([]byte(cardID), []byte(hostedID))
+}
+
+// UpsertHostedLineFromReport atomically records or updates one durable
+// agent_hosted line keyed by canonical hosted-<ICCID>. It allows bidirectional
+// coexistence alongside an active non-deleted core_managed line (inheriting
+// display name/MSISDN when unset and preserving cardsBucket[cardID] pointing
+// to the core_managed line), rejects takeover while a core_managed line is
+// soft-deleted or undergoing permanent deletion, never consumes pending IMEI
+// bindings, and avoids writing or bumping catalog Revision on unchanged
+// heartbeat reports.
+func (store *Store) UpsertHostedLineFromReport(input HostedLineUpsert) (Line, bool, error) {
+	cardID := strings.TrimSpace(input.CardID)
+	lineID, err := hosted.CanonicalLineID(cardID)
+	if err != nil {
+		return Line{}, false, err
+	}
+	candidate := Line{
+		SchemaVersion:    SchemaVersion,
+		ID:               lineID,
+		Name:             strings.TrimSpace(input.DisplayName),
+		Enabled:          true,
+		CardID:           cardID,
+		ExecutionMode:    string(telephony.ExecutionAgentHosted),
+		Management:       string(telephony.ManagementHostOnly),
+		ProviderKind:     strings.TrimSpace(input.ProviderKind),
+		HostAgentID:      strings.TrimSpace(input.HostAgentID),
+		OwnerPrincipalID: strings.TrimSpace(input.OwnerPrincipalID),
+		SIM:              SIMConfig{MSISDN: strings.TrimSpace(input.MSISDN)},
+	}
+	if err := candidate.normalizeAndValidate(); err != nil {
+		return Line{}, false, err
+	}
+
+	var result Line
+	changed := false
+	err = store.db.Update(func(transaction *bolt.Tx) error {
+		lines, cards := transaction.Bucket(linesBucket), transaction.Bucket(cardsBucket)
+		metadata := transaction.Bucket(metadataBucket)
+
+		managedOwnerExists := false
+		if owner := cards.Get([]byte(cardID)); owner != nil {
+			ownerID := string(owner)
+			ownerPayload := lines.Get(owner)
+			if ownerPayload == nil {
+				return errors.New("stored card index is corrupt")
+			}
+			var existing Line
+			if json.Unmarshal(ownerPayload, &existing) != nil {
+				return errors.New("stored line is corrupt")
+			}
+			if !existing.IsAgentHosted() {
+				if transaction.Bucket(lifecycleBucket).Get(owner) != nil {
+					return ErrManagedOwnershipConflict
+				}
+				deleting, err := activeDeletionOperation(transaction.Bucket(deletionOperationBucket), ownerID)
+				if err != nil {
+					return err
+				}
+				if deleting {
+					return ErrManagedOwnershipConflict
+				}
+				managedOwnerExists = true
+				if (candidate.Name == "" || strings.EqualFold(candidate.Name, "Local VoWiFi")) && existing.Name != "" {
+					candidate.Name = existing.Name
+				}
+				if candidate.SIM.MSISDN == "" && existing.SIM.MSISDN != "" {
+					candidate.SIM.MSISDN = existing.SIM.MSISDN
+				}
+			} else if ownerID != lineID {
+				return ErrCardInUse
+			}
+		}
+
+		if existingPayload := lines.Get([]byte(lineID)); existingPayload != nil {
+			var existing Line
+			if json.Unmarshal(existingPayload, &existing) != nil || existing.normalizeAndValidate() != nil {
+				return errors.New("stored line is corrupt")
+			}
+			if !existing.IsAgentHosted() {
+				return ErrManagedOwnershipConflict
+			}
+			// Preserve existing user-chosen display name and owner/MSISDN when report omits them.
+			if existing.Name != "" {
+				candidate.Name = existing.Name
+			}
+			if candidate.OwnerPrincipalID == "" {
+				candidate.OwnerPrincipalID = existing.OwnerPrincipalID
+			}
+			if candidate.SIM.MSISDN == "" {
+				candidate.SIM.MSISDN = existing.SIM.MSISDN
+			}
+			if existing.Name == candidate.Name &&
+				existing.Enabled == candidate.Enabled &&
+				existing.CardID == candidate.CardID &&
+				existing.ExecutionMode == candidate.ExecutionMode &&
+				existing.Management == candidate.Management &&
+				existing.ProviderKind == candidate.ProviderKind &&
+				existing.HostAgentID == candidate.HostAgentID &&
+				existing.OwnerPrincipalID == candidate.OwnerPrincipalID &&
+				existing.SIM.MSISDN == candidate.SIM.MSISDN &&
+				transaction.Bucket(lifecycleBucket).Get([]byte(lineID)) == nil {
+				result = existing
+				return nil
+			}
+		} else if deleted, err := deletedLineIdentity(transaction.Bucket(deletionOperationBucket), lineID); err != nil {
+			return err
+		} else if deleted {
+			return ErrAlreadyExists
+		}
+
+		if err := candidate.normalizeAndValidate(); err != nil {
+			return err
+		}
+		payload, err := json.Marshal(candidate)
+		if err != nil {
+			return err
+		}
+		if err := lines.Put([]byte(lineID), payload); err != nil {
+			return err
+		}
+		if !managedOwnerExists {
+			if err := cards.Put([]byte(cardID), []byte(lineID)); err != nil {
+				return err
+			}
+		}
+		if err := transaction.Bucket(lifecycleBucket).Delete([]byte(lineID)); err != nil {
+			return err
+		}
+		revision := bytesUint64(metadata.Get(revisionKey)) + 1
+		if err := metadata.Put(revisionKey, uint64Bytes(revision)); err != nil {
+			return err
+		}
+		result = candidate
+		changed = true
+		return nil
+	})
+	if err == nil && changed {
+		store.notifyChanged()
+	}
+	return cloneLine(result), changed, err
+}
+
+// FindByCardID resolves the catalog line owning cardID (including soft-deleted
+// lines), returning found=false when no line owns the card.
+func (store *Store) FindByCardID(cardID string) (Line, bool, error) {
+	cardID = strings.TrimSpace(cardID)
+	if cardID == "" {
+		return Line{}, false, nil
+	}
+	var line Line
+	found := false
+	err := store.db.View(func(transaction *bolt.Tx) error {
+		owner := transaction.Bucket(cardsBucket).Get([]byte(cardID))
+		if owner == nil {
+			return nil
+		}
+		payload := transaction.Bucket(linesBucket).Get(owner)
+		if payload == nil {
+			return errors.New("stored card index is corrupt")
+		}
+		if err := json.Unmarshal(payload, &line); err != nil {
+			return errors.New("stored line is corrupt")
+		}
+		if err := line.normalizeAndValidate(); err != nil {
+			return errors.New("stored line is invalid")
+		}
+		line.Deleted = transaction.Bucket(lifecycleBucket).Get(owner) != nil
+		found = true
+		return nil
+	})
+	return cloneLine(line), found, err
+}
+
 func (store *Store) Snapshot() (Snapshot, error) {
-	return store.snapshot(false)
+	return store.snapshot(false, false)
+}
+
+// ManagedSnapshot returns only active core_managed lines for Core provider
+// rendering, snapshot IPC, providerapply preflight/drain, and runtimereconcile.
+func (store *Store) ManagedSnapshot() (Snapshot, error) {
+	return store.snapshot(false, true)
 }
 
 // SnapshotIncludingDeleted returns active and soft-deleted lines for the
 // explicit recycle-bin view. Lifecycle metadata is separate from the line
 // schema so imported v1 records remain compatible.
 func (store *Store) SnapshotIncludingDeleted() (Snapshot, error) {
-	return store.snapshot(true)
+	return store.snapshot(true, false)
 }
 
-func (store *Store) snapshot(includeDeleted bool) (Snapshot, error) {
+func (store *Store) snapshot(includeDeleted, managedOnly bool) (Snapshot, error) {
 	result := Snapshot{SchemaVersion: SchemaVersion, Lines: []Line{}}
 	err := store.db.View(func(transaction *bolt.Tx) error {
 		result.Revision = bytesUint64(transaction.Bucket(metadataBucket).Get(revisionKey))
@@ -850,6 +1108,9 @@ func (store *Store) snapshot(includeDeleted bool) (Snapshot, error) {
 			}
 			if err := line.normalizeAndValidate(); err != nil {
 				return errors.New("stored line is invalid")
+			}
+			if managedOnly && line.IsAgentHosted() {
+				return nil
 			}
 			deleted := transaction.Bucket(lifecycleBucket).Get([]byte(line.ID)) != nil
 			if deleted && !includeDeleted {
@@ -880,6 +1141,9 @@ func (store *Store) SetDeletedExpected(id string, deleted bool, expectedRevision
 		}
 		if err := json.Unmarshal(payload, &line); err != nil || line.normalizeAndValidate() != nil {
 			return errors.New("stored line is corrupt")
+		}
+		if line.IsHostOnly() {
+			return ErrHostOnly
 		}
 		metadata := transaction.Bucket(metadataBucket)
 		revision = bytesUint64(metadata.Get(revisionKey))
@@ -968,6 +1232,9 @@ func (store *Store) SetRuntimeIntent(id string, enabled bool, expectedCard ...st
 		var line Line
 		if json.Unmarshal(payload, &line) != nil || line.normalizeAndValidate() != nil {
 			return errors.New("stored line is corrupt")
+		}
+		if line.IsHostOnly() {
+			return ErrHostOnly
 		}
 		lineEnabled = line.Enabled
 		// Check before the no-change return too: a retry must not reset recovery

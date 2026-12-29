@@ -115,6 +115,10 @@ func (handler *Handler) lifecycle(response http.ResponseWriter, request *http.Re
 		writeCatalogJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "catalog_revision_changed"})
 		return
 	}
+	if errors.Is(err, ErrHostOnly) {
+		writeCatalogJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
+		return
+	}
 	if errors.Is(err, ErrLineActive) {
 		writeCatalogJSON(response, http.StatusConflict, map[string]string{"code": "line_runtime_active"})
 		return
@@ -154,6 +158,10 @@ func (handler *Handler) put(response http.ResponseWriter, request *http.Request,
 	if errors.Is(err, ErrRevision) {
 		response.Header().Set("ETag", revisionETag(revision))
 		writeCatalogJSON(response, http.StatusPreconditionFailed, map[string]string{"code": "catalog_revision_changed"})
+		return
+	}
+	if errors.Is(err, ErrHostOnly) {
+		writeCatalogJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
 		return
 	}
 	if errors.Is(err, ErrCardInUse) {

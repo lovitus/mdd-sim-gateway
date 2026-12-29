@@ -2,8 +2,13 @@ export const SNAPSHOT_MAX_AGE_MS = 75000
 
 export function snapshotObservation(snapshot, receivedAt) {
   const observedAt = Date.parse(snapshot?.at || '')
-  if (snapshot?.devices_available !== true || !Array.isArray(snapshot.devices) || !Number.isFinite(observedAt)) return null
-  return { receivedAt, observedAt }
+  if (!Number.isFinite(observedAt)) return null
+  if (snapshot?.projection === 'communication') {
+    if (snapshot?.complete !== true || !Array.isArray(snapshot.instances)) return null
+    return { receivedAt, observedAt, projection: 'communication' }
+  }
+  if (snapshot?.devices_available !== true || !Array.isArray(snapshot.devices)) return null
+  return { receivedAt, observedAt, projection: 'admin' }
 }
 
 export function refreshObservationFromHeartbeat(observation, heartbeatAt, receivedAt) {

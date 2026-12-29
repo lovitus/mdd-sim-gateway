@@ -105,7 +105,7 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 }
 
 func (handler *Handler) Snapshot(parent context.Context) (Snapshot, error) {
-	catalog, err := handler.catalog.Snapshot()
+	catalog, err := handler.catalog.ManagedSnapshot()
 	if err != nil {
 		return Snapshot{}, err
 	}

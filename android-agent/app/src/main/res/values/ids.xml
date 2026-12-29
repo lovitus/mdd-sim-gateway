@@ -60,6 +60,35 @@
   <item type="id" name="esim_profile_list" />
   <item type="id" name="esim_notifications_list" />
   <item type="id" name="home_permission_card" />
+  <item type="id" name="home_kill_alert_card" />
+  <item type="id" name="settings_kill_alert_card" />
+  <item type="id" name="home_autostart_btn" />
+  <item type="id" name="home_battery_policy_btn" />
+  <item type="id" name="home_battery_confirm_btn" />
+  <item type="id" name="home_kill_ack_btn" />
+  <item type="id" name="home_companion_autostart_btn" />
+  <item type="id" name="home_companion_battery_btn" />
+  <item type="id" name="settings_autostart_btn" />
+  <item type="id" name="settings_battery_policy_btn" />
+  <item type="id" name="settings_battery_confirm_btn" />
+  <item type="id" name="settings_kill_ack_btn" />
+  <item type="id" name="settings_companion_autostart_btn" />
+  <item type="id" name="settings_companion_battery_btn" />
   <item type="id" name="message_mark_all_read" />
   <item type="id" name="outbound_notify_card" />
+  <item type="id" name="publish_local_lines_switch" />
+  <item type="id" name="line_hosted_badge" />
+  <item type="id" name="my_usage_btn" />
+  <item type="id" name="send_only_sms_banner" />
+  <item type="id" name="member_role_badge" />
+  <item type="id" name="home_compat_alert_card" />
+  <item type="id" name="home_open_advanced_compat_btn" />
+  <item type="id" name="settings_advanced_compat_card" />
+  <item type="id" name="settings_open_advanced_compat_btn" />
+  <item type="id" name="compat_voice_section_card" />
+  <item type="id" name="compat_sms_section_card" />
+  <item type="id" name="home_line_call_btn" />
+  <item type="id" name="home_line_msg_btn" />
+  <item type="id" name="message_line_filter" />
+  <item type="id" name="message_filter_reset" />
 </resources>

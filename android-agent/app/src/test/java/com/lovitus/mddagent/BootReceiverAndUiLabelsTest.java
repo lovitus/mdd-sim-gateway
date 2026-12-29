@@ -330,4 +330,22 @@ public class BootReceiverAndUiLabelsTest {
         assertArrayEquals(new int[]{2, 3, 5}, UiLabels.countRemoteLineReadiness(lines, true));
         assertArrayEquals(new int[]{0, 3, 5}, UiLabels.countRemoteLineReadiness(lines, false));
     }
+
+    @Test
+    public void messageEventLabelResRecognizesHostedDeliveryStateFallback() throws Exception {
+        // Hosted submitted SMS from Core carries empty state + delivery_state:"submitted"
+        // and MUST map to message_submitted (never message_delivery_unknown!).
+        assertEquals(R.string.message_submitted, UiLabels.messageEventLabelRes(
+            Json.obj("kind", "submitted", "state", "", "delivery_state", "submitted", "part", 1)));
+        assertEquals(R.string.message_delivered, UiLabels.messageEventLabelRes(
+            Json.obj("kind", "delivery", "state", "", "delivery_state", "delivered", "part", 1)));
+        assertEquals(R.string.message_failed, UiLabels.messageEventLabelRes(
+            Json.obj("kind", "delivery", "state", "failed", "delivery_state", "failed", "part", 1)));
+        assertEquals(R.string.message_delivery_pending, UiLabels.messageEventLabelRes(
+            Json.obj("kind", "submitted", "state", "", "delivery_state", "pending")));
+        assertEquals(R.string.message_delivery_unknown, UiLabels.messageEventLabelRes(
+            Json.obj("kind", "delivery", "state", "", "delivery_state", "unknown")));
+        assertEquals(R.string.message_received, UiLabels.messageEventLabelRes(
+            Json.obj("kind", "received", "state", "")));
+    }
 }

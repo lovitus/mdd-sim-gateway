@@ -18,6 +18,7 @@ const (
 	FailuresBeforeReport  = 6
 	SuspiciousRetransmits = 6
 	ExhaustedRetry        = time.Hour
+	PinnedRetryInterval   = 15 * time.Minute
 )
 
 type ExitVerdict string

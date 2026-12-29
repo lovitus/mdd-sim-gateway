@@ -55,7 +55,7 @@ func (store *BoltStore) SaveEUICCDownloadRecovery(command agentlink.EUICCDownloa
 		r.ActivationCode = command.ActivationCode
 		r.ConfirmationCode = command.ConfirmationCode
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	return store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		key := downloadRecoveryKey(r.EID, r.OperationID)
 		if data := b.Get(key); data != nil {
@@ -83,7 +83,7 @@ func (store *BoltStore) BindEUICCDownloadRecovery(eid, operation string, metadat
 	if !validRecoveryLine(operation) || len(metadata.ProfileName) > 256 || len(metadata.ServiceProviderName) > 256 {
 		return errors.New("invalid download metadata")
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	return store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		key := downloadRecoveryKey(eid, operation)
 		r := EUICCDownloadRecovery{EID: eid, OperationID: operation, CreatedAt: time.Now().UTC()}
@@ -137,7 +137,7 @@ func (store *BoltStore) EUICCProfileRecovery(eid, iccid string) (EUICCDownloadRe
 	}
 	var record EUICCDownloadRecovery
 	found := false
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		operation := b.Get(recoveryProfileKey(eid, iccid))
 		if operation == nil {
@@ -167,7 +167,7 @@ func (store *BoltStore) RestoreEUICCRecoveryCodes(command agentlink.EUICCDownloa
 	raw, _ := json.Marshal([]string{command.EID, command.ActivationCode, command.ConfirmationCode, command.IMEI})
 	hash := sha256.Sum256(raw)
 	digest := hex.EncodeToString(hash[:])
-	return store.db.Update(func(tx *bolt.Tx) error {
+	return store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		key := downloadRecoveryKey(command.EID, command.OperationID)
 		var record EUICCDownloadRecovery
@@ -202,7 +202,7 @@ func (store *BoltStore) EUICCDownloadRecoveryByOperation(eid, operation string) 
 	}
 	var record EUICCDownloadRecovery
 	found := false
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		raw := tx.Bucket(bucketMetadata).Get(downloadRecoveryKey(eid, operation))
 		if raw == nil {
 			return nil

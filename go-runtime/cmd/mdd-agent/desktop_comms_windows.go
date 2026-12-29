@@ -20,9 +20,11 @@ import (
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/callhistory"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/cellularmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/desktopmedia"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/hostedmedia"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/pintls"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/vowifiipc"
 )
 
@@ -52,30 +54,20 @@ func normalizeDialTarget(value string) (string, error) {
 	return "", errors.New("number must use international E.164 format or be a 2-6 digit service code")
 }
 
-type incomingCallItem struct {
-	Source               string // "core" | "local"
-	EventKey             string
-	Mode                 string // "vowifi" | "cellular"
-	LineID               string
-	LineName             string
-	ExpectedCardID       string
-	CallID               string // vowifi call_id or cellular incoming_event_id
-	Caller               string
-	Actionable           bool
-	Blocked              string
-	SIMSessionGeneration string
-	NativeCallIndex      int
-	CallOccurrence       uint64
-}
-
 type activeCallSession struct {
 	Source          string // "core" | "local"
-	Mode            string // "vowifi" | "cellular"
+	Mode            string // "vowifi" | "cellular" | "hosted"
 	LineID          string
 	ExpectedCardID  string
 	CallID          string
+	IncomingEventID string
 	Direction       string // "out" | "in"
 	Peer            string
+	AdmissionID     string
+	OwnerLeaseID    string
+	ExecutionKind   string
+	ProviderKind    string
+	TransportTier   string
 	SessionID       string
 	WSPath          string
 	StartOpID       string
@@ -84,8 +76,9 @@ type activeCallSession struct {
 	Message         string
 	Muted           bool
 	StartedAt       time.Time
+	AnsweredAt      *time.Time
 	AdmissionOK     bool
-	Media           *desktopmedia.Client
+	Media           desktopCallMediaHandle
 	MediaStats      desktopmedia.AudioStats
 	LastMediaEvents []string
 }
@@ -97,59 +90,87 @@ type mediaLeaseResponse struct {
 }
 
 type desktopLineOption struct {
-	Source            string // "core" | "local"
-	ReaderName        string
-	LineID            string
-	Name              string
-	CardID            string
-	SessionGeneration string
-	MSISDN            string
-	EgressCountry     string
-	BlockedSummary    string
-	Enabled           bool
-	VoWiFiReady       bool
-	VoWiFiSMS         bool
-	CellularCall      bool
-	CellularSMS       bool
-	LocalState        string
-	LocalDetail       string
+	Source             string // "core" | "local"
+	ReaderName         string
+	LineID             string
+	Name               string
+	CardID             string
+	SessionGeneration  string
+	MSISDN             string
+	EgressCountry      string
+	BlockedSummary     string
+	Enabled            bool
+	VoWiFiReady        bool
+	VoWiFiSMS          bool
+	CellularCall       bool
+	CellularSMS        bool
+	LocalState         string
+	LocalDetail        string
+	Carrier            string
+	ServingNetwork     string
+	ProfileName        string
+	MCCMNC             string
+	DeviceLabel        string
+	AgentLabel         string
+	ExecutionMode      string
+	Management         string
+	ProviderKind       string
+	HostAgentID        string
+	HostLabel          string
+	PresenceState      string
+	SMSReady           bool
+	BlockingReason     string
+	ExecutionRevision  uint64
+	GrantID            string
+	Capabilities       *desktopLineCapabilities
+	MediaPrivacyPolicy string
 }
 
 type desktopCommsState struct {
-	Authenticated    bool
-	Username         string
-	BaseURL          string
-	TLSMode          string
-	TLSPin           string
-	RememberSession  bool
-	PersistWarning   string
-	StreamPaused     bool
-	AuthSessionGen   uint64
-	SessionExpired   bool
-	StatusBanner     string
-	WSState          string // "disconnected" | "connecting" | "connected" | "paused" | "expired"
-	UnreadSMSCount   int
-	CatalogRevision  uint64
-	Lines            []desktopLineOption
-	LineProjections  []browserLineProjection
-	VoWiFiStatuses   map[string]vowifiipc.Snapshot
-	Agents           []agentlink.ConnectionStatus
-	IncomingCalls    []incomingCallItem
-	ActiveCall       *activeCallSession
-	CoreActiveCall   *activeCallSession
-	LocalActiveCalls []activeCallSession
+	Authenticated         bool
+	Username              string
+	AccountID             string
+	PrincipalID           string
+	Role                  string
+	GrantRevision         uint64
+	Projection            string
+	BaseURL               string
+	CoreOwnerKey          string
+	TLSMode               string
+	TLSPin                string
+	RememberSession       bool
+	PersistWarning        string
+	StreamPaused          bool
+	AuthSessionGen        uint64
+	SessionExpired        bool
+	StatusBanner          string
+	WSState               string // "disconnected" | "connecting" | "connected" | "paused" | "expired"
+	UnreadSMSCount        int
+	CatalogRevision       uint64
+	Lines                 []desktopLineOption
+	LineProjections       []browserLineProjection
+	VoWiFiStatuses        map[string]vowifiipc.Snapshot
+	Agents                []agentlink.ConnectionStatus
+	IncomingCalls         []incomingCallItem
+	ActiveCall            *activeCallSession
+	CoreActiveCall        *activeCallSession
+	LocalActiveCalls      []activeCallSession
 	Devices               []coreDeviceProjection
 	ConfirmedRemovedCards []string
 	Messages              []providermessages.Record
-	Conversations    []smsConversation
-	ConvoNextBefore  map[string]string
-	PendingSMS       []smsJournalEntry
-	Calls            []callhistory.Record
-	LastSnapshotAt   time.Time
-	LastRefreshAt    time.Time
-	LastRefreshErr   string
-	MediaEventCount  int
-	WSSReconnects    int
+	Conversations         []smsConversation
+	ConvoNextBefore       map[string]string
+	PendingSMS            []smsJournalEntry
+	Calls                 []callhistory.Record
+	LastSnapshotAt        time.Time
+	LastRefreshAt         time.Time
+	LastRefreshErr        string
+	ConvsHydratedBefore   time.Time
+	CallsHydratedBefore   time.Time
+	CallsPageTruncated    bool
+	OldestCallStartedAt   time.Time
+	MediaEventCount       int
+	WSSReconnects         int
 }
 
 // desktopCommsEngine owns Plane B (Core operator auth, /v1/browser/ws, delta
@@ -178,6 +199,11 @@ type desktopCommsEngine struct {
 	sessionToken     string
 	csrfToken        string
 	username         string
+	accountID        string
+	principalID      string
+	role             string
+	grantRevision    uint64
+	projection       string
 	lastAuthIdentity string
 
 	authOpGen             uint64
@@ -206,21 +232,35 @@ type desktopCommsEngine struct {
 	seenIncomingCalls   map[string]struct{}
 	unreadSMSCount      int
 
-	catalog             linecatalog.Snapshot
-	lineProjections     []browserLineProjection
-	vowifiStatuses      map[string]vowifiipc.Snapshot
-	agents              []agentlink.ConnectionStatus
-	cellularCalls       []cellularmedia.IncomingCallView
-	devices               []coreDeviceProjection
-	confirmedRemovedCards []string
-	messages              []providermessages.Record
-	serverConversations []providermessages.Conversation
-	convoNextBefore     map[string]string
-	calls               []callhistory.Record
-	lastSnapshotAt      time.Time
-	lastRefreshAt       time.Time
-	lastRefreshErr      string
-	lastSnapshotID      uint64
+	catalog                 linecatalog.Snapshot
+	lineProjections         []browserLineProjection
+	hostedLineMeta          map[string]hostedLineMetadata
+	coreMessageOrigins      map[string]string
+	vowifiStatuses          map[string]vowifiipc.Snapshot
+	agents                  []agentlink.ConnectionStatus
+	cellularCalls           []cellularmedia.IncomingCallView
+	hostedCalls             []hostedmedia.IncomingCallView
+	voiceRoutes             []hostedVoiceRouteDescriptor
+	devices                 []coreDeviceProjection
+	confirmedRemovedCards   []string
+	messages                []providermessages.Record
+	serverConversations     []providermessages.Conversation
+	convoNextBefore         map[string]string
+	calls                   []callhistory.Record
+	lastSnapshotAt          time.Time
+	lastRefreshAt           time.Time
+	lastRefreshErr          string
+	lastSnapshotID          uint64
+	convsHydratedBefore     time.Time
+	callsHydratedBefore     time.Time
+	callsPageTruncated      bool
+	oldestCallStartedAt     time.Time
+	refreshReqSeq           uint64
+	appliedMessagesSeq      uint64
+	appliedServerConvsSeq   uint64
+	appliedCallsRefreshSeq  uint64
+	deltaRefreshPending     bool
+	testAfterClearAuthLocks func()
 
 	activeCall       *activeCallSession
 	selectedPlayback string
@@ -228,17 +268,19 @@ type desktopCommsEngine struct {
 	smsJournal       map[string]*smsJournalEntry
 	smsJournalOrder  []string
 
-	deltaRefreshSem  chan struct{}
-	onStateChange    func()
-	onDesktopNotify  func(kind, title, body string)
-	onCoreNewSMS     func(coreNotifyScope, providermessages.Record)
-	onCoreIncoming   func(coreNotifyScope, []incomingCallItem)
-	onCoreAuthChange func(coreNotifyScope)
-	answeredCalls    map[string]bool
-	bgCtx            context.Context
-	bgCancel         context.CancelFunc
-	bgWG             sync.WaitGroup
-	closed           bool
+	deltaRefreshSem      chan struct{}
+	onStateChange        func()
+	onDesktopNotify      func(kind, title, body string)
+	onCoreNewSMS         func(coreNotifyScope, providermessages.Record)
+	onCoreIncoming       func(coreNotifyScope, []incomingCallItem)
+	onCoreCallsRefreshed func(coreNotifyScope, bool, time.Time)
+	onCoreAuthChange     func(coreNotifyScope)
+	isLocalOriginEcho    func(providermessages.Record, string) bool
+	answeredCalls        map[string]bool
+	bgCtx                context.Context
+	bgCancel             context.CancelFunc
+	bgWG                 sync.WaitGroup
+	closed               bool
 }
 
 func newDesktopCommsEngine(ctx context.Context, settings config, appInstance fyne.App, audioFactory AudioDeviceFactory, dpapi *dpapiSessionStore, onChange func()) *desktopCommsEngine {
@@ -253,23 +295,25 @@ func newDesktopCommsEngine(ctx context.Context, settings config, appInstance fyn
 		dpapi = defaultDPAPISessionStore()
 	}
 	eng := &desktopCommsEngine{
-		ctx:               bgCtx,
-		bgCtx:             bgCtx,
-		bgCancel:          bgCancel,
-		app:               appInstance,
-		audioFactory:      audioFactory,
-		dpapi:             dpapi,
-		reconnectDelays:   []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second},
-		wsState:           "disconnected",
-		trustedPins:       make(map[string]string),
-		convoNextBefore:   make(map[string]string),
-		seenMessageIDs:    make(map[string]struct{}),
-		seenIncomingCalls: make(map[string]struct{}),
-		answeredCalls:     make(map[string]bool),
-		vowifiStatuses:    make(map[string]vowifiipc.Snapshot),
-		smsJournal:        make(map[string]*smsJournalEntry),
-		deltaRefreshSem:   make(chan struct{}, 1),
-		onStateChange:     onChange,
+		ctx:                bgCtx,
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+		app:                appInstance,
+		audioFactory:       audioFactory,
+		dpapi:              dpapi,
+		reconnectDelays:    []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second},
+		wsState:            "disconnected",
+		trustedPins:        make(map[string]string),
+		convoNextBefore:    make(map[string]string),
+		seenMessageIDs:     make(map[string]struct{}),
+		seenIncomingCalls:  make(map[string]struct{}),
+		answeredCalls:      make(map[string]bool),
+		hostedLineMeta:     make(map[string]hostedLineMetadata),
+		coreMessageOrigins: make(map[string]string),
+		vowifiStatuses:     make(map[string]vowifiipc.Snapshot),
+		smsJournal:         make(map[string]*smsJournalEntry),
+		deltaRefreshSem:    make(chan struct{}, 1),
+		onStateChange:      onChange,
 	}
 	eng.UpdateConnectionConfig(settings)
 	return eng
@@ -345,6 +389,9 @@ func (e *desktopCommsEngine) UpdateConnectionConfig(settings config) {
 		e.authSessionGen++
 	}
 	scope := e.coreScopeLocked()
+	if !e.authenticated {
+		scope.AuthSessionGen = e.authSessionGen
+	}
 	onAuth := e.onCoreAuthChange
 	e.mu.Unlock()
 
@@ -469,6 +516,9 @@ func (e *desktopCommsEngine) configureOperatorEndpointInternal(rawURL, tlsMode, 
 		}
 	}
 	scope := e.coreScopeLocked()
+	if !e.authenticated {
+		scope.AuthSessionGen = e.authSessionGen
+	}
 	onAuth := e.onCoreAuthChange
 	e.mu.Unlock()
 
@@ -714,8 +764,38 @@ func (e *desktopCommsEngine) OperatorConnectionDefaults(serviceSettings config) 
 	return rawURL, tlsMode, tlsPin, username, remember
 }
 
+func (e *desktopCommsEngine) releaseDeltaRefreshSem() {
+	<-e.deltaRefreshSem
+	e.mu.Lock()
+	needAgain := e.deltaRefreshPending && !e.closed
+	var nextIdent commsSessionIdentity
+	if needAgain {
+		nextIdent = e.currentSessionIdentityLocked()
+		e.deltaRefreshPending = false
+		if !nextIdent.valid {
+			needAgain = false
+		}
+	}
+	e.mu.Unlock()
+	if needAgain {
+		e.triggerDeltaRefreshFor(nextIdent)
+	}
+}
+
 func (e *desktopCommsEngine) RefreshNow(ctx context.Context) error {
-	return e.refreshDeltas(ctx)
+	if e == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case e.deltaRefreshSem <- struct{}{}:
+		defer e.releaseDeltaRefreshSem()
+		return e.refreshDeltas(ctx)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (e *desktopCommsEngine) SetOnChange(fn func()) {
@@ -737,10 +817,118 @@ func (e *desktopCommsEngine) SetCoreAttentionHooks(onNewSMS func(coreNotifyScope
 	e.mu.Unlock()
 }
 
+func (e *desktopCommsEngine) SetOnCoreCallsRefreshed(fn func(coreNotifyScope, bool, time.Time)) {
+	e.mu.Lock()
+	e.onCoreCallsRefreshed = fn
+	e.mu.Unlock()
+}
+
 func (e *desktopCommsEngine) SetOnCoreAuthChange(fn func(coreNotifyScope)) {
 	e.mu.Lock()
 	e.onCoreAuthChange = fn
 	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) SetLocalOriginEchoMatcher(fn func(providermessages.Record, string) bool) {
+	e.mu.Lock()
+	e.isLocalOriginEcho = fn
+	e.mu.Unlock()
+}
+
+func (e *desktopCommsEngine) CoreRole() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.role
+}
+
+func (e *desktopCommsEngine) GrantRevision() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.grantRevision
+}
+
+func (e *desktopCommsEngine) lineCapabilitiesLocked(lineID string) desktopLineCapabilities {
+	for _, lp := range e.lineProjections {
+		if lp.LineID == lineID {
+			return resolveDesktopLineCapabilities(e.role, lp.Capabilities, lp.MediaPrivacyPolicy)
+		}
+	}
+	return resolveDesktopLineCapabilities(e.role, nil, "")
+}
+
+func (e *desktopCommsEngine) HostedLineMetadataSnapshot() map[string]hostedLineMetadata {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]hostedLineMetadata, len(e.hostedLineMeta))
+	for k, v := range e.hostedLineMeta {
+		out[k] = v
+	}
+	for _, lp := range e.lineProjections {
+		if lp.LineID == "" {
+			continue
+		}
+		out[lp.LineID] = mergeHostedLineMetadata(out[lp.LineID], hostedLineMetaFromProjection(lp))
+	}
+	return out
+}
+
+func (e *desktopCommsEngine) CoreMessageOriginsSnapshot() map[string]string {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]string, len(e.coreMessageOrigins))
+	for k, v := range e.coreMessageOrigins {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *desktopCommsEngine) CoreMessageOrigin(eventID string) string {
+	if e == nil || strings.TrimSpace(eventID) == "" {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.coreMessageOrigins[strings.TrimSpace(eventID)]
+}
+
+func hostedLineMetaFromProjection(lp browserLineProjection) hostedLineMetadata {
+	return hostedLineMetadata{
+		LineID:            lp.LineID,
+		ID:                lp.LineID,
+		ExecutionMode:     lp.ExecutionMode,
+		Management:        lp.Management,
+		ProviderKind:      lp.ProviderKind,
+		HostAgentID:       lp.HostAgentID,
+		HostLabel:         lp.HostLabel,
+		PresenceState:     lp.PresenceState,
+		SMSReady:          lp.SMSReady,
+		BlockingReason:    lp.BlockingReason,
+		ExecutionRevision: lp.ExecutionRevision,
+		MSISDN:            lp.MSISDN,
+	}
+}
+
+func (e *desktopCommsEngine) hostedLineMetaLocked(lineID string) hostedLineMetadata {
+	meta := e.hostedLineMeta[lineID]
+	for _, lp := range e.lineProjections {
+		if lp.LineID == lineID {
+			meta = mergeHostedLineMetadata(meta, hostedLineMetaFromProjection(lp))
+			break
+		}
+	}
+	return meta
 }
 
 func (e *desktopCommsEngine) coreScopeLocked() coreNotifyScope {
@@ -750,6 +938,10 @@ func (e *desktopCommsEngine) coreScopeLocked() coreNotifyScope {
 	return coreNotifyScope{
 		BaseURL:        e.baseURL,
 		Operator:       e.username,
+		AccountID:      e.accountID,
+		PrincipalID:    e.principalID,
+		Role:           e.role,
+		OwnerKey:       desktopCoreOwnerKey(e.baseURL, e.accountID, e.principalID, e.role, e.username),
 		AuthSessionGen: e.authSessionGen,
 	}
 }
@@ -761,6 +953,71 @@ func (e *desktopCommsEngine) CoreScope() coreNotifyScope {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.coreScopeLocked()
+}
+
+func (e *desktopCommsEngine) MatchesNotifyScope(scope coreNotifyScope) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if scope.AuthSessionGen == 0 {
+		return !e.authenticated && e.authSessionGen == 0
+	}
+	if !e.authenticated || e.authSessionGen != scope.AuthSessionGen {
+		return false
+	}
+	cur := e.coreScopeLocked()
+	return cur.OwnerKey == scope.OwnerKey
+}
+
+func (e *desktopCommsEngine) CanRefreshSession(scope coreNotifyScope) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.authenticated || e.closed || e.authSessionGen != scope.AuthSessionGen {
+		return false
+	}
+	return strings.TrimSpace(e.baseURL) != "" && e.httpClient != nil && strings.TrimSpace(e.sessionToken) != ""
+}
+
+func (e *desktopCommsEngine) RequestDeltaRefresh() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	ident := e.currentSessionIdentityLocked()
+	e.mu.Unlock()
+	if !ident.valid {
+		return
+	}
+	e.triggerDeltaRefreshFor(ident)
+}
+
+func (e *desktopCommsEngine) ClassifyCoreCallOutcome(callID, incomingEventID string) (string, time.Time) {
+	if e == nil {
+		return "pending", time.Time{}
+	}
+	cid := strings.TrimSpace(callID)
+	incID := strings.TrimSpace(incomingEventID)
+	if cid == "" && incID == "" {
+		return "pending", time.Time{}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, rec := range e.calls {
+		recCID := strings.TrimSpace(rec.CallID)
+		recID := strings.TrimSpace(rec.ID)
+		matched := (cid != "" && (recCID == cid || recID == cid)) ||
+			(incID != "" && (recCID == incID || recID == incID))
+		if !matched {
+			continue
+		}
+		return classifyCoreCallHistoryRecordOutcome(rec.Status, rec.AnsweredAt != nil), rec.StartedAt
+	}
+	return "pending", time.Time{}
 }
 
 func (e *desktopCommsEngine) MarkCallHandled(callID, eventKey string) {
@@ -842,47 +1099,464 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 		projByLine[lp.LineID] = lp
 	}
 
-	modemMSISDNByCard := make(map[string]string)
+	type cardDeviceMeta struct {
+		msisdn       string
+		operatorName string
+		spn          string
+		nickname     string
+		profileName  string
+		mcc          string
+		mnc          string
+		deviceLabel  string
+		agentID      string
+		live         bool
+	}
+	cardMetaByICCID := make(map[string]cardDeviceMeta)
+	mergeCardMeta := func(cardID string, next cardDeviceMeta) {
+		cardID = strings.TrimSpace(cardID)
+		if cardID == "" {
+			return
+		}
+		cur, exists := cardMetaByICCID[cardID]
+		if !exists {
+			cardMetaByICCID[cardID] = next
+			return
+		}
+		// Prefer live device metadata over observed-only projections while still
+		// preserving any non-empty fields missing from the other entry.
+		if next.live && !cur.live {
+			if next.msisdn == "" {
+				next.msisdn = cur.msisdn
+			}
+			if next.operatorName == "" {
+				next.operatorName = cur.operatorName
+			}
+			if next.spn == "" {
+				next.spn = cur.spn
+			}
+			if next.nickname == "" {
+				next.nickname = cur.nickname
+			}
+			if next.profileName == "" {
+				next.profileName = cur.profileName
+			}
+			if next.mcc == "" {
+				next.mcc = cur.mcc
+			}
+			if next.mnc == "" {
+				next.mnc = cur.mnc
+			}
+			if next.deviceLabel == "" {
+				next.deviceLabel = cur.deviceLabel
+			}
+			if next.agentID == "" {
+				next.agentID = cur.agentID
+			}
+			cardMetaByICCID[cardID] = next
+			return
+		}
+		if cur.msisdn == "" {
+			cur.msisdn = next.msisdn
+		}
+		if cur.operatorName == "" {
+			cur.operatorName = next.operatorName
+		}
+		if cur.spn == "" {
+			cur.spn = next.spn
+		}
+		if cur.nickname == "" {
+			cur.nickname = next.nickname
+		}
+		if cur.profileName == "" {
+			cur.profileName = next.profileName
+		}
+		if cur.mcc == "" {
+			cur.mcc = next.mcc
+		}
+		if cur.mnc == "" {
+			cur.mnc = next.mnc
+		}
+		if cur.deviceLabel == "" {
+			cur.deviceLabel = next.deviceLabel
+		}
+		if cur.agentID == "" {
+			cur.agentID = next.agentID
+		}
+		cardMetaByICCID[cardID] = cur
+	}
+	collectEUICCMeta := func(eu *agentlink.EUICCFact, activeCardID, readerName, agentID string, live bool) {
+		if eu == nil {
+			return
+		}
+		for _, prof := range eu.Profiles {
+			cid := strings.TrimSpace(prof.ICCID)
+			if cid == "" {
+				continue
+			}
+			mergeCardMeta(cid, cardDeviceMeta{
+				spn:         strings.TrimSpace(prof.ServiceProviderName),
+				nickname:    strings.TrimSpace(prof.Nickname),
+				profileName: strings.TrimSpace(prof.ProfileName),
+				deviceLabel: readerName,
+				agentID:     agentID,
+				live:        live && cid == activeCardID,
+			})
+		}
+	}
 	for _, dev := range e.devices {
-		if dev.ObservedOnly || dev.Modem == nil {
-			continue
+		live := !dev.ObservedOnly
+		if dev.Modem != nil {
+			cardID := strings.TrimSpace(dev.Modem.SIM.ICCID)
+			msisdn := ""
+			for _, num := range dev.Modem.SIM.MSISDNs {
+				if clean := strings.TrimSpace(num); clean != "" {
+					msisdn = clean
+					break
+				}
+			}
+			modelLabel := strings.TrimSpace(strings.TrimSpace(dev.Modem.Manufacturer) + " " + strings.TrimSpace(dev.Modem.Model))
+			if modelLabel == "" {
+				modelLabel = "4G 蜂窝模组"
+			}
+			mergeCardMeta(cardID, cardDeviceMeta{
+				msisdn:       msisdn,
+				operatorName: strings.TrimSpace(dev.Modem.Network.OperatorName),
+				deviceLabel:  modelLabel,
+				agentID:      strings.TrimSpace(dev.AgentID),
+				live:         live,
+			})
 		}
-		cardID := strings.TrimSpace(dev.Modem.SIM.ICCID)
-		if cardID == "" || modemMSISDNByCard[cardID] != "" {
-			continue
-		}
-		for _, num := range dev.Modem.SIM.MSISDNs {
-			if clean := strings.TrimSpace(num); clean != "" {
-				modemMSISDNByCard[cardID] = clean
-				break
+		if dev.Reader != nil {
+			cardID := strings.TrimSpace(dev.Reader.CardID)
+			readerName := strings.TrimSpace(dev.Reader.ReaderName)
+			mcc, mnc := "", ""
+			if dev.Reader.SIM != nil {
+				mcc = strings.TrimSpace(dev.Reader.SIM.MCC)
+				mnc = strings.TrimSpace(dev.Reader.SIM.MNC)
+			}
+			if cardID != "" {
+				mergeCardMeta(cardID, cardDeviceMeta{
+					mcc:         mcc,
+					mnc:         mnc,
+					deviceLabel: readerName,
+					agentID:     strings.TrimSpace(dev.AgentID),
+					live:        live,
+				})
+			}
+			collectEUICCMeta(dev.Reader.EUICC, cardID, readerName, strings.TrimSpace(dev.AgentID), live)
+			for i := range dev.Reader.SecureElements {
+				collectEUICCMeta(&dev.Reader.SecureElements[i].EUICC, cardID, readerName, strings.TrimSpace(dev.AgentID), live)
 			}
 		}
 	}
 
+	agentLabelByID := make(map[string]string, len(e.agents))
+	for _, ag := range e.agents {
+		lbl := compactAgentDisplayLabel(ag.Label, agentTopologyHostname(ag), ag.AgentID)
+		if ag.AgentID != "" && lbl != "" {
+			agentLabelByID[ag.AgentID] = lbl
+		}
+	}
+	resolveHostLabel := func(rawLabel, hostAgentID string) string {
+		cleanLabel := strings.TrimSpace(rawLabel)
+		cleanID := strings.TrimSpace(hostAgentID)
+		if cleanLabel != "" && !strings.EqualFold(cleanLabel, cleanID) && !isRawGeneratedAgentID(cleanLabel) {
+			return cleanLabel
+		}
+		if mapped := agentLabelByID[cleanID]; mapped != "" {
+			return mapped
+		}
+		return compactAgentDisplayLabel(cleanLabel, "", cleanID)
+	}
+
 	var lines []desktopLineOption
+	voiceRouteByLine := make(map[string]hostedVoiceRouteDescriptor, len(e.voiceRoutes))
+	for _, vr := range e.voiceRoutes {
+		if vr.LineID == "" {
+			continue
+		}
+		if vr.ExecutionKind == string(telephony.ExecutionAgentHosted) {
+			voiceRouteByLine[vr.LineID] = vr
+		} else if _, exists := voiceRouteByLine[vr.LineID]; !exists {
+			voiceRouteByLine[vr.LineID] = vr
+		}
+	}
+	seenCatalogLines := make(map[string]bool, len(e.catalog.Lines))
 	for _, line := range e.catalog.Lines {
 		if line.Deleted {
 			continue
 		}
+		seenCatalogLines[line.ID] = true
 		lp := projByLine[line.ID]
-		msisdn := strings.TrimSpace(line.SIM.MSISDN)
-		if msisdn == "" {
-			msisdn = modemMSISDNByCard[strings.TrimSpace(line.CardID)]
+		meta := e.hostedLineMetaLocked(line.ID)
+		if meta.CardID == "" {
+			meta.CardID = line.CardID
 		}
+		cmeta := cardMetaByICCID[strings.TrimSpace(line.CardID)]
+		msisdn := firstNonEmpty(meta.MSISDN, meta.Number, lp.MSISDN, strings.TrimSpace(line.SIM.MSISDN), cmeta.msisdn, extractE164FromIMSURI(line.IMS.IMPU))
 		blockedSummary := summarizeLineBlockers(lp, e.vowifiStatuses[line.ID])
+		if meta.BlockingReason != "" && blockedSummary == "" {
+			blockedSummary = meta.BlockingReason
+		}
+		smsReady := lp.Operations["vowifi_sms"].Ready
+		if meta.SMSReady != nil {
+			smsReady = *meta.SMSReady
+		}
+		voiceReady := lp.Operations["vowifi_call"].Ready
+		execRev := meta.ExecutionRevision
+		blockingReason := meta.BlockingReason
+		providerKind := meta.ProviderKind
+		presenceState := meta.PresenceState
+		hostAgentID := meta.HostAgentID
+		hostLabel := resolveHostLabel(meta.HostLabel, meta.HostAgentID)
+		if vr, ok := voiceRouteByLine[line.ID]; ok && vr.ExecutionKind == string(telephony.ExecutionAgentHosted) {
+			voiceReady = vr.VoiceReady && !vr.Quarantined
+			if vr.ExecutionRevision > execRev {
+				execRev = vr.ExecutionRevision
+			}
+			if vr.BlockingReason != "" {
+				blockingReason = vr.BlockingReason
+				if blockedSummary == "" {
+					blockedSummary = vr.BlockingReason
+				}
+			}
+			if vr.ProviderKind != "" {
+				providerKind = vr.ProviderKind
+			}
+			if vr.PresenceState != "" {
+				presenceState = vr.PresenceState
+			}
+			if vr.HostAgentID != "" {
+				hostAgentID = vr.HostAgentID
+			}
+			if vr.HostLabel != "" || vr.HostAgentID != "" {
+				hostLabel = resolveHostLabel(firstNonEmpty(vr.HostLabel, meta.HostLabel), hostAgentID)
+			}
+		}
+		mcc := firstNonEmpty(line.SIM.MCC, cmeta.mcc)
+		mnc := firstNonEmpty(line.SIM.MNC, cmeta.mnc)
+		mccMNC := ""
+		if mcc != "" && mnc != "" {
+			mccMNC = mcc + "-" + mnc
+		}
+		carrier := firstNonEmpty(cmeta.spn, knownCarrierFromMCCMNC(mcc, mnc), cmeta.operatorName)
+		servingNetwork := ""
+		if cmeta.operatorName != "" && !strings.EqualFold(cmeta.operatorName, carrier) {
+			servingNetwork = cmeta.operatorName
+		}
+		profileName := firstNonEmpty(cmeta.nickname, cmeta.profileName)
+		lineName := firstNonEmpty(line.Name, line.ID)
+		if isSyntheticCoreLineID(lineName, line.ID) && profileName != "" {
+			lineName = profileName
+		}
+		deviceLabel := cmeta.deviceLabel
+		if deviceLabel == "" && strings.EqualFold(strings.TrimSpace(providerKind), "phonelink_internal_sim") {
+			deviceLabel = "手机内置卡槽"
+		}
+		agentLabel := firstNonEmpty(agentLabelByID[cmeta.agentID], compactAgentDisplayLabel("", "", cmeta.agentID))
 		lines = append(lines, desktopLineOption{
-			Source:         "core",
-			LineID:         line.ID,
-			Name:           firstNonEmpty(line.Name, line.ID),
-			CardID:         line.CardID,
-			MSISDN:         msisdn,
-			EgressCountry:  strings.ToLower(strings.TrimSpace(line.Network.EgressCountry)),
-			BlockedSummary: blockedSummary,
-			Enabled:        line.Enabled,
-			VoWiFiReady:    lp.Operations["vowifi_call"].Ready,
-			VoWiFiSMS:      lp.Operations["vowifi_sms"].Ready,
-			CellularCall:   lp.Operations["cellular_call"].Ready,
-			CellularSMS:    lp.Operations["cellular_sms"].Ready,
+			Source:             "core",
+			LineID:             line.ID,
+			Name:               lineName,
+			CardID:             line.CardID,
+			MSISDN:             msisdn,
+			EgressCountry:      strings.ToLower(strings.TrimSpace(line.Network.EgressCountry)),
+			BlockedSummary:     blockedSummary,
+			Enabled:            line.Enabled,
+			VoWiFiReady:        voiceReady,
+			VoWiFiSMS:          smsReady,
+			CellularCall:       lp.Operations["cellular_call"].Ready,
+			CellularSMS:        lp.Operations["cellular_sms"].Ready,
+			Carrier:            carrier,
+			ServingNetwork:     servingNetwork,
+			ProfileName:        profileName,
+			MCCMNC:             mccMNC,
+			DeviceLabel:        deviceLabel,
+			AgentLabel:         agentLabel,
+			ExecutionMode:      meta.normalizedExecutionMode(),
+			Management:         meta.normalizedManagement(),
+			ProviderKind:       providerKind,
+			HostAgentID:        hostAgentID,
+			HostLabel:          hostLabel,
+			PresenceState:      presenceState,
+			SMSReady:           smsReady || lp.Operations["cellular_sms"].Ready,
+			BlockingReason:     blockingReason,
+			ExecutionRevision:  execRev,
+			GrantID:            lp.GrantID,
+			Capabilities:       lp.Capabilities,
+			MediaPrivacyPolicy: lp.MediaPrivacyPolicy,
+		})
+	}
+	for _, lp := range e.lineProjections {
+		id := strings.TrimSpace(lp.LineID)
+		if id == "" || seenCatalogLines[id] {
+			continue
+		}
+		meta := e.hostedLineMetaLocked(id)
+		if meta.Deleted {
+			continue
+		}
+		seenCatalogLines[id] = true
+		smsReady := lp.Operations["vowifi_sms"].Ready
+		if lp.SMSReady != nil {
+			smsReady = *lp.SMSReady
+		} else if meta.SMSReady != nil {
+			smsReady = *meta.SMSReady
+		}
+		voiceReady := lp.Operations["vowifi_call"].Ready
+		execRev := meta.ExecutionRevision
+		if lp.ExecutionRevision > execRev {
+			execRev = lp.ExecutionRevision
+		}
+		blockingReason := firstNonEmpty(lp.BlockingReason, meta.BlockingReason)
+		providerKind := firstNonEmpty(lp.ProviderKind, meta.ProviderKind)
+		presenceState := firstNonEmpty(lp.PresenceState, meta.PresenceState)
+		hostAgentID := firstNonEmpty(lp.HostAgentID, meta.HostAgentID)
+		hostLabel := resolveHostLabel(firstNonEmpty(lp.HostLabel, meta.HostLabel), hostAgentID)
+		if vr, ok := voiceRouteByLine[id]; ok && vr.ExecutionKind == string(telephony.ExecutionAgentHosted) {
+			voiceReady = vr.VoiceReady && !vr.Quarantined
+			if vr.ExecutionRevision > execRev {
+				execRev = vr.ExecutionRevision
+			}
+			if vr.BlockingReason != "" {
+				blockingReason = vr.BlockingReason
+			}
+			if vr.ProviderKind != "" {
+				providerKind = vr.ProviderKind
+			}
+			if vr.PresenceState != "" {
+				presenceState = vr.PresenceState
+			}
+			if vr.HostAgentID != "" {
+				hostAgentID = vr.HostAgentID
+			}
+			if vr.HostLabel != "" || vr.HostAgentID != "" {
+				hostLabel = resolveHostLabel(firstNonEmpty(vr.HostLabel, lp.HostLabel, meta.HostLabel), hostAgentID)
+			}
+		}
+		enabled := true
+		if lp.Enabled != nil {
+			enabled = *lp.Enabled
+		}
+		cardID := firstNonEmpty(lp.CardID, meta.CardID)
+		cmeta := cardMetaByICCID[strings.TrimSpace(cardID)]
+		mccMNC := ""
+		if cmeta.mcc != "" && cmeta.mnc != "" {
+			mccMNC = cmeta.mcc + "-" + cmeta.mnc
+		}
+		carrier := firstNonEmpty(cmeta.spn, knownCarrierFromMCCMNC(cmeta.mcc, cmeta.mnc), cmeta.operatorName)
+		servingNetwork := ""
+		if cmeta.operatorName != "" && !strings.EqualFold(cmeta.operatorName, carrier) {
+			servingNetwork = cmeta.operatorName
+		}
+		profileName := firstNonEmpty(cmeta.nickname, cmeta.profileName)
+		lineName := firstNonEmpty(lp.Name, meta.Name, id)
+		if isSyntheticCoreLineID(lineName, id) && profileName != "" {
+			lineName = profileName
+		}
+		deviceLabel := cmeta.deviceLabel
+		if deviceLabel == "" && strings.EqualFold(strings.TrimSpace(providerKind), "phonelink_internal_sim") {
+			deviceLabel = "手机内置卡槽"
+		}
+		agentLabel := firstNonEmpty(agentLabelByID[cmeta.agentID], compactAgentDisplayLabel("", "", cmeta.agentID))
+		lines = append(lines, desktopLineOption{
+			Source:             "core",
+			LineID:             id,
+			Name:               lineName,
+			CardID:             cardID,
+			MSISDN:             firstNonEmpty(lp.MSISDN, meta.MSISDN, meta.Number, cmeta.msisdn),
+			BlockedSummary:     firstNonEmpty(summarizeLineBlockers(lp, e.vowifiStatuses[id]), blockingReason),
+			Enabled:            enabled,
+			VoWiFiReady:        voiceReady,
+			VoWiFiSMS:          smsReady,
+			CellularCall:       lp.Operations["cellular_call"].Ready,
+			CellularSMS:        lp.Operations["cellular_sms"].Ready,
+			Carrier:            carrier,
+			ServingNetwork:     servingNetwork,
+			ProfileName:        profileName,
+			MCCMNC:             mccMNC,
+			DeviceLabel:        deviceLabel,
+			AgentLabel:         agentLabel,
+			ExecutionMode:      firstNonEmpty(lp.ExecutionMode, meta.normalizedExecutionMode()),
+			Management:         firstNonEmpty(lp.Management, meta.normalizedManagement()),
+			ProviderKind:       providerKind,
+			HostAgentID:        hostAgentID,
+			HostLabel:          hostLabel,
+			PresenceState:      presenceState,
+			SMSReady:           smsReady || lp.Operations["cellular_sms"].Ready,
+			BlockingReason:     blockingReason,
+			ExecutionRevision:  execRev,
+			GrantID:            lp.GrantID,
+			Capabilities:       lp.Capabilities,
+			MediaPrivacyPolicy: lp.MediaPrivacyPolicy,
+		})
+	}
+	for id, rawMeta := range e.hostedLineMeta {
+		if id == "" || seenCatalogLines[id] || rawMeta.Deleted {
+			continue
+		}
+		meta := e.hostedLineMetaLocked(id)
+		if !meta.isHostOnly() {
+			continue
+		}
+		seenCatalogLines[id] = true
+		lp := projByLine[id]
+		smsReady := lp.Operations["vowifi_sms"].Ready
+		if meta.SMSReady != nil {
+			smsReady = *meta.SMSReady
+		}
+		voiceReady := lp.Operations["vowifi_call"].Ready
+		execRev := meta.ExecutionRevision
+		blockingReason := meta.BlockingReason
+		providerKind := meta.ProviderKind
+		presenceState := meta.PresenceState
+		hostAgentID := meta.HostAgentID
+		hostLabel := resolveHostLabel(meta.HostLabel, meta.HostAgentID)
+		if vr, ok := voiceRouteByLine[id]; ok {
+			voiceReady = vr.VoiceReady && !vr.Quarantined
+			if vr.ExecutionRevision > execRev {
+				execRev = vr.ExecutionRevision
+			}
+			if vr.BlockingReason != "" {
+				blockingReason = vr.BlockingReason
+			}
+			if vr.ProviderKind != "" {
+				providerKind = vr.ProviderKind
+			}
+			if vr.PresenceState != "" {
+				presenceState = vr.PresenceState
+			}
+			if vr.HostAgentID != "" {
+				hostAgentID = vr.HostAgentID
+			}
+			if vr.HostLabel != "" || vr.HostAgentID != "" {
+				hostLabel = resolveHostLabel(firstNonEmpty(vr.HostLabel, meta.HostLabel), hostAgentID)
+			}
+		}
+		deviceLabel := ""
+		if strings.EqualFold(strings.TrimSpace(providerKind), "phonelink_internal_sim") {
+			deviceLabel = "手机内置卡槽"
+		}
+		lines = append(lines, desktopLineOption{
+			Source:            "core",
+			LineID:            id,
+			Name:              firstNonEmpty(meta.Name, id),
+			CardID:            meta.CardID,
+			MSISDN:            firstNonEmpty(meta.MSISDN, meta.Number),
+			BlockedSummary:    blockingReason,
+			Enabled:           true,
+			VoWiFiReady:       voiceReady,
+			VoWiFiSMS:         smsReady,
+			DeviceLabel:       deviceLabel,
+			ExecutionMode:     meta.normalizedExecutionMode(),
+			Management:        meta.normalizedManagement(),
+			ProviderKind:      providerKind,
+			HostAgentID:       hostAgentID,
+			HostLabel:         hostLabel,
+			PresenceState:     presenceState,
+			SMSReady:          smsReady,
+			BlockingReason:    blockingReason,
+			ExecutionRevision: execRev,
 		})
 	}
 	lineSortRank := func(o desktopLineOption) int {
@@ -950,42 +1624,58 @@ func (e *desktopCommsEngine) Snapshot() desktopCommsState {
 	for k, v := range e.convoNextBefore {
 		nextBeforeCopy[k] = v
 	}
-	convs := mergeServerConversationSummaries(buildConversations(e.messages), e.serverConversations, e.catalog.Lines)
+	allMsgs := e.messages
+	if projected := e.projectedJournalMessagesLocked(); len(projected) > 0 {
+		allMsgs = make([]providermessages.Record, 0, len(e.messages)+len(projected))
+		allMsgs = append(allMsgs, e.messages...)
+		allMsgs = append(allMsgs, projected...)
+	}
+	convs := mergeServerConversationSummaries(buildConversations(allMsgs), e.serverConversations, e.catalog.Lines)
 
 	return desktopCommsState{
-		Authenticated:   e.authenticated,
-		Username:        e.username,
-		BaseURL:         e.baseURL,
-		TLSMode:         e.tlsMode,
-		TLSPin:          e.tlsPin,
-		RememberSession: e.rememberSession,
-		PersistWarning:  e.persistWarning,
-		StreamPaused:    e.streamPaused,
-		AuthSessionGen:  e.authSessionGen,
-		SessionExpired:  e.sessionExpired,
-		StatusBanner:    e.statusBanner,
-		WSState:         e.wsState,
-		UnreadSMSCount:  e.unreadSMSCount,
-		CatalogRevision: e.catalog.Revision,
-		Lines:           lines,
-		LineProjections: append([]browserLineProjection(nil), e.lineProjections...),
-		VoWiFiStatuses:  vowifiCopy,
-		Agents:          append([]agentlink.ConnectionStatus(nil), e.agents...),
-		IncomingCalls:   e.collectIncomingCallsLocked(),
-		ActiveCall:      callCopy,
-		CoreActiveCall:  callCopy,
+		Authenticated:         e.authenticated,
+		Username:              e.username,
+		AccountID:             e.accountID,
+		PrincipalID:           e.principalID,
+		Role:                  e.role,
+		GrantRevision:         e.grantRevision,
+		Projection:            e.projection,
+		BaseURL:               e.baseURL,
+		CoreOwnerKey:          desktopCoreOwnerKey(e.baseURL, e.accountID, e.principalID, e.role, e.username),
+		TLSMode:               e.tlsMode,
+		TLSPin:                e.tlsPin,
+		RememberSession:       e.rememberSession,
+		PersistWarning:        e.persistWarning,
+		StreamPaused:          e.streamPaused,
+		AuthSessionGen:        e.authSessionGen,
+		SessionExpired:        e.sessionExpired,
+		StatusBanner:          e.statusBanner,
+		WSState:               e.wsState,
+		UnreadSMSCount:        e.unreadSMSCount,
+		CatalogRevision:       e.catalog.Revision,
+		Lines:                 lines,
+		LineProjections:       append([]browserLineProjection(nil), e.lineProjections...),
+		VoWiFiStatuses:        vowifiCopy,
+		Agents:                append([]agentlink.ConnectionStatus(nil), e.agents...),
+		IncomingCalls:         e.collectIncomingCallsLocked(),
+		ActiveCall:            callCopy,
+		CoreActiveCall:        callCopy,
 		Devices:               append([]coreDeviceProjection(nil), e.devices...),
 		ConfirmedRemovedCards: append([]string(nil), e.confirmedRemovedCards...),
 		Messages:              append([]providermessages.Record(nil), e.messages...),
-		Conversations:   convs,
-		ConvoNextBefore: nextBeforeCopy,
-		PendingSMS:      pendingSMS,
-		Calls:           append([]callhistory.Record(nil), e.calls...),
-		LastSnapshotAt:  e.lastSnapshotAt,
-		LastRefreshAt:   e.lastRefreshAt,
-		LastRefreshErr:  e.lastRefreshErr,
-		MediaEventCount: mediaEventCount,
-		WSSReconnects:   e.wssReconnects,
+		Conversations:         convs,
+		ConvoNextBefore:       nextBeforeCopy,
+		PendingSMS:            pendingSMS,
+		Calls:                 append([]callhistory.Record(nil), e.calls...),
+		LastSnapshotAt:        e.lastSnapshotAt,
+		LastRefreshAt:         e.lastRefreshAt,
+		LastRefreshErr:        e.lastRefreshErr,
+		ConvsHydratedBefore:   e.convsHydratedBefore,
+		CallsHydratedBefore:   e.callsHydratedBefore,
+		CallsPageTruncated:    e.callsPageTruncated,
+		OldestCallStartedAt:   e.oldestCallStartedAt,
+		MediaEventCount:       mediaEventCount,
+		WSSReconnects:         e.wssReconnects,
 	}
 }
 
@@ -1014,12 +1704,55 @@ func (e *desktopCommsEngine) DiagnosticExtras() map[string]any {
 }
 
 func (e *desktopCommsEngine) findCatalogLineLocked(lineID string) (linecatalog.Line, bool) {
+	catCands := make([]desktopCatalogLineCandidate, 0, len(e.catalog.Lines))
 	for _, l := range e.catalog.Lines {
-		if !l.Deleted && l.ID == lineID {
+		catCands = append(catCands, desktopCatalogLineCandidate{
+			ID:      l.ID,
+			Name:    l.Name,
+			CardID:  l.CardID,
+			MSISDN:  l.SIM.MSISDN,
+			Enabled: l.Enabled,
+			Deleted: l.Deleted,
+		})
+	}
+	projCands := make([]desktopProjectedLineCandidate, 0, len(e.lineProjections))
+	for _, lp := range e.lineProjections {
+		en := true
+		if lp.Enabled != nil {
+			en = *lp.Enabled
+		}
+		projCands = append(projCands, desktopProjectedLineCandidate{
+			LineID:             lp.LineID,
+			Name:               lp.Name,
+			CardID:             lp.CardID,
+			MSISDN:             lp.MSISDN,
+			Enabled:            en,
+			GrantID:            lp.GrantID,
+			Capabilities:       lp.Capabilities,
+			MediaPrivacyPolicy: lp.MediaPrivacyPolicy,
+		})
+	}
+	resolved, ok := resolveDesktopCoreLine(lineID, catCands, projCands, e.hostedLineMeta)
+	if !ok {
+		return linecatalog.Line{}, false
+	}
+	for _, l := range e.catalog.Lines {
+		if !l.Deleted && l.ID == resolved.ID {
+			if l.CardID == "" && resolved.CardID != "" {
+				l.CardID = resolved.CardID
+			}
 			return l, true
 		}
 	}
-	return linecatalog.Line{}, false
+	return linecatalog.Line{
+		ID:      resolved.ID,
+		Name:    resolved.Name,
+		CardID:  resolved.CardID,
+		Enabled: resolved.Enabled,
+		SIM: linecatalog.SIMConfig{
+			MSISDN: resolved.MSISDN,
+		},
+	}, true
 }
 
 func (e *desktopCommsEngine) emitChange() {

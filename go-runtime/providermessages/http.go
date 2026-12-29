@@ -156,7 +156,10 @@ func (client Client) Validate() error {
 	return nil
 }
 
-type PublicHandler struct{ store *Store }
+type PublicHandler struct {
+	store          *Store
+	accessResolver AccessResolver
+}
 
 func NewPublicHandler(store *Store) (*PublicHandler, error) {
 	if store == nil {
@@ -165,7 +168,21 @@ func NewPublicHandler(store *Store) (*PublicHandler, error) {
 	return &PublicHandler{store: store}, nil
 }
 
+// SetAccessResolver attaches per-request pre-LIMIT SMS scoping for members.
+func (handler *PublicHandler) SetAccessResolver(fn AccessResolver) {
+	if handler == nil {
+		return
+	}
+	handler.accessResolver = fn
+}
+
 func (handler *PublicHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
+	var filter *AccessFilter
+	if handler.accessResolver != nil {
+		if resolved, scoped := handler.accessResolver(request); scoped {
+			filter = resolved
+		}
+	}
 	if request.Method == http.MethodGet && request.URL.Path == "/v1/messages/conversations" {
 		query := request.URL.Query()
 		if query.Get("all") == "true" {
@@ -173,7 +190,7 @@ func (handler *PublicHandler) ServeHTTP(response http.ResponseWriter, request *h
 				messageFailure(response, 400, "invalid_conversation_query")
 				return
 			}
-			items, err := handler.store.AllConversations()
+			items, err := handler.store.ConversationsFiltered("", "", filter)
 			if err != nil {
 				messageFailure(response, 500, "message_read_failed")
 				return
@@ -193,7 +210,7 @@ func (handler *PublicHandler) ServeHTTP(response http.ResponseWriter, request *h
 			messageFailure(response, 400, "invalid_conversation_query")
 			return
 		}
-		items, err := handler.store.Conversations(query.Get("line_id"), query.Get("transport"))
+		items, err := handler.store.ConversationsFiltered(query.Get("line_id"), query.Get("transport"), filter)
 		if err != nil {
 			messageFailure(response, 500, "message_read_failed")
 			return
@@ -228,7 +245,7 @@ func (handler *PublicHandler) ServeHTTP(response http.ResponseWriter, request *h
 				return
 			}
 		}
-		page, err := handler.store.MessagePage(query.Get("line_id"), query.Get("transport"), query.Get("peer"), query.Get("before"), limit)
+		page, err := handler.store.MessagePageFiltered(query.Get("line_id"), query.Get("transport"), query.Get("peer"), query.Get("before"), limit, filter)
 		if err != nil {
 			if errors.Is(err, ErrHistoryQuery) {
 				messageFailure(response, http.StatusBadRequest, "invalid_history_query")
@@ -242,7 +259,7 @@ func (handler *PublicHandler) ServeHTTP(response http.ResponseWriter, request *h
 		_ = json.NewEncoder(response).Encode(page)
 		return
 	}
-	records, err := handler.store.ListTransport(request.URL.Query().Get("line_id"), request.URL.Query().Get("transport"), limit)
+	records, err := handler.store.ListFiltered(request.URL.Query().Get("line_id"), request.URL.Query().Get("transport"), limit, filter)
 	if err != nil {
 		messageFailure(response, http.StatusInternalServerError, "message_read_failed")
 		return

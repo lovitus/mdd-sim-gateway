@@ -3,7 +3,10 @@ import { registrationOutcomeMessage } from '../../runtimeHealth.js'
 import { dialogs } from '../../dialogs.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api.js'
+import { hostedLineLabel, isHostedLine, isHostOnlyLine, isPhoneLinkHostedLine } from '../../goV1Adapter.js'
+import { isMemberRole, isSendOnlySMSLine, resolveLineCapabilities } from '../accessControl.js'
 import { useI18n } from '../i18n.jsx'
+import MyUsagePanel from './MyUsagePanel.jsx'
 import SimConfig from './SimConfig.jsx'
 import VowifiHistory from './VowifiHistory.jsx'
 import AllowancePanel from './AllowancePanel.jsx'
@@ -11,6 +14,7 @@ import { saveReaderIMEI, readerIMEIBinding } from '../hardwareAdapter.js'
 import { useReaderIMEI } from '../useReaderIMEI.js'
 import { buildRichLineOption, compactReaderName, formatMiddleEllipsis, lineCallReadinessStatus, intentionalLineStop, unavailableCellularLabel, lineFailureReasons } from '../linePresentation.js'
 import RichSelect from './RichSelect.jsx'
+import InfoPopover from './InfoPopover.jsx'
 import AgentFleetPanel from './AgentFleetPanel.jsx'
 import { CountryExitControl, countryName } from './EgressSettingsView.jsx'
 
@@ -594,20 +598,30 @@ export function ImeiPoolPanel({ devices, instances, refreshDevices, showToast })
 
   useEffect(() => { load() }, [load])
 
+  const hostOnlyIccids = useMemo(() => new Set(
+    (instances || [])
+      .filter(inst => isHostOnlyLine(inst))
+      .map(inst => String(inst.iccid || inst.card_id || '').trim())
+      .filter(Boolean),
+  ), [instances])
+
   const rows = useMemo(() => {
     const found = new Map()
     for (const inst of instances || []) {
-      if (!inst.iccid) continue
-      found.set(String(inst.iccid), {
-        iccid: String(inst.iccid),
+      if (isHostOnlyLine(inst)) continue
+      const iccid = String(inst.iccid || inst.card_id || '').trim()
+      if (!iccid || hostOnlyIccids.has(iccid)) continue
+      found.set(iccid, {
+        iccid,
         label: inst.name || `Line ${inst.id}`,
         number: inst.msisdn || '',
         state: inst.status?.state || 'STOPPED',
       })
     }
     for (const device of devices || []) {
-      const iccid = String(device.sim?.iccid || '')
-      if (!iccid) continue
+      if (isHostOnlyLine(device)) continue
+      const iccid = String(device.sim?.iccid || '').trim()
+      if (!iccid || hostOnlyIccids.has(iccid)) continue
       const previous = found.get(iccid) || { iccid }
       found.set(iccid, {
         ...previous,
@@ -617,10 +631,11 @@ export function ImeiPoolPanel({ devices, instances, refreshDevices, showToast })
       })
     }
     for (const iccid of Object.keys(bindings)) {
+      if (hostOnlyIccids.has(String(iccid).trim())) continue
       if (!found.has(iccid)) found.set(iccid, { iccid, label: isZh ? '历史绑定' : 'Saved binding', state: 'STOPPED' })
     }
     return [...found.values()].sort((a, b) => String(a.label || a.iccid).localeCompare(String(b.label || b.iccid)))
-  }, [devices, instances, bindings, isZh])
+  }, [devices, instances, bindings, hostOnlyIccids, isZh])
 
   const usedIccids = (entryId) => Object.entries(bindings)
     .filter(([, binding]) => binding.imei_id === entryId)
@@ -663,7 +678,7 @@ export function ImeiPoolPanel({ devices, instances, refreshDevices, showToast })
   }
 
   const changeBinding = async (row, entryId) => {
-    if (busy || loading || !poolSnapshot) return
+    if (busy || loading || !poolSnapshot || hostOnlyIccids.has(row.iccid)) return
     const current = bindings[row.iccid]
     if (!entryId || current?.imei_id === entryId) return
     const entry = pool.find(item => item.id === entryId)
@@ -685,7 +700,7 @@ export function ImeiPoolPanel({ devices, instances, refreshDevices, showToast })
   }
 
   const unbind = async (row) => {
-    if (busy || loading || !poolSnapshot) return
+    if (busy || loading || !poolSnapshot || hostOnlyIccids.has(row.iccid)) return
     if (!bindings[row.iccid]) return
     if (!(await dialogs.confirm(isZh ? '解除此 ICCID 的 IMEI 绑定？线路下次启动可能要求重新绑定。' : 'Unbind this ICCID? The line may require a new binding on its next start.'))) return
     setBusy(`unbind:${row.iccid}`)
@@ -765,11 +780,15 @@ export function ImeiPoolPanel({ devices, instances, refreshDevices, showToast })
   </div>
 }
 
-function HardwarePanel({ device, refreshDevices, showToast }) {
+function HardwarePanel({ device, instances = [], refreshDevices, showToast }) {
   const { t, language } = useI18n()
   const isZh = language === 'zh'
   const isReader = device.device_type === 'reader'
   const cardID = device.sim?.iccid || ''
+  const matchedInst = (instances || []).find(inst =>
+    (device.instance_id && String(inst.id) === String(device.instance_id)) ||
+    (cardID && String(inst.iccid || inst.card_id || '') === String(cardID)))
+  const hostOnly = isHostOnlyLine(device) || isHostOnlyLine(matchedInst)
   const [imei, setImei] = useState('')
   const [name, setName] = useState('')
   const [selectedPoolId, setSelectedPoolId] = useState('')
@@ -889,6 +908,11 @@ function HardwarePanel({ device, refreshDevices, showToast }) {
       </div>
       <FirmwareAdvice advice={device.firmware_advice} />
 
+      {hostOnly ? (
+        <div role="status" className="u-note" style={{ marginTop: 12 }}>
+          {t('This target is managed exclusively by its hosting Agent (host_only). Remote IMEI and hardware controls are disabled.')}
+        </div>
+      ) : <>
       {isReader && (
         <div className="u-hardware-action u-hardware-imei">
           <div className="u-hardware-action-copy">
@@ -979,6 +1003,7 @@ function HardwarePanel({ device, refreshDevices, showToast }) {
         </div>
         <button className="btn btn-danger-outline" disabled={device.present} onClick={forget}>{t('Hide device')}</button>
       </div>
+      </>}
     </div>
   )
 }
@@ -1079,28 +1104,171 @@ function CellularProfilePanel({ device, showToast, refreshDevices }) {
   </div>
 }
 
+function readableOverviewLineName(line, t) {
+  const rawName = String(line?.name || '').trim()
+  const rawId = String(line?.id || '').trim()
+  const synthetic = !rawName ||
+    (rawId && rawName === rawId) ||
+    /^hosted-\d+/i.test(rawName) ||
+    /^line-[0-9a-f]{8,}$/i.test(rawName)
+  if (!synthetic) return rawName
+  return String(line?.msisdn || line?.number || line?.carrier || (isHostedLine(line) ? t('Remote hosted line') : t('Core-managed line'))).trim()
+}
+
 export function UnifiedOverview({
-  devices,
+  devices = [],
   discovering,
   refreshDevices,
   setView,
   showToast,
-  instances,
+  instances = [],
+  agents = [],
   setSelectedDeviceId,
   setDeviceTab,
   setSelected,
   subscribe,
   callCoordinator,
+  authState,
 }) {
   const { t, language } = useI18n()
   const isZh = language === 'zh'
-  const pending = discovering && !devices.length
+  const effectiveAuth = authState === undefined
+    ? { role: 'owner', account_id: 'default', principal_id: 'owner' }
+    : authState
+  const memberView = isMemberRole(effectiveAuth)
+  const hostedLines = useMemo(
+    () => (instances || []).filter(item => !item?.confirmed_removed && isHostedLine(item)),
+    [instances],
+  )
+  const memberLines = useMemo(
+    () => (instances || []).filter(item => !item?.confirmed_removed),
+    [instances],
+  )
+  const pending = discovering && !devices.length && !hostedLines.length
   const counts = useMemo(() => ({
     devices: devices.length,
+    hosted: hostedLines.length,
     cellular: devices.filter(d => capability(d, 'connection').actual === 'on').length,
-    vowifi: devices.filter(d => capability(d, 'vowifi').actual === 'on').length,
-    attention: devices.filter(d => d.present !== false && (['error', 'degraded'].includes(capability(d, 'cellular').actual) || ['error', 'degraded'].includes(capability(d, 'vowifi').actual))).length,
-  }), [devices])
+    vowifi: devices.filter(d => capability(d, 'vowifi').actual === 'on').length +
+      hostedLines.filter(line => line.sms_ready === true || line.operations?.vowifi_sms?.ready === true).length,
+    attention: devices.filter(d => d.present !== false && (['error', 'degraded'].includes(capability(d, 'cellular').actual) || ['error', 'degraded'].includes(capability(d, 'vowifi').actual))).length +
+      hostedLines.filter(line => ['conflict', 'offline'].includes(String(line.presence_state || '').toLowerCase())).length,
+  }), [devices, hostedLines])
+
+  if (memberView) {
+    const voiceReadyCount = memberLines.filter(line => {
+      const caps = resolveLineCapabilities(line, effectiveAuth)
+      const ready = isHostedLine(line)
+        ? (line.voice_ready === true && line.quarantined !== true)
+        : (line.operations?.vowifi_call?.ready === true || line.operations?.cellular_call?.ready === true)
+      return caps.dial_outbound && ready
+    }).length
+    const smsReadyCount = memberLines.filter(line => {
+      const caps = resolveLineCapabilities(line, effectiveAuth)
+      const ready = isHostedLine(line)
+        ? line.sms_ready === true
+        : (line.operations?.vowifi_sms?.ready === true || line.operations?.cellular_sms?.ready === true)
+      return (caps.send_sms || caps.read_received_sms) && ready
+    }).length
+    return (
+      <div className="u-page" data-view="member-overview">
+        <div className="u-metrics">
+          {[
+            [t('Authorized lines'), memberLines.length],
+            [t('Voice ready'), voiceReadyCount],
+            [t('SMS ready'), smsReadyCount],
+          ].map(([l, v]) => (
+            <div className="u-metric" key={l}><span>{l}</span><strong>{v}</strong></div>
+          ))}
+        </div>
+        {memberLines.length === 0 ? (
+          <Empty
+            title={t('No authorized lines')}
+            detail={t('Ask the gateway owner to grant you access to one or more telephone lines.')}
+          />
+        ) : (
+          <div className="u-device-grid" data-section="member-lines">
+            {memberLines.map(line => {
+              const caps = resolveLineCapabilities(line, effectiveAuth)
+              const hosted = isHostedLine(line)
+              const hostDisplay = hosted ? hostedLineLabel(line, agents) : ''
+              const lineHeading = readableOverviewLineName(line, t)
+              const channelLabel = hosted ? (isPhoneLinkHostedLine(line) ? t('Cellular SIM') : 'VoWiFi') : t('Core-managed line')
+              const sendOnly = isSendOnlySMSLine(line, effectiveAuth)
+              const relayOnly = caps.media_privacy_policy !== 'direct_allowed'
+              const voiceReady = hosted
+                ? (line.voice_ready === true && line.quarantined !== true)
+                : (line.operations?.vowifi_call?.ready === true || line.operations?.cellular_call?.ready === true)
+              const smsReady = hosted
+                ? line.sms_ready === true
+                : (line.operations?.vowifi_sms?.ready === true || line.operations?.cellular_sms?.ready === true)
+              return (
+                <div className="card u-device-card" key={line.id} data-line-id={line.id}>
+                  <div className="u-card-head">
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <h2>{lineHeading}</h2>
+                        <InfoPopover
+                          compact
+                          ariaLabel={t('Technical details')}
+                          title={lineHeading}
+                          items={[
+                            { label: 'Line ID', value: String(line.id || ''), mono: true },
+                            { label: 'Host', value: hosted ? `Hosted · ${hostDisplay}` : t('Core-managed line') },
+                            { label: 'ICCID', value: line.iccid || line.card_id || '', mono: true },
+                          ]}
+                        />
+                      </div>
+                      <p>
+                        {[line.msisdn && line.msisdn !== lineHeading ? line.msisdn : '', line.carrier, channelLabel].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {sendOnly && <Badge state="degraded">{t('Send-only SMS')}</Badge>}
+                      {relayOnly && <Badge state="off">{t('TURN relay only')}</Badge>}
+                    </div>
+                  </div>
+                  <div className="u-card-body">
+                    <div className="u-details cols">
+                      <div className="u-detail">
+                        <span>{t('Voice')}</span>
+                        <Badge state={voiceReady && caps.dial_outbound ? 'on' : 'off'}>
+                          {!caps.dial_outbound ? t('Not granted') : voiceReady ? t('Ready') : t('Unavailable')}
+                        </Badge>
+                      </div>
+                      <div className="u-detail">
+                        <span>{t('SMS')}</span>
+                        <Badge state={smsReady && (caps.send_sms || caps.read_received_sms) ? 'on' : 'off'}>
+                          {!(caps.send_sms || caps.read_received_sms) ? t('Not granted') : sendOnly ? t('Send-only SMS') : smsReady ? t('Ready') : t('Unavailable')}
+                        </Badge>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="u-card-foot">
+                    <button
+                      className="btn btn-ghost"
+                      disabled={!caps.dial_outbound}
+                      onClick={() => { setSelected(String(line.id)); setView('calls') }}
+                    >
+                      {t('Call')}
+                    </button>
+                    <button
+                      className="btn btn-primary"
+                      disabled={!caps.send_sms && !caps.read_received_sms}
+                      onClick={() => { setSelected(String(line.id)); setView('messages') }}
+                    >
+                      {t('Message')}
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+        <MyUsagePanel authState={effectiveAuth} instances={memberLines} />
+      </div>
+    )
+  }
   const confirmRemoveDevice = async (d) => {
     const isModem = d.device_type === 'modem'
     const kind = isModem ? 'modems' : 'cards'
@@ -1131,20 +1299,92 @@ export function UnifiedOverview({
     setSelected(null); setSelectedDeviceId(device.id); setDeviceTab('sim'); setView('devices')
     showToast?.(t('Configure this SIM before calling or messaging.'))
   }
+  const openHostedMessaging = (line) => {
+    setSelected(String(line.id))
+    setView('messages')
+  }
+  const openHostedCalling = (line) => {
+    setSelected(String(line.id))
+    setView('calls')
+  }
   return <div className="u-page">
     <div className="u-metrics">
-      {[[t('Devices'), counts.devices], [t('4G online'), counts.cellular], [t('VoWiFi online'), counts.vowifi], [t('Needs attention'), counts.attention]].map(([l,v]) => <div className="u-metric" key={l}><span>{l}</span><strong>{pending ? '—' : v}</strong></div>)}
+      {[
+        [t('Devices'), counts.devices],
+        ...(counts.hosted > 0 ? [[t('Hosted lines'), counts.hosted]] : []),
+        [t('4G online'), counts.cellular],
+        [t('VoWiFi online'), counts.vowifi],
+        [t('Needs attention'), counts.attention],
+      ].map(([l,v]) => <div className="u-metric" key={l}><span>{l}</span><strong>{pending ? '—' : v}</strong></div>)}
     </div>
     {pending ? <Discovering t={t} /> :
-      !devices.length ? <Empty title={t('No communication devices found')} detail={t('Connect a modem or smart-card reader. Discovery updates automatically.')} /> :
-      <div className="u-device-grid">{devices.map((d, i) => <div className="card u-device-card" key={d.id}>
-        <div className="u-card-head"><div><h2>{deviceTitle(d, i)}</h2><p>{deviceIdentityLine(d, t)}{d.usb_port_path && ` · ${d.usb_port_path}`}{d.usb_serial_verified && ' · SN ✓'}</p></div><div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>{d.presence_state === 'migrated' && d.previous_agent_id && <Badge state="starting">{isZh ? `已迁移自 ${d.previous_agent_id}` : `Migrated from ${d.previous_agent_id}`}</Badge>}<Badge state={d.stale ? 'degraded' : d.present === false ? 'off' : 'on'}>{d.stale ? t('Snapshot unavailable') : d.present === false ? t('Offline') : t('Detected')}</Badge></div></div>
+      (!devices.length && !hostedLines.length) ? <Empty title={t('No communication devices found')} detail={t('Connect a modem or smart-card reader. Discovery updates automatically.')} /> : <>
+      {hostedLines.length > 0 && (
+        <div className="u-device-grid" data-section="hosted-lines">
+          {hostedLines.map(line => {
+            const hostDisplay = hostedLineLabel(line, agents)
+            const lineHeading = readableOverviewLineName(line, t)
+            const channelLabel = isPhoneLinkHostedLine(line) ? t('Cellular SIM') : 'VoWiFi'
+            const presence = String(line.presence_state || '').trim().toLowerCase()
+            const isConflict = presence === 'conflict' || String(line.blocking_reason || '').toLowerCase().includes('conflict')
+            const isOffline = presence === 'offline' || String(line.blocking_reason || '').toLowerCase() === 'host_offline'
+            const smsReady = !isConflict && !isOffline && (line.sms_ready === true || line.operations?.vowifi_sms?.ready === true)
+            const voiceReady = !isConflict && !isOffline && line.voice_ready === true && line.quarantined !== true
+            const badgeState = isConflict ? 'error' : isOffline ? 'off' : (smsReady || voiceReady) ? 'on' : 'degraded'
+            const badgeText = isConflict ? t('Conflict') : isOffline ? t('Offline') : (smsReady || voiceReady) ? t('Ready') : t(line.blocking_reason || 'Unavailable')
+            return (
+              <div className="card u-device-card" key={line.id} data-management="host_only">
+                <div className="u-card-head">
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <h2>{lineHeading}</h2>
+                      <InfoPopover
+                        compact
+                        ariaLabel={t('Technical details')}
+                        title={lineHeading}
+                        items={[
+                          { label: 'Host', value: `Hosted · ${hostDisplay}` },
+                          { label: 'Line ID', value: String(line.id || ''), mono: true },
+                          { label: 'ICCID', value: line.iccid || line.card_id || '', mono: true },
+                          { label: t('Management'), value: t('Host-only') },
+                        ]}
+                      />
+                    </div>
+                    <p>
+                      {[line.msisdn && line.msisdn !== lineHeading ? line.msisdn : '', line.carrier, channelLabel].filter(Boolean).join(' · ')}
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                    <Badge state="on">{`Hosted · ${hostDisplay}`}</Badge>
+                    <Badge state={badgeState}>{badgeText}</Badge>
+                  </div>
+                </div>
+                <div className="u-card-body">
+                  <div className="u-details cols">
+                    <div className="u-detail"><span>{t('Voice')}</span><Badge state={voiceReady ? 'on' : isConflict ? 'error' : 'off'}>{voiceReady ? t('Ready') : badgeText}</Badge></div>
+                    <div className="u-detail"><span>{t('SMS')}</span><Badge state={smsReady ? 'on' : isConflict ? 'error' : 'off'}>{smsReady ? t('Ready') : badgeText}</Badge></div>
+                    <div className="u-detail"><span>{t('Management')}</span><b>{t('Host-only')}</b></div>
+                  </div>
+                  {line.blocking_reason && !smsReady && !voiceReady && <p className="u-note">{t(line.blocking_reason)}</p>}
+                </div>
+                <div className="u-card-foot">
+                  <button className="btn btn-ghost" disabled={!voiceReady} onClick={() => openHostedCalling(line)}>{t('Call')}</button>
+                  <button className="btn btn-primary" onClick={() => openHostedMessaging(line)}>{t('Message')}</button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {devices.length > 0 && <div className="u-device-grid">{devices.map((d, i) => <div className="card u-device-card" key={d.id}>
+        <div className="u-card-head"><div><div style={{ display: 'flex', alignItems: 'center', gap: 6 }}><h2>{deviceTitle(d, i)}</h2><InfoPopover compact ariaLabel={t('Technical details')} title={deviceTitle(d, i)} items={[{ label: 'Device ID', value: String(d.id || ''), mono: true }, { label: 'Agent', value: d.agent_id || d.go_device?.agent_id || '', mono: true }, { label: 'ICCID', value: d.sim?.iccid || '', mono: true }, { label: t('USB port'), value: d.usb_port_path || '', mono: true }, { label: 'SN', value: d.usb_serial_verified ? '✓' : '' }]} /></div><p>{deviceIdentityLine(d, t)}</p></div><div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>{d.presence_state === 'migrated' && d.previous_agent_id && <Badge state="starting">{isZh ? `已迁移` : 'Migrated'}</Badge>}<Badge state={d.stale ? 'degraded' : d.present === false ? 'off' : 'on'}>{d.stale ? t('Snapshot unavailable') : d.present === false ? t('Offline') : t('Detected')}</Badge></div></div>
         <div className="u-card-body">{supportsCellular(d) && <><CapabilitySwitch device={d} kind="connection" compact onChanged={refreshDevices} showToast={showToast} /><CapabilitySwitch device={d} kind="cellular" compact onChanged={refreshDevices} showToast={showToast} /><CapabilitySwitch device={d} kind="roaming" compact onChanged={refreshDevices} showToast={showToast} /></>}<CapabilitySwitch device={d} kind="vowifi" compact onChanged={refreshDevices} showToast={showToast} onNavigateToHardware={() => { setSelectedDeviceId(d.id); setDeviceTab('hardware'); setView('devices') }} onNavigateToSim={() => { setSelectedDeviceId(d.id); setDeviceTab('sim'); setView('devices') }} /><LineActivity device={d} compact /><BrowserVoiceStatus device={d} instances={instances} callCoordinator={callCoordinator} compact />{capability(d, 'vowifi').desired && <VowifiHistory instanceId={d.instance_id} subscribe={subscribe} compact />}
           <div className="u-details"><div className="u-detail"><span>{t('Carrier')}</span><b>{carrierLabel(d, t)}</b></div><div className="u-detail"><span>{t('Country exit')}</span><b className="u-proxy-node-text"><ProxyNodeName text={exitNodeLabel(d, t) || d.proxy_node || t('Not connected')} /></b></div></div>
           <ImsCapabilityBadges device={d} />
           {d.instance_id && <AllowancePanel instanceId={String(d.instance_id)} cardID={String(d.sim?.iccid || '')} availableTransports={['vowifi','cellular'].filter(transport => instances.find(line => String(line.id) === String(d.instance_id))?.operations?.[`${transport}_sms`]?.ready === true)} showToast={showToast} />}
         </div><div className="u-card-foot"><button className="btn btn-ghost" onClick={() => openCommunication(d, 'calls')}>{t('Call')}</button><button className="btn btn-ghost" onClick={() => openCommunication(d, 'messages')}>{t('Message')}</button>{d.presence_state === 'migrated' && d.previous_agent_id && <button className="btn btn-ghost" onClick={() => ackMigration(d)}>{isZh ? '已知迁移' : 'Ack move'}</button>}{d.present === false && (d.device_type === 'modem' || d.sim?.iccid) && <button className="btn btn-ghost" onClick={() => confirmRemoveDevice(d)}>{isZh ? '确认移除' : 'Confirm removal'}</button>}<button className="btn btn-primary" onClick={() => { setSelectedDeviceId(d.id); setView('devices') }}>{t('Details')}</button></div>
       </div>)}</div>}
+      </>}
   </div>
 }
 
@@ -1247,15 +1487,15 @@ export function DevicesPage({
   const tabs = [['status',t('Status')],['sim','SIM'],...(supportsCellular(d) ? [['cellular',t('4G network / APN')]] : []),['vowifi','VoWiFi'],['hardware',t('Hardware')],['imeis', isZh ? 'IMEI 池' : 'IMEI Pool'],['trash', isZh ? '回收站' : 'Recycle Bin']]
   return <div className="u-page">
     {topModeBar}
-    <div className="u-split"><aside className="card u-device-list">{devices.map((x,i)=><button key={x.id} className={`u-device-option ${x.id===active?'active':''}`} onClick={()=>setSelectedDeviceId(x.id)}><b className="u-device-option-name">{deviceTitle(x,i)}</b><span className="u-device-option-sim">{deviceSimLine(x, t, language)}</span><span className="u-device-option-sim" title={x.agent_id || x.go_device?.agent_id}>{x.sim?.iccid && `ICCID ${formatMiddleEllipsis(x.sim.iccid)} · `}{x.agent_id || x.go_device?.agent_id}{x.usb_port_path && ` · ${x.usb_port_path}`}</span><span className="u-device-option-status">{x.presence_state === 'migrated' && x.previous_agent_id && <Badge state="starting">{isZh ? '已迁移' : 'Migrated'}</Badge>}<Badge state={x.stale ? 'degraded' : x.present === false ? 'off' : 'on'}>{x.stale ? t('Snapshot unavailable') : x.present === false ? t('Offline') : t('Device online')}</Badge><RuntimeHealth health={x.vowifi?.health} compact /></span></button>)}</aside>
-    <section className="u-page"><div className="u-page-heading"><div><h2>{deviceTitle(d, devices.indexOf(d))}</h2><p>{deviceTypeName(d, t)} · {stablePathName(d, t)} · {d.agent_id || d.go_device?.agent_id}{d.sim?.iccid && ` · ICCID ${formatMiddleEllipsis(d.sim.iccid)}`}{d.usb_serial_verified && ' · SN ✓'}{d.presence_state === 'migrated' && d.previous_agent_id && ` · ${isZh ? `已迁移自 ${d.previous_agent_id}` : `Migrated from ${d.previous_agent_id}`}`}</p></div>{d.present === false && (d.device_type === 'modem' || d.sim?.iccid) && <button className="btn btn-ghost" onClick={confirmRemoveSelected}>{isZh ? '确认移除' : 'Confirm removal'}</button>}</div><div className="u-tabs">{tabs.map(([k,l])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{l}</button>)}</div>
+    <div className="u-split"><aside className="card u-device-list">{devices.map((x,i)=><button key={x.id} className={`u-device-option ${x.id===active?'active':''}`} onClick={()=>setSelectedDeviceId(x.id)}><b className="u-device-option-name">{deviceTitle(x,i)}</b><span className="u-device-option-sim">{deviceSimLine(x, t, language)}</span><span className="u-device-option-sim" title={x.agent_id || x.go_device?.agent_id}>{x.sim?.iccid && `ICCID ${formatMiddleEllipsis(x.sim.iccid)} · `}{x.agent_id || x.go_device?.agent_id}</span><span className="u-device-option-status">{x.presence_state === 'migrated' && x.previous_agent_id && <Badge state="starting">{isZh ? '已迁移' : 'Migrated'}</Badge>}<Badge state={x.stale ? 'degraded' : x.present === false ? 'off' : 'on'}>{x.stale ? t('Snapshot unavailable') : x.present === false ? t('Offline') : t('Device online')}</Badge><RuntimeHealth health={x.vowifi?.health} compact /></span></button>)}</aside>
+    <section className="u-page"><div className="u-page-heading"><div><div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><h2>{deviceTitle(d, devices.indexOf(d))}</h2><InfoPopover compact ariaLabel={t('Technical details')} title={deviceTitle(d, devices.indexOf(d))} items={[{ label: t('Stable path'), value: stablePathName(d, t), mono: true }, { label: 'Agent', value: d.agent_id || d.go_device?.agent_id || '', mono: true }, { label: 'ICCID', value: d.sim?.iccid || '', mono: true }, { label: t('USB port'), value: d.usb_port_path || '', mono: true }, { label: 'SN', value: d.usb_serial_verified ? '✓' : '' }, { label: isZh ? '迁移来源' : 'Migrated from', value: d.presence_state === 'migrated' ? (d.previous_agent_id || '') : '', mono: true }]} /></div><p>{deviceTypeName(d, t)}{d.sim?.number ? ` · ${d.sim.number}` : ''}</p></div>{d.present === false && (d.device_type === 'modem' || d.sim?.iccid) && <button className="btn btn-ghost" onClick={confirmRemoveSelected}>{isZh ? '确认移除' : 'Confirm removal'}</button>}</div><div className="u-tabs">{tabs.map(([k,l])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{l}</button>)}</div>
       {d.stale && <p role="status" className="u-note">{t('Showing the last device snapshot; hardware actions are unavailable.')}<button className="btn btn-ghost" onClick={refreshDevices}>{t('Refresh')}</button></p>}
       <fieldset disabled={d.stale && !['status','vowifi','imeis','trash'].includes(tab)} style={{border:0,padding:0,minWidth:0}}>
       {tab==='status' && <div className="card u-panel">{supportsCellular(d) ? <><CapabilitySwitch device={d} kind="connection" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="cellular" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="roaming" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="flight" onChanged={refreshDevices} showToast={showToast}/></> : <p className="u-note">{t(unavailableCellularLabel(d))}</p>}<CapabilitySwitch device={d} kind="vowifi" onChanged={refreshDevices} showToast={showToast} onNavigateToHardware={() => setTab('hardware')} onNavigateToSim={() => setTab('sim')} /><LineActivity device={d}/><BrowserVoiceStatus device={d} instances={instances} callCoordinator={callCoordinator}/><ImsCapabilityBadges device={d}/><SmsAdvisory key={`${d.id}:${d.sim?.iccid || ''}:${d.process_generation || ''}`} device={d} refreshDevices={refreshDevices} showToast={showToast}/><FirmwareAdvice advice={d.firmware_advice}/><p className="u-note">{t('Cellular data, flight mode and VoWiFi are independent controls. Flight mode disables modem RF; the 4G switch only connects or disconnects mobile data.')}</p><p className="u-note">{t('Software support means the technical path is implemented. Actual availability still depends on the SIM plan, carrier, region, modem firmware and device-identity policy.')}</p></div>}
       {tab==='sim' && <div className="card u-panel"><SimConfig key={`${d.id}:${d.sim?.iccid || ''}`} instances={instances} selected={selected} refresh={refresh} cards={cards} setSelected={setSelected} targetDevice={d} devices={devices} onNavigateToHardware={()=>setTab('hardware')}/></div>}
       {tab==='cellular' && <div className="card u-panel"><h3>{t('4G network')}</h3><CapabilitySwitch device={d} kind="connection" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="cellular" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="roaming" onChanged={refreshDevices} showToast={showToast}/><CapabilitySwitch device={d} kind="flight" onChanged={refreshDevices} showToast={showToast}/>{d.cellular ? <div className="u-details cols"><div className="u-detail"><span>{t('Registration')}</span><b>{d.cellular.registration || t('Not connected')}</b></div><div className="u-detail"><span>{t('Operator')}</span><b>{d.cellular.operator || t('Not connected')}</b></div><div className="u-detail"><span>APN</span><b>{d.cellular.apn || t('Automatic')}</b></div><div className="u-detail"><span>{t('IP address')}</span><b>{d.cellular.ip || t('Waiting')}</b></div><div className="u-detail"><span>{t('Signal')}</span><b>{d.cellular.signal == null ? t('Waiting') : `${d.cellular.signal}%`}</b></div><div className="u-detail"><span>{t('Traffic')}</span><b>↓ {formatBytes(d.cellular.rx_bytes)} · ↑ {formatBytes(d.cellular.tx_bytes)}</b></div><div className="u-detail"><span>{t('Data profile')}</span><b>{d.cellular.profile || t('Automatic')}</b></div><div className="u-detail"><span>{t('Network interface')}</span><b>{d.cellular.interface || t('Waiting')}</b></div></div>:<Empty title={t('Cellular data not connected')} detail={t('Turn on 4G to let the per-device ModemManager backend establish a data bearer.')} />}<CellularProfilePanel key={`${d.id}:${d.sim?.iccid || ''}:${d.go_device?.process_generation || d.process_generation || ''}:${d.go_device?.modem?.sim_session_generation || d.go_device?.modem?.sim?.session_generation || ''}`} device={d} showToast={showToast} refreshDevices={refreshDevices}/></div>}
       {tab==='vowifi' && <div className="card u-panel"><h3>VoWiFi</h3><CountryExitControl key={`${d.id}:${d.sim?.iccid || ''}`} device={d} refresh={refresh} showToast={showToast} onConfigure={() => setTab('sim')}/><LineActivity device={d}/><BrowserVoiceStatus device={d} instances={instances} callCoordinator={callCoordinator}/><ImsCapabilityBadges device={d}/><VowifiHistory instanceId={d.instance_id} subscribe={subscribe}/><div className="u-details cols"><div className="u-detail"><span>ePDG / IKE</span><b>{d.facts?.facts?.tunnel?.code || (typeof d.vowifi?.epdg === 'object' ? (d.vowifi.epdg.ike_reason || (d.vowifi.epdg.pcscf ? t('Tunnel connected') : t('Waiting'))) : (d.vowifi?.epdg || d.status?.state || t('Not connected')))}</b></div><div className="u-detail"><span>IMS / SIP</span><b>{d.facts?.facts?.ims?.code || d.vowifi?.ims || d.status?.label || t('Not connected')}</b></div><div className="u-detail"><span>{t('Country exit')}</span><b className="u-proxy-node-text"><ProxyNodeName text={exitNodeLabel(d, t)} /></b></div><div className="u-detail"><span>{t('Rekey')}</span><b>{d.vowifi?.rekey_minutes ?? '—'} {t('minutes')}{d.vowifi?.rekey_state ? ` · ${t(d.vowifi.rekey_state)}` : ''}</b></div></div>{!!d.egress?.pinned_node && d.egress.pinned_node !== d.egress.node && !!exitChangeReason(d.egress, t, language) && <p className="u-note u-proxy-node-text"><ProxyNodeName text={exitChangeReason(d.egress, t, language)} /></p>}<p className="u-note">{t('Software support means the technical path is implemented. Actual availability still depends on the SIM plan, carrier, region, modem firmware and device-identity policy.')}</p></div>}
-      {tab==='hardware' && <HardwarePanel key={`${d.id}:${d.sim?.iccid || ''}`} device={d} refreshDevices={refreshDevices} showToast={showToast}/>}
+      {tab==='hardware' && <HardwarePanel key={`${d.id}:${d.sim?.iccid || ''}`} device={d} instances={instances} refreshDevices={refreshDevices} showToast={showToast}/>}
       {tab==='imeis' && <ImeiPoolPanel devices={devices} instances={instances} refreshDevices={refreshDevices} showToast={showToast}/>}
       {tab==='trash' && <RecycleBinPanel refresh={refresh} showToast={showToast}/>}
       </fieldset>
@@ -1363,7 +1603,7 @@ function RecycleBinPanel({ refresh, showToast }) {
     setLoading(true)
     api.softDeletedInstances()
       .then(res => {
-        const items = new Map((res.instances || []).map(item => [item.id,item])), pending = Object.create(null)
+        const items = new Map((res.instances || []).filter(item => !isHostOnlyLine(item) && !isHostOnlyLine(item?.__catalog_line)).map(item => [item.id,item])), pending = Object.create(null)
         const prefix = 'mdd.line-deletion.v1.'
         // A completed deletion can disappear from catalog before its response arrives.
         for (const key of Object.keys(localStorage).filter(key => key.startsWith(prefix))) {
@@ -1383,7 +1623,7 @@ function RecycleBinPanel({ refresh, showToast }) {
   const restore = async (id) => {
     if (inFlight.current || requests[id]) return
     const item = items.find(value => String(value.id) === String(id))
-    if (!item || item.__deletion_only) return
+    if (!item || item.__deletion_only || isHostOnlyLine(item) || isHostOnlyLine(item?.__catalog_line)) return
     inFlight.current = true
     setRestoring(id)
     try {
@@ -1400,7 +1640,7 @@ function RecycleBinPanel({ refresh, showToast }) {
   }
 
   const remove = async (item) => {
-    if (inFlight.current) return
+    if (inFlight.current || isHostOnlyLine(item) || isHostOnlyLine(item?.__catalog_line)) return
     inFlight.current = true
     setRestoring(item.id)
     // Freeze the selected line, revision and history choice before either dialog.

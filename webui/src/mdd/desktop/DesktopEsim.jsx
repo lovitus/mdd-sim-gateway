@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
+import InfoPopover from '../views/InfoPopover.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
+import { compactDesktopAgentName, isDesktopHostOnlyLine } from './desktopBridge.js'
 
 export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
   const esim = state?.esim || {}
@@ -47,20 +49,48 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
     [readers],
   )
 
+  const hostOnlyIccids = useMemo(
+    () =>
+      new Set(
+        (state?.lines || [])
+          .filter(isDesktopHostOnlyLine)
+          .map(l => String(l.card_id || '').trim())
+          .filter(Boolean),
+      ),
+    [state?.lines],
+  )
+
+  const remoteEuiccs = useMemo(
+    () =>
+      (esim.remote_euiccs || []).filter(item => {
+        if (!item) return false
+        if (item.management === 'host_only' || item.execution_mode === 'agent_hosted') return false
+        const cardID = String(item.card_id || '').trim()
+        if (cardID && hostOnlyIccids.has(cardID)) return false
+        const profiles = item.euicc?.profiles || []
+        if (profiles.some(p => hostOnlyIccids.has(String(p?.iccid || '').trim()))) return false
+        return true
+      }),
+    [esim.remote_euiccs, hostOnlyIccids],
+  )
+
   const remoteEIDOptions = useMemo(
     () =>
-      (esim.remote_euiccs || []).map(item => ({
+      remoteEuiccs.map(item => ({
         value: item.euicc?.eid || '',
-        title: `${item.chip_label || item.slot_label || item.reader_name || 'eUICC'} (${item.agent_id})`,
-        secondary: item.euicc?.eid || '',
-        status: item.observed_only ? '离线快照' : item.presence_state === 'migrated' ? `已迁移自 ${item.previous_agent_id}` : '在线',
+        title: item.chip_label || item.slot_label || item.reader_name || 'eUICC',
+        secondary: [
+          compactDesktopAgentName(item.agent_label, item.agent_id),
+          item.euicc?.eid ? `EID ${formatMiddleEllipsis(item.euicc.eid, 6, 4)}` : '',
+        ].filter(Boolean).join(' · '),
+        status: item.observed_only ? '离线快照' : item.presence_state === 'migrated' ? '已迁移' : '在线',
         statusTone: item.observed_only ? 'muted' : item.presence_state === 'migrated' ? 'warning' : 'ready',
         badges: [
           `${(item.euicc?.profiles || []).length} Profiles`,
-          item.usb_port_path || '',
-        ].filter(Boolean),
+        ],
+        keywords: [item.agent_id, item.agent_label, item.usb_port_path, item.euicc?.eid, item.previous_agent_id].filter(Boolean),
       })),
-    [esim.remote_euiccs],
+    [remoteEuiccs],
   )
 
   const proxyOptions = useMemo(
@@ -72,11 +102,15 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
   )
 
   const localState = esim.local_state || null
+  const activeSelectedReader = selectedReader || readers[0]?.reader_name || ''
+  const loadedLocalReader = String(localState?.ReaderName || localState?.reader_name || '').trim()
+  const localReaderMismatch = Boolean(
+    sourceMode === 'local' && loadedLocalReader && activeSelectedReader && loadedLocalReader !== activeSelectedReader,
+  )
   const activeRemoteEntry = useMemo(() => {
-    const list = esim.remote_euiccs || []
-    if (!list.length) return null
-    return list.find(e => e.euicc?.eid === selectedRemoteEID) || list[0]
-  }, [esim.remote_euiccs, selectedRemoteEID])
+    if (!remoteEuiccs.length) return null
+    return remoteEuiccs.find(e => e.euicc?.eid === selectedRemoteEID) || remoteEuiccs[0]
+  }, [remoteEuiccs, selectedRemoteEID])
   const remoteDetail = activeRemoteEntry ? esim.remote_details?.[activeRemoteEntry.euicc?.eid] : null
 
   async function loadLocalInventory(refresh = true) {
@@ -116,6 +150,10 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
   }
 
   async function mutateProfile(source, eid, prof, action) {
+    if (source === 'local' && localReaderMismatch) {
+      notify?.('当前选定读卡器与已加载库存不一致，请先刷新选定读卡器后再操作', 'error')
+      return
+    }
     let nickname = ''
     if (action === 'nickname') {
       const entered = await dialogs.prompt('请输入新的 eSIM Profile 昵称：', prof.nickname || '')
@@ -157,6 +195,10 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
   async function confirmPhysicalDelete(ev) {
     ev.preventDefault()
     if (!delTarget || !delAck1 || !delAck2) return
+    if (delTarget.source === 'local' && localReaderMismatch) {
+      notify?.('当前选定读卡器与已加载库存不一致，已阻止物理删除；请先刷新选定读卡器', 'error')
+      return
+    }
     if (delConfirmICCID.trim() !== delTarget.iccid) {
       notify?.('请输入与目标 Profile 完全一致的完整 ICCID', 'error')
       return
@@ -188,6 +230,10 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
 
   async function submitDownload(ev) {
     ev.preventDefault()
+    if (sourceMode === 'local' && localReaderMismatch) {
+      notify?.('当前选定读卡器与已加载库存不一致，已阻止下载；请先刷新选定读卡器', 'error')
+      return
+    }
     setBusy(true)
     try {
       if (sourceMode === 'local') {
@@ -227,6 +273,10 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
   async function submitManualReplay(ev) {
     ev.preventDefault()
     if (!replayTarget || !replayAck1 || !replayAck2) return
+    if (replayTarget.source === 'local' && localReaderMismatch) {
+      notify?.('当前选定读卡器与已加载库存不一致，已阻止通知重放；请先刷新选定读卡器', 'error')
+      return
+    }
     setBusy(true)
     try {
       if (replayTarget.source === 'local') {
@@ -305,7 +355,7 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
             <button
               type="button"
               className="btn btn-ghost"
-              disabled={busy || !currentEID}
+              disabled={busy || !currentEID || localReaderMismatch}
               onClick={() => { setDlOpen(true); onBusyChange?.(true) }}
             >
               + 下载新 Profile (LPA)
@@ -344,6 +394,11 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
 
         {(esim.local_error && sourceMode === 'local') && <div className="dt-pill err" style={{ borderRadius: 10 }}>{esim.local_error}</div>}
         {(esim.remote_error && sourceMode === 'remote') && <div className="dt-pill err" style={{ borderRadius: 10 }}>{esim.remote_error}</div>}
+        {localReaderMismatch && (
+          <div className="dt-pill warn" data-banner="esim-reader-mismatch" style={{ borderRadius: 10, whiteSpace: 'normal' }}>
+            ⚠️ 当前选定读卡器（{activeSelectedReader}）与下方已加载库存所属读卡器（{loadedLocalReader}）不一致，已锁定下载、修改、物理删除与通知重放操作；请先点击“读取 / 刷新本机 eUICC”。
+          </div>
+        )}
       </div>
 
       {/* Profiles List */}
@@ -351,7 +406,30 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
         <div className="dt-row-between">
           <div>
             <h3>卡内 eSIM Profiles ({currentProfiles.length})</h3>
-            <div className="mono" style={{ fontSize: 12, color: 'var(--text-dim)' }}>EID: {currentEID || '未加载'}</div>
+            <div className="dt-row" style={{ gap: 6, marginTop: 2 }}>
+              <span className="mono" style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+                EID: {currentEID ? formatMiddleEllipsis(currentEID, 8, 6) : '未加载'}
+                {sourceMode === 'local' && loadedLocalReader ? ` · ${loadedLocalReader}` : ''}
+              </span>
+              {currentEID && (
+                <InfoPopover
+                  compact
+                  ariaLabel="查看 eUICC 芯片技术详情"
+                  title="eUICC 芯片详情"
+                  items={[
+                    { label: '完整 EID', value: currentEID, mono: true },
+                    ...(sourceMode === 'remote' && activeRemoteEntry ? [
+                      { label: '所属 Agent', value: activeRemoteEntry.agent_id, mono: true },
+                      { label: 'USB 端口', value: activeRemoteEntry.usb_port_path || '', mono: true },
+                      { label: '迁移来源', value: activeRemoteEntry.previous_agent_id || '', mono: true },
+                    ] : [
+                      { label: '已加载读卡器', value: loadedLocalReader || '未加载' },
+                      ...(localReaderMismatch ? [{ label: '当前选中读卡器', value: activeSelectedReader }] : []),
+                    ]),
+                  ]}
+                />
+              )}
+            </div>
           </div>
         </div>
         {currentProfiles.length === 0 ? (
@@ -386,7 +464,7 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
                             type="button"
                             className="btn btn-ghost"
                             style={{ padding: '4px 9px', fontSize: 12 }}
-                            disabled={busy}
+                            disabled={busy || localReaderMismatch}
                             onClick={() => mutateProfile(sourceMode, currentEID, prof, enabled ? 'disable' : 'enable')}
                           >
                             {enabled ? '停用' : '启用'}
@@ -395,7 +473,7 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
                             type="button"
                             className="btn btn-ghost"
                             style={{ padding: '4px 9px', fontSize: 12 }}
-                            disabled={busy}
+                            disabled={busy || localReaderMismatch}
                             onClick={() => mutateProfile(sourceMode, currentEID, prof, 'nickname')}
                           >
                             改昵称
@@ -404,8 +482,8 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
                             type="button"
                             className="btn btn-danger-outline"
                             style={{ padding: '4px 9px', fontSize: 12 }}
-                            disabled={busy || enabled}
-                            title={enabled ? '请先停用再执行物理删除' : '物理删除 (ESIM_FINAL)'}
+                            disabled={busy || enabled || localReaderMismatch}
+                            title={localReaderMismatch ? '读卡器已切换，请先刷新选定读卡器' : (enabled ? '请先停用再执行物理删除' : '物理删除 (ESIM_FINAL)')}
                             onClick={() => {
                               setDelTarget({ source: sourceMode, eid: currentEID, iccid: prof.iccid, nickname: prof.nickname || prof.profile_name })
                               setDelConfirmICCID('')
@@ -468,7 +546,7 @@ export default function DesktopEsim({ state, bridge, notify, onBusyChange }) {
                           type="button"
                           className="btn btn-ghost"
                           style={{ padding: '4px 9px', fontSize: 12 }}
-                          disabled={busy || !sha}
+                          disabled={busy || !sha || localReaderMismatch}
                           onClick={() => {
                             setReplayTarget({ source: sourceMode, eid: currentEID, seq, iccid, addr, sha256: sha })
                             setReplayConfirmICCID('')

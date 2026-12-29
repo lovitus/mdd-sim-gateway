@@ -17,6 +17,7 @@ import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -39,6 +40,7 @@ import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.CardLifecycleGuide;
 import com.lovitus.mddagent.ui.common.CardLifecycleGuideView;
 import com.lovitus.mddagent.ui.common.EmptyStateView;
+import com.lovitus.mddagent.ui.common.InfoPopoverHelper;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
 import com.lovitus.mddagent.ui.common.ReaderModeSwitcher;
 import com.lovitus.mddagent.ui.common.StatusBadgeView;
@@ -65,6 +67,9 @@ public final class ReadersFragment extends Fragment {
     private TextView readerSummary;
     private TextView readerUsbState;
     private MaterialButton sharingButton;
+    private MaterialSwitch publishLocalLinesSwitch;
+    private TextView publishLocalLinesHint;
+    private boolean updatingPublishSwitch;
     private LinearLayout ccidCardsBox;
     private LinearLayout omapiCardsBox;
 
@@ -203,6 +208,8 @@ public final class ReadersFragment extends Fragment {
         readerSummary = null;
         readerUsbState = null;
         sharingButton = null;
+        publishLocalLinesSwitch = null;
+        publishLocalLinesHint = null;
         ccidCardsBox = null;
         omapiCardsBox = null;
         ccidHolders.clear();
@@ -242,6 +249,7 @@ public final class ReadersFragment extends Fragment {
             readerSummary.setText(R.string.local_service_connecting);
             readerUsbState.setText(R.string.local_service_connecting);
             sharingButton.setEnabled(false);
+            if (publishLocalLinesSwitch != null) publishLocalLinesSwitch.setEnabled(false);
             return;
         }
 
@@ -284,8 +292,36 @@ public final class ReadersFragment extends Fragment {
             : getString(R.string.reader_count, attachedCount));
         readerUsbState.setTextColor(attachedCount == 0 ? ThemeTokens.neutral(c) : ThemeTokens.ok(c));
 
+        boolean memberRole = bridge.isMemberRole();
         sharingButton.setText(bridge.isSharing() ? getString(R.string.stop_sharing) : getString(R.string.share));
-        sharingButton.setEnabled(bridge.isLoggedIn() && bridge.isAvailable());
+        sharingButton.setEnabled(!memberRole && bridge.isLoggedIn() && bridge.isAvailable());
+
+        if (publishLocalLinesSwitch != null) {
+            boolean hasAgentCred = !memberRole && bridge.hasAgentCredential();
+            boolean intentSaving = svc.isIntentSaving();
+            boolean canTogglePublish = !memberRole && (hasAgentCred || svc.available()) && !intentSaving;
+            updatingPublishSwitch = true;
+            publishLocalLinesSwitch.setChecked(hasAgentCred && bridge.isPublishLocalLines());
+            publishLocalLinesSwitch.setEnabled(canTogglePublish);
+            updatingPublishSwitch = false;
+            if (publishLocalLinesHint != null) {
+                if (memberRole) {
+                    publishLocalLinesHint.setText(R.string.member_owner_only_readers_note);
+                    publishLocalLinesHint.setTextColor(ThemeTokens.warning(c));
+                } else {
+                    String problem = (hasAgentCred && bridge.isPublishLocalLines())
+                        ? svc.hostedLineStatusSummary(c) : "";
+                    if (!problem.isEmpty()) {
+                        publishLocalLinesHint.setText(problem);
+                        publishLocalLinesHint.setTextColor(ThemeTokens.warning(c));
+                    } else {
+                        publishLocalLinesHint.setText((hasAgentCred || svc.available())
+                            ? R.string.publish_local_lines_hint : R.string.publish_local_lines_need_enroll);
+                        publishLocalLinesHint.setTextColor(ThemeTokens.textSecondary(c));
+                    }
+                }
+            }
+        }
 
         LocalVowifiController lv = bridge.localVowifi();
         LocalProxyPoolStore.Snapshot poolSnap = (lv != null && lv.proxyPool() != null)
@@ -349,6 +385,24 @@ public final class ReadersFragment extends Fragment {
         esimShortcut.setOnClickListener(v -> bridge.openEsim());
         ThemeTokens.addWeighted(topBtns, esimShortcut, 8);
         statusCard.addView(topBtns);
+
+        publishLocalLinesSwitch = new MaterialSwitch(c);
+        publishLocalLinesSwitch.setId(R.id.publish_local_lines_switch);
+        publishLocalLinesSwitch.setText(R.string.publish_local_lines_switch);
+        publishLocalLinesSwitch.setMinHeight(ThemeTokens.dp(c, 48));
+        publishLocalLinesSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (updatingPublishSwitch) return;
+            bridge.setPublishLocalLines(checked);
+            refreshState();
+        });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
+        plp.topMargin = ThemeTokens.dp(c, 6);
+        statusCard.addView(publishLocalLinesSwitch, plp);
+
+        publishLocalLinesHint = ThemeTokens.text(c, getString(R.string.publish_local_lines_need_enroll), 12f);
+        publishLocalLinesHint.setTextColor(ThemeTokens.textSecondary(c));
+        publishLocalLinesHint.setSingleLine(false);
+        statusCard.addView(publishLocalLinesHint);
 
         LinearLayout tools = ThemeTokens.horizontalRow(c, 8, 0);
         MaterialButton refreshBtn = ThemeTokens.outlinedButton(c, getString(R.string.refresh));
@@ -435,19 +489,40 @@ public final class ReadersFragment extends Fragment {
             TextView titleTv = ThemeTokens.text(c, label, 15.5f);
             titleTv.setTypeface(null, Typeface.BOLD);
             titleCol.addView(titleTv);
-            TextView keyTv = ThemeTokens.text(c, key, 11.5f);
-            keyTv.setTypeface(Typeface.MONOSPACE);
-            keyTv.setTextColor(ThemeTokens.textSecondary(c));
-            titleCol.addView(keyTv);
             top.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
+
+            ImageButton readerInfoBtn = InfoPopoverHelper.createButton(c, label, 36, () -> {
+                List<InfoPopoverHelper.SpecItem> specs = new ArrayList<>();
+                InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_usb_path), key);
+                UsbReaderArbiter arbNow = bridge.arbiter();
+                UsbReaderArbiter.ReaderSnapshot curSnap = arbNow == null ? snap : arbNow.snapshot(key);
+                if (curSnap != null) {
+                    InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_atr), curSnap.atrHex);
+                }
+                LocalVowifiController lvNow = bridge.localVowifi();
+                LocalVowifiController.SimIdentity simNow = lvNow == null ? null : lvNow.simForReader(key);
+                if (simNow != null) {
+                    InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_iccid), simNow.iccid);
+                    InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_imsi), simNow.imsi);
+                    if (!simNow.mcc.isEmpty() || !simNow.mnc.isEmpty()) {
+                        InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_mcc_mnc), simNow.mcc + "-" + simNow.mnc);
+                    }
+                }
+                if (lvNow != null && lvNow.state() != null && key.equals(lvNow.state().readerKey)) {
+                    InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_local_ip), lvNow.state().localIp);
+                    if (!lvNow.state().activeProxyName.isEmpty()) {
+                        InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_proxy_egress), lvNow.state().activeProxyName);
+                    }
+                }
+                return specs;
+            });
+            top.addView(readerInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 36), ThemeTokens.dp(c, 36)));
 
             StatusBadgeView stateBadge = new StatusBadgeView(c);
             top.addView(stateBadge);
             card.addView(top);
 
             TextView atrTv = ThemeTokens.text(c, "", 11.5f);
-            atrTv.setTypeface(Typeface.MONOSPACE);
-            atrTv.setTextColor(ThemeTokens.textSecondary(c));
             atrTv.setVisibility(View.GONE);
             card.addView(atrTv);
 
@@ -716,6 +791,12 @@ public final class ReadersFragment extends Fragment {
                 if (!checked || holder.updatingMode) return;
                 UsbReaderArbiter.OwnerMode target = id == holder.remoteBtnId
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
+                if (target == UsbReaderArbiter.OwnerMode.REMOTE_SHARED && bridge.isMemberRole()) {
+                    bridge.showError(getString(R.string.error_owner_required));
+                    lastCcidStructuralSig = "";
+                    refreshState();
+                    return;
+                }
                 UsbReaderArbiter.ReaderSnapshot curSnap = bridge.arbiter() == null ? null : bridge.arbiter().snapshot(key);
                 if (curSnap != null && curSnap.ownerMode == target) return;
                 ReaderModeSwitcher.switchWithConfirm(this, svc, bridge, key, target,
@@ -899,19 +980,13 @@ public final class ReadersFragment extends Fragment {
                 : prefs.getReaderPref(key, holder.label);
 
             bindReaderStateBadge(holder.stateBadge, snap, hasPerm, pref.autoConnect);
-
-            if (snap != null && !snap.atrHex.isEmpty()) {
-                holder.atrTv.setText(getString(R.string.usb_atr_label, snap.atrHex));
-                holder.atrTv.setVisibility(View.VISIBLE);
-            } else {
-                holder.atrTv.setVisibility(View.GONE);
-            }
+            holder.atrTv.setVisibility(View.GONE);
 
             LocalVowifiController.SimIdentity sim = lv == null ? null : lv.simForReader(key);
             if (snap != null && snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED && sim != null && !sim.iccid.isEmpty()) {
-                String numPart = sim.msisdn.isEmpty() ? getString(R.string.number_unavailable) : sim.msisdn;
                 String spnPart = sim.efSpn.isEmpty() ? "" : (sim.efSpn + " · ");
-                holder.simTv.setText(spnPart + numPart + " · " + UiLabels.middleIccid(sim.iccid));
+                String numPart = sim.msisdn.isEmpty() ? UiLabels.cardSuffix(c, sim.iccid) : sim.msisdn;
+                holder.simTv.setText(spnPart + numPart);
                 holder.simTv.setVisibility(View.VISIBLE);
             } else {
                 holder.simTv.setVisibility(View.GONE);
@@ -941,7 +1016,7 @@ public final class ReadersFragment extends Fragment {
                 boolean enabled = snap != null && snap.attached;
                 holder.modeGroup.setEnabled(enabled);
                 holder.localBtn.setEnabled(enabled);
-                holder.remoteBtn.setEnabled(enabled);
+                holder.remoteBtn.setEnabled(enabled && !bridge.isMemberRole());
                 holder.updatingMode = false;
             }
 
@@ -1228,17 +1303,36 @@ public final class ReadersFragment extends Fragment {
         omapiCardsBox.removeAllViews();
         JSONArray rows = readersJson == null ? null : readersJson.optJSONArray("readers");
         LinearLayout section = ThemeTokens.slateCard(c);
-        section.addView(ThemeTokens.sectionTitle(c, R.string.usb_omapi_section));
+        LinearLayout hdr = ThemeTokens.horizontalRow(c, 0, 4);
+        hdr.addView(ThemeTokens.sectionTitle(c, R.string.usb_omapi_section), new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton omapiInfoBtn = InfoPopoverHelper.createButton(c, getString(R.string.usb_omapi_section), 36, () -> {
+            List<InfoPopoverHelper.SpecItem> specs = new ArrayList<>();
+            if (rows != null) {
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject r = rows.optJSONObject(i);
+                    if (r == null) continue;
+                    String name = r.optString("reader_name");
+                    if (!name.startsWith("OMAPI-")) continue;
+                    String cardId = r.optString("card_id");
+                    JSONObject sim = r.optJSONObject("sim");
+                    String st = sim == null ? "unavailable" : sim.optString("identity_state");
+                    InfoPopoverHelper.addIfPresent(specs, name, (cardId.isEmpty() ? getString(R.string.iccid_missing) : cardId) + " · " + st);
+                }
+            }
+            return specs;
+        });
+        hdr.addView(omapiInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 36), ThemeTokens.dp(c, 36)));
+        section.addView(hdr);
+
         if (rows != null) {
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject r = rows.optJSONObject(i);
                 if (r == null) continue;
                 String name = r.optString("reader_name");
                 if (!name.startsWith("OMAPI-")) continue;
-                String cardId = r.optString("card_id");
                 JSONObject sim = r.optJSONObject("sim");
                 String st = sim == null ? "unavailable" : sim.optString("identity_state");
-                TextView tv = ThemeTokens.text(c, name + " · " + UiLabels.middleIccid(cardId) + " · " + st, 13f);
+                TextView tv = ThemeTokens.text(c, name + " · " + st, 13f);
                 section.addView(tv);
             }
         }

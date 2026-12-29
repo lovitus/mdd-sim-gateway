@@ -27,13 +27,17 @@ var (
 	bucketNotify         = []byte("notification_source_outbox")
 	bucketCellularNotify = []byte("cellular_notification_source_outbox_v1")
 	bucketPurgedLines    = []byte("purged_lines_v1")
-	bucketIndexEvent     = []byte("index_event")
-	bucketIndexLine      = []byte("index_line")
-	bucketIndexLinePeer  = []byte("index_line_peer")
-	bucketIndexMsgPeer   = []byte("index_msg_peer")
-	keySchema            = []byte("schema_version")
-	keyIndexesVersion    = []byte("indexes_version")
-	indexesVersion       = []byte("1")
+	bucketOriginDedupe   = []byte("origin_event_dedupe_v1")
+	bucketHostedOps      = []byte("hosted_sms_operations_v1")
+	bucketIndexEvent          = []byte("index_event")
+	bucketIndexLine           = []byte("index_line")
+	bucketIndexLinePeer       = []byte("index_line_peer")
+	bucketIndexMsgPeer        = []byte("index_msg_peer")
+	bucketIndexSubmittedOwner = []byte("index_submitted_owner_v1")
+	keySchema                 = []byte("schema_version")
+	keyIndexesVersion         = []byte("indexes_version")
+	keySubmittedOwnerVersion  = []byte("submitted_owner_idx_v1")
+	indexesVersion            = []byte("1")
 	ErrConflict          = errors.New("message event ID conflict")
 	ErrWindowTooLarge    = errors.New("message receive window is too large")
 )
@@ -101,7 +105,7 @@ func OpenStore(path string, timeout time.Duration) (*Store, error) {
 
 func (store *Store) initialize() error {
 	return store.db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketMeta, bucketRecords, bucketIDs, bucketLinks, bucketNotify, bucketCellularNotify, bucketPurgedLines} {
+		for _, name := range [][]byte{bucketMeta, bucketRecords, bucketIDs, bucketLinks, bucketNotify, bucketCellularNotify, bucketPurgedLines, bucketOriginDedupe, bucketHostedOps} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -117,7 +121,7 @@ func (store *Store) initialize() error {
 		} else if len(stored) != 8 || binary.BigEndian.Uint64(stored) != storeSchemaVersion {
 			return errors.New("unsupported message store schema")
 		}
-		indexBuckets := [][]byte{bucketIndexEvent, bucketIndexLine, bucketIndexLinePeer, bucketIndexMsgPeer}
+		indexBuckets := [][]byte{bucketIndexEvent, bucketIndexLine, bucketIndexLinePeer, bucketIndexMsgPeer, bucketIndexSubmittedOwner}
 		if !bytes.Equal(meta.Get(keyIndexesVersion), indexesVersion) {
 			for _, name := range indexBuckets {
 				if tx.Bucket(name) != nil {
@@ -132,10 +136,21 @@ func (store *Store) initialize() error {
 			if err := backfillIndexesTx(tx); err != nil {
 				return err
 			}
+			if err := meta.Put(keySubmittedOwnerVersion, []byte{1}); err != nil {
+				return err
+			}
 			return meta.Put(keyIndexesVersion, indexesVersion)
 		}
 		for _, name := range indexBuckets {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
+		}
+		if !bytes.Equal(meta.Get(keySubmittedOwnerVersion), []byte{1}) {
+			if err := backfillSubmittedOwnersTx(tx); err != nil {
+				return err
+			}
+			if err := meta.Put(keySubmittedOwnerVersion, []byte{1}); err != nil {
 				return err
 			}
 		}
@@ -748,7 +763,7 @@ func (store *Store) PurgeLine(lineID string) error {
 			}
 		}
 		lineSegPrefix := encodeKey(lineID)
-		for _, bucketName := range [][]byte{bucketIndexLinePeer, bucketIndexMsgPeer} {
+		for _, bucketName := range [][]byte{bucketIndexLinePeer, bucketIndexMsgPeer, bucketIndexSubmittedOwner} {
 			b := tx.Bucket(bucketName)
 			c := b.Cursor()
 			var keys [][]byte
@@ -1151,9 +1166,42 @@ func backfillIndexesTx(tx *bolt.Tx) error {
 	return nil
 }
 
+func backfillSubmittedOwnersTx(tx *bolt.Tx) error {
+	idx := tx.Bucket(bucketIndexSubmittedOwner)
+	if idx == nil {
+		return nil
+	}
+	cursor := tx.Bucket(bucketRecords).Cursor()
+	for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+		if len(key) != 8 {
+			continue
+		}
+		var record Record
+		if json.Unmarshal(value, &record) != nil || record.Event.Validate() != nil {
+			continue
+		}
+		if record.Transport == "" {
+			record.Transport = inferTransport(record.Event)
+		}
+		if record.Kind == KindSubmitted && strings.TrimSpace(record.MessageID) != "" && strings.TrimSpace(record.PrincipalID) != "" {
+			if err := idx.Put(encodeKey(record.LineID, record.Transport, record.MessageID), []byte(record.PrincipalID)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func indexRecordTx(tx *bolt.Tx, seq []byte, record Record) error {
 	if record.Transport == "" {
 		record.Transport = inferTransport(record.Event)
+	}
+	if record.Kind == KindSubmitted && strings.TrimSpace(record.MessageID) != "" && strings.TrimSpace(record.PrincipalID) != "" {
+		if idx := tx.Bucket(bucketIndexSubmittedOwner); idx != nil {
+			if err := idx.Put(encodeKey(record.LineID, record.Transport, record.MessageID), []byte(record.PrincipalID)); err != nil {
+				return err
+			}
+		}
 	}
 	if err := tx.Bucket(bucketIndexEvent).Put(append(encodeKey(record.EventID), seq...), []byte{}); err != nil {
 		return err

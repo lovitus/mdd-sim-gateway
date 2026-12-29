@@ -1,8 +1,25 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
-import { formatMiddleEllipsis } from '../linePresentation.js'
+import InfoPopover from '../views/InfoPopover.jsx'
+import { isMemberRole, resolveLineCapabilities } from '../accessControl.js'
 import { dialogs } from '../../dialogs.js'
-import { findDesktopCallBackfillLine, resolveDesktopCallMode } from './desktopBridge.js'
+import { checkCrossCountryDial, normalizeDesktopDialTarget } from '../../simCountry.js'
+import {
+  buildDesktopLineOptions,
+  buildDesktopLineTechDetails,
+  describeDesktopCallOutcome,
+  describeDesktopLineIdentity,
+  desktopLineSelectionKey,
+  findDesktopCallBackfillLine,
+  formatDesktopPolicyError,
+  formatDesktopReadableLineSummary,
+  formatDesktopTimestamp,
+  formatDesktopTransportLabel,
+  isDesktopHostOnlyLine,
+  reconcileDesktopDialLineSelection,
+  resolveDesktopCallMode,
+  resolveDesktopRecordLine,
+} from './desktopBridge.js'
 
 const DIAL_KEYS = [
   { key: '1', sub: '' },
@@ -33,13 +50,18 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
   const calls = state?.calls || []
   const audio = state?.audio || {}
   const attention = state?.attention || {}
+  const coreRole = state?.core?.role || ''
+  const isMember = isMemberRole(coreRole)
 
   const [selectedLineKey, setSelectedLineKey] = useState('')
+  const [revokedLineBanner, setRevokedLineBanner] = useState('')
   const [callMode, setCallMode] = useState('vowifi')
   const [dialValue, setDialValue] = useState('')
+  const [dialError, setDialError] = useState('')
   const [busy, setBusy] = useState(false)
   const [audioProbeResult, setAudioProbeResult] = useState(null)
   const [historyFilter, setHistoryFilter] = useState('')
+  const [missedOnly, setMissedOnly] = useState(false)
   const [, setTick] = useState(0)
 
   const hasLiveActiveCall = activeCalls.some(c => c.phase === 'active')
@@ -56,41 +78,44 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
     return () => onBusyChange?.(false)
   }, [dialValue, activeCalls.length, onBusyChange])
 
-  const lineOptions = useMemo(() => {
-    return lines.map(l => {
-      const key = `${l.source}:${l.line_id}`
-      const ready = l.vowifi_ready || l.cellular_call
-      const badges = [
-        l.source === 'local' ? '本机独占' : 'Core 托管',
-        l.egress_country ? l.egress_country.toUpperCase() : '',
-        l.vowifi_ready ? 'VoWiFi' : '',
-        l.cellular_call ? '4G' : '',
-        l.proxy_label || '',
-      ].filter(Boolean)
-      return {
-        value: key,
-        title: l.name || l.line_id,
-        phone: l.msisdn || '',
-        iccid: l.card_id || '',
-        status: ready ? '就绪' : (l.local_state || l.blocked_summary || (l.enabled ? '未就绪' : '已停用')),
-        statusTone: ready ? 'ready' : (l.enabled ? 'warning' : 'muted'),
-        badges,
-        raw: l,
-      }
-    })
-  }, [lines])
+  const lineOptions = useMemo(
+    () => buildDesktopLineOptions(lines, { mode: 'dial' }),
+    [lines],
+  )
 
   useEffect(() => {
-    if (!lineOptions.length) return
-    if (selectedLineKey && lineOptions.some(o => o.value === selectedLineKey)) return
-    const best = lineOptions.find(o => o.raw.vowifi_ready || o.raw.cellular_call) || lineOptions[0]
-    if (best) setSelectedLineKey(best.value)
-  }, [lineOptions, selectedLineKey])
+    const next = reconcileDesktopDialLineSelection({
+      selectedLineKey,
+      lineOptions,
+      revokedLineBanner,
+    })
+    if (next.selectedLineKey !== selectedLineKey) {
+      setSelectedLineKey(next.selectedLineKey)
+    }
+    if (next.revokedLineBanner !== revokedLineBanner) {
+      setRevokedLineBanner(next.revokedLineBanner)
+    }
+  }, [lineOptions, selectedLineKey, revokedLineBanner])
 
-  const selectedLine = useMemo(
-    () => lineOptions.find(o => o.value === selectedLineKey)?.raw || null,
+  const selectedLineOption = useMemo(
+    () => lineOptions.find(o => o.value === selectedLineKey) || null,
     [lineOptions, selectedLineKey],
   )
+  const selectedLine = selectedLineOption?.raw || null
+  const selectedCaps = useMemo(
+    () => (selectedLine && selectedLine.source !== 'local' ? resolveLineCapabilities(selectedLine, coreRole) : null),
+    [selectedLine, coreRole],
+  )
+  const crossCheck = useMemo(
+    () => checkCrossCountryDial(selectedLine, dialValue, 'zh'),
+    [selectedLine, dialValue],
+  )
+  const selectedLineTechDetails = useMemo(
+    () => buildDesktopLineTechDetails(selectedLine),
+    [selectedLine],
+  )
+  const canDialSelected = !selectedLine || selectedLine.source === 'local' || !isMember || Boolean(selectedCaps?.dial_outbound)
+  const selectedRelayOnly = Boolean(isMember && selectedLine && selectedLine.source !== 'local' && selectedCaps?.media_privacy_policy !== 'direct_allowed')
 
   useEffect(() => {
     setCallMode(prev => resolveDesktopCallMode(selectedLine, prev))
@@ -120,31 +145,92 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
     [audio.capture_devices],
   )
 
+  const totalUnreadMissed = attention.unread_missed || 0
+  const loadedUnreadMissedCount = useMemo(
+    () => calls.filter(c => Boolean(c.unread_missed)).length,
+    [calls],
+  )
+
+  useEffect(() => {
+    if (missedOnly && totalUnreadMissed === 0) {
+      setMissedOnly(false)
+    }
+  }, [missedOnly, totalUnreadMissed])
+
   const filteredCalls = useMemo(() => {
+    const base = missedOnly ? calls.filter(c => Boolean(c.unread_missed)) : calls
+    const limit = missedOnly ? Math.max(80, base.length) : 80
     const q = historyFilter.trim().toLowerCase()
-    if (!q) return calls.slice(0, 80)
-    return calls
-      .filter(c =>
-        [c.peer, c.caller, c.callee, c.line_id, c.transport, c.status, c.state, c.outcome]
+    if (!q) return base.slice(0, limit)
+    return base
+      .filter(c => {
+        const matched = resolveDesktopRecordLine(c, lines)
+        const idInfo = describeDesktopLineIdentity(matched, c)
+        const outcome = describeDesktopCallOutcome(c)
+        const trLabel = formatDesktopTransportLabel(c, matched)
+        return [
+          c.peer,
+          c.caller,
+          c.callee,
+          c.line_id,
+          c.transport,
+          c.status,
+          c.state,
+          c.outcome,
+          idInfo.phone,
+          idInfo.name,
+          idInfo.compactLabel,
+          idInfo.detailLabel,
+          idInfo.iccid,
+          idInfo.carrier,
+          outcome.label,
+          trLabel,
+        ]
           .filter(Boolean)
-          .some(v => String(v).toLowerCase().includes(q)),
-      )
-      .slice(0, 80)
-  }, [calls, historyFilter])
+          .some(v => String(v).toLowerCase().includes(q))
+      })
+      .slice(0, limit)
+  }, [calls, lines, historyFilter, missedOnly])
 
   async function handleDial() {
-    if (!selectedLine) {
+    if (!selectedLine || !selectedLineOption) {
       notify?.('请先选择一条可用线路', 'error')
       return
     }
-    const target = dialValue.trim()
-    if (!target) {
+    if (selectedLineOption.disabled) {
+      const msg = selectedLineOption.status
+        ? `当前所选线路不可拨号（${selectedLineOption.status}），请选择其他可用线路`
+        : '当前所选线路未就绪或已停用，无法呼出'
+      setDialError(msg)
+      notify?.(msg, 'error')
+      return
+    }
+    if (!canDialSelected) {
+      notify?.('当前账户未被授予在此线路拨出电话的权限', 'error')
+      return
+    }
+    const rawTarget = dialValue.trim()
+    if (!rawTarget) {
+      setDialError('请输入国际 E.164 号码（如 +447700900123 或 00447700900123）或 2–6 位服务短码')
       notify?.('请输入国际 E.164 号码（如 +44...）或服务短码', 'error')
       return
     }
-    const confirmed = await dialogs.confirm(
-      `确认通过 ${selectedLine.name} (${selectedLine.source === 'local' ? '本机 VoWiFi' : callMode.toUpperCase()}) 呼出至 ${target}？通话可能产生运营商资费。`,
-    )
+    const target = normalizeDesktopDialTarget(rawTarget)
+    if (!target) {
+      setDialError('号码格式无效：请使用国际 E.164 格式（以 + 或 00 开头，如 +447700900123）或 2–6 位服务短码')
+      notify?.('号码格式无效，请使用 + 国际号、00 国际号或 2–6 位短码', 'error')
+      return
+    }
+    setDialError('')
+    const isHosted = isDesktopHostOnlyLine(selectedLine)
+    const effectiveMode = selectedLine.source === 'local' ? 'vowifi' : (isHosted ? 'hosted' : callMode)
+    const readableLine = formatDesktopReadableLineSummary(selectedLine, null, effectiveMode)
+    const dialCross = checkCrossCountryDial(selectedLine, target, 'zh')
+    const baseConfirm = `确认通过 ${readableLine} 呼出至 ${target}？通话可能产生运营商资费。`
+    const confirmText = dialCross.crossCountry
+      ? `⚠️【跨国呼叫提示】当前线路归属 ${dialCross.lineCountryName}，目标号码 ${target} 归属 ${dialCross.targetCountryName}，可能产生国际长途或漫游资费。\n\n${baseConfirm}`
+      : baseConfirm
+    const confirmed = await dialogs.confirm(confirmText)
     if (!confirmed) return
     setBusy(true)
     try {
@@ -152,15 +238,17 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
         body: {
           source: selectedLine.source,
           line_id: selectedLine.line_id,
-          mode: selectedLine.source === 'local' ? 'vowifi' : callMode,
+          mode: effectiveMode,
           callee: target,
           expected_card_id: selectedLine.card_id || '',
           expected_session_generation: selectedLine.session_generation || '',
+          expected_execution_revision: Number(selectedLine.execution_revision || 0) || 0,
+          provider_kind: selectedLine.provider_kind || '',
         },
       })
       notify?.(`正在呼叫 ${target}…`)
     } catch (err) {
-      notify?.(err.message || '拨号失败', 'error')
+      notify?.(formatDesktopPolicyError(err) || '拨号失败', 'error')
     } finally {
       setBusy(false)
     }
@@ -178,6 +266,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
       }
       return
     }
+    setDialError('')
     setDialValue(prev => prev + k)
   }
 
@@ -204,7 +293,7 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
               <h2>软电话拨号盘</h2>
               <p className="dt-section-sub">支持 Core 远程 VoWiFi/4G 与本机独占 VoWiFi 统一拨号</p>
             </div>
-            {selectedLine?.source === 'core' && (
+            {selectedLine?.source === 'core' && !isDesktopHostOnlyLine(selectedLine) && (
               <div className="dt-segmented">
                 <button type="button" className={callMode === 'vowifi' ? 'active' : ''} onClick={() => setCallMode('vowifi')}>
                   VoWiFi
@@ -217,22 +306,53 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
           </div>
 
           <div>
-            <label>呼出线路（名称 · 号码 · ICCID · 状态）</label>
+            <div className="dt-row-between" style={{ marginBottom: 4 }}>
+              <label style={{ margin: 0 }}>呼出线路（名称 · 本方号码 · 通道）</label>
+              {selectedLine && (
+                <InfoPopover
+                  compact
+                  ariaLabel="查看当前线路技术详情"
+                  title="线路技术详情"
+                  items={selectedLineTechDetails}
+                />
+              )}
+            </div>
             <RichSelect
               options={lineOptions}
               value={selectedLineKey}
-              onChange={setSelectedLineKey}
+              onChange={val => {
+                setRevokedLineBanner('')
+                setSelectedLineKey(val)
+              }}
               placeholder="选择可用线路…"
               searchPlaceholder="搜索线路名称、号码或 ICCID 后四位…"
             />
           </div>
+          {revokedLineBanner && (
+            <div className="dt-pill err" data-banner="desktop-line-revoked" style={{ borderRadius: 10, whiteSpace: 'normal' }}>
+              {revokedLineBanner}
+            </div>
+          )}
+          {selectedLine && !canDialSelected && (
+            <div className="dt-pill warn" data-banner="desktop-dial-not-granted" style={{ borderRadius: 10, whiteSpace: 'normal' }}>
+              当前账户未被授予在此线路拨出电话的权限
+            </div>
+          )}
+          {selectedRelayOnly && (
+            <div className="u-note" style={{ margin: 0 }}>
+              媒体隐私策略：仅使用 TURN 中继（隐藏双方公网 IP）
+            </div>
+          )}
 
           <div className="dt-row">
             <input
               className="dt-dial-input mono"
               style={{ flex: 1 }}
               value={dialValue}
-              onChange={e => setDialValue(e.target.value)}
+              onChange={e => {
+                setDialError('')
+                setDialValue(e.target.value)
+              }}
               onKeyDown={e => {
                 if (e.key === 'Enter' && dialValue.trim()) handleDial()
               }}
@@ -242,11 +362,24 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
               type="button"
               className="btn btn-ghost"
               title="退格"
-              onClick={() => setDialValue(prev => prev.slice(0, -1))}
+              onClick={() => {
+                setDialError('')
+                setDialValue(prev => prev.slice(0, -1))
+              }}
             >
               ⌫
             </button>
           </div>
+          {dialError && (
+            <div className="dt-pill err" role="alert" data-banner="desktop-dial-error" style={{ borderRadius: 10, whiteSpace: 'normal' }}>
+              {dialError}
+            </div>
+          )}
+          {crossCheck.crossCountry && (
+            <div className="dt-cross-country-banner" role="status" data-banner="desktop-cross-country-dial">
+              ⚠️ 跨国拨号提示：本方线路归属 {crossCheck.lineCountryName}，目标号码归属 {crossCheck.targetCountryName}，可能产生国际长途或漫游资费。
+            </div>
+          )}
 
           <div className="dt-dialpad" role="group" aria-label="数字拨号键盘">
             {DIAL_KEYS.map(item => (
@@ -269,15 +402,15 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
           </div>
 
           <div className="dt-row">
-            <button type="button" className="btn btn-ghost" onClick={() => setDialValue(prev => (prev.startsWith('+') ? prev : '+' + prev))}>
+            <button type="button" className="btn btn-ghost" onClick={() => { setDialError(''); setDialValue(prev => (prev.startsWith('+') ? prev : '+' + prev)) }}>
               + 前缀
             </button>
-            <button type="button" className="btn btn-ghost" onClick={() => setDialValue('')}>清空</button>
+            <button type="button" className="btn btn-ghost" onClick={() => { setDialError(''); setDialValue('') }}>清空</button>
             <button
               type="button"
               className="btn btn-primary"
               style={{ flex: 1 }}
-              disabled={busy || !selectedLine || !dialValue.trim()}
+              disabled={busy || !selectedLineOption || selectedLineOption.disabled || !canDialSelected || !dialValue.trim()}
               onClick={handleDial}
             >
               {busy ? '拨号中…' : '立即呼出'}
@@ -324,60 +457,72 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
 
         {/* Right: Live Active Calls & Call History */}
         <div className="dt-stack">
-          {activeCalls.map(ac => (
-            <div key={`${ac.source}:${ac.line_id}:${ac.call_id}`} className="dt-active-call-card dt-stack">
-              <div className="dt-row-between">
-                <div>
-                  <span className="dt-pill ok">{ac.source === 'local' ? '本机 VoWiFi' : `Core ${ac.mode.toUpperCase()}`} · {ac.phase}</span>
-                  <h3 style={{ margin: '6px 0 2px' }}>{ac.peer || '未知号码'}</h3>
-                  <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>
-                    线路：{ac.line_id} · {ac.message || '通话连接中'} · 上行 {ac.tx_frames} / 下行 {ac.rx_frames} 帧
+          {activeCalls.map(ac => {
+            const acLine = resolveDesktopRecordLine(ac, lines)
+            const acReadable = formatDesktopReadableLineSummary(acLine, ac, ac.mode)
+            const acTech = [
+              { label: '通话 ID', value: ac.call_id, mono: true },
+              ...buildDesktopLineTechDetails(acLine, ac),
+              { label: '语音帧', value: `上行 ${ac.tx_frames} / 下行 ${ac.rx_frames}` },
+            ]
+            return (
+              <div key={`${ac.source}:${ac.line_id}:${ac.call_id}`} className="dt-active-call-card dt-stack">
+                <div className="dt-row-between">
+                  <div>
+                    <div className="dt-row" style={{ gap: 6 }}>
+                      <span className="dt-pill ok">{ac.source === 'local' ? '本机 VoWiFi' : formatDesktopTransportLabel(ac, acLine)} · {ac.phase}</span>
+                      <InfoPopover compact ariaLabel="查看通话技术详情" title="实时通话详情" items={acTech} />
+                    </div>
+                    <h3 style={{ margin: '6px 0 2px' }}>{ac.peer || '未知号码'}</h3>
+                    <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+                      本方：{acReadable} · {ac.message || '通话连接中'}
+                    </div>
                   </div>
+                  <strong className="mono" style={{ fontSize: 22 }}>
+                    {ac.phase === 'active' ? formatDuration(ac.started_at) : '…'}
+                  </strong>
                 </div>
-                <strong className="mono" style={{ fontSize: 22 }}>
-                  {ac.phase === 'active' ? formatDuration(ac.started_at) : '…'}
-                </strong>
-              </div>
-              <div className="dt-row">
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => bridge.request('/calls/mute', { body: { source: ac.source, line_id: ac.line_id, call_id: ac.call_id, muted: !ac.muted } })}
-                >
-                  {ac.muted ? '取消静音' : '静音'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => bridge.request('/calls/reconcile', { body: { source: ac.source, line_id: ac.line_id } })}
-                >
-                  核对状态
-                </button>
-                {ac.pending_lease_confirm_call_id && (
+                <div className="dt-row">
                   <button
                     type="button"
-                    className="btn btn-primary"
-                    onClick={() => bridge.request('/readers/vowifi/retry-lease', {
-                      body: {
-                        reader_name: ac.reader_name,
-                        inst_id: ac.pending_lease_confirm_inst_id,
-                        call_id: ac.pending_lease_confirm_call_id,
-                      },
-                    })}
+                    className="btn btn-ghost"
+                    onClick={() => bridge.request('/calls/mute', { body: { source: ac.source, line_id: ac.line_id, call_id: ac.call_id, muted: !ac.muted } })}
                   >
-                    核销通话锁
+                    {ac.muted ? '取消静音' : '静音'}
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => bridge.request('/calls/hangup', { body: { source: ac.source, line_id: ac.line_id, call_id: ac.call_id } })}
-                >
-                  挂断
-                </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => bridge.request('/calls/reconcile', { body: { source: ac.source, line_id: ac.line_id } })}
+                  >
+                    核对状态
+                  </button>
+                  {ac.pending_lease_confirm_call_id && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => bridge.request('/readers/vowifi/retry-lease', {
+                        body: {
+                          reader_name: ac.reader_name,
+                          inst_id: ac.pending_lease_confirm_inst_id,
+                          call_id: ac.pending_lease_confirm_call_id,
+                        },
+                      })}
+                    >
+                      核销通话锁
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => bridge.request('/calls/hangup', { body: { source: ac.source, line_id: ac.line_id, call_id: ac.call_id } })}
+                  >
+                    挂断
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
 
           <div className="dt-section dt-stack">
             <div className="dt-section-head">
@@ -386,13 +531,24 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
                 <p className="dt-section-sub">合并显示 Core 历史记录与本机 VoWiFi 本地通话日志</p>
               </div>
               <div className="dt-row">
-                {attention.unread_missed > 0 && (
+                {(totalUnreadMissed > 0 || missedOnly) && (
+                  <button
+                    type="button"
+                    className={`btn ${missedOnly ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => setMissedOnly(prev => !prev)}
+                  >
+                    {missedOnly
+                      ? '显示全部'
+                      : `仅看未读未接 (${loadedUnreadMissedCount < totalUnreadMissed ? `${loadedUnreadMissedCount}/${totalUnreadMissed}` : totalUnreadMissed})`}
+                  </button>
+                )}
+                {totalUnreadMissed > 0 && (
                   <button
                     type="button"
                     className="btn btn-ghost"
-                    onClick={() => bridge.request('/calls/clear-missed', { body: {} })}
+                    onClick={() => bridge.request('/calls/clear-missed', { body: {} }).catch(err => notify?.(err.message || '清除未接状态失败', 'error'))}
                   >
-                    清除未接 ({attention.unread_missed})
+                    清除未接 ({totalUnreadMissed})
                   </button>
                 )}
                 {state?.core?.authenticated && (
@@ -413,42 +569,132 @@ export default function DesktopCalls({ state, bridge, notify, onBusyChange }) {
               placeholder="筛选号码、线路或通话状态…"
             />
 
+            {missedOnly && totalUnreadMissed > loadedUnreadMissedCount && (
+              <div className="u-note" style={{ margin: 0 }}>
+                当前已加载通话历史包含 {loadedUnreadMissedCount} 条未读未接，另有 {totalUnreadMissed - loadedUnreadMissedCount} 条较早的未读未接位于更早历史页；可点击「刷新记录」加载更多或「清除未接」统一标为已读。
+              </div>
+            )}
+
             {filteredCalls.length === 0 ? (
-              <div className="u-note">暂无通话记录。</div>
+              <div className="u-note">
+                {!state?.core?.authenticated
+                  ? '暂无本机通话记录（当前未登录远程 Core；登录远程 Core 后可同步查看 Core 托管通话与未接记录）。'
+                  : (missedOnly ? '当前没有未接来电记录。' : '暂无通话记录。')}
+              </div>
             ) : (
               <div className="dt-call-list">
                 {filteredCalls.map(item => {
-                  const peer = item.peer || item.callee || item.caller || '未知号码'
-                  const statusLabel = item.status || item.state || ''
+                  const rawPeer = String(item.peer || item.callee || item.caller || '').trim()
+                  const peerLabel = rawPeer || (item.direction === 'in' ? '未显示来电号码' : '未知对端号码')
+                  const matchedLine = resolveDesktopRecordLine(item, lines)
+                  const lineInfo = describeDesktopLineIdentity(matchedLine, item)
+                  const outcome = describeDesktopCallOutcome(item)
+                  const transportLabel = formatDesktopTransportLabel(item, matchedLine)
+                  const readableHistoryLine = lineInfo.hasPhone
+                    ? lineInfo.detailLabel
+                    : formatDesktopReadableLineSummary(matchedLine, item)
+                  const isUnreadMissed = Boolean(item.unread_missed)
+                  const timeLabel = formatDesktopTimestamp(item.started_at, { includeSeconds: true }) || '—'
+                  const clearSingleMissed = () => {
+                    if (!isUnreadMissed) return
+                    bridge?.request('/calls/clear-missed', {
+                      body: { source: item.source || 'core', call_id: item.call_id || item.id || '' },
+                    }).catch(err => notify?.(err.message || '标记未接已读失败', 'error'))
+                  }
                   return (
-                    <div key={item.id || `${item.call_id}-${item.started_at}`} className="dt-call-item">
-                      <div style={{ minWidth: 0 }}>
-                        <div className="dt-row" style={{ gap: 6 }}>
-                          <b>{peer}</b>
-                          <span className="dt-pill">{item.direction === 'in' ? '呼入' : '呼出'}</span>
-                          <span className="dt-pill">{item.transport || 'vowifi'}</span>
-                          {statusLabel && <span className="dt-pill">{statusLabel}</span>}
+                    <div
+                      key={item.id || `${item.call_id}-${item.started_at}`}
+                      className="dt-call-item"
+                      style={isUnreadMissed ? { borderLeft: '3px solid var(--danger, #dc2626)' } : undefined}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="dt-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <b className="mono">{peerLabel}</b>
+                          <span className="dt-pill">{item.direction === 'in' ? '↙ 呼入' : '↗ 呼出'}</span>
+                          <span className="dt-pill">{transportLabel}</span>
+                          <span className={`dt-pill ${outcome.tone}`}>{outcome.label}</span>
+                          <InfoPopover
+                            compact
+                            ariaLabel="查看通话记录技术详情"
+                            title={peerLabel}
+                            items={[
+                              { label: '通话 ID', value: item.call_id || item.id || '', mono: true },
+                              ...buildDesktopLineTechDetails(matchedLine, item),
+                            ]}
+                          />
                         </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4 }}>
-                          线路：{item.line_id} · {item.started_at ? new Date(item.started_at).toLocaleString() : '—'}
-                          {item.duration_seconds ? ` · ${item.duration_seconds}s` : ''}
+                        <div className="dt-call-meta-row">
+                          <span className="dt-call-line-label" title={readableHistoryLine}>
+                            <span>{lineInfo.hasPhone ? '本方号码' : '本方线路'}：</span>
+                            <span style={{ color: 'var(--text-soft)', fontWeight: 500 }}>{readableHistoryLine}</span>
+                          </span>
+                          <span className="dt-call-time">{timeLabel}</span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => {
-                          setDialValue(peer)
-                          const matchedLine = findDesktopCallBackfillLine(item, lines)
-                          if (matchedLine) {
-                            setSelectedLineKey(`${matchedLine.source}:${matchedLine.line_id}`)
-                            const preferred = item.transport === 'cellular' ? 'cellular' : 'vowifi'
-                            setCallMode(resolveDesktopCallMode(matchedLine, preferred))
-                          }
-                        }}
-                      >
-                        回填拨号
-                      </button>
+                      <div className="dt-row" style={{ gap: 6, flexShrink: 0 }}>
+                        {isUnreadMissed && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            onClick={clearSingleMissed}
+                          >
+                            标为已读
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={!rawPeer}
+                          onClick={() => {
+                            clearSingleMissed()
+                            setDialError('')
+                            if (rawPeer) setDialValue(rawPeer)
+                            const isLocalCall = String(item.source || '').trim().toLowerCase() === 'local'
+                            const candidateBackfill = findDesktopCallBackfillLine(item, lines)
+                            const backfillLine = isLocalCall
+                              ? matchedLine
+                              : (matchedLine || (candidateBackfill && (!item.card_id || !candidateBackfill.card_id || String(candidateBackfill.card_id) === String(item.card_id)) ? candidateBackfill : null))
+                            const targetInfo = backfillLine ? describeDesktopLineIdentity(backfillLine, item) : null
+                            const targetLabel = backfillLine
+                              ? (targetInfo.hasPhone
+                                ? targetInfo.detailLabel
+                                : formatDesktopReadableLineSummary(backfillLine, item))
+                              : ''
+                            const backfillPresence = String(backfillLine?.presence_state || '').trim().toLowerCase()
+                            const isBackfillHosted = String(backfillLine?.execution_mode || '').trim().toLowerCase() === 'agent_hosted'
+                            const isBackfillDialReady = Boolean(
+                              backfillLine
+                              && backfillLine.enabled !== false
+                              && backfillPresence !== 'offline'
+                              && !(isBackfillHosted && backfillPresence === 'conflict')
+                              && (Boolean(backfillLine.vowifi_ready) || Boolean(backfillLine.cellular_call))
+                            )
+                            if (backfillLine && isBackfillDialReady) {
+                              const prevKey = selectedLine ? desktopLineSelectionKey(selectedLine) : selectedLineKey
+                              const nextKey = desktopLineSelectionKey(backfillLine)
+                              setRevokedLineBanner('')
+                              setSelectedLineKey(nextKey)
+                              const preferred = item.transport === 'cellular' ? 'cellular' : 'vowifi'
+                              setCallMode(resolveDesktopCallMode(backfillLine, preferred))
+                              if (nextKey !== prevKey) {
+                                notify?.(`已切换呼出线路至「${targetLabel}」，并填入 ${rawPeer}`)
+                              } else {
+                                notify?.(`已填入 ${rawPeer}（呼出线路保持为「${targetLabel}」）`)
+                              }
+                            } else if (isLocalCall && !backfillLine) {
+                              setSelectedLineKey('')
+                              setRevokedLineBanner('原通话所属本机 SIM 卡已变更或缺少 ICCID 绑定，已清空呼出线路选择，请手动选择当前 SIM 卡')
+                              notify?.('已回填号码；原通话所属本机 SIM 卡与当前读卡器不匹配，请手动选择呼出线路')
+                            } else if (backfillLine) {
+                              notify?.(`已填入 ${rawPeer}；原通话线路「${targetLabel}」当前不可用，呼出线路未切换，请确认后再拨`)
+                            } else {
+                              notify?.(`已填入 ${rawPeer}；原通话所属线路当前不可用，呼出线路未切换，请确认后再拨`)
+                            }
+                          }}
+                        >
+                          {item.direction === 'in' ? '回拨' : (item.direction === 'out' ? '重拨' : '回拨/重拨')}
+                        </button>
+                      </div>
                     </div>
                   )
                 })}

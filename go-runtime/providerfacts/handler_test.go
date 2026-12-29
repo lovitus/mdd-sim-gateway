@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +114,159 @@ func TestSnapshotFactsAreDurableAndAppendOnlyOnChange(t *testing.T) {
 	}
 	if fact := projectionFact(t, restarted, now.Add(20*time.Second), state.LayerTunnel); !fact.Fresh || fact.ReceivedAt != now {
 		t.Fatalf("restart lost latest full-snapshot checkpoint: %+v", fact)
+	}
+}
+
+func TestVolatileRuntimeHealthTimestampsDoNotAppendDuplicateRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "facts.db")
+	store, err := events.OpenBoltStore(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	replay, err := events.NewReplay(30 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers := mediaauth.NewProviderDirectory()
+	registerTestProvider(t, providers, "generation-1")
+	now := time.Unix(1_800_300_000, 0).UTC()
+	handler, err := newHandlerWithClock(providers, store, replay, testToken, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	client := Client{URL: server.URL + "/v1/provider/facts", Token: testToken}
+
+	var lastInbound, lastDPDSuccess, lastIMSExpires time.Time
+	for seq := uint64(1); seq <= 50; seq++ {
+		if seq > 1 {
+			now = now.Add(5 * time.Second)
+		}
+		inbound := now.Add(-150 * time.Millisecond)
+		dpdSuccess := now.Add(-100 * time.Millisecond)
+		imsExpires := now.Add(30 * time.Minute)
+		if seq >= 25 {
+			// Simulate IMS re-REGISTER extending expiry by +1 hour.
+			imsExpires = now.Add(90 * time.Minute)
+		}
+		lastInbound, lastDPDSuccess, lastIMSExpires = inbound, dpdSuccess, imsExpires
+		snap := readySnapshot("generation-1", seq, now.Add(-50*time.Millisecond))
+		snap.Runtime.Health = &vowifiipc.RuntimeHealth{
+			LastInboundAt:    &inbound,
+			LastDPDSuccessAt: &dpdSuccess,
+			DPDEnabled:       true,
+			IMSRegistered:    true,
+			IMSExpiresAt:     &imsExpires,
+			IMSStatusCode:    200,
+		}
+		if err := client.Report(context.Background(), snap); err != nil {
+			t.Fatalf("seq %d report failed: %v", seq, err)
+		}
+	}
+
+	if count, err := store.Count(); err != nil || count != 5 {
+		t.Fatalf("steady-state heartbeats appended duplicate records: count=%d err=%v", count, err)
+	}
+	fact := projectionFact(t, replay, now.Add(15*time.Second), state.LayerVoWiFiRuntime)
+	if !fact.Fresh || fact.ReceivedAt != now {
+		t.Fatalf("runtime fact did not stay fresh via checkpoint: %+v", fact)
+	}
+	// In-memory projection MUST expose live volatile timestamps (for WebUI RuntimeHealth) with zero disk writes.
+	for _, wantToken := range []string{
+		"last_inbound_at=" + lastInbound.UTC().Format(time.RFC3339Nano),
+		"last_dpd_success_at=" + lastDPDSuccess.UTC().Format(time.RFC3339Nano),
+		"ims_expires_at=" + lastIMSExpires.UTC().Format(time.RFC3339Nano),
+	} {
+		if !strings.Contains(fact.Detail, wantToken) {
+			t.Fatalf("projected runtime fact froze stale volatile timestamps: missing %q in %q", wantToken, fact.Detail)
+		}
+	}
+	if fact.Sequence != 50 {
+		t.Fatalf("projected runtime fact sequence = %d, want 50", fact.Sequence)
+	}
+	availability, err := store.Availability("line-1", now)
+	if err != nil || availability.Summary.Up <= 0 || availability.Summary.Down != 0 {
+		t.Fatalf("48h availability continuity broken: %+v err=%v", availability, err)
+	}
+
+	// Structural/fault health change MUST append a new runtime record and apply cleanly over sequence 50.
+	now = now.Add(5 * time.Second)
+	inbound := now.Add(-150 * time.Millisecond)
+	dpdSuccess := now.Add(-100 * time.Millisecond)
+	imsExpires := now.Add(90 * time.Minute)
+	faulted := readySnapshot("generation-1", 51, now.Add(-50*time.Millisecond))
+	faulted.Runtime.Health = &vowifiipc.RuntimeHealth{
+		LastInboundAt:    &inbound,
+		LastDPDSuccessAt: &dpdSuccess,
+		DPDEnabled:       true,
+		MissedDPDProbes:  1,
+		IMSRegistered:    true,
+		IMSExpiresAt:     &imsExpires,
+		IMSStatusCode:    200,
+	}
+	if err := client.Report(context.Background(), faulted); err != nil {
+		t.Fatalf("seq 51 report failed: %v", err)
+	}
+	if count, err := store.Count(); err != nil || count != 6 {
+		t.Fatalf("mutating MissedDPDProbes did not append record: count=%d err=%v", count, err)
+	}
+	faultFact := projectionFact(t, replay, now, state.LayerVoWiFiRuntime)
+	if faultFact.Sequence != 51 || !strings.Contains(faultFact.Detail, "dpd_missed=1") {
+		t.Fatalf("faulted runtime fact not applied over refreshed sequence: %+v", faultFact)
+	}
+
+	// Advancing only volatile timestamps again must stay at 6.
+	now = now.Add(5 * time.Second)
+	inbound2 := now.Add(-120 * time.Millisecond)
+	dpdSuccess2 := now.Add(-80 * time.Millisecond)
+	imsExpires2 := now.Add(35 * time.Minute)
+	faulted.Sequence = 52
+	faulted.ObservedAt = now.Add(-50 * time.Millisecond)
+	faulted.Runtime.Health.LastInboundAt = &inbound2
+	faulted.Runtime.Health.LastDPDSuccessAt = &dpdSuccess2
+	faulted.Runtime.Health.IMSExpiresAt = &imsExpires2
+	if err := client.Report(context.Background(), faulted); err != nil {
+		t.Fatalf("seq 52 report failed: %v", err)
+	}
+	if count, err := store.Count(); err != nil || count != 6 {
+		t.Fatalf("volatile heartbeat after fault appended duplicate record: count=%d err=%v", count, err)
+	}
+
+	// Mutating DPDDead and IMSFailures must each append.
+	now = now.Add(5 * time.Second)
+	faulted.Sequence = 53
+	faulted.ObservedAt = now.Add(-50 * time.Millisecond)
+	faulted.Runtime.Health.DPDDead = true
+	if err := client.Report(context.Background(), faulted); err != nil {
+		t.Fatalf("seq 53 report failed: %v", err)
+	}
+	if count, err := store.Count(); err != nil || count != 7 {
+		t.Fatalf("mutating DPDDead did not append record: count=%d err=%v", count, err)
+	}
+
+	now = now.Add(5 * time.Second)
+	faulted.Sequence = 54
+	faulted.ObservedAt = now.Add(-50 * time.Millisecond)
+	faulted.Runtime.Health.IMSFailures = 1
+	if err := client.Report(context.Background(), faulted); err != nil {
+		t.Fatalf("seq 54 report failed: %v", err)
+	}
+	if count, err := store.Count(); err != nil || count != 8 {
+		t.Fatalf("mutating IMSFailures did not append record: count=%d err=%v", count, err)
+	}
+}
+
+func TestComparableFactDetailStripsOnlyVolatileRuntimeTimestamps(t *testing.T) {
+	detail := "dpd_enabled=true;dpd_dead=false;dpd_missed=0;ims_registered=true;ims_status=200;ims_failures=0;ims_recovering=false;ims_failure=none;last_inbound_at=2026-12-29T01:02:03.123456789Z;last_dpd_success_at=2026-12-29T01:02:04.987654321Z;ims_expires_at=2026-12-29T02:02:03Z;ims_next_attempt_at=2026-12-29T01:05:00Z;ims_retry_after_until=2026-12-29T01:06:00Z;rekey_minutes=60;rekey_state=scheduled;pdn_family=dual;idr=ims.example.org;manual_register=true"
+	want := "dpd_enabled=true;dpd_dead=false;dpd_missed=0;ims_registered=true;ims_status=200;ims_failures=0;ims_recovering=false;ims_failure=none;ims_next_attempt_at=2026-12-29T01:05:00Z;ims_retry_after_until=2026-12-29T01:06:00Z;rekey_minutes=60;rekey_state=scheduled;pdn_family=dual;idr=ims.example.org;manual_register=true"
+	if got := comparableFactDetail(state.LayerVoWiFiRuntime, detail); got != want {
+		t.Fatalf("comparableFactDetail(runtime) =\n%s\nwant:\n%s", got, want)
+	}
+	// Non-runtime layers must not be altered.
+	if got := comparableFactDetail(state.LayerIMS, detail); got != detail {
+		t.Fatalf("comparableFactDetail(ims) unexpectedly modified non-runtime detail: %s", got)
 	}
 }
 

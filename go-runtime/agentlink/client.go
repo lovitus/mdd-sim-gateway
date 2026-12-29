@@ -39,6 +39,11 @@ type Client struct {
 	ReaderReadback         ReaderReadbackExecutor
 	HostHealth             bool
 	Events                 ModemEventSource
+	HostedLines            HostedLineSource
+	HostedTelephony        HostedTelephonyExecutor
+	HostedEvents           HostedTelephonyEventSource
+	MediaSignals           MediaSignalHandler
+	HostedReportEvery      time.Duration
 	OperationTimeout       time.Duration
 	DialTimeout            time.Duration
 	WriteTimeout           time.Duration
@@ -135,6 +140,12 @@ func (client Client) Run(ctx context.Context) (result error) {
 	if client.SessionControl != nil {
 		capabilities = append(capabilities, ReaderDetachFeature)
 	}
+	if client.HostedLines != nil || client.HostedTelephony != nil || client.HostedEvents != nil {
+		capabilities = append(capabilities, HostedTelephonyFeature)
+	}
+	if client.MediaSignals != nil {
+		capabilities = append(capabilities, WebRTCMediaFeature)
+	}
 	if client.DeviceDefaults != nil {
 		capabilities = append(capabilities, deviceDefaultsFeature)
 		reset := func() {
@@ -168,6 +179,8 @@ func (client Client) Run(ctx context.Context) (result error) {
 	defaultsEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), deviceDefaultsFeature)
 	restartEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), AgentRestartFeature)
 	readerDetachEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), ReaderDetachFeature)
+	hostedTelephonyEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), HostedTelephonyFeature)
+	webrtcMediaEnabled := upgrade != nil && featureEnabled(upgrade.Header.Get(agentFeaturesHeader), WebRTCMediaFeature)
 	defer socket.CloseNow()
 	socket.SetReadLimit(maximumMessage)
 	if err := client.writeBounded(ctx, socket, envelope{Kind: kindHello, Hello: &client.Hello}); err != nil {
@@ -207,6 +220,9 @@ func (client Client) Run(ctx context.Context) (result error) {
 	reportContext, stopReports := context.WithCancel(ctx)
 	var reportDone chan error
 	var eventDone chan error
+	var hostedReportDone chan error
+	var hostedEventDone chan error
+	var mediaSignalDone chan error
 	pingDone := make(chan error, 1)
 	go func() {
 		err := client.keepalive(reportContext, socket)
@@ -235,6 +251,36 @@ func (client Client) Run(ctx context.Context) (result error) {
 			eventDone <- err
 		}()
 	}
+	if client.HostedLines != nil && hostedTelephonyEnabled {
+		hostedReportDone = make(chan error, 1)
+		go func() {
+			err := client.reportHostedLines(reportContext, socket, &writes)
+			if err != nil && reportContext.Err() == nil {
+				socket.CloseNow()
+			}
+			hostedReportDone <- err
+		}()
+	}
+	if client.HostedEvents != nil && hostedTelephonyEnabled {
+		hostedEventDone = make(chan error, 1)
+		go func() {
+			err := client.reportHostedEvents(reportContext, socket, &writes)
+			if err != nil && reportContext.Err() == nil {
+				socket.CloseNow()
+			}
+			hostedEventDone <- err
+		}()
+	}
+	if client.MediaSignals != nil && webrtcMediaEnabled {
+		mediaSignalDone = make(chan error, 1)
+		go func() {
+			err := client.reportMediaSignals(reportContext, socket, &writes)
+			if err != nil && reportContext.Err() == nil {
+				socket.CloseNow()
+			}
+			mediaSignalDone <- err
+		}()
+	}
 	defer func() {
 		stopReports()
 		if err := <-pingDone; err != nil && !errors.Is(err, context.Canceled) {
@@ -250,9 +296,31 @@ func (client Client) Run(ctx context.Context) (result error) {
 				result = errors.Join(result, fmt.Errorf("Agent event report failed: %w", err))
 			}
 		}
+		if hostedReportDone != nil {
+			if err := <-hostedReportDone; err != nil && !errors.Is(err, context.Canceled) {
+				result = errors.Join(result, fmt.Errorf("Agent hosted line report failed: %w", err))
+			}
+		}
+		if hostedEventDone != nil {
+			if err := <-hostedEventDone; err != nil && !errors.Is(err, context.Canceled) {
+				result = errors.Join(result, fmt.Errorf("Agent telephony event report failed: %w", err))
+			}
+		}
+		if mediaSignalDone != nil {
+			if err := <-mediaSignalDone; err != nil && !errors.Is(err, context.Canceled) {
+				result = errors.Join(result, fmt.Errorf("Agent media signal report failed: %w", err))
+			}
+		}
 	}()
 	var workers sync.WaitGroup
 	slots := make(chan struct{}, maximumConcurrentRequests)
+	// Dedicated high-priority worker slots for hosted call renew_lease
+	// heartbeats so slow dial/answer/SMS operations can never starve the 5 s
+	// lease renewal cadence and cause false 15 s physical carrier hangups.
+	renewSlots := make(chan struct{}, 8)
+	// Low-priority bounded slots for asynchronous WebRTC media_signal frames so
+	// ICE candidate bursts never stall renew_lease, hangup, or revocation!
+	signalSlots := make(chan struct{}, 4)
 	operationParent, cancelOperations := context.WithCancel(ctx)
 	defer func() {
 		cancelOperations()
@@ -310,7 +378,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 				result.Failure = &RemoteError{Kind: "not_ready", Code: "agent_restart_unavailable"}
 			case request.ProcessGeneration != client.Hello.ProcessGeneration:
 				result.Failure = &RemoteError{Kind: "conflict", Code: "agent_generation_changed"}
-			case len(slots) != 0:
+			case len(slots) != 0 || len(renewSlots) != 0:
 				result.Failure = &RemoteError{Kind: "conflict", Code: "agent_busy"}
 			default:
 				checkContext, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -350,6 +418,56 @@ func (client Client) Run(ctx context.Context) (result error) {
 			}
 			continue
 		}
+		if message.Kind == kindHostedLineAck {
+			if !hostedTelephonyEnabled || client.HostedLines == nil {
+				_ = socket.Close(websocket.StatusPolicyViolation, "unexpected hosted line acknowledgement")
+				return errors.New("Core sent an unexpected hosted line acknowledgement")
+			}
+			client.HostedLines.HandleHostedLineAck(*message.HostedLineAck)
+			continue
+		}
+		if message.Kind == kindTelephonyEventAck {
+			if !hostedTelephonyEnabled || client.HostedEvents == nil {
+				_ = socket.Close(websocket.StatusPolicyViolation, "unexpected telephony event acknowledgement")
+				return errors.New("Core sent an unexpected telephony event acknowledgement")
+			}
+			ack := *message.TelephonyEventAck
+			if ack.Accepted {
+				err = client.HostedEvents.AckTelephonyEvent(ack.OriginEventID, ack.CoreMessageID)
+			} else if !ack.Retryable {
+				err = client.HostedEvents.RejectTelephonyEvent(ack.OriginEventID, ack.Code)
+			}
+			if err != nil {
+				return fmt.Errorf("apply telephony event acknowledgement: %w", err)
+			}
+			continue
+		}
+		if message.Kind == kindMediaSignal {
+			if !webrtcMediaEnabled || client.MediaSignals == nil {
+				_ = socket.Close(websocket.StatusPolicyViolation, "unexpected media signal")
+				return errors.New("Core sent an unexpected media signal")
+			}
+			sig := *message.MediaSignal
+			select {
+			case signalSlots <- struct{}{}:
+				workers.Add(1)
+				go func(s MediaSignalMessage) {
+					defer workers.Done()
+					defer func() { <-signalSlots }()
+					sigCtx, cancel := context.WithTimeout(operationParent, 10*time.Second)
+					client.MediaSignals.HandleMediaSignal(sigCtx, s)
+					cancel()
+				}(sig)
+			default:
+				// Low-priority backpressure: drop excess signaling frame rather than
+				// stalling renew_lease/hangup control loop.
+			}
+			continue
+		}
+		if message.Kind == kindTelephonyRequest && (!hostedTelephonyEnabled || client.HostedTelephony == nil) {
+			_ = socket.Close(websocket.StatusPolicyViolation, "unexpected hosted telephony request")
+			return errors.New("Core sent an unexpected hosted telephony request")
+		}
 		if message.Kind == kindPolicyRequest && (!policiesEnabled || client.Policies == nil) {
 			_ = socket.Close(websocket.StatusPolicyViolation, "unexpected modem policy request")
 			return errors.New("Core sent an unexpected modem policy request")
@@ -359,8 +477,13 @@ func (client Client) Run(ctx context.Context) (result error) {
 			return errors.New("Core sent an invalid Agent request")
 		}
 		requestID := message.RequestID
+		targetSlots := slots
+		if message.Kind == kindTelephonyRequest && message.TelephonyRequest != nil &&
+			message.TelephonyRequest.Action == TelephonyRenewLease {
+			targetSlots = renewSlots
+		}
 		select {
-		case slots <- struct{}{}:
+		case targetSlots <- struct{}{}:
 		default:
 			writes.Lock()
 			writeCtx, cancelWrite := context.WithTimeout(ctx, client.writeTimeout())
@@ -373,9 +496,9 @@ func (client Client) Run(ctx context.Context) (result error) {
 			continue
 		}
 		workers.Add(1)
-		go func() {
+		go func(acquired chan struct{}) {
 			defer workers.Done()
-			defer func() { <-slots }()
+			defer func() { <-acquired }()
 			operationContext, cancel := context.WithTimeout(operationParent, client.timeoutFor(message))
 			result := client.execute(operationContext, message)
 			cancel()
@@ -385,7 +508,7 @@ func (client Client) Run(ctx context.Context) (result error) {
 			if err := client.writeBounded(ctx, socket, result); err != nil {
 				socket.CloseNow()
 			}
-		}()
+		}(targetSlots)
 	}
 }
 
@@ -442,7 +565,168 @@ type clientKindSpec struct {
 	execute  func(client Client, ctx context.Context, message envelope) envelope
 }
 
+func (client Client) reportHostedLines(ctx context.Context, socket *websocket.Conn, writes *sync.Mutex) error {
+	every := client.HostedReportEvery
+	if every <= 0 {
+		every = DefaultHostedLineRefreshEvery
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		if report, ok := client.HostedLines.HostedLineSnapshot(client.Hello.ProcessGeneration); ok {
+			writes.Lock()
+			err := client.writeBounded(ctx, socket, envelope{Kind: kindHostedLineReport, HostedLineReport: &report})
+			writes.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		wake := client.HostedLines.HostedLineWake()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (client Client) reportHostedEvents(ctx context.Context, socket *websocket.Conn, writes *sync.Mutex) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	lastSent := make(map[string]time.Time)
+	for {
+		now := time.Now()
+		events, err := client.HostedEvents.PendingTelephonyEvents(now, 64)
+		if err != nil {
+			return err
+		}
+		active := make(map[string]struct{}, len(events))
+		for index := range events {
+			event := events[index]
+			active[event.OriginEventID] = struct{}{}
+			if sent := lastSent[event.OriginEventID]; !sent.IsZero() && now.Sub(sent) < ModemEventRetryEvery {
+				continue
+			}
+			writes.Lock()
+			err = client.writeBounded(ctx, socket, envelope{Kind: kindTelephonyEvent, TelephonyEvent: &event})
+			writes.Unlock()
+			if err != nil {
+				return err
+			}
+			lastSent[event.OriginEventID] = now
+		}
+		if len(events) < 64 {
+			for eventID := range lastSent {
+				if _, ok := active[eventID]; !ok {
+					delete(lastSent, eventID)
+				}
+			}
+		}
+		wake := client.HostedEvents.TelephonyEventWake()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (client Client) reportMediaSignals(ctx context.Context, socket *websocket.Conn, writes *sync.Mutex) error {
+	outbound := client.MediaSignals.OutboundMediaSignals()
+	if outbound == nil {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case sig, ok := <-outbound:
+			if !ok {
+				return nil
+			}
+			if err := sig.Validate(); err != nil {
+				continue
+			}
+			writes.Lock()
+			err := client.writeBounded(ctx, socket, envelope{Kind: kindMediaSignal, MediaSignal: &sig})
+			writes.Unlock()
+			if err != nil && !errors.Is(err, ErrMediaSignalTooLarge) {
+				return err
+			}
+		}
+	}
+}
+
 var clientKindSpecs = map[string]clientKindSpec{
+	kindTelephonyRequest: {
+		timeout: func(message envelope) time.Duration {
+			if message.TelephonyRequest == nil {
+				return 30 * time.Second
+			}
+			switch message.TelephonyRequest.Action {
+			case TelephonySendSMS:
+				return smsSubmitOperationTimeout
+			case TelephonyDial, TelephonyAnswer:
+				return 45 * time.Second
+			case TelephonyPrepareMedia, TelephonyObserveStatus:
+				return 30 * time.Second
+			case TelephonyRenewLease:
+				return 0
+			default:
+				return 15 * time.Second
+			}
+		},
+		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
+			request := *message.TelephonyRequest
+			result := TelephonyResponse{
+				SchemaVersion: SchemaVersion,
+				RequestID:     requestID,
+				OperationID:   request.OperationID,
+				Action:        request.Action,
+				LineID:        request.LineID,
+				CardID:        request.CardID,
+				Fence:         request.Fence,
+				Failure:       failure,
+			}
+			return envelope{Kind: kindTelephonyResponse, RequestID: requestID, TelephonyResult: &result}
+		},
+		execute: func(client Client, ctx context.Context, message envelope) envelope {
+			request := *message.TelephonyRequest
+			result := TelephonyResponse{
+				SchemaVersion: SchemaVersion,
+				RequestID:     message.RequestID,
+				OperationID:   request.OperationID,
+				Action:        request.Action,
+				LineID:        request.LineID,
+				CardID:        request.CardID,
+				Fence:         request.Fence,
+				Failure:       &RemoteError{Kind: "not_ready", Code: "hosted_telephony_unavailable"},
+			}
+			if client.HostedTelephony != nil {
+				result = client.HostedTelephony.ExecuteTelephony(ctx, request)
+				if result.SchemaVersion == 0 {
+					result.SchemaVersion = SchemaVersion
+				}
+				result.RequestID = message.RequestID
+			}
+			if err := result.ValidateFor(message.RequestID, request); err != nil {
+				result = TelephonyResponse{
+					SchemaVersion: SchemaVersion,
+					RequestID:     message.RequestID,
+					OperationID:   request.OperationID,
+					Action:        request.Action,
+					LineID:        request.LineID,
+					CardID:        request.CardID,
+					Fence:         request.Fence,
+					Failure:       &RemoteError{Kind: "failed", Code: "invalid_agent_telephony_result"},
+				}
+			}
+			return envelope{Kind: kindTelephonyResponse, RequestID: message.RequestID, TelephonyResult: &result}
+		},
+	},
 	kindReaderReadbackRequest: {
 		overload: func(requestID string, message envelope, failure *RemoteError) envelope {
 			request := *message.ReaderReadbackRequest

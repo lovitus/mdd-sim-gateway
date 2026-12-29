@@ -33,7 +33,7 @@ func deletionOperationKey(eid, id string) []byte {
 func (store *BoltStore) EUICCDeletion(eid, id string) (EUICCDeletion, bool, error) {
 	var result EUICCDeletion
 	found := false
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		raw := tx.Bucket(bucketMetadata).Get(deletionOperationKey(eid, id))
 		if raw == nil {
 			return nil
@@ -51,7 +51,7 @@ func (store *BoltStore) BeginEUICCDeletion(record EUICCDeletion) (EUICCDeletion,
 		return record, false, errors.New("invalid deletion operation")
 	}
 	created := false
-	err := store.db.Update(func(tx *bolt.Tx) error {
+	err := store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		key := deletionOperationKey(record.EID, record.OperationID)
 		if raw := b.Get(key); raw != nil {
@@ -101,7 +101,7 @@ func (store *BoltStore) FinishEUICCDeletion(eid, id, state, code string) (EUICCD
 	if len(code) > 128 {
 		return record, errors.New("invalid deletion code")
 	}
-	err := store.db.Update(func(tx *bolt.Tx) error {
+	err := store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		key := deletionOperationKey(eid, id)
 		raw := b.Get(key)
@@ -127,7 +127,7 @@ func (store *BoltStore) FinishEUICCDeletion(eid, id, state, code string) (EUICCD
 }
 func (store *BoltStore) EUICCDeletions(eid string) ([]EUICCDeletion, error) {
 	var records []EUICCDeletion
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bucketMetadata).Cursor()
 		prefix := []byte("euicc-delete-operation-v1\x00" + eid + "\x00")
 		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
@@ -154,7 +154,7 @@ func (store *BoltStore) AttachEUICCDeletionNotifications(eid, id string, sequenc
 			return errors.New("invalid notification sequence")
 		}
 	}
-	return store.db.Update(func(tx *bolt.Tx) error {
+	return store.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMetadata)
 		key := deletionOperationKey(eid, id)
 		var r EUICCDeletion

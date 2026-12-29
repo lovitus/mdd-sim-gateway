@@ -17,6 +17,7 @@ All 59 original general criteria and four macOS criteria remain preserved. Curre
 | MACOS_NOTARIZATION | excluded | No notarization and no .p8 credentials in this round; existing signing remains required. |
 | MACOS_UNIVERSAL | required | PR50 closes Universal implementation and signed hosted-artifact qualification, and Developer ID-signed Universal archives are published in v2.1.0/v2.2.0/v2.3.0; Universal fleet installation and Intel physical hardware remain separate, notarization excluded. Existing arm64 delivery is preserved. |
 | READER_DETACH_ROLLING_AVAILABILITY | deferred | Two Round-11 rolling-upgrade availability edge cases (mixed-version Core/provider reader-detach-v2- window and lost BeginDrain reply on undeployed candidates) are deferred by owner Option 1 decision; operationally mitigated in the December 21 rollout by restarting all 12 VoWiFi providers alongside Core. |
+| PHONELINK_DUAL_SIM_AND_ESIM | deferred | 2026-12-28 Option A delivered Dual-SIM concurrent hosting + per-subscription isolated voice/SMS and internal-slot removable eSIM local LPA (ESIM_FINAL) on Draft PR #80; concurrent/call-waiting personal-phone Dual-SIM voice via Android InCallService and StkProfileSwitcher/airplane-mode hacks remain deferred/excluded under PHONELINK_DUAL_SIM_AND_ESIM_DEFERRED (see docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md). |
 
 | Criterion | Implementation | Acceptance / evidence | Current requirement (original preserved in detail) |
 |---|---|---|---|
