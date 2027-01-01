@@ -2,7 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api.js'
 import { getCallAudioBufferMS } from './browserPreferences.js'
 import { CallMedia, normalizeDialTarget, selectCallID } from './goCallMedia.js'
-import { operationID } from './goV1Adapter.js'
+import { WebRTCCallMedia, isFallbackToWSSAllowed, shouldUseWebRTCForAdmission } from './webrtcCallMedia.js'
+import { hostedLineLabel, isHostedLine, operationID } from './goV1Adapter.js'
+import {
+  formatStructuredPolicyError,
+  isDefinitiveNotDispatchedError,
+  isOwnerRole,
+  resolveLineCapabilities,
+} from './mdd/accessControl.js'
 import { useI18n } from './mdd/i18n.jsx'
 import { dialogs } from './dialogs.js'
 import { recordingSupported, requestLocalRecording } from './callRecording.js'
@@ -12,25 +19,122 @@ function observeTestCall(call,type,cause='') {
   try {call.testObserver?.(type,{call_id:call.call_id,stats:{...call.media?.stats},cause})}catch{}
 }
 
-function routesFor(instances) {
+export function buildVoiceRoutes(instances, voiceRoutes = []) {
+  const byLine = new Map((instances || []).map(line => [String(line.id), line]))
+  const hostedRouteByLine = new Map()
+  for (const vr of voiceRoutes || []) {
+    if (vr?.execution_kind === 'agent_hosted' && vr.line_id) {
+      hostedRouteByLine.set(String(vr.line_id), vr)
+    }
+  }
   const result = []
   for (const line of instances || []) {
-    if (line.operations?.vowifi_call?.ready) result.push({ line, mode: 'vowifi' })
-    if (line.operations?.cellular_call?.ready) result.push({ line, mode: 'cellular' })
+    const lid = String(line.id)
+    if (isHostedLine(line)) {
+      const vr = hostedRouteByLine.get(lid) || line.voice_route
+      const ready = vr ? (vr.voice_ready === true && vr.quarantined !== true) : (line.operations?.vowifi_call?.ready === true && line.quarantined !== true)
+      if (ready) result.push({ line, mode: 'hosted', route: vr || null })
+      continue
+    }
+    if (line.operations?.vowifi_call?.ready) result.push({ line, mode: 'vowifi', route: null })
+    if (line.operations?.cellular_call?.ready) result.push({ line, mode: 'cellular', route: null })
+  }
+  // Also project voice_routes[] hosted lines even if catalog projection arrived slightly later.
+  for (const [lid, vr] of hostedRouteByLine.entries()) {
+    if (byLine.has(lid) || vr.voice_ready !== true || vr.quarantined === true) continue
+    result.push({
+      line: {
+        id: lid,
+        name: vr.host_label ? `${lid} · ${vr.host_label}` : lid,
+        iccid: vr.card_id || '',
+        card_id: vr.card_id || '',
+        execution_mode: 'agent_hosted',
+        management: 'host_only',
+        provider_kind: vr.provider_kind || '',
+        host_agent_id: vr.host_agent_id || '',
+        host_label: vr.host_label || '',
+        execution_revision: vr.execution_revision || 0,
+      },
+      mode: 'hosted',
+      route: vr,
+    })
   }
   return result
 }
+
+export function mergeIncomingCalls({ instances = [], statuses = {}, cellularIncoming = [], hostedIncoming = [], authState = undefined }) {
+  const effectiveAuth = authState === undefined
+    ? { role: 'owner', account_id: 'default', principal_id: 'owner' }
+    : authState
+  const owner = isOwnerRole(effectiveAuth)
+  const withCapability = (line, mode, call) => {
+    const caps = resolveLineCapabilities(line, effectiveAuth)
+    if (!owner && !caps.receive_incoming_ring) return null
+    return {
+      line,
+      mode,
+      call,
+      canAnswer: owner || caps.answer_incoming === true,
+      canReject: owner || caps.answer_incoming === true,
+    }
+  }
+  const values = []
+  for (const line of instances || []) {
+    if (isHostedLine(line)) continue
+    const call = statuses[`vowifi:${line.id}`]?.status?.pending_incoming_call
+    if (call) {
+      const item = withCapability(line, 'vowifi', call)
+      if (item) values.push(item)
+    }
+  }
+  for (const call of cellularIncoming || []) {
+    const line = (instances || []).find(value => String(value.id) === String(call.line_id))
+    if (line) {
+      const item = withCapability(line, 'cellular', call)
+      if (item) values.push(item)
+    }
+  }
+  for (const call of hostedIncoming || []) {
+    if (call?.state !== 'ringing_in' || call?.answered_elsewhere === true) continue
+    const line = (instances || []).find(value => String(value.id) === String(call.line_id)) || {
+      id: String(call.line_id || ''),
+      name: String(call.line_id || ''),
+      iccid: String(call.card_id || ''),
+      card_id: String(call.card_id || ''),
+      execution_mode: 'agent_hosted',
+      management: 'host_only',
+      provider_kind: String(call.provider_kind || ''),
+      host_agent_id: String(call.host_agent_id || ''),
+      execution_revision: Number(call.execution_revision || 0) || 0,
+    }
+    const item = withCapability(line, 'hosted', call)
+    if (item) values.push(item)
+  }
+  return values
+}
+
+export function shouldSendCarrierHangupOnWebClose(call) {
+  if (!call || !call.submitted) return false
+  if (call.direction === 'incoming' && !call.admissionAccepted) return false
+  return true
+}
+
 function ambiguousStart(error) {
+  if (isDefinitiveNotDispatchedError(error)) return false
   const code = error?.code || error?.data?.code || error?.data?.detail?.code
+  if (['answered_elsewhere', 'incoming_call_already_claimed', 'hosted_media_not_ready', 'hosted_line_quarantined', 'call_owner_lease_mismatch'].includes(code)) {
+    return false
+  }
   return !error?.status || error.status >= 500 || [
     'operation_timeout', 'provider_transport_failed', 'invalid_provider_response',
     'cellular_call_start_uncertain', 'cellular_incoming_answer_uncertain',
+    'dispatched_uncertain', 'host_dispatch_uncertain',
   ].includes(code)
 }
 
 function terminalMissing(error) {
   const code = error?.code || error?.data?.code || error?.data?.detail?.code
-  return code === 'call_not_found' || code === 'cellular_call_not_found'
+  return code === 'call_not_found' || code === 'cellular_call_not_found' || code === 'call_admission_not_found'
 }
 
 function activeStatus(status, call) {
@@ -48,9 +152,15 @@ function presentStatus(status, call) {
   return status.active_call?.call_id === call.call_id
 }
 
-export function useGoCallCoordinator({ enabled, instances, subscribe, showToast }) {
+export function useGoCallCoordinator({ enabled, instances, subscribe, showToast, authState }) {
   const { t } = useI18n()
-  const routes = useMemo(() => routesFor(instances), [instances])
+  const effectiveAuth = authState === undefined
+    ? { role: 'owner', account_id: 'default', principal_id: 'owner' }
+    : authState
+  const owner = isOwnerRole(effectiveAuth)
+  const [voiceRoutes, setVoiceRoutes] = useState([])
+  const [hostedIncoming, setHostedIncoming] = useState([])
+  const routes = useMemo(() => buildVoiceRoutes(instances, voiceRoutes), [instances, voiceRoutes])
   const [current, setCurrent] = useState(null)
   const currentRef = useRef(null)
   const recordingRef = useRef(null)
@@ -131,6 +241,14 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     if (!call) return
     call.cancelled = true
     call.media?.close()
+    if (call.mode === 'hosted') {
+      if (call.admission_id && !call.mediaReleased && !call.admissionAccepted) {
+        if (!call.mediaRelease) call.mediaRelease = api.releaseCallAdmission(call.admission_id)
+          .then(() => { call.mediaReleased = true }).catch(() => {}).finally(() => { call.mediaRelease = null })
+        await call.mediaRelease
+      }
+      return
+    }
     if (call.lease?.session_id && !call.mediaReleased) {
       if (!call.mediaRelease) call.mediaRelease = api.releaseCallMediaLease(call.mode, call.lease.session_id)
         .then(() => {call.mediaReleased = true}).catch(() => {}).finally(() => {call.mediaRelease = null})
@@ -172,7 +290,9 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
   const refreshStatuses = useCallback(async () => {
     if (!enabled || statusInFlight.current) return
 	statusInFlight.current = true
-    const lines = instancesRef.current || []
+    const lines = owner
+      ? (instancesRef.current || []).filter(line => !isHostedLine(line))
+      : (instancesRef.current || []).filter(line => !isHostedLine(line) && resolveLineCapabilities(line, effectiveAuth).receive_incoming_ring)
     const requestedCall = currentRef.current
     const requestedPhase = requestedCall?.phase
     try {
@@ -184,7 +304,30 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     setStatuses(next)
     const call = currentRef.current
     if (call !== requestedCall || call?.phase !== requestedPhase) return
-    if (!call || !call.lease?.session_id) return
+    if (!call) return
+    if (call.mode === 'hosted' && call.admission_id) {
+      try {
+        const snap = await api.getCallAdmission(call.admission_id)
+        if (currentRef.current !== call) return
+        if (call.phase === 'start_unknown' && snap?.state === 'active') {
+          call.admissionAccepted = true
+          call.media?.markActive()
+          update(call, { phase: 'active', message: 'The hosted call is confirmed active' })
+        } else if (['active', 'media_failed', 'ending'].includes(call.phase) && ['ended', 'failed', 'expired'].includes(snap?.state)) {
+          showToastRef.current?.('The backend confirmed the hosted call ended')
+          await retire(call)
+          await loadHistory()
+        }
+      } catch (error) {
+        if (terminalMissing(error) && ['active', 'media_failed', 'ending'].includes(call.phase) && currentRef.current === call) {
+          showToastRef.current?.('The backend confirmed the hosted call ended')
+          await retire(call)
+          await loadHistory()
+        }
+      }
+      return
+    }
+    if (!call.lease?.session_id) return
     const entry = next[`${call.mode}:${call.line_id}`]
     if (!entry?.status) return
     if (call.direction === 'incoming' && call.cancelled) {
@@ -210,7 +353,7 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
       await loadHistory()
     }
     } finally { statusInFlight.current = false }
-  }, [enabled, loadHistory, retire, update])
+  }, [effectiveAuth, enabled, loadHistory, owner, retire, update])
 
   useEffect(() => {
     if (!enabled) return undefined
@@ -222,6 +365,10 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
   useEffect(() => subscribe?.(message => {
     if (message.type !== 'go.snapshot') return
     setCellularIncoming((message.raw?.cellular_calls || []).filter(call => call.state === 'ringing_in'))
+    if (Array.isArray(message.raw?.voice_routes)) setVoiceRoutes(message.raw.voice_routes)
+    if (Array.isArray(message.raw?.hosted_calls)) {
+      setHostedIncoming(message.raw.hosted_calls.filter(call => call.state === 'ringing_in' && call.answered_elsewhere !== true))
+    }
     void refreshStatuses()
   }), [subscribe, refreshStatuses])
 
@@ -257,6 +404,18 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     call.endPending = true
     if (!call.end_operation_id) call.end_operation_id = operationID('react-call-end')
     try {
+      if (call.mode === 'hosted') {
+        const result = await api.callAdmissionAction(call.admission_id, {
+          action: 'hangup',
+          operation_id: call.end_operation_id,
+          owner_lease_id: call.owner_lease_id,
+          reason_code: 'user_hangup',
+        })
+        const terminal = result?.state === 'ended' || result?.code === 'hung_up' || result?.code === 'media_released'
+        if (!terminal) throw new Error('Hosted hangup response does not confirm the original call ended')
+        await retire(call)
+        return
+      }
       const result = await api.hangupCallV1(call)
       const terminal = call.mode === 'cellular'
         ? result.session_id === call.lease.session_id && result.terminal_confirmed === true
@@ -280,6 +439,35 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     call.submitted = true
     call.startPending = true
     try {
+      if (call.mode === 'hosted') {
+        const result = await api.commitCallAdmission(call.admission_id, {
+          action: call.direction === 'incoming' ? 'answer' : 'dial',
+          operation_id: call.start_operation_id,
+          owner_lease_id: call.owner_lease_id,
+          ...(call.direction === 'incoming'
+            ? { incoming_event_id: call.incoming?.incoming_event_id || call.call_id }
+            : { callee: call.callee }),
+          media_buffer_ms: call.buffer_ms,
+        })
+        if (result?.state === 'uncertain') {
+          update(call, {
+            phase: 'start_unknown',
+            message: result.reason || 'Hosted call dispatch outcome is uncertain; do not redial automatically.',
+          })
+          return
+        }
+        const accepted = result?.state === 'active' && result?.admission_id === call.admission_id
+        if (!accepted) throw new Error('Hosted call admission response identity unavailable')
+        call.admissionAccepted = true
+        if (currentRef.current !== call || call.cancelled || call.ending) {
+          await endOwnedCall(call)
+          return
+        }
+        call.media.markActive()
+        update(call, { phase: 'active', media_state: 'ready', message: result.code || 'Call active', started_at: Date.now() })
+        void refreshStatuses(); void loadHistory()
+        return
+      }
       const result = await api.startCallV1(call, call.direction === 'incoming')
       // Incoming VoWiFi IDs are shared by all clients, unlike this frozen media lease.
       // Match the original answer receipt, as Android RemoteCall already does.
@@ -302,27 +490,41 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
       if (ambiguousStart(error)) {
         update(call, { phase: 'start_unknown', message: call.direction === 'incoming'
           ? `${error.message}. Answer ownership is unknown; do not answer again. Cancel releases only this browser's media.`
-          : call.mode === 'cellular'
-          ? `${error.message}. The call will not be submitted again; hang up or wait for the 10-second guard.`
+          : call.mode === 'cellular' || call.mode === 'hosted'
+          ? `${error.message}. The call will not be submitted again; hang up or wait for the safety guard.`
           : `${error.message}. Retry will reuse the same call identity.` })
       } else {
-        call.testFailure=error.message
-        showToastRef.current?.(`Call failed: ${error.message}`)
+        const formatted = formatStructuredPolicyError(error, t)
+        call.testFailure=formatted
+        showToastRef.current?.(`Call failed: ${formatted}`)
         await retire(call)
         void refreshStatuses(); void loadHistory()
       }
     } finally { call.startPending = false; void refreshStatuses() }
-  }, [endOwnedCall, loadHistory, refreshStatuses, retire, update])
+  }, [endOwnedCall, loadHistory, refreshStatuses, retire, t, update])
 
   const begin = useCallback(async ({ line, mode, callee, bufferMS, incoming, testObserver }) => {
     if (currentRef.current || mediaProbeRef.current) throw new Error('another call or media test is already owned by this browser')
-    const value = incoming ? (mode === 'cellular' ? incoming.number : incoming.caller) : normalizeDialTarget(callee)
+    const caps = resolveLineCapabilities(line, effectiveAuth)
+    if (!owner && !incoming && !caps.dial_outbound) {
+      throw Object.assign(new Error(t('Outbound calling is not granted for this line.')), { code: 'grant_revoked', not_dispatched: true })
+    }
+    if (!owner && incoming && !caps.answer_incoming) {
+      throw Object.assign(new Error(t('Answering incoming calls is not granted for this line.')), { code: 'grant_revoked', not_dispatched: true })
+    }
+    const effectiveMode = isHostedLine(line) || mode === 'hosted' ? 'hosted' : mode
+    const relayOnly = !owner && caps.media_privacy_policy !== 'direct_allowed'
+    const preferredTransports = relayOnly ? ['webrtc_turn', 'core_wss'] : ['webrtc_direct', 'webrtc_turn', 'core_wss']
+    const value = incoming ? (effectiveMode === 'cellular' ? incoming.number : incoming.caller) : normalizeDialTarget(callee)
     const call = {
-      mode, line_id: String(line.id), expected_card_id: String(line.iccid || line.card_id || ''),
+      mode: effectiveMode, line_id: String(line.id), expected_card_id: String(line.iccid || line.card_id || ''),
+      expected_execution_revision: Number(incoming?.execution_revision || line.execution_revision || 0) || 0,
+      provider_kind: String(incoming?.provider_kind || line.provider_kind || ''),
       callee: value || 'Incoming call', buffer_ms: Number(bufferMS),
-      call_id: selectCallID(mode, incoming, () => operationID('browser-call')),
+      call_id: selectCallID(effectiveMode, incoming, () => operationID('browser-call')),
       start_operation_id: operationID(incoming ? 'react-call-answer' : 'react-call-start'),
-      end_operation_id: '', lease: null, phase: 'preparing', media_state: 'opening',
+      end_operation_id: '', lease: null, admission: null, admission_id: '', owner_lease_id: '',
+      phase: 'preparing', media_state: 'opening',
       message: 'Requesting microphone and bidirectional audio evidence',
       direction: incoming ? 'incoming' : 'outgoing', incoming: incoming ? {...incoming} : null,
       muted: false, cancelled: false,
@@ -336,20 +538,105 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     try {
       await media.openAudioFromGesture()
       if (currentRef.current !== call || call.cancelled) return null
-      const leaseBody = mode === 'cellular' ? {
-        line_id: call.line_id, call_id: call.call_id, expected_card_id: call.expected_card_id,
-        ...(incoming ? {
-          operation_id: call.start_operation_id, incoming_event_id: incoming.incoming_event_id,
-          sim_session_generation: incoming.sim_session_generation,
-          native_call_index: incoming.native_call_index, call_occurrence: incoming.occurrence,
-        } : {}),
-      } : { line_id: call.line_id, call_id: call.call_id }
-      call.lease = Object.freeze(await api.createCallMediaLease(mode, leaseBody))
-      if (currentRef.current !== call || call.cancelled) {
-        await api.releaseCallMediaLease(mode, call.lease.session_id).catch(() => {})
-        return null
+      if (effectiveMode === 'hosted') {
+        const admission = await api.createCallAdmission({
+          line_id: call.line_id,
+          expected_card_id: call.expected_card_id,
+          ...(call.expected_execution_revision > 0 ? { expected_execution_revision: call.expected_execution_revision } : {}),
+          ...(call.provider_kind ? { provider_kind: call.provider_kind } : {}),
+          preferred_transports: preferredTransports,
+          ...(relayOnly ? { media_privacy_policy: 'relay_only' } : {}),
+          direction: incoming ? 'in' : 'out',
+          ...(incoming ? { incoming_event_id: incoming.incoming_event_id, call_id: call.call_id } : { callee: call.callee, call_id: call.call_id }),
+          operation_id: call.start_operation_id,
+          client_instance: 'webui',
+        })
+        call.admission = Object.freeze(admission)
+        call.admission_id = admission.admission_id
+        call.owner_lease_id = admission.owner_lease_id
+        call.transport_tier = admission.transport_tier || 'core_wss'
+        call.media_privacy_policy = admission.media_privacy_policy || 'direct_allowed'
+        call.peer_encryption_required = admission.peer_encryption_required === true
+        if (admission.call_id) call.call_id = admission.call_id
+        call.lease = Object.freeze({
+          session_id: admission.media_session_id,
+          media_session_id: admission.media_session_id,
+          ws_path: admission.ws_path,
+          admission_id: admission.admission_id,
+          owner_lease_id: admission.owner_lease_id,
+        })
+        if (currentRef.current !== call || call.cancelled) {
+          await api.releaseCallAdmission(admission.admission_id).catch(() => {})
+          return null
+        }
+        if (shouldUseWebRTCForAdmission(admission)) {
+          const sharedAudio = media.detachAudio()
+          const rtcMedia = new WebRTCCallMedia(call.buffer_ms, (type, detail) => mediaEvent(call, type, detail))
+          rtcMedia.adoptAudio(sharedAudio)
+          call.media = rtcMedia
+          try {
+            const readyInfo = await rtcMedia.prepare(admission)
+            call.transport_tier = readyInfo?.transportTier || rtcMedia.transportTier || call.transport_tier
+          } catch (rtcErr) {
+            if (currentRef.current !== call || call.cancelled) {
+              rtcMedia.close()
+              return null
+            }
+            const allowFallback = isFallbackToWSSAllowed({
+              peerEncryptionRequired: admission.peer_encryption_required === true,
+              allowedTransports: admission.allowed_transports,
+            })
+            if (!allowFallback) {
+              rtcMedia.close()
+              throw Object.assign(
+                new Error(`peer_encryption_required: WebRTC preflight failed (${rtcErr?.message || 'unavailable'}) and WSS fallback is forbidden`),
+                { code: 'peer_encryption_required' },
+              )
+            }
+            // Zero-redial preflight fallback: dispose ONLY the WebRTC transport,
+            // immediately re-owning the single-gesture AudioContext/mic on media
+            // BEFORE calling fallback_wss so any fallback failure still closes the mic!
+            const preservedAudio = rtcMedia.disposeTransportOnly()
+            media.adoptAudio(preservedAudio)
+            call.media = media
+            const fallback = await api.callAdmissionAction(admission.admission_id, {
+              action: 'fallback_wss',
+              operation_id: call.start_operation_id,
+              owner_lease_id: call.owner_lease_id,
+              reason_code: rtcErr?.code || 'webrtc_preflight_failed',
+            })
+            if (fallback?.call_id && fallback.call_id !== call.call_id) {
+              throw new Error('Zero-redial fallback violated call_id invariance')
+            }
+            call.transport_tier = fallback?.transport_tier || 'core_wss'
+            call.lease = Object.freeze({
+              session_id: fallback.media_session_id,
+              media_session_id: fallback.media_session_id,
+              ws_path: fallback.ws_path,
+              admission_id: admission.admission_id,
+              owner_lease_id: call.owner_lease_id,
+            })
+            await media.prepare(call.lease, fallback.initial_ticket)
+          }
+        } else {
+          await media.prepare(call.lease, admission.initial_ticket)
+        }
+      } else {
+        const leaseBody = effectiveMode === 'cellular' ? {
+          line_id: call.line_id, call_id: call.call_id, expected_card_id: call.expected_card_id,
+          ...(incoming ? {
+            operation_id: call.start_operation_id, incoming_event_id: incoming.incoming_event_id,
+            sim_session_generation: incoming.sim_session_generation,
+            native_call_index: incoming.native_call_index, call_occurrence: incoming.occurrence,
+          } : {}),
+        } : { line_id: call.line_id, call_id: call.call_id }
+        call.lease = Object.freeze(await api.createCallMediaLease(effectiveMode, leaseBody))
+        if (currentRef.current !== call || call.cancelled) {
+          await api.releaseCallMediaLease(effectiveMode, call.lease.session_id).catch(() => {})
+          return null
+        }
+        await media.prepare(call.lease, call.call_id)
       }
-      await media.prepare(call.lease, call.call_id)
       if (currentRef.current !== call || call.cancelled) return null
       update(call, { phase: 'ready', media_state: 'ready', message: 'Bidirectional audio evidence passed' })
       await submitStart(call)
@@ -357,30 +644,75 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     } catch (error) {
       if (currentRef.current !== call || call.cancelled) return null
       if (!['active', 'start_unknown'].includes(call.phase)) {
-        call.testFailure=error.message
-        showToastRef.current?.(`Pre-call check failed: ${error.message}. No carrier call was confirmed.`)
+        const formatted = formatStructuredPolicyError(error, t)
+        call.testFailure=formatted
+        showToastRef.current?.(isDefinitiveNotDispatchedError(error)
+          ? formatted
+          : `Pre-call check failed: ${formatted}. No carrier call was confirmed.`)
         await retire(call)
       }
       throw error
     }
-  }, [mediaEvent, retire, submitStart, update])
+  }, [effectiveAuth, mediaEvent, owner, retire, submitStart, t, update])
 
   const startOutgoing = useCallback((lineID, mode, callee, bufferMS, testObserver) => {
-    const route = routes.find(value => value.mode === mode && String(value.line.id) === String(lineID))
+    const route = routes.find(value => String(value.line.id) === String(lineID) &&
+      (value.mode === mode || (mode === 'vowifi' && value.mode === 'hosted')))
     if (!route) return Promise.reject(new Error('the selected call route is not ready'))
-    return begin({ line: route.line, mode, callee, bufferMS, testObserver })
+    return begin({ line: route.line, mode: route.mode, callee, bufferMS, testObserver })
   }, [begin, routes])
 
   const answerIncoming = useCallback((lineID, mode, incoming, bufferMS) => {
-    const line = (instances || []).find(value => String(value.id) === String(lineID))
+    const line = (instances || []).find(value => String(value.id) === String(lineID)) || (mode === 'hosted' ? {
+      id: String(lineID),
+      name: String(lineID),
+      iccid: String(incoming?.card_id || ''),
+      card_id: String(incoming?.card_id || ''),
+      execution_mode: 'agent_hosted',
+      management: 'host_only',
+      provider_kind: String(incoming?.provider_kind || ''),
+      execution_revision: Number(incoming?.execution_revision || 0) || 0,
+    } : null)
     if (!line) return Promise.reject(new Error('incoming line is no longer configured'))
     if (mode === 'cellular' && incoming.actionable !== true)
+      return Promise.reject(new Error(incoming.blocked || 'incoming call is not actionable'))
+    if (mode === 'hosted' && incoming.actionable !== true)
       return Promise.reject(new Error(incoming.blocked || 'incoming call is not actionable'))
     return begin({ line, mode, incoming, bufferMS })
   }, [begin, instances])
 
   const rejectIncoming = useCallback(async (lineID, mode, incoming) => {
+    const line = (instances || []).find(value => String(value.id) === String(lineID)) || null
+    if (!owner && !resolveLineCapabilities(line, effectiveAuth).answer_incoming) {
+      throw Object.assign(new Error(t('Declining incoming calls is not granted for this line.')), { code: 'grant_revoked', not_dispatched: true })
+    }
     try {
+      if (mode === 'hosted') {
+        const adm = await api.createCallAdmission({
+          line_id: String(lineID),
+          expected_card_id: String(incoming?.card_id || ''),
+          ...(Number(incoming?.execution_revision || 0) > 0 ? { expected_execution_revision: Number(incoming.execution_revision) } : {}),
+          direction: 'in',
+          incoming_event_id: incoming.incoming_event_id,
+          call_id: incoming.call_id,
+          operation_id: operationID('react-hosted-reject-prep'),
+          client_instance: 'webui',
+        })
+        try {
+          const result = await api.callAdmissionAction(adm.admission_id, {
+            action: 'reject',
+            operation_id: operationID('react-hosted-reject'),
+            owner_lease_id: adm.owner_lease_id,
+            incoming_event_id: incoming.incoming_event_id,
+            reason_code: 'user_rejected',
+          })
+          showToastRef.current?.(result?.code || 'Incoming hosted call rejected')
+        } catch (err) {
+          await api.releaseCallAdmission(adm.admission_id).catch(() => {})
+          throw err
+        }
+        return
+      }
       const result = await api.rejectIncomingCallV1(lineID, mode, incoming)
       showToastRef.current?.(result.code || 'Incoming call rejected')
     } catch (error) {
@@ -389,7 +721,7 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
         : error.message)
       throw error
     } finally { void refreshStatuses(); void loadHistory() }
-  }, [loadHistory, refreshStatuses])
+  }, [effectiveAuth, instances, loadHistory, owner, refreshStatuses, t])
 
   const hangup = useCallback(async () => {
     const call = currentRef.current
@@ -399,10 +731,10 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     call.media?.close()
     if (!call.end_operation_id) call.end_operation_id = operationID('react-call-end')
     update(call, { phase: 'ending', message: 'Sending the exact hangup; media evidence has stopped' })
-    if (!call.lease?.session_id || !call.submitted) { await retire(call); return }
-    if (call.direction === 'incoming' && !call.admissionAccepted) {
-      // Keep the pending answer promise alive. Only its matching late acceptance
-      // can authorize /end; releasing this lease cannot end the winning client's call.
+    if ((!call.lease?.session_id && !call.admission_id) || !call.submitted) { await retire(call); return }
+    if (!shouldSendCarrierHangupOnWebClose(call)) {
+      // Unconfirmed or losing incoming claimant: release ONLY local admission/media,
+      // NEVER send carrier hangup against another winner's shared call!
       update(call, {phase:'start_unknown', message:'Answer ownership is unknown. Media is released; the original request remains until its end is confirmed.'})
       await releaseMedia(call)
       call.ending = false
@@ -438,13 +770,22 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
 
   const retryStart = useCallback(() => {
     const call = currentRef.current
-    if (call?.phase !== 'start_unknown' || call.mode === 'cellular' || call.direction === 'incoming') return Promise.resolve()
+    if (call?.phase !== 'start_unknown' || call.mode === 'cellular' || call.mode === 'hosted' || call.direction === 'incoming') return Promise.resolve()
     return submitStart(call)
   }, [submitStart])
 
   const sendDTMF = useCallback(signal => {
     const call = currentRef.current
     if (!call || call.phase !== 'active' || !/^[0-9*#]$/.test(signal)) return Promise.resolve()
+    if (call.mode === 'hosted') {
+      return api.callAdmissionAction(call.admission_id, {
+        action: 'dtmf',
+        operation_id: operationID('react-hosted-dtmf'),
+        owner_lease_id: call.owner_lease_id,
+        dtmf_signal: signal,
+        dtmf_duration_ms: 160,
+      })
+    }
     return api.callDTMFV1(call, signal)
   }, [])
 
@@ -461,27 +802,25 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     await loadHistory()
   }, [loadHistory])
 
-  const incoming = useMemo(() => {
-    const values = []
-    for (const line of instances || []) {
-      const call = statuses[`vowifi:${line.id}`]?.status?.pending_incoming_call
-      if (call) values.push({ line, mode: 'vowifi', call })
-    }
-    for (const call of cellularIncoming) {
-      const line = (instances || []).find(value => String(value.id) === String(call.line_id))
-      if (line) values.push({ line, mode: 'cellular', call })
-    }
-    return values
-  }, [instances, statuses, cellularIncoming])
+  const incoming = useMemo(() => mergeIncomingCalls({
+    instances,
+    statuses,
+    cellularIncoming,
+    hostedIncoming,
+    authState: effectiveAuth,
+  }), [instances, statuses, cellularIncoming, hostedIncoming, effectiveAuth])
 
   const line = useCallback(id => {
     const instance = (instances || []).find(value => String(value.id) === String(id))
     const call = current && String(current.line_id) === String(id) ? current : null
+    const ready = isHostedLine(instance)
+      ? (instance?.voice_ready === true && instance?.quarantined !== true)
+      : (instance?.operations?.vowifi_call?.ready === true)
     return {
-      reg: instance?.operations?.vowifi_call?.ready ? 'native' : 'unavailable',
+      reg: ready ? 'native' : 'unavailable',
       prov: { browser_media: {
-        outbound: instance?.operations?.vowifi_call?.ready === true,
-        inbound: instance?.operations?.vowifi_call?.ready === true,
+        outbound: ready,
+        inbound: ready,
       } }, call,
     }
   }, [instances, current])
@@ -492,15 +831,33 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     if (!lineValue) throw new Error('line not found')
     const callID = operationID('react-media-canary')
     const media = new CallMedia(500)
+    const hosted = isHostedLine(lineValue)
     let lease
+    let admission
     const probe = {media,cancelled:false}
     mediaProbeRef.current = probe
     try {
       await media.openAudioFromGesture()
       if (probe.cancelled) return {cancelled:true}
-      lease = await api.createCallMediaLease('vowifi', { line_id: lineID, call_id: callID })
-      if (probe.cancelled) return {cancelled:true}
-      await media.prepare(lease, callID)
+      if (hosted) {
+        admission = await api.createCallAdmission({
+          line_id: String(lineID),
+          expected_card_id: String(lineValue.iccid || lineValue.card_id || ''),
+          ...(Number(lineValue.execution_revision || 0) > 0 ? { expected_execution_revision: Number(lineValue.execution_revision) } : {}),
+          direction: 'out',
+          callee: '+10000000000',
+          call_id: callID,
+          operation_id: operationID('react-hosted-canary'),
+          client_instance: 'webui',
+        })
+        if (probe.cancelled) return {cancelled:true}
+        lease = { session_id: admission.media_session_id, media_session_id: admission.media_session_id, ws_path: admission.ws_path }
+        await media.prepare(lease, admission.initial_ticket)
+      } else {
+        lease = await api.createCallMediaLease('vowifi', { line_id: lineID, call_id: callID })
+        if (probe.cancelled) return {cancelled:true}
+        await media.prepare(lease, callID)
+      }
       return {cancelled:false}
     } catch (error) {
       if (probe.cancelled) return {cancelled:true}
@@ -508,13 +865,14 @@ export function useGoCallCoordinator({ enabled, instances, subscribe, showToast 
     } finally {
       media.close()
       try {
-        if (lease?.session_id) await api.releaseCallMediaLease('vowifi', lease.session_id)
+        if (hosted && admission?.admission_id) await api.releaseCallAdmission(admission.admission_id)
+        else if (!hosted && lease?.session_id) await api.releaseCallMediaLease('vowifi', lease.session_id)
       } finally { if(mediaProbeRef.current === probe)mediaProbeRef.current = null }
     }
   }, [instances])
 
   return {
-    routes, current, incoming, statuses, history, historyLoading, selectHistoryScope,
+    routes, voiceRoutes, current, incoming, statuses, history, historyLoading, selectHistoryScope,
     recording, recordingBusy, startRecording, stopRecording, saveRecording, discardRecording,
     canRecord: recordingSupported() && current?.phase === 'active' && current?.media?.started && !current?.media?.closed,
     refresh: refreshStatuses, loadHistory, startOutgoing, answerIncoming, rejectIncoming,
@@ -535,7 +893,14 @@ export function GlobalGoCallOverlay({ coordinator, translate }) {
   }, [call?.started_at])
   const recordingControls = <LocalRecordingControls coordinator={coordinator} t={t} />
   if (!call && !incoming) return coordinator?.recording ? <div className="u-global-call">{recordingControls}</div> : null
-  if (!call && incoming) return <div className="u-global-call"><div><b>{t('Incoming call')}</b><span>{incoming.call.number || incoming.call.caller || t('Unknown')}</span><small>{incoming.line.name || incoming.line.id} · {incoming.mode}</small></div><div className="u-inline"><button className="btn btn-primary" disabled={incoming.mode === 'cellular' && incoming.call.actionable !== true} onClick={() => coordinator.answerIncoming(incoming.line.id, incoming.mode, incoming.call, getCallAudioBufferMS()).catch(() => {})}>{t('Answer')}</button><button className="btn btn-danger" onClick={() => coordinator.rejectIncoming(incoming.line.id, incoming.mode, incoming.call).catch(() => {})}>{t('Reject')}</button>{recordingControls}</div></div>
+  if (!call && incoming) {
+    const modeLabel = incoming.mode === 'hosted'
+      ? `Hosted · ${hostedLineLabel(incoming.line)}`
+      : incoming.mode
+    const answerDisabled = incoming.canAnswer === false || ((incoming.mode === 'cellular' || incoming.mode === 'hosted') && incoming.call.actionable !== true)
+    const rejectDisabled = incoming.canReject === false
+    return <div className="u-global-call"><div><b>{t('Incoming call')}</b><span>{incoming.call.number || incoming.call.caller || t('Unknown')}</span><small>{incoming.line.name || incoming.line.id} · {modeLabel}{incoming.canAnswer === false ? ` · ${t('Ring alert only')}` : ''}</small></div><div className="u-inline"><button className="btn btn-primary" disabled={answerDisabled} title={incoming.canAnswer === false ? t('Answering incoming calls is not granted for this line.') : ''} onClick={() => coordinator.answerIncoming(incoming.line.id, incoming.mode, incoming.call, getCallAudioBufferMS()).catch(() => {})}>{t('Answer')}</button><button className="btn btn-danger" disabled={rejectDisabled} title={rejectDisabled ? t('Declining incoming calls is not granted for this line.') : ''} onClick={() => coordinator.rejectIncoming(incoming.line.id, incoming.mode, incoming.call).catch(() => {})}>{t('Reject')}</button>{recordingControls}</div></div>
+  }
   const seconds = call.started_at ? Math.max(0, Math.floor((Date.now() - call.started_at) / 1000)) : 0
   return <div className="u-global-call"><div><b>{call.callee}</b><span>{call.mode} · {call.phase} · {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span><small>{call.message}</small></div><div className="u-inline">{call.phase === 'active' && <button className="btn btn-ghost" onClick={coordinator.toggleMute}>{t(call.muted ? 'Unmute' : 'Mute')}</button>}{call.cancelled && <button className="btn btn-ghost" onClick={coordinator.refresh}>{t('Refresh')}</button>}<button className="btn btn-danger" onClick={coordinator.hangup}>{t('Hang up')}</button>{recordingControls}</div></div>
 }

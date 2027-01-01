@@ -218,6 +218,151 @@ public final class LineRouteSelectorHelper {
         return true;
     }
 
+    /**
+     * Authoritative revocation guard: when online with an authoritative/complete snapshot or a
+     * member communication projection, NEVER auto-restore a pinned remote line that has vanished
+     * from the server snapshot (revoked grant or deleted line).
+     */
+    public static boolean shouldRetainPinnedRemoteLine(boolean smsMode,
+                                                       boolean online,
+                                                       boolean memberRole,
+                                                       boolean completeSnapshot,
+                                                       JSONObject pinned,
+                                                       String selectedId,
+                                                       String selectedCard) {
+        if (!smsMode || pinned == null || selectedId == null || selectedId.isEmpty() || selectedId.startsWith("local:")) {
+            return false;
+        }
+        if (online && (memberRole || completeSnapshot)) {
+            return false;
+        }
+        return selectedId.equals(pinned.optString("id")) && selectedCard.equals(pinned.optString("card_id"));
+    }
+
+    /**
+     * Authoritative selection invalidation guard: if a remote line disappears while online for a
+     * member session (grant revoked) or while a draft/pinned reply is active, require explicit
+     * reselection instead of silently adopting row 0.
+     */
+    public static boolean shouldInvalidateDisappearedSelection(String priorId,
+                                                               boolean matchedInNext,
+                                                               boolean online,
+                                                               boolean memberRole,
+                                                               boolean activeDraft,
+                                                               boolean pinnedDisappeared) {
+        if (matchedInNext || priorId == null || priorId.isEmpty()) return false;
+        if (activeDraft) return true;
+        if (priorId.startsWith("local:")) return false;
+        return online && (memberRole || pinnedDisappeared);
+    }
+
+    /**
+     * Builds the unified ordered line snapshot (ready local/remote lines first, then non-ready)
+     * shared by Calls, Messages Compose, and Messages Inbox line filter.
+     * When {@code includeAllOption} is true, prepends the synthetic "All lines" filter row at index 0.
+     */
+    public static JSONArray buildOrderedLineSnapshot(Context c, AppBridge bridge, boolean smsMode, boolean includeAllOption) {
+        JSONArray out = new JSONArray();
+        if (c == null || bridge == null) return out;
+        JSONArray remote = bridge.linesArray();
+        ArrayList<JSONObject> readyRows = new ArrayList<>();
+        ArrayList<JSONObject> otherRows = new ArrayList<>();
+        boolean online = bridge.isOnline();
+
+        for (int i = 0; i < remote.length(); i++) {
+            JSONObject l = remote.optJSONObject(i);
+            if (l == null) continue;
+            int wifiSt = UiLabels.routeState(l, "vowifi", smsMode, online);
+            int cellSt = UiLabels.routeState(l, "cellular", smsMode, online);
+            boolean isReady = wifiSt == R.string.route_ready || cellSt == R.string.route_ready;
+            if (isReady) readyRows.add(l);
+            else otherRows.add(l);
+        }
+
+        LocalVowifiController lv = bridge.localVowifi();
+        LocalVowifiController.State lvState = lv == null ? null : lv.state();
+        if (bridge.arbiter() != null && lv != null && lvState != null) {
+            List<UsbReaderArbiter.ReaderSnapshot> localReaders = new ArrayList<>();
+            for (UsbReaderArbiter.ReaderSnapshot s : bridge.arbiter().snapshots()) {
+                if (s.attached && s.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED) {
+                    localReaders.add(s);
+                }
+            }
+            for (UsbReaderArbiter.ReaderSnapshot lr : localReaders) {
+                try {
+                    boolean ownsRuntime = !lvState.readerKey.isEmpty() && lr.readerKey.equals(lvState.readerKey);
+                    LocalVowifiController.SimIdentity rowSim = ownsRuntime
+                        ? lvState.simIdentity : lv.simForReader(lr.readerKey);
+                    String localId = "local:" + lr.readerKey;
+                    String localCard = (rowSim != null && !rowSim.iccid.isEmpty()) ? rowSim.iccid : lr.readerKey;
+                    String localNumber = rowSim != null ? rowSim.msisdn : "";
+                    boolean rowImsReg = ownsRuntime && lvState.imsRegistered;
+                    boolean rowVoiceReady = rowImsReg && lvState.voiceAvailable;
+                    boolean rowSmsReady = rowImsReg && lvState.messagingAvailable;
+                    boolean localReady = smsMode ? rowSmsReady : rowVoiceReady;
+                    JSONObject cellularNa = new JSONObject()
+                        .put("ready", false)
+                        .put("facts", new JSONArray().put(new JSONObject().put("code", "cellular_not_applicable")));
+                    JSONObject ops = new JSONObject()
+                        .put("vowifi_sms", new JSONObject().put("ready", rowSmsReady))
+                        .put("cellular_sms", new JSONObject(cellularNa.toString()))
+                        .put("vowifi_call", new JSONObject().put("ready", rowVoiceReady))
+                        .put("cellular_call", new JSONObject(cellularNa.toString()));
+                    String baseName = c.getString(smsMode ? R.string.local_vowifi_sms_label : R.string.local_vowifi_label);
+                    String rowName = localReaders.size() > 1 ? (baseName + " · " + lr.label) : baseName;
+                    JSONObject localLine = new JSONObject()
+                        .put("id", localId)
+                        .put("card_id", localCard)
+                        .put("local_session_token", ownsRuntime ? lvState.sessionToken() : "")
+                        .put("name", rowName)
+                        .put("number", localNumber)
+                        .put("enabled", true)
+                        .put("is_local", true)
+                        .put("operations", ops);
+                    if (localReady) readyRows.add(0, localLine);
+                    else otherRows.add(0, localLine);
+                } catch (JSONException ignored) {
+                }
+            }
+        }
+
+        int totalLines = readyRows.size() + otherRows.size();
+        if (includeAllOption) {
+            try {
+                out.put(new JSONObject()
+                    .put("id", "")
+                    .put("card_id", "")
+                    .put("name", c.getString(R.string.all_lines_filter_label))
+                    .put("subtitle", c.getString(R.string.all_lines_filter_subtitle, totalLines))
+                    .put("enabled", true)
+                    .put("all_lines_option", true));
+            } catch (JSONException ignored) {
+            }
+        }
+        for (JSONObject l : readyRows) out.put(l);
+        for (JSONObject l : otherRows) out.put(l);
+        return out;
+    }
+
+    /** Finds a line index in a picker snapshot by line ID (preferring exact card_id match if given). */
+    public static int findLineIndexById(JSONArray arr, String lineId, String cardId) {
+        if (arr == null || lineId == null || lineId.isEmpty()) return 0;
+        int fallback = -1;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject l = arr.optJSONObject(i);
+            if (l == null || l.optBoolean("all_lines_option", false) || l.optBoolean("line_changed_placeholder", false)) {
+                continue;
+            }
+            if (lineId.equals(l.optString("id"))) {
+                if (cardId == null || cardId.isEmpty() || cardId.equals(l.optString("card_id"))) {
+                    return i;
+                }
+                if (fallback < 0) fallback = i;
+            }
+        }
+        return fallback;
+    }
+
     private static int findExactLineIndex(JSONArray arr, String id, String card, String localToken) {
         if (arr == null || id == null || id.isEmpty()) return -1;
         for (int i = 0; i < arr.length(); i++) {
@@ -340,11 +485,20 @@ public final class LineRouteSelectorHelper {
             }
         }
 
-        if (smsMode && !id.isEmpty() && !id.startsWith("local:") && !foundPriorInRemote && bridge.getPinnedLine() != null) {
-            JSONObject retained = bridge.getPinnedLine();
-            if (id.equals(retained.optString("id")) && card.equals(retained.optString("card_id"))) {
-                otherRows.add(retained);
-                otherLabels.add(UiLabels.line(c, retained) + " · " + c.getString(R.string.revalidate_line));
+        JSONObject snapObj = bridge.snapshotJson();
+        boolean completeSnapshot = snapObj != null && snapObj.optBoolean("complete", false)
+            && !snapObj.optBoolean("incomplete", false);
+        boolean memberRole = bridge.isMemberRole();
+        boolean pinnedDisappeared = false;
+        JSONObject retainedPinned = bridge.getPinnedLine();
+        if (!id.isEmpty() && !id.startsWith("local:") && !foundPriorInRemote && retainedPinned != null) {
+            if (shouldRetainPinnedRemoteLine(smsMode, online, memberRole, completeSnapshot, retainedPinned, id, card)) {
+                otherRows.add(retainedPinned);
+                otherLabels.add(UiLabels.line(c, retainedPinned) + " · " + c.getString(R.string.revalidate_line));
+            } else if (id.equals(retainedPinned.optString("id")) && card.equals(retainedPinned.optString("card_id"))) {
+                // Revoked or vanished from authoritative snapshot: clear pinned line instead of restoring it!
+                pinnedDisappeared = true;
+                bridge.clearPinnedLine();
             }
         }
 
@@ -427,18 +581,21 @@ public final class LineRouteSelectorHelper {
             labels.add(otherLabels.get(i));
         }
 
-        // If the user already has a draft bound to an explicit line/card/local_session_token and
-        // that identity disappeared (e.g., SIM A swapped to SIM B or reinserted after view recreation),
-        // NEVER silently adopt row 0. Insert a disabled placeholder at index 0 requiring explicit reselection.
-        boolean draftNeedsReselect = selected < 0 && !id.isEmpty() && activeDraft && next.length() > 0;
+        // If the user already has a draft bound to an explicit line/card/local_session_token OR a
+        // remote line vanished due to grant revocation, NEVER silently adopt row 0 or restore a revoked pinned line.
+        boolean draftNeedsReselect = shouldInvalidateDisappearedSelection(
+            id, selected >= 0, online, memberRole, activeDraft, pinnedDisappeared)
+            && (next.length() > 0 || pinnedDisappeared || memberRole);
         if (draftNeedsReselect) {
             selectionInvalidated = true;
+            String reselectMsg = c.getString((memberRole || pinnedDisappeared)
+                ? R.string.line_access_revoked_reselect : R.string.guide_line_changed_reselect);
             JSONArray shifted = new JSONArray();
             try {
                 shifted.put(new JSONObject()
                     .put("id", "__reselect__")
                     .put("card_id", "")
-                    .put("name", c.getString(R.string.guide_line_changed_reselect))
+                    .put("name", reselectMsg)
                     .put("enabled", false)
                     .put("line_changed_placeholder", true));
             } catch (JSONException ignored) {
@@ -447,7 +604,7 @@ public final class LineRouteSelectorHelper {
                 shifted.put(next.opt(i));
             }
             next = shifted;
-            labels.add(0, c.getString(R.string.guide_line_changed_reselect));
+            labels.add(0, reselectMsg);
             selected = 0;
         } else if (selected >= 0) {
             selectionInvalidated = false;
@@ -529,7 +686,10 @@ public final class LineRouteSelectorHelper {
         View actionBtn = bridge.primaryBar() == null ? null : bridge.primaryBar().findViewById(actionId);
 
         if (isSelectionInvalidated()) {
-            capabilityView.setText(R.string.guide_line_changed_reselect);
+            JSONObject cur = selectedLine();
+            String msg = cur != null && !cur.optString("name").isEmpty()
+                ? cur.optString("name") : c.getString(R.string.guide_line_changed_reselect);
+            capabilityView.setText(msg);
             capabilityView.setTextColor(ThemeTokens.warning(c));
             if (actionBtn != null) {
                 actionBtn.setEnabled(false);
@@ -538,14 +698,15 @@ public final class LineRouteSelectorHelper {
         }
 
         boolean isLocal = line != null && line.optBoolean("is_local");
+        boolean cellularBlocked = isLocal || (line != null && UiLabels.isCellularNotApplicable(line));
         View cellularBtn = routeChoice.findViewById(R.id.route_cellular);
         if (cellularBtn != null) {
-            cellularBtn.setEnabled(!isLocal);
+            cellularBtn.setEnabled(!cellularBlocked);
+        }
+        if (cellularBlocked && routeChoice.getCheckedButtonId() == R.id.route_cellular) {
+            routeChoice.check(R.id.route_vowifi);
         }
         if (isLocal) {
-            if (routeChoice.getCheckedButtonId() == R.id.route_cellular) {
-                routeChoice.check(R.id.route_vowifi);
-            }
             LocalVowifiController lv = bridge.localVowifi();
             LocalVowifiController.State lvState = lv == null ? null : lv.state();
             String selectedLineId = line.optString("id");
@@ -565,12 +726,34 @@ public final class LineRouteSelectorHelper {
 
         String mode = selectedMode();
         boolean connected = bridge.isOnline();
+        boolean capAllowed = line == null || (smsMode ? UiLabels.canSendSms(line) : UiLabels.canDialOutbound(line));
+        if (!capAllowed) {
+            capabilityView.setText(smsMode ? R.string.capability_send_sms_not_granted : R.string.capability_dial_not_granted);
+            capabilityView.setTextColor(ThemeTokens.error(c));
+            if (actionBtn != null) {
+                actionBtn.setEnabled(false);
+            }
+            return;
+        }
         boolean ready = line != null && UiLabels.routeState(line, mode, smsMode, connected) == R.string.route_ready;
-        capabilityView.setText(!connected ? R.string.connect_first
-            : ready ? (smsMode ? R.string.transport_sms_ready : R.string.transport_call_ready)
-            : R.string.transport_unavailable);
-        capabilityView.setTextColor(!connected ? ThemeTokens.warning(c)
-            : ready ? ThemeTokens.ok(c) : ThemeTokens.error(c));
+        if (!connected) {
+            capabilityView.setText(R.string.connect_first);
+            capabilityView.setTextColor(ThemeTokens.warning(c));
+        } else if (ready) {
+            if (smsMode && UiLabels.isSendOnlySmsLine(line)) {
+                capabilityView.setText(R.string.send_only_sms_capability_hint);
+                capabilityView.setTextColor(ThemeTokens.warning(c));
+            } else if (!smsMode && UiLabels.isRelayOnlyPolicy(line, bridge.isMemberRole())) {
+                capabilityView.setText(c.getString(R.string.transport_call_ready) + " · " + c.getString(R.string.relay_only_badge));
+                capabilityView.setTextColor(ThemeTokens.ok(c));
+            } else {
+                capabilityView.setText(smsMode ? R.string.transport_sms_ready : R.string.transport_call_ready);
+                capabilityView.setTextColor(ThemeTokens.ok(c));
+            }
+        } else {
+            capabilityView.setText(R.string.transport_unavailable);
+            capabilityView.setTextColor(ThemeTokens.error(c));
+        }
         if (actionBtn != null) {
             actionBtn.setEnabled(connected && ready && !(smsMode ? bridge.messageBusy() : bridge.hasActiveRemoteCall()));
         }

@@ -33,6 +33,10 @@ final class AgentDiagnostics {
         result.put("availability_intent",R.string.diagnostics_available,service==null?null:service.available());
         result.put("gateway_connected",R.string.diagnostics_gateway,service==null?null:service.online());
         result.put("reader_sharing_intent",R.string.diagnostics_sharing,service==null?null:service.sharing());
+        result.put("publish_local_lines_intent",R.string.diagnostics_publish_local_lines,service==null?null:service.publishLocalLines());
+        result.put("hosted_line_status",R.string.diagnostics_hosted_line_status,hostedLineDiagnosticValue(service));
+        result.put("hosted_outbox_pending",R.string.diagnostics_hosted_outbox_pending,hostedOutboxPendingCount(service));
+        result.put("agent_link_connected",R.string.diagnostics_agent_link,service==null?null:service.isAgentLinkOnline());
         result.put("reader_link_connected",R.string.diagnostics_reader_link,service==null?null:service.readerLinkOnline);
         result.put("reader_link_failure",R.string.diagnostics_reader_failure,service==null?null:service.readerLinkDiagnostic());
         result.put("reported_readers",R.string.diagnostics_readers,service==null?null:Json.array(service.readers(),"readers").length());
@@ -46,6 +50,16 @@ final class AgentDiagnostics {
         }catch(RuntimeException failure){result.put("notifications_enabled",R.string.diagnostics_notifications,null);result.put("event_channel_enabled",R.string.diagnostics_event_channel,null);}
         try{result.put("battery_optimization",R.string.diagnostics_battery,context.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(context.getPackageName())?"exempt":"enabled");}
         catch(RuntimeException failure){result.put("battery_optimization",R.string.diagnostics_battery,"unknown");}
+        if(service!=null){
+            PermissionReadiness.KeepAliveReadiness kr=service.keepAliveReadiness();
+            result.put("rom_vendor",R.string.diagnostics_rom_vendor,kr.vendor);
+            if(kr.isMiui()){
+                result.put("miui_autostart",R.string.diagnostics_miui_autostart,kr.autoStartState.name().toLowerCase(Locale.ROOT));
+                result.put("miui_battery_policy",R.string.diagnostics_miui_battery_policy,kr.miuiBatteryPolicyConfirmed?"confirmed_unrestricted":"pending");
+            }
+            ProcessExitMonitor.AbnormalKill kill=service.lastAbnormalKill();
+            result.put("last_abnormal_exit",R.string.diagnostics_last_abnormal_exit,kill==null?"none":kill.summaryText());
+        }
         RemoteCall call=service==null?null:service.call;
         String phase=service==null?"unknown":call==null?"none":call.phase;
         switch(phase){case "none":case "PREPARING":case "START_MAY_HAVE_RUN":case "ACTIVE":case "ENDING":case "TERMINAL":break;default:phase="unknown";}
@@ -96,6 +110,22 @@ final class AgentDiagnostics {
         result.put("retained_esim_notifications",R.string.diagnostics_retained_esim,retainedEsim);
         result.put("local_history_counts",R.string.diagnostics_local_history,
             String.format(Locale.ROOT,"%d / %d",localCalls,localSms));
+    }
+    private static String hostedLineDiagnosticValue(AgentService service){
+        if(service==null)return "unknown";
+        if(!service.publishLocalLines())return "none";
+        if(!service.isHostedTelephonyNegotiated())return "not_negotiated";
+        HostedTelephonyWire.HostedLineAckStatus ack=service.hostedLineAckStatus();
+        if(ack==null)return "pending";
+        if(ack.hasConflict)return "conflict ("+(ack.primaryProblemCode.isEmpty()?"card_identity_ambiguous":ack.primaryProblemCode)+")";
+        if(ack.hasRejection)return "rejected ("+(ack.primaryProblemCode.isEmpty()?"hosted_line_rejected":ack.primaryProblemCode)+")";
+        return ack.lines.isEmpty()?"withdrawn":"ready";
+    }
+    private static Object hostedOutboxPendingCount(AgentService service){
+        if(service==null)return null;
+        LocalVowifiController lv=service.localVowifi();
+        if(lv==null||lv.inboundSmsOutbox()==null)return 0;
+        return lv.inboundSmsOutbox().pendingCount();
     }
     static String version(Context context){
         try{PackageInfo info=context.getPackageManager().getPackageInfo(context.getPackageName(),0);return context.getString(R.string.version_label,info.versionName,info.getLongVersionCode());}

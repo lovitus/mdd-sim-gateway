@@ -598,7 +598,7 @@ func TestGuiWindowsParityV2RemoteFleetConversationsPaginationAndHistoryDelete(t 
 		t.Fatalf("LoadCoreConversationPage = (%+v, %v, cursor=%q)", page, err, sawPageCursor)
 	}
 
-	if _, err := ws.comms.DeleteCoreMessages(t.Context(), "line-1", "vowifi", "+447700900888", []string{"old-evt-0"}, false); err != nil {
+	if _, err := ws.comms.DeleteCoreMessages(t.Context(), "line-1", "vowifi", "", []string{"old-evt-0"}, false); err != nil {
 		t.Fatalf("DeleteCoreMessages failed: %v", err)
 	}
 	if _, err := ws.comms.DeleteCoreCallHistory(t.Context(), []string{"call-1"}, "", "", false); err != nil {

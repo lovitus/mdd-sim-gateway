@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { dialogs } from '../../dialogs.js'
 import { api } from '../api.js'
+import { isHostOnlyLine } from '../../goV1Adapter.js'
 import { lineForm, savedCatalogLine } from '../lineAdapter.js'
 import { rememberProvision, recalledProvision, forgetProvision, provisionTerminal } from '../provisionRecovery.js'
 import { useI18n } from '../i18n.jsx'
@@ -69,7 +70,8 @@ export default function ReaderSetupActions({form, device, save, saveConfiguratio
   if(!/^\d{2,3}$/.test(form.mnc || ''))missing.push(['mnc','MNC'])
   if(!/^\+?\d{3,32}$/.test(form.smsc || ''))missing.push(['smsc',t('SMS centre (SMSC)')])
   if(!/^[a-z]{2}$/.test(form.proxy_country || ''))missing.push(['country',t('Country exit')])
-  const busy=working || blocked || !loaded || !!recoveryError
+  const hostOnly = isHostOnlyLine(form) || isHostOnlyLine(baseline) || isHostOnlyLine(device)
+  const busy=working || blocked || !loaded || !!recoveryError || hostOnly
   const check=(context,allowCancelled=false)=>{
     const now=current.current
     if(!mounted.current || (context.cancelled && !allowCancelled) || now.physical!==context.physical || now.editorVersion!==context.editorVersion ||
@@ -276,6 +278,11 @@ export default function ReaderSetupActions({form, device, save, saveConfiguratio
   if(!exact)stage='Current reader identity is not confirmed'
   if(verificationBlocked)stage='Agent update required for SIM verification'
   if(receipt)stage='Initialization result requires confirmation'
+  if (hostOnly) {
+    return <section className="u-setup" aria-label={t('Current SIM setup')}>
+      <p role="status" className="u-note">{t('This line is managed exclusively by its hosting Agent (host_only). Remote SIM setup and hardware controls are disabled.')}</p>
+    </section>
+  }
   return <section className="u-setup" aria-label={t('Current SIM setup')}>
     <strong>{t(progress || stage)}</strong>
     <div>{form.name || t('SIM')} · ICCID {form.iccid || device?.sim?.iccid}</div>

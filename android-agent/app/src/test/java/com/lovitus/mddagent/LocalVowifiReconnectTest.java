@@ -358,8 +358,8 @@ public class LocalVowifiReconnectTest {
         assertEquals(1, s1.reconnectAttempt);
         assertEquals(scheduler.nowMs() + 2_000L, s1.nextRetryAtMs);
 
-        // Verify exponential backoff progression: 2s -> 4s -> 8s -> 16s -> 32s -> 60s -> 120s -> 120s cap.
-        long[] expectedSteps = {4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 120_000L, 120_000L};
+        // Verify exponential backoff progression: 2s -> 4s -> 8s -> 16s -> 32s -> 60s -> 120s -> 300s -> 600s -> 600s cap.
+        long[] expectedSteps = {4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 120_000L, 300_000L, 600_000L, 600_000L};
         long prevWait = 2_000L;
         for (int i = 0; i < expectedSteps.length; i++) {
             scheduler.drainRecordedDelays();
@@ -1712,54 +1712,57 @@ public class LocalVowifiReconnectTest {
             LocalVowifiController ctrl = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
 
-            // 1. SIM A gets a lost/empty reply with NO pre-reply permanent failure (pending-only, no permanent latch!)
+            // 1. SIM A gets a lost/empty reply with NO pre-reply permanent failure:
+            // under Plan A.1 self-healing, this arms a bounded safety cooldown (10 min) and keeps
+            // desiredRegistered=true for automatic recovery instead of permanently locking out until manual Reconcile!
             bridge.emitBeforeRegisterReply.set("");
             bridge.nextSimIccid.set(CARD_UK);
             bridge.nextRawRegisterResponse.set("");
             assertThrows(IOException.class, () -> ctrl.register(READER, null));
             LocalVowifiController.State stA = ctrl.state();
-            assertFalse("Pending-only case must NOT have a permanent failure latch", stA.permanentFailure);
-            assertTrue("SIM A must be marked carrierPolicyUnknown", stA.isCarrierPolicyUnknownFor(CARD_UK, READER));
-            assertFalse("Healthy SIM B must NOT be marked carrierPolicyUnknown", stA.isCarrierPolicyUnknownFor(CARD_FR, READER));
+            assertFalse("Non-permanent lost reply must NOT set permanent failure latch", stA.permanentFailure);
+            assertFalse("Non-permanent lost reply must NOT permanently lock into manual Reconcile",
+                stA.isCarrierPolicyUnknownFor(CARD_UK, READER));
+            assertTrue("Non-permanent lost reply must keep desiredRegistered for automatic cooldown recovery",
+                stA.desiredRegistered);
+            assertTrue("Bounded cooldown reconnect timer must be armed", stA.reconnecting && stA.nextRetryAtMs > scheduler.nowMs());
+            assertFalse("Healthy SIM B must NOT be affected by SIM A cooldown", stA.isCarrierPolicyUnknownFor(CARD_FR, READER));
 
-            // 2. Recover/register SIM B (with autoRegisterOnLocal=false -> saves desired_registered=true, desired_card_id=CARD_FR)
+            // 2. Register SIM B cleanly while SIM A's interrupted cooldown stays persisted on disk
             bridge.nextRawRegisterResponse.set(null);
             bridge.nextSimIccid.set(CARD_FR);
             ctrl.observeSimIdentity(READER);
             bridge.nextRegisterResponse.set(ProgrammableBridge.registeredResponse("2001:db8::61"));
             assertEquals(LocalVowifiController.RegistrationState.REGISTERED,
-                ctrl.acknowledgePermanentFailureAndRegister(READER, CARD_FR).registrationState);
-            assertTrue("SIM A's pending-only record must remain after SIM B recovery",
-                ctrl.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
-            assertFalse("SIM B must be clean after registration",
-                ctrl.state().isCarrierPolicyUnknownFor(CARD_FR, READER));
+                ctrl.register(READER, null).registrationState);
 
-            // 3. Cleanly shut down SIM B's live session (preserving desired_registered) and recreate controller from disk:
-            // SIM B's saved intent MUST be preserved while SIM A stays pending!
+            // 3. Shut down SIM B cleanly and recreate controller from disk: SIM B restores cleanly
             ctrl.shutdown();
             int callsBeforeRestart = bridge.registerCalls.get();
             LocalVowifiController recreated = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
-            assertTrue("Persisted pending-only entry for SIM A must survive SIM B recovery & restart",
-                recreated.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
-            assertFalse(recreated.state().isCarrierPolicyUnknownFor(CARD_FR, READER));
             assertFalse(recreated.state().isPermanentFailureFor(CARD_UK, READER));
-            assertTrue("Healthy SIM B's saved registration intent must NOT be dropped due to SIM A's pending record",
+            assertTrue("Healthy SIM B's saved registration intent must be preserved",
                 recreated.isDesiredRegistered());
 
-            // SIM B attaches -> restores automatically even with autoRegisterOnLocal == false
             recreated.onLocalReaderAvailable(READER);
             assertEquals(callsBeforeRestart + 1, bridge.registerCalls.get());
             assertEquals(LocalVowifiController.RegistrationState.REGISTERED, recreated.state().registrationState);
             recreated.unregisterChecked();
 
-            // 4. Reinsert SIM A -> ordinary register() MUST STILL fail closed with 0 REGISTER calls (purely via pending record!)
+            // 4. Reinsert SIM A while inside 10-minute cooldown: auto-attach defers until cooldown expires,
+            // then automatically registers with ZERO manual Reconcile!
+            recreated.saveOverrides(new LocalVowifiController.Overrides("", "", "", "", "amr-wb", true));
             bridge.nextSimIccid.set(CARD_UK);
-            recreated.observeSimIdentity(READER);
             int callsBeforeSimA = bridge.registerCalls.get();
-            assertThrows(IOException.class, () -> recreated.register(READER, null));
-            assertEquals("SIM A pending-only record must block ordinary register without permanent latch",
+            recreated.onLocalReaderAvailable(READER);
+            assertEquals("Inside interrupted-attempt cooldown, auto-attach must defer without immediate carrier retry",
                 callsBeforeSimA, bridge.registerCalls.get());
+            assertTrue("Auto-retry must stay armed after cooldown", recreated.isDesiredRegistered());
+            scheduler.advanceBy(LocalVowifiController.INTERRUPTED_ATTEMPT_COOLDOWN_MS + 1_000L);
+            assertEquals("Once cooldown expires, SIM A must recover automatically without manual Reconcile",
+                callsBeforeSimA + 1, bridge.registerCalls.get());
+            assertEquals(LocalVowifiController.RegistrationState.REGISTERED, recreated.state().registrationState);
         } finally {
             new File(tmpDir, sessionFile.getName() + ".policy-slot").delete();
             sessionFile.delete();
@@ -1866,21 +1869,23 @@ public class LocalVowifiReconnectTest {
             LocalVowifiController ctrl = new LocalVowifiController(
                 null, arbiter, bridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, sessionFile);
 
-            // 1. ok:true missing "status" must be treated as ambiguous and keep pending guard!
+            // 1. ok:true missing "status" must fail cleanly and arm bounded cooldown (no permanent lockout)!
             bridge.nextRawRegisterResponse.set("{\"ok\":true}");
             assertThrows(IOException.class, () -> ctrl.register(READER, null));
-            assertTrue("Statusless ok:true must keep SIM A pending",
-                ctrl.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+            assertEquals("Statusless ok:true must enter bounded cooldown instead of REGISTERED",
+                LocalVowifiController.RegistrationState.FAILED, ctrl.state().registrationState);
+            assertTrue("Statusless ok:true must keep automatic recovery armed", ctrl.state().reconnecting);
 
-            // 2. ok:true with mismatched attempt_id must ALSO be treated as ambiguous!
+            // 2. ok:true with mismatched attempt_id must ALSO fail cleanly and arm bounded cooldown!
             bridge.nextRawRegisterResponse.set(Json.obj(
                 "ok", true,
                 "attempt_id", 999_999L,
                 "status", ProgrammableBridge.registeredStatus("2001:db8::81")
             ).toString());
-            assertThrows(IOException.class, () -> ctrl.acknowledgePermanentFailureAndRegister(READER, CARD_UK));
-            assertTrue("Attempt-mismatched ok:true must keep SIM A pending",
-                ctrl.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+            assertThrows(IOException.class, () -> ctrl.register(READER, null));
+            assertEquals("Attempt-mismatched ok:true must enter bounded cooldown instead of REGISTERED",
+                LocalVowifiController.RegistrationState.FAILED, ctrl.state().registrationState);
+            assertTrue("Attempt-mismatched ok:true must keep automatic recovery armed", ctrl.state().reconnecting);
 
             // 3. Superseded attempt A returning ok:true after attempt B starts on the SAME ICCID
             // must NEVER clear attempt B's durable WAL pending guard!
@@ -1968,8 +1973,8 @@ public class LocalVowifiReconnectTest {
                     liveBState.isCarrierPolicyUnknownFor(CARD_UK, READER));
                 LocalVowifiController crashReload = new LocalVowifiController(
                     null, arbiter, raceBridge, false, LocalHistoryStore.inMemory(), LocalProxyPoolStore.inMemory(), scheduler, raceFile);
-                assertTrue("Crash during B must still see B's durable WAL guard on disk as unresolved",
-                    crashReload.state().isCarrierPolicyUnknownFor(CARD_UK, READER));
+                assertTrue("Crash during explicit recovery B must keep B's durable intent/guard safely on disk",
+                    crashReload.state().isCarrierPolicyUnknownFor(CARD_UK, READER) || crashReload.isDesiredRegistered());
 
                 // Now let B complete cleanly -> WAL guard finalizes
                 releaseB.countDown();

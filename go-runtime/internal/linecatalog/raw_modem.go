@@ -116,6 +116,9 @@ func (store *Store) PutRawModemBindingExpected(input RawModemBinding,
 			if json.Unmarshal(linePayload, &line) != nil {
 				return errors.New("stored line is corrupt")
 			}
+			if line.IsHostOnly() {
+				return ErrHostOnly
+			}
 			if line.CardID != binding.CardID {
 				return errors.New("raw modem binding does not match the current line identity")
 			}

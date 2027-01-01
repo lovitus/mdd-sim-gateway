@@ -3,6 +3,7 @@ package runtimereconcile
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPinnedRecoveryPauseRequiresNewManualRetryIdentity(t *testing.T) {
@@ -41,5 +42,27 @@ func TestPinnedRecoveryPauseRequiresNewManualRetryIdentity(t *testing.T) {
 	}
 	if r.exitPolicyPaused(line, observation) {
 		t.Fatal("new explicit retry was ignored")
+	}
+}
+
+func TestPinnedRecoveryAutoReprobesAfterCooldownInterval(t *testing.T) {
+	r, catalog, line, observation := exitObserverFixture(t, true)
+	baseNow := r.now()
+	curNow := baseNow
+	r.now = func() time.Time { return curNow }
+	for i := 0; i < 3; i++ {
+		observation.status.Sequence = uint64(i + 1)
+		observation.status.Runtime.FailureID = strings.Repeat(string(rune('a'+i)), 64)
+		if err := r.observeExitRecovery(t.Context(), catalog, line, observation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !r.exitPolicyPaused(line, observation) {
+		t.Fatal("pinned node should pause immediately after 3 failures")
+	}
+	// Advance past the 15-minute pinned retry interval: Core MUST re-probe automatically!
+	curNow = baseNow.Add(16 * time.Minute)
+	if r.exitPolicyPaused(line, observation) {
+		t.Fatal("pinned node stayed permanently paused after cooldown interval elapsed")
 	}
 }

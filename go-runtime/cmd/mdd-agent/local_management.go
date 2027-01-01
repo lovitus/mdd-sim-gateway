@@ -191,16 +191,18 @@ type localManagementOps struct {
 	reconcileGuard  func(context.Context) (localDataGuardStatus, error)
 	resolveLUID     func(string) string
 	coordinator     *localReaderCoordinator
+	hostedHub       *hostedRendezvousHub
 }
 
 type localManagementHandler struct {
-	settings       config
-	session        string
-	authorize      func() error
-	authorizeWith  func(localManagementCaller, bool) error
-	slots          chan struct{}
-	ops            localManagementOps
-	enableLocalOps bool
+	settings           config
+	session            string
+	authorize          func() error
+	authorizeWith      func(localManagementCaller, bool) error
+	slots              chan struct{}
+	hostedReceiveSlots chan struct{}
+	ops                localManagementOps
+	enableLocalOps     bool
 }
 
 func (handler *localManagementHandler) authorizeCaller(caller localManagementCaller, hasCaller bool) error {
@@ -220,18 +222,39 @@ func (handler *localManagementHandler) enrichReaders(readers []localReaderStatus
 	return readers
 }
 
+func (handler *localManagementHandler) acquireSlot(path string) (func(), bool) {
+	pool := handler.slots
+	if isHostedReceivePath(path) {
+		// Hosted long-poll receive uses its own dedicated slot pool so it never
+		// starves SIM/AKA/call-lease/status management RPCs on handler.slots.
+		if handler.hostedReceiveSlots != nil {
+			pool = handler.hostedReceiveSlots
+		} else {
+			return func() {}, true
+		}
+	}
+	if pool == nil {
+		return func() {}, true
+	}
+	select {
+	case pool <- struct{}{}:
+		return func() { <-pool }, true
+	default:
+		return nil, false
+	}
+}
+
 func (handler *localManagementHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	select {
-	case handler.slots <- struct{}{}:
-		defer func() { <-handler.slots }()
-	default:
+	releaseSlot, acquired := handler.acquireSlot(r.URL.Path)
+	if !acquired {
 		// Rejected before routing: no endpoint (and no hardware or network
 		// action) ran, so callers must never record an unknown outcome (H9).
 		managementPreDispatchError(w, http.StatusTooManyRequests, "management_busy")
 		return
 	}
+	defer releaseSlot()
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if r.URL.RawQuery != "" {
@@ -358,6 +381,9 @@ func (handler *localManagementHandler) serveLocalEndpoint(ctx context.Context, w
 	caller, hasCaller := localManagementCallerFromContext(r.Context())
 	if handler.authorizeCaller(caller, hasCaller) != nil {
 		managementPreDispatchError(w, http.StatusForbidden, "management_authorization_changed")
+		return
+	}
+	if handler.serveHostedRendezvousEndpoint(ctx, w, r, caller, hasCaller) {
 		return
 	}
 	if handler.serveExtendedLocalEndpoint(ctx, w, r, caller, hasCaller) {

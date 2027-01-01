@@ -147,6 +147,21 @@ jobs:
         working-directory: webui
         run: npm run test:communication-browser
 
+      - name: Real browser RichSelect, i18n, Fleet & Desktop walkthrough
+        working-directory: webui
+        env:
+          MDD_BROWSER_EVIDENCE: browser-evidence/fleet-ux
+        run: npm run test:fleet-ux-browser
+
+      - name: Retain Fleet & Desktop walkthrough browser evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fleet-ux-browser-${{ github.sha }}
+          path: webui/browser-evidence/fleet-ux
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Real browser donor budget and partial egress
         working-directory: webui
         run: npm run test:egress-browser

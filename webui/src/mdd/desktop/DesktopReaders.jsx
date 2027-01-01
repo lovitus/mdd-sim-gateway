@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react'
 import RichSelect from '../views/RichSelect.jsx'
+import InfoPopover from '../views/InfoPopover.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
 import { dialogs } from '../../dialogs.js'
 import { LocalReaderGuide } from './DesktopCardGuide.jsx'
@@ -157,8 +158,6 @@ function LocalReaderCard({
         <div>
           <div className="dt-row" style={{ gap: 8 }}>
             <strong style={{ fontSize: 15.5 }}>{reader.reader_name}</strong>
-            {reader.usb_port_path && <span className="dt-pill mono">{reader.usb_port_path}</span>}
-            {reader.usb_serial_verified && <span className="dt-pill ok">SN ✓</span>}
             <span className={`dt-pill ${reader.card_present ? 'ok' : ''}`}>
               {reader.card_present ? '已插卡' : '未插卡'}
             </span>
@@ -167,17 +166,29 @@ function LocalReaderCard({
                 本机 VoWiFi: {reader.vowifi_code === 'stale_runtime_switching' ? '旧卡会话释放中/受阻' : reader.vowifi_state}
               </span>
             )}
+            <InfoPopover
+              compact
+              ariaLabel={`查看 ${reader.reader_name} 技术详情`}
+              title={reader.reader_name}
+              items={[
+                { label: 'ICCID', value: cardID, mono: true },
+                { label: 'IMSI', value: reader.observed_imsi || '', mono: true },
+                { label: 'USB 端口', value: reader.usb_port_path || '', mono: true },
+                { label: '硬件序列号', value: reader.usb_serial_verified ? '已校验 (SN ✓)' : '' },
+                { label: '有效出口', value: isLocal ? (reader.effective_proxy_label || '直连') : '共享给 Core' },
+                { label: '有效 IMEI', value: isLocal ? (reader.effective_imei || presetDefaultIMEI) : '', mono: true },
+                { label: 'VoWiFi 详情', value: reader.vowifi_detail || '' },
+              ]}
+            />
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4 }}>
             {cardID ? (
               <>
-                ICCID <span className="mono">{cardID}</span>
-                {reader.observed_msisdn ? ` · 号码 ${reader.observed_msisdn}` : ''}
+                {reader.observed_msisdn ? <span className="mono">{reader.observed_msisdn}</span> : <span>SIM {formatMiddleEllipsis(cardID, 6, 4)}</span>}
                 {reader.observed_spn ? ` · ${reader.observed_spn}` : ''}
-                {reader.observed_imsi ? ` · IMSI ${formatMiddleEllipsis(reader.observed_imsi, 5, 4)}` : ''}
               </>
             ) : (
-              reader.card_present ? 'SIM 已就绪，切换至本机独占或点击读取即可显示完整 ICCID / 号码' : '当前槽位未检测到 SIM 卡'
+              reader.card_present ? 'SIM 已就绪，切换至本机独占或点击读取即可显示号码与 SIM 信息' : '当前槽位未检测到 SIM 卡'
             )}
           </div>
         </div>
@@ -287,8 +298,7 @@ function LocalReaderCard({
 
           <div className="dt-row-between">
             <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>
-              当前生效：{reader.effective_proxy_label || '直连'} · IMEI <span className="mono">{reader.effective_imei || presetDefaultIMEI}</span>
-              {reader.vowifi_detail ? ` · ${reader.vowifi_detail}` : ''}
+              当前生效出口：<b>{reader.effective_proxy_label || '直连'}</b>
             </div>
             <div className="dt-row" style={{ gap: 6 }}>
               <button type="button" className="btn btn-primary" disabled={busy || !cardID} onClick={() => saveInlineBinding(true)}>
@@ -348,6 +358,7 @@ export default function DesktopReaders({ state, bridge, notify, onNavigate, onOp
   const overrides = hw.vowifi_overrides || {}
 
   const [rescanning, setRescanning] = useState(false)
+  const [publishBusy, setPublishBusy] = useState(false)
   const [ovOpen, setOvOpen] = useState(false)
   const [ovCardID, setOvCardID] = useState('')
   const [ovEPDG, setOvEPDG] = useState('')
@@ -397,6 +408,18 @@ export default function DesktopReaders({ state, bridge, notify, onNavigate, onOp
       notify?.(err.message || '重新扫描失败', 'error')
     } finally {
       setRescanning(false)
+    }
+  }
+
+  async function togglePublishLocalLines(checked) {
+    setPublishBusy(true)
+    try {
+      await bridge.request('/hosted/publish-local-lines', { body: { enabled: Boolean(checked) } })
+      notify?.(checked ? '已开启“共享本机电话线路”：就绪的本机独占线路将作为 Hosted 线路同步到 Core（不改变读卡器独占模式）' : '已关闭“共享本机电话线路”')
+    } catch (err) {
+      notify?.(err.message || '切换本机电话线路共享失败', 'error')
+    } finally {
+      setPublishBusy(false)
     }
   }
 
@@ -474,6 +497,37 @@ export default function DesktopReaders({ state, bridge, notify, onNavigate, onOp
             <button type="button" className="btn btn-primary" disabled={rescanning} onClick={handleRescan}>
               {rescanning ? '扫描中…' : '重新扫描读卡器'}
             </button>
+          </div>
+        </div>
+
+        <div className="dt-local-config-box" style={{ marginTop: 12 }}>
+          <div className="dt-row-between">
+            <div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, cursor: 'pointer', color: 'var(--text)', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(hw.publish_local_lines)}
+                  disabled={publishBusy}
+                  onChange={e => togglePublishLocalLines(e.target.checked)}
+                />
+                共享本机电话线路到 Core (Share local telephone lines)
+              </label>
+              <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4 }}>
+                独立于单卡槽“共享给 Core”读卡器透传：仅将本机已就绪的独占 VoWiFi 线路以 host_only 方式发布到已配对 Core 供统一收发短信，不会改变读卡器独占模式，也不会将本机读卡器/代理/IMEI/eSIM 暴露给远端控制。
+              </div>
+            </div>
+            <div className="dt-row" style={{ gap: 6 }}>
+              {hw.publish_local_lines ? (
+                <span className={`dt-pill ${hw.can_publish_local_lines ? 'ok' : 'warn'}`}>
+                  {hw.can_publish_local_lines ? '已启用发布' : (hw.publish_blocked_reason || '等待服务配对/连接')}
+                </span>
+              ) : (
+                <span className="dt-pill">默认关闭</span>
+              )}
+              {hw.pending_inbound_outbox_count > 0 && (
+                <span className="dt-pill warn">待上送入站短信 {hw.pending_inbound_outbox_count}</span>
+              )}
+            </div>
           </div>
         </div>
 

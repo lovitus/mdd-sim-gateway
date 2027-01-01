@@ -46,31 +46,26 @@ public final class BootReceiver extends BroadcastReceiver {
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             return;
         }
+        enqueuePersistedRestore(context, goAsync());
+    }
+
+    static void enqueuePersistedRestore(Context context, PendingResult pending) {
+        if (context == null) {
+            if (pending != null) pending.finish();
+            return;
+        }
         Context appCtx = context.getApplicationContext();
         if (appCtx == null) appCtx = context;
-        if (!isUserUnlocked(appCtx)) return;
+        if (!isUserUnlocked(appCtx)) {
+            if (pending != null) pending.finish();
+            return;
+        }
 
-        final PendingResult pending = goAsync();
         final Context targetCtx = appCtx;
         try {
             BOOT_EXECUTOR.execute(() -> {
                 try {
-                    if (!isUserUnlocked(targetCtx)) return;
-                    JSONObject savedConfig = null;
-                    try {
-                        savedConfig = new ConfigStore(targetCtx).load();
-                    } catch (RuntimeException ignored) {
-                        // Unreadable or absent encrypted config must not block local-mode restore check.
-                    }
-                    boolean localDesired = readLocalDesiredRegistered(
-                        new File(targetCtx.getNoBackupFilesDir(), LOCAL_VOWIFI_SESSION_FILE));
-                    String serviceAction = resolveBootActionWithRetry(
-                        true,
-                        savedConfig,
-                        localDesired,
-                        () -> isUserUnlocked(targetCtx) && hasPermittedAttachedCcid(targetCtx),
-                        Thread::sleep
-                    );
+                    String serviceAction = resolvePersistedRestoreAction(targetCtx);
                     if (serviceAction != null) {
                         try {
                             targetCtx.startForegroundService(
@@ -86,6 +81,25 @@ public final class BootReceiver extends BroadcastReceiver {
         } catch (RuntimeException rejected) {
             if (pending != null) pending.finish();
         }
+    }
+
+    static String resolvePersistedRestoreAction(Context targetCtx) {
+        if (targetCtx == null || !isUserUnlocked(targetCtx)) return null;
+        JSONObject savedConfig = null;
+        try {
+            savedConfig = new ConfigStore(targetCtx).load();
+        } catch (RuntimeException ignored) {
+            // Unreadable or absent encrypted config must not block local-mode restore check.
+        }
+        boolean localDesired = readLocalDesiredRegistered(
+            new File(targetCtx.getNoBackupFilesDir(), LOCAL_VOWIFI_SESSION_FILE));
+        return resolveBootActionWithRetry(
+            true,
+            savedConfig,
+            localDesired,
+            () -> isUserUnlocked(targetCtx) && hasPermittedAttachedCcid(targetCtx),
+            Thread::sleep
+        );
     }
 
     static String resolveBootActionWithRetry(boolean userUnlocked,

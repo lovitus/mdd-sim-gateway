@@ -308,6 +308,54 @@ func TestProviderHeartbeatCannotRaceAnOutgoingCallStart(t *testing.T) {
 	}
 }
 
+func TestHostedCallHistoryIsolationAndLoserGuard(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Unix(1_800_000_000, 0).UTC()
+	lineID := "hosted-1234567890123456789"
+
+	if err := store.StartHosted(lineID, "call-hosted-1", "in", "+10005550199", "windows_local_vowifi", now); err != nil {
+		t.Fatalf("StartHosted() = %v", err)
+	}
+	if err := store.ActiveHosted(lineID, "call-hosted-1", "windows_local_vowifi", now.Add(2*time.Second)); err != nil {
+		t.Fatalf("ActiveHosted() = %v", err)
+	}
+
+	// Core VoWiFi snapshot heartbeat with ActiveCall == nil MUST NOT bulk-close
+	// agent_hosted records even though they share transport="vowifi".
+	snap := readySnapshot(now.Add(5 * time.Second))
+	snap.LineID = lineID
+	if err := store.ObserveVoWiFiSnapshot(snap, "1234567890123456789", snap.ObservedAt); err != nil {
+		t.Fatalf("ObserveVoWiFiSnapshot() = %v", err)
+	}
+	records, err := store.ListTransport(lineID, "vowifi", 10)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records=%+v err=%v", records, err)
+	}
+	if records[0].Status != "answered" || records[0].EndedAt != nil ||
+		records[0].ExecutionKind != "agent_hosted" || records[0].ProviderKind != "windows_local_vowifi" {
+		t.Fatalf("ObserveVoWiFiSnapshot clobbered hosted record: %+v", records[0])
+	}
+
+	// Losing incoming answer claimant attempting FinishHosted("failed") MUST NOT
+	// overwrite the winning answered call record.
+	if err := store.FinishHosted(lineID, "call-hosted-1", "failed", now.Add(6*time.Second)); err != nil {
+		t.Fatalf("FinishHosted(failed) = %v", err)
+	}
+	records, _ = store.ListTransport(lineID, "vowifi", 10)
+	if records[0].Status != "answered" || records[0].EndedAt != nil {
+		t.Fatalf("losing claimant overwrote answered hosted call with failed: %+v", records[0])
+	}
+
+	// Winner normal FinishHosted("ended") closes the call cleanly.
+	if err := store.FinishHosted(lineID, "call-hosted-1", "ended", now.Add(30*time.Second)); err != nil {
+		t.Fatalf("FinishHosted(ended) = %v", err)
+	}
+	records, _ = store.ListTransport(lineID, "vowifi", 10)
+	if records[0].Status != "ended" || records[0].EndedAt == nil {
+		t.Fatalf("FinishHosted(ended) did not close hosted call: %+v", records[0])
+	}
+}
+
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
 	store, err := Open(filepath.Join(t.TempDir(), "calls.db"), time.Second)

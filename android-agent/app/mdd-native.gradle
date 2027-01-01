@@ -53,17 +53,27 @@ def compileTargets = { List targets, File outDir ->
             throw new GradleException("NDK C compiler not found: ${ccPath}")
         }
         def soFile = new File(abiOut, 'libmddmobile.so')
-        project.exec {
-            workingDir mddNativeCoreDir
-            environment 'GOOS', 'android'
-            environment 'GOARCH', target.goarch
-            if (target.goarm) {
-                environment 'GOARM', target.goarm
-            }
-            environment 'CGO_ENABLED', '1'
-            environment 'CC', ccPath.absolutePath
-            environment 'CGO_LDFLAGS', '-Wl,-soname,libmddmobile.so'
-            commandLine goExe, 'build', '-trimpath', '-buildmode=c-shared', '-ldflags', '-s -w', '-o', soFile.absolutePath, '.'
+        def pb = new ProcessBuilder([
+            goExe, 'build', '-trimpath', '-buildmode=c-shared',
+            '-ldflags', '-s -w -checklinkname=0', '-o', soFile.absolutePath, '.'
+        ])
+        pb.directory(mddNativeCoreDir)
+        def env = pb.environment()
+        env.put('GOOS', 'android')
+        env.put('GOARCH', target.goarch)
+        if (target.goarm) {
+            env.put('GOARM', target.goarm)
+        } else {
+            env.remove('GOARM')
+        }
+        env.put('CGO_ENABLED', '1')
+        env.put('CC', ccPath.absolutePath)
+        env.put('CGO_LDFLAGS', '-Wl,-soname,libmddmobile.so')
+        pb.inheritIO()
+        def proc = pb.start()
+        def exitCode = proc.waitFor()
+        if (exitCode != 0) {
+            throw new GradleException("go build failed for ${target.abi} with exit code ${exitCode}")
         }
     }
 }
@@ -77,6 +87,10 @@ def registerNativeBuildTask = { String taskName, String desc, List targets, File
         inputs.dir(file("${projectDir}/../../providers/vowifi-go/mobilevowifi"))
         inputs.dir(file("${projectDir}/../../providers/vowifi-go/internal"))
         inputs.dir(file("${projectDir}/../../go-runtime/third_party/euicc-go"))
+        inputs.dir(file("${projectDir}/../../go-runtime/telephony"))
+        inputs.dir(file("${projectDir}/../../go-runtime/callsafety"))
+        inputs.dir(file("${projectDir}/../../go-runtime/clientcore"))
+        inputs.dir(file("${projectDir}/../../go-runtime/webrtcendpoint"))
         outputs.dir(outDir)
         doLast {
             compileTargets(targets, outDir)

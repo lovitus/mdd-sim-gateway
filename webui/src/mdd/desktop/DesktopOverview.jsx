@@ -1,6 +1,16 @@
 import React, { useState } from 'react'
+import InfoPopover from '../views/InfoPopover.jsx'
 import { formatMiddleEllipsis } from '../linePresentation.js'
-import { deriveLocalReaderGuide } from './cardLifecycle.js'
+import {
+  buildDesktopLineTechDetails,
+  describeDesktopLineIdentity,
+  desktopHostedBadge,
+  formatDesktopTransportLabel,
+  isDesktopHostOnlyLine,
+  isDesktopLineReady,
+  isReadableDesktopHostLabel,
+} from './desktopBridge.js'
+import { deriveLocalReaderGuide, humanizeCoreBlockedSummary } from './cardLifecycle.js'
 import { LocalModemGuide, LocalReaderGuide } from './DesktopCardGuide.jsx'
 
 export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge, notify }) {
@@ -14,8 +24,18 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
   const rt = state?.runtime || {}
   const attention = state?.attention || {}
   const [busy, setBusy] = useState(false)
+  const [showAllCoreLines, setShowAllCoreLines] = useState(false)
 
-  const readyLines = lines.filter(l => l.vowifi_ready || l.cellular_call)
+  const hostedLines = lines.filter(isDesktopHostOnlyLine)
+  const coreManagedLines = lines.filter(l => l.source === 'core' && !isDesktopHostOnlyLine(l))
+  const localLines = lines.filter(l => l.source === 'local')
+  const readyCoreManagedLines = coreManagedLines.filter(isDesktopLineReady)
+  const readyHostedLines = hostedLines.filter(isDesktopLineReady)
+  const readyLocalLines = localLines.filter(isDesktopLineReady)
+  const readyLines = lines.filter(isDesktopLineReady)
+  const visibleCoreManagedLines = showAllCoreLines || readyCoreManagedLines.length === 0
+    ? coreManagedLines
+    : readyCoreManagedLines
   const localReaders = readers.filter(r => String(r.sharing_mode || '').toLowerCase() === 'local')
 
   async function handleGuideAction(actionId, reader) {
@@ -80,7 +100,9 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
           <span>可用通话/短信线路</span>
           <strong>{readyLines.length} / {lines.length}</strong>
           <small style={{ color: 'var(--text-dim)', fontSize: 12 }}>
-            Core {lines.filter(l => l.source === 'core').length} · 本机 {lines.filter(l => l.source === 'local').length}
+            Core {readyCoreManagedLines.length}/{coreManagedLines.length}
+            {hostedLines.length > 0 ? ` · 远端直管 ${readyHostedLines.length}/${hostedLines.length}` : ''}
+            {` · 本机 ${readyLocalLines.length}/${localLines.length}`}
           </small>
         </div>
         <div className="u-metric">
@@ -100,11 +122,297 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
         <div className="u-metric">
           <span>未读与来电提醒</span>
           <strong>{(attention.unread_sms || 0) + (attention.unread_missed || 0)}</strong>
-          <small style={{ color: 'var(--text-dim)', fontSize: 12 }}>
-            未读短信 {attention.unread_sms || 0} · 未接来电 {attention.unread_missed || 0}
+          <small style={{ color: 'var(--text-dim)', fontSize: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => onNavigate?.('messages')}
+              style={{ all: 'unset', cursor: 'pointer', textDecoration: (attention.unread_sms || 0) > 0 ? 'underline' : 'none' }}
+            >
+              未读短信 {attention.unread_sms || 0}
+            </button>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => onNavigate?.('calls')}
+              style={{ all: 'unset', cursor: 'pointer', textDecoration: (attention.unread_missed || 0) > 0 ? 'underline' : 'none' }}
+            >
+              未接来电 {attention.unread_missed || 0}
+            </button>
           </small>
         </div>
       </div>
+
+      {coreManagedLines.length > 0 && (
+        <div className="dt-section dt-stack">
+          <div className="dt-section-head">
+            <div>
+              <h2>Core 托管线路 ({readyCoreManagedLines.length} 在线 / 共 {coreManagedLines.length})</h2>
+              <p className="dt-section-sub">由 Core 统一托管的远程 VoWiFi 与 4G 蜂窝线路，计入上方可用线路总数</p>
+            </div>
+            <div className="dt-row" style={{ gap: 6 }}>
+              {readyCoreManagedLines.length > 0 && readyCoreManagedLines.length < coreManagedLines.length && (
+                <div className="dt-segmented">
+                  <button
+                    type="button"
+                    className={!showAllCoreLines ? 'active' : ''}
+                    onClick={() => setShowAllCoreLines(false)}
+                  >
+                    仅看在线 ({readyCoreManagedLines.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={showAllCoreLines ? 'active' : ''}
+                    onClick={() => setShowAllCoreLines(true)}
+                  >
+                    全部 ({coreManagedLines.length})
+                  </button>
+                </div>
+              )}
+              <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('fleet')}>
+                线路运维
+              </button>
+            </div>
+          </div>
+          <div className="dt-table-wrap">
+            <table className="dt-table">
+              <thead>
+                <tr>
+                  <th>线路 / 号码</th>
+                  <th>节点 / 出口</th>
+                  <th>状态</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleCoreManagedLines.map(l => {
+                  const idInfo = describeDesktopLineIdentity(l)
+                  const presence = String(l.presence_state || '').trim().toLowerCase()
+                  const isOffline = presence === 'offline'
+                  const isDisabled = l.enabled === false
+                  const canCall = !isOffline && !isDisabled && Boolean(l.vowifi_ready || l.cellular_call)
+                  const canSMS = !isOffline && !isDisabled && Boolean(l.vowifi_sms || l.cellular_sms)
+                  const hostText = isReadableDesktopHostLabel(l.agent_label, l.agent_id) || 'Core'
+                  const carrierTag = l.carrier && (!idInfo.name || l.carrier.trim().toLowerCase() !== idInfo.name.trim().toLowerCase())
+                    ? l.carrier.trim()
+                    : ''
+                  const netMeta = [
+                    carrierTag,
+                    l.serving_network ? `驻网 ${l.serving_network}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                  const fallbackSub = [
+                    netMeta || l.carrier,
+                    l.egress_country ? `${l.egress_country.toUpperCase()} 出口` : '',
+                    l.device_label,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                  const coreHeading = idInfo.name || idInfo.phone || idInfo.carrier || formatDesktopTransportLabel(null, l)
+                  const showCoreSubPhone = idInfo.hasPhone && coreHeading !== idInfo.phone
+                  return (
+                    <tr key={`core:${l.line_id}`}>
+                      <td>
+                        <div className="dt-row" style={{ gap: 6 }}>
+                          <b>{coreHeading}</b>
+                          <InfoPopover
+                            compact
+                            ariaLabel={`查看 ${coreHeading} 技术详情`}
+                            title={coreHeading}
+                            items={buildDesktopLineTechDetails(l)}
+                          />
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+                          {idInfo.hasPhone ? (
+                            <>
+                              {showCoreSubPhone && <span className="mono">{idInfo.phone}</span>}
+                              {netMeta && <span>{showCoreSubPhone ? ` · ${netMeta}` : netMeta}</span>}
+                            </>
+                          ) : (
+                            <span>{fallbackSub || '号码未写入 SIM'}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 5 }}>
+                          <span className="dt-pill">{hostText}</span>
+                          {l.egress_country && <span className="dt-pill">{l.egress_country.toUpperCase()}</span>}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 5 }}>
+                          {isOffline ? (
+                            <span className="dt-pill">已拔出 · 离线</span>
+                          ) : l.enabled === false ? (
+                            <span className="dt-pill">已停用</span>
+                          ) : (
+                            <>
+                              {l.vowifi_ready && <span className="dt-pill ok">VoWiFi 就绪</span>}
+                              {l.cellular_call && <span className="dt-pill ok">4G 通话</span>}
+                              {!l.vowifi_ready && !l.cellular_call && (l.vowifi_sms || l.cellular_sms) && (
+                                <span className="dt-pill ok">{l.cellular_sms ? '4G 短信就绪' : 'VoWiFi 短信就绪'}</span>
+                              )}
+                              {!canCall && !canSMS && (
+                                <span className="dt-pill warn">
+                                  {l.blocked_summary ? humanizeCoreBlockedSummary(l.blocked_summary) : '未就绪'}
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                          {canCall && (
+                            <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('calls')}>
+                              拨号
+                            </button>
+                          )}
+                          {canSMS && (
+                            <button type="button" className="btn btn-primary" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('messages')}>
+                              收发短信
+                            </button>
+                          )}
+                          {!canCall && !canSMS && (
+                            <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('fleet')}>
+                              排障
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {hostedLines.length > 0 && (
+        <div className="dt-section dt-stack">
+          <div className="dt-section-head">
+            <div>
+              <div className="dt-row" style={{ gap: 6 }}>
+                <h2>远程托管线路 ({readyHostedLines.length} 在线 / 共 {hostedLines.length})</h2>
+                <InfoPopover
+                  compact
+                  ariaLabel="查看远程托管线路说明"
+                  title="远程宿主机托管 (host_only)"
+                  items={[
+                    { label: '管理边界', value: '硬件、代理出口与 eSIM 仅限所属宿主机修改 (host_only)' },
+                    { label: '支持能力', value: '支持在控制台查看状态、收发短信与就绪语音呼叫' },
+                  ]}
+                />
+              </div>
+              <p className="dt-section-sub">由远端设备在宿主机本地执行的电话与短信线路</p>
+            </div>
+            <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('messages')}>
+              查看短信
+            </button>
+          </div>
+          <div className="dt-table-wrap">
+            <table className="dt-table">
+              <thead>
+                <tr>
+                  <th>线路 / 号码</th>
+                  <th>宿主机 / 通道</th>
+                  <th>能力状态</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hostedLines.map(l => {
+                  const presence = String(l.presence_state || '').trim().toLowerCase()
+                  const isConflict = presence === 'conflict'
+                  const isOffline = presence === 'offline'
+                  const isDisabled = l.enabled === false
+                  const smsReady = !isDisabled && !isConflict && !isOffline && Boolean(l.sms_ready || l.vowifi_sms)
+                  const voiceReady = !isDisabled && !isConflict && !isOffline && Boolean(l.vowifi_ready)
+                  const idInfo = describeDesktopLineIdentity(l)
+                  const chanLabel = formatDesktopTransportLabel(null, l)
+                  const hostedCarrierTag = l.carrier && (!idInfo.name || l.carrier.trim().toLowerCase() !== idInfo.name.trim().toLowerCase())
+                    ? l.carrier.trim()
+                    : ''
+                  const hostedNetMeta = [
+                    hostedCarrierTag,
+                    l.serving_network ? `驻网 ${l.serving_network}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                  const hostedHeading = idInfo.name || idInfo.phone || idInfo.carrier || chanLabel
+                  const showHostedSubPhone = idInfo.hasPhone && hostedHeading !== idInfo.phone
+                  const readableHost = isReadableDesktopHostLabel(l.host_label, l.host_agent_id) || '远端宿主机'
+                  const hostedTechItems = [
+                    { label: '托管标识', value: desktopHostedBadge(l) },
+                    ...buildDesktopLineTechDetails(l),
+                  ]
+                  return (
+                    <tr key={`hosted:${l.line_id}`}>
+                      <td>
+                        <div className="dt-row" style={{ gap: 6 }}>
+                          <b>{hostedHeading}</b>
+                          <InfoPopover
+                            compact
+                            ariaLabel={`查看 ${hostedHeading} 技术详情`}
+                            title={hostedHeading}
+                            items={hostedTechItems}
+                          />
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+                          {idInfo.hasPhone ? (
+                            <>
+                              {showHostedSubPhone && <span className="mono">{idInfo.phone}</span>}
+                              {hostedNetMeta && <span>{showHostedSubPhone ? ` · ${hostedNetMeta}` : hostedNetMeta}</span>}
+                            </>
+                          ) : (
+                            <span>{hostedNetMeta || l.carrier || idInfo.carrier || '号码未写入 SIM'}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 5 }}>
+                          <span className="dt-pill ok">{readableHost}</span>
+                          <span className="dt-pill">{chanLabel}</span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`dt-pill ${voiceReady || smsReady ? 'ok' : isConflict ? 'err' : isDisabled ? '' : 'warn'}`}>
+                          {isDisabled
+                            ? '已停用'
+                            : isConflict
+                              ? '重复卡冲突'
+                              : isOffline
+                                ? '宿主机离线'
+                                : voiceReady && smsReady
+                                  ? '语音 + 短信就绪'
+                                  : voiceReady
+                                    ? '语音就绪'
+                                    : smsReady
+                                      ? '短信就绪'
+                                      : (l.blocking_reason || '未就绪')}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <div className="dt-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                          {voiceReady && (
+                            <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('calls')}>
+                              拨号
+                            </button>
+                          )}
+                          <button type="button" className="btn btn-primary" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => onNavigate('messages')}>
+                            收发短信
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {(readers.length > 0 || modems.length > 0) && (
         <div className="dt-section dt-stack">
@@ -156,7 +464,9 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
               <p className="dt-section-sub">管理多台远端 Agent 的 VoWiFi/4G 线路、通话、短信与远程 eSIM</p>
             </div>
             <span className={`dt-pill ${core.authenticated ? 'ok' : 'warn'}`}>
-              {core.authenticated ? `已登录 · ${core.username}` : '未登录 (仅本机模式)'}
+              {core.authenticated
+                ? `已登录 · ${core.username}${core.role === 'member' ? ' (成员)' : ''}`
+                : '未登录 (仅本机模式)'}
             </span>
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-soft)' }}>
@@ -237,8 +547,8 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
                 <tr>
                   <th>读卡器</th>
                   <th>归属模式</th>
-                  <th>SIM ICCID / 号码</th>
-                  <th>本地 VoWiFi 出口与 IMEI</th>
+                  <th>SIM 号码 / 状态</th>
+                  <th>出口策略</th>
                   <th>状态</th>
                 </tr>
               </thead>
@@ -249,18 +559,33 @@ export default function DesktopOverview({ state, onNavigate, onOpenLogin, bridge
                   const pillTone = guide.overallTone === 'ok' ? 'ok' : guide.overallTone === 'err' ? 'err' : guide.overallTone === 'warn' || guide.overallTone === 'busy' ? 'warn' : ''
                   return (
                     <tr key={r.reader_name}>
-                      <td><b>{r.reader_name}</b></td>
+                      <td>
+                        <div className="dt-row" style={{ gap: 6 }}>
+                          <b>{r.reader_name}</b>
+                          <InfoPopover
+                            compact
+                            ariaLabel={`查看 ${r.reader_name} 硬件详情`}
+                            title={r.reader_name}
+                            items={[
+                              { label: 'ICCID', value: r.effective_card_id || '', mono: true },
+                              { label: '本方号码', value: r.observed_msisdn || '' },
+                              { label: '有效出口', value: isLocal ? (r.effective_proxy_label || '直连') : '由 Core 托管' },
+                              { label: '有效 IMEI', value: isLocal ? (r.effective_imei || '') : '', mono: true },
+                              { label: 'USB 端口', value: r.usb_port_path || '', mono: true },
+                            ]}
+                          />
+                        </div>
+                      </td>
                       <td>
                         <span className={`dt-pill ${isLocal ? 'ok' : ''}`}>
                           {isLocal ? '本机独占 (Local)' : '共享给 Core (Shared)'}
                         </span>
                       </td>
                       <td className="mono" style={{ fontSize: 12 }}>
-                        {r.effective_card_id ? formatMiddleEllipsis(r.effective_card_id, 7, 5) : (r.card_present ? '卡已插入 (待读取)' : '无卡')}
-                        {r.observed_msisdn ? ` · ${r.observed_msisdn}` : ''}
+                        {r.observed_msisdn || (r.effective_card_id ? `SIM (${formatMiddleEllipsis(r.effective_card_id, 4, 4)})` : (r.card_present ? '卡已插入 (待读取)' : '无卡'))}
                       </td>
                       <td style={{ fontSize: 12 }}>
-                        {isLocal ? `${r.effective_proxy_label || '直连'} · IMEI ${formatMiddleEllipsis(r.effective_imei || '', 6, 4)}` : '由 Core 托管'}
+                        {isLocal ? (r.effective_proxy_label || '直连') : '由 Core 托管'}
                       </td>
                       <td>
                         <div className="dt-row" style={{ gap: 6 }}>

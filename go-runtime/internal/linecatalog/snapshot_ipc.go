@@ -41,7 +41,7 @@ func (handler *SnapshotHandler) ServeHTTP(response http.ResponseWriter, request 
 		writeCatalogJSON(response, http.StatusUnauthorized, map[string]string{"code": "authentication_required"})
 		return
 	}
-	snapshot, err := handler.store.Snapshot()
+	snapshot, err := handler.store.ManagedSnapshot()
 	if err != nil {
 		writeCatalogJSON(response, http.StatusInternalServerError, map[string]string{"code": "catalog_read_failed"})
 		return

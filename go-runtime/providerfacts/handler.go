@@ -109,11 +109,18 @@ func (handler *Handler) accept(snapshot vowifiipc.Snapshot, cardID string, recei
 	desired := snapshotFacts(snapshot)
 	current := currentFacts(handler.replay.Projections(receivedAt), snapshot.LineID)
 	changed := make([]events.Event, 0, len(desired))
+	var volatileRuntimeDetail string
+	var hasVolatileRuntimeDetail bool
 	for _, fact := range desired {
 		prior, found := current[fact.layer]
 		if !seedHistory && found && prior.Source == string(events.RoleVoWiFi) && prior.ProducerID == snapshot.ProviderID &&
 			prior.Generation == snapshot.ProcessGeneration && prior.Condition == fact.condition &&
-			prior.Available == fact.available && prior.Code == fact.code && prior.Detail == fact.detail {
+			prior.Available == fact.available && prior.Code == fact.code &&
+			comparableFactDetail(fact.layer, prior.Detail) == comparableFactDetail(fact.layer, fact.detail) {
+			if fact.layer == state.LayerVoWiFiRuntime && prior.Detail != fact.detail {
+				volatileRuntimeDetail = fact.detail
+				hasVolatileRuntimeDetail = true
+			}
 			continue
 		}
 		changed = append(changed, events.Event{
@@ -136,6 +143,11 @@ func (handler *Handler) accept(snapshot vowifiipc.Snapshot, cardID string, recei
 	}
 	for _, record := range records {
 		if _, err := handler.replay.Apply(record); err != nil {
+			return err
+		}
+	}
+	if hasVolatileRuntimeDetail {
+		if err := handler.replay.RefreshLayerDetail(stored, state.LayerVoWiFiRuntime, volatileRuntimeDetail); err != nil {
 			return err
 		}
 	}
@@ -181,6 +193,23 @@ func snapshotFacts(snapshot vowifiipc.Snapshot) []desiredFact {
 		})
 	}
 	return result
+}
+
+func comparableFactDetail(layer state.Layer, detail string) string {
+	if layer != state.LayerVoWiFiRuntime || detail == "" {
+		return detail
+	}
+	tokens := strings.Split(detail, ";")
+	kept := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if strings.HasPrefix(token, "last_inbound_at=") ||
+			strings.HasPrefix(token, "last_dpd_success_at=") ||
+			strings.HasPrefix(token, "ims_expires_at=") {
+			continue
+		}
+		kept = append(kept, token)
+	}
+	return strings.Join(kept, ";")
 }
 
 func runtimeNetworkDetail(status vowifiipc.RuntimeStatus) string {

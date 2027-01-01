@@ -27,12 +27,19 @@ const (
 )
 
 // coreNotifyScope binds session-scoped Core event forwarding consent, dedup
-// state, and in-flight work to the exact Core base URL, operator identity, and
-// authentication generation so logout/re-login never leaks consent across accounts.
+// state, attention ownership, and in-flight work to the exact Core base URL,
+// account/principal identity, and authentication generation so logout/re-login
+// never leaks consent or attention across accounts.
 type coreNotifyScope struct {
-	BaseURL        string
-	Operator       string
-	AuthSessionGen uint64
+	BaseURL          string
+	Operator         string
+	AccountID        string
+	PrincipalID      string
+	Role             string
+	OwnerKey         string
+	PreviousOwnerKey string
+	AuthSessionGen   uint64
+	ExplicitLogout   bool
 }
 
 func (s coreNotifyScope) Valid() bool {
@@ -40,7 +47,11 @@ func (s coreNotifyScope) Valid() bool {
 }
 
 func (s coreNotifyScope) Key() string {
-	return strings.ToLower(strings.TrimSpace(s.BaseURL)) + "|" + strings.TrimSpace(s.Operator) + "|" + strconv.FormatUint(s.AuthSessionGen, 10)
+	identity := strings.TrimSpace(s.OwnerKey)
+	if identity == "" {
+		identity = strings.ToLower(strings.TrimSpace(s.BaseURL)) + "|" + strings.TrimSpace(s.Operator)
+	}
+	return identity + "|" + strconv.FormatUint(s.AuthSessionGen, 10)
 }
 
 // desktopNotifyConfig persists Telegram and SMTP forwarding configuration in
@@ -111,6 +122,7 @@ type desktopNotifyEngine struct {
 	lastPersistErr      error
 	droppedQueueCount   uint64
 	cfg                 desktopNotifyConfig
+	appliedCoreAuthGen  uint64
 	currentCoreScope    coreNotifyScope
 	remoteConsentScope  coreNotifyScope
 	forwardRemoteEvents bool // session-only opt-in scoped to remoteConsentScope
@@ -352,6 +364,12 @@ func (e *desktopNotifyEngine) ensureLoadedLocked() error {
 }
 
 func (e *desktopNotifyEngine) syncCoreScopeLocked(scope coreNotifyScope) {
+	if scope.AuthSessionGen > 0 {
+		if scope.AuthSessionGen < e.appliedCoreAuthGen {
+			return
+		}
+		e.appliedCoreAuthGen = scope.AuthSessionGen
+	}
 	if scope == e.currentCoreScope {
 		return
 	}

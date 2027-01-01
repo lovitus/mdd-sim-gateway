@@ -629,6 +629,7 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
   border: 1px solid transparent;
   transition: background .1s;
 }
@@ -954,4 +955,143 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
 .u-mode-seg button.is-active {
   background: var(--primary);
   color: #fff;
+}
+
+.u-rs-popover.is-portal {
+  position: fixed;
+  z-index: 82;
+  right: auto;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+}
+.u-rs-popover.is-portal .u-rs-listbox {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+
+/* ============ InfoPopover (Portal Floating Technical Details) ============ */
+.u-info-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--hover);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  vertical-align: middle;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.u-info-trigger.is-compact {
+  width: 18px;
+  height: 18px;
+  font-size: 10.5px;
+}
+.u-info-trigger:hover,
+.u-info-trigger.is-open,
+.u-info-trigger:focus-visible {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--active);
+  outline: none;
+}
+.u-info-trigger.is-pinned {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+.u-info-popover-panel {
+  position: fixed;
+  z-index: 85;
+  width: min(340px, calc(100vw - 16px));
+  max-height: min(360px, calc(100vh - 16px));
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 14px 36px var(--shadow);
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0;
+  pointer-events: auto;
+}
+.u-info-popover-panel.is-ready {
+  opacity: 1;
+}
+.u-info-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.u-info-popover-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 6px;
+}
+.u-info-popover-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.u-info-popover-rows {
+  margin: 0;
+  display: grid;
+  gap: 5px;
+}
+.u-info-popover-row {
+  display: grid;
+  grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+.u-info-popover-row dt {
+  color: var(--text-dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.u-info-popover-row dd {
+  margin: 0;
+  color: var(--text-soft);
+  word-break: break-all;
+  text-align: right;
+}
+
+/* ============ Cross-Country Dial Banner ============ */
+.u-cross-country-banner {
+  border: 1px solid #f59e0b88;
+  background: #f59e0b1a;
+  color: #b45309;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-weight: 600;
+}
+:root[data-theme="dark"] .u-cross-country-banner {
+  color: #fbbf24;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .u-cross-country-banner {
+    color: #fbbf24;
+  }
 }

@@ -159,9 +159,37 @@ public class LoginFlowTest {
     }
     private static void form(ActivityScenario<MainActivity> scene,String server,String user,String password){scene.onActivity(a->{((EditText)a.findGatewayHubView(R.id.gateway_server)).setText(server);((EditText)a.findGatewayHubView(R.id.gateway_username)).setText(user);((EditText)a.findGatewayHubView(R.id.gateway_password)).setText(password);});}
     private static android.app.UiAutomation automation(){android.app.UiAutomation automation=InstrumentationRegistry.getInstrumentation().getUiAutomation();android.accessibilityservice.AccessibilityServiceInfo info=automation.getServiceInfo();info.flags|=android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;automation.setServiceInfo(info);return automation;}
-    private static AccessibilityNodeInfo root(){AccessibilityNodeInfo root=automation().getRootInActiveWindow();assertNotNull(root);assertEquals(ApplicationProvider.getApplicationContext().getPackageName(),String.valueOf(root.getPackageName()));return root;}
+    private static AccessibilityNodeInfo root(){
+        String expectedPkg=ApplicationProvider.getApplicationContext().getPackageName();
+        long until=android.os.SystemClock.elapsedRealtime()+5000L;
+        while(android.os.SystemClock.elapsedRealtime()<until){
+            AccessibilityNodeInfo root=automation().getRootInActiveWindow();
+            if(root!=null&&expectedPkg.equals(String.valueOf(root.getPackageName())))return root;
+            if(root!=null)root.recycle();
+            android.os.SystemClock.sleep(50L);
+        }
+        AccessibilityNodeInfo root=automation().getRootInActiveWindow();
+        assertNotNull("Active accessibility window root remained null",root);
+        assertEquals(expectedPkg,String.valueOf(root.getPackageName()));
+        return root;
+    }
     private static void click(int id){click(ApplicationProvider.getApplicationContext().getResources().getResourceName(id));}
-    private static void click(String id){try{automation().waitForIdle(200,5000);java.util.List<AccessibilityNodeInfo> nodes=root().findAccessibilityNodeInfosByViewId(id);assertEquals("Expected one visible native control: "+id,1,nodes.size());assertTrue(nodes.get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK));InstrumentationRegistry.getInstrumentation().waitForIdleSync();automation().waitForIdle(200,5000);}catch(java.util.concurrent.TimeoutException failure){throw new AssertionError("Native window transition did not settle",failure);}}
+    private static void click(String id){try{
+        automation().waitForIdle(200,5000);
+        long until=android.os.SystemClock.elapsedRealtime()+5000L;
+        java.util.List<AccessibilityNodeInfo> nodes=java.util.Collections.emptyList();
+        while(android.os.SystemClock.elapsedRealtime()<until){
+            AccessibilityNodeInfo r=root();
+            nodes=r.findAccessibilityNodeInfosByViewId(id);
+            if(nodes.size()==1)break;
+            r.recycle();
+            android.os.SystemClock.sleep(50L);
+        }
+        assertEquals("Expected one visible native control: "+id,1,nodes.size());
+        assertTrue(nodes.get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK));
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        automation().waitForIdle(200,5000);
+    }catch(java.util.concurrent.TimeoutException failure){throw new AssertionError("Native window transition did not settle",failure);}}
     private static void dialogAfter(Runnable action)throws Exception{android.app.UiAutomation automation=automation();AccessibilityEvent event=automation.executeAndWaitForEvent(action,e->e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED&&String.valueOf(e.getClassName()).contains("AlertDialog")&&ApplicationProvider.getApplicationContext().getPackageName().contentEquals(e.getPackageName()==null?"":e.getPackageName()),15000);event.recycle();automation.waitForIdle(200,5000);assertFalse(root().findAccessibilityNodeInfosByViewId("android:id/button1").isEmpty());}
     private static void drain()throws Exception{ConfigStore.intent(()->{}).get(10,TimeUnit.SECONDS);InstrumentationRegistry.getInstrumentation().waitForIdleSync();}
     private static void drainActivity(ActivityScenario<MainActivity> scene)throws Exception{AtomicReference<ExecutorService> executor=new AtomicReference<>();scene.onActivity(a->{try{java.lang.reflect.Field field=MainActivity.class.getDeclaredField("io");field.setAccessible(true);executor.set((ExecutorService)field.get(a));}catch(Exception e){throw new AssertionError(e);}});executor.get().submit(()->{}).get(10,TimeUnit.SECONDS);}

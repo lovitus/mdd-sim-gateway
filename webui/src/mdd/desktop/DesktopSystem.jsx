@@ -15,6 +15,7 @@ const IDLE_OPTIONS = [
 export default function DesktopSystem({ state, bridge, notify, onOpenLogin }) {
   const core = state?.core || {}
   const gate = state?.gate || {}
+  const hw = state?.local_hardware || {}
   const rt = state?.runtime || {}
   const notifyState = state?.notify || {}
   const poolProfiles = state?.proxy_pool?.config?.profiles || []
@@ -232,6 +233,36 @@ export default function DesktopSystem({ state, bridge, notify, onOpenLogin }) {
                 浏览器打开网关
               </button>
             )}
+          </div>
+          <div className="dt-local-config-box">
+            <div className="dt-row-between">
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, cursor: 'pointer', color: 'var(--text)', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(hw.publish_local_lines)}
+                  disabled={busy}
+                  onChange={async e => {
+                    const enabled = Boolean(e.target.checked)
+                    setBusy(true)
+                    try {
+                      await bridge.request('/hosted/publish-local-lines', { body: { enabled } })
+                      notify?.(enabled ? '已开启“共享本机电话线路”' : '已关闭“共享本机电话线路”')
+                    } catch (err) {
+                      notify?.(err.message || '切换共享本机电话线路失败', 'error')
+                    } finally {
+                      setBusy(false)
+                    }
+                  }}
+                />
+                共享本机电话线路 (Share local telephone lines)
+              </label>
+              <span className={`dt-pill ${hw.publish_local_lines ? (hw.can_publish_local_lines ? 'ok' : 'warn') : ''}`}>
+                {hw.publish_local_lines ? (hw.can_publish_local_lines ? '已启用' : (hw.publish_blocked_reason || '待连接')) : '已关闭'}
+              </span>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4 }}>
+              保持本机读卡器独占模式不变，仅将就绪线路作为只读托管线路 (host_only) 同步到已配对 Core 收发短信。
+            </div>
           </div>
         </div>
 

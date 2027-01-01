@@ -8,10 +8,12 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.view.Gravity;
@@ -41,7 +43,9 @@ import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.CardLifecycleGuide;
 import com.lovitus.mddagent.ui.common.CardLifecycleGuideView;
+import com.lovitus.mddagent.ui.common.CountryDialHelper;
 import com.lovitus.mddagent.ui.common.DtmfKeypadDialog;
+import com.lovitus.mddagent.ui.common.InfoPopoverHelper;
 import com.lovitus.mddagent.ui.common.LineRouteSelectorHelper;
 import com.lovitus.mddagent.ui.common.StatusBadgeView;
 import com.lovitus.mddagent.ui.common.ThemeTokens;
@@ -83,6 +87,8 @@ public final class CallsFragment extends Fragment {
     private MaterialButton localRegButton;
     private MaterialButton localStopButton;
     private MaterialButton localGuideChip;
+    private LinearLayout crossCountryBanner;
+    private TextView crossCountryText;
 
     private String builtModeKey = "";
     private boolean recentCallsLoaded;
@@ -140,6 +146,7 @@ public final class CallsFragment extends Fragment {
         timerHandler.removeCallbacks(timerTick);
         super.onDestroyView();
         binding = null;
+        JSONObject priorSelectedLine = lineSelector != null ? lineSelector.selectedLine() : null;
         lineSelector = null;
         numberInput = null;
         callAudioDetails = null;
@@ -155,6 +162,8 @@ public final class CallsFragment extends Fragment {
         localRegButton = null;
         localStopButton = null;
         localGuideChip = null;
+        crossCountryBanner = null;
+        crossCountryText = null;
     }
 
     public void captureDraft() {
@@ -197,6 +206,7 @@ public final class CallsFragment extends Fragment {
             primaryBar.removeAllViews();
             primaryBar.setVisibility(View.GONE);
         }
+        JSONObject priorSelectedLine = lineSelector != null ? lineSelector.selectedLine() : null;
         lineSelector = null;
         numberInput = null;
         callAudioDetails = null;
@@ -212,13 +222,15 @@ public final class CallsFragment extends Fragment {
         localRegButton = null;
         localStopButton = null;
         localGuideChip = null;
+        crossCountryBanner = null;
+        crossCountryText = null;
         recentCallsLoaded = false;
 
         builtModeKey = computeModeKey();
 
         // Case 1: Active Remote Call
         if (bridge.hasActiveRemoteCall()) {
-            buildActiveRemoteCall(c, content, primaryBar);
+            buildActiveRemoteCall(c, content, primaryBar, priorSelectedLine);
             bindDynamicValues();
             return;
         }
@@ -237,24 +249,100 @@ public final class CallsFragment extends Fragment {
         bindDynamicValues();
     }
 
-    private void buildActiveRemoteCall(Context c, LinearLayout content, LinearLayout primaryBar) {
+    private JSONObject resolveActiveRemoteLine(JSONObject priorSelectedLine) {
+        if (bridge == null) return priorSelectedLine;
+        JSONArray lines = bridge.linesArray();
+        String selId = bridge.getSelectedLineId();
+        String selCard = bridge.getSelectedCardId();
+        // 1. Check for a line currently carrying an active call in snapshot
+        if (lines != null) {
+            for (int i = 0; i < lines.length(); i++) {
+                JSONObject row = lines.optJSONObject(i);
+                if (row == null) continue;
+                JSONObject active = row.optJSONObject("active");
+                if (active != null && !active.optString("call_id").isEmpty()) {
+                    return row;
+                }
+            }
+            for (int i = 0; i < lines.length(); i++) {
+                JSONObject row = lines.optJSONObject(i);
+                if (row == null) continue;
+                if (!selId.isEmpty() && selId.equals(row.optString("id"))) return row;
+                if (!selCard.isEmpty() && selCard.equals(row.optString("card_id"))) return row;
+            }
+        }
+        if (priorSelectedLine != null && !priorSelectedLine.optBoolean("line_changed_placeholder", false)) {
+            return priorSelectedLine;
+        }
+        return null;
+    }
+
+    private void buildActiveRemoteCall(Context c, LinearLayout content, LinearLayout primaryBar,
+                                       JSONObject priorSelectedLine) {
         if (primaryBar != null) {
-            MaterialButton hangupBtn = ThemeTokens.dangerButton(c, getString(R.string.hangup), 0);
+            boolean canDismiss = bridge.canDismissUnavailableRemoteCall();
+            MaterialButton hangupBtn = canDismiss
+                ? ThemeTokens.outlinedButton(c, getString(R.string.dismiss_notice))
+                : ThemeTokens.dangerButton(c, getString(R.string.hangup), 0);
             hangupBtn.setId(R.id.call_hangup);
-            hangupBtn.setBackgroundTintList(ColorStateList.valueOf(ThemeTokens.hangupBg(c)));
-            hangupBtn.setTextColor(0xFFFFFFFF);
-            hangupBtn.setStrokeWidth(0);
-            hangupBtn.setOnClickListener(v -> bridge.hangupRemoteCall());
+            if (!canDismiss) {
+                hangupBtn.setBackgroundTintList(ColorStateList.valueOf(ThemeTokens.hangupBg(c)));
+                hangupBtn.setTextColor(0xFFFFFFFF);
+                hangupBtn.setStrokeWidth(0);
+                hangupBtn.setOnClickListener(v -> bridge.hangupRemoteCall());
+            } else {
+                hangupBtn.setOnClickListener(v -> bridge.dismissUnavailableRemoteCall());
+            }
             primaryBar.addView(hangupBtn);
             primaryBar.setVisibility(View.VISIBLE);
         }
 
+        final JSONObject resolvedActiveLine = resolveActiveRemoteLine(priorSelectedLine);
+        final String rawIdentity = bridge.activeRemoteCallIdentity();
+        String[] parts = rawIdentity == null ? new String[0] : rawIdentity.split("\n");
+        String displayIdentity;
+        if (resolvedActiveLine != null) {
+            String cleanOwn = UiLabels.readableLineSummary(c, resolvedActiveLine);
+            displayIdentity = parts.length >= 3 ? (cleanOwn + "\n" + parts[2]) : cleanOwn;
+        } else if (parts.length >= 3) {
+            JSONObject fallbackLine = new JSONObject();
+            try {
+                fallbackLine.put("id", bridge.getSelectedLineId());
+                fallbackLine.put("card_id", bridge.getSelectedCardId());
+                fallbackLine.put("name", parts[0]);
+                String lineNumPart = parts[1];
+                int dotIdx = lineNumPart.indexOf(" · ");
+                String extractedNum = dotIdx >= 0 ? lineNumPart.substring(0, dotIdx).trim() : lineNumPart.trim();
+                if (!extractedNum.equals(getString(R.string.number_unavailable))) {
+                    fallbackLine.put("number", extractedNum);
+                }
+            } catch (org.json.JSONException ignored) {}
+            displayIdentity = UiLabels.readableLineSummary(c, fallbackLine) + "\n" + parts[2];
+        } else {
+            displayIdentity = rawIdentity == null ? "" : rawIdentity;
+        }
+
         LinearLayout activeCard = ThemeTokens.card(c, ThemeTokens.bgCard(c), ThemeTokens.tonalTealStroke(c), 16, 16, 12);
+        LinearLayout activeHdr = ThemeTokens.horizontalRow(c, 0, 0);
         remoteCallBadge = new StatusBadgeView(c);
         remoteCallBadge.setBadge(getString(R.string.remote_tag) + " · " + bridge.activeRemoteCallSummary(), StatusBadgeView.Tone.OK);
-        activeCard.addView(remoteCallBadge, new LinearLayout.LayoutParams(-2, -2));
+        activeHdr.addView(remoteCallBadge, new LinearLayout.LayoutParams(-2, -2));
+        activeHdr.addView(new View(c), new LinearLayout.LayoutParams(0, 1, 1f));
+        ImageButton activeInfoBtn = InfoPopoverHelper.createButton(c, getString(R.string.info_details_desc), 36, () -> {
+            List<InfoPopoverHelper.SpecItem> specs = new ArrayList<>();
+            JSONObject liveLine = resolveActiveRemoteLine(resolvedActiveLine);
+            if (liveLine != null) specs.addAll(InfoPopoverHelper.lineSpecs(c, liveLine));
+            if (parts.length >= 3) {
+                InfoPopoverHelper.addIfPresent(specs, getString(R.string.calls), parts[2]);
+            } else {
+                InfoPopoverHelper.addIfPresent(specs, getString(R.string.active_line_header), displayIdentity.replace('\n', ' '));
+            }
+            return specs;
+        });
+        activeHdr.addView(activeInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 36), ThemeTokens.dp(c, 36)));
+        activeCard.addView(activeHdr);
 
-        TextView identity = ThemeTokens.text(c, bridge.activeRemoteCallIdentity(), 15f);
+        TextView identity = ThemeTokens.text(c, displayIdentity, 15f);
         identity.setId(R.id.call_line_identity);
         identity.setTypeface(null, Typeface.BOLD);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(-1, -2);
@@ -331,8 +419,10 @@ public final class CallsFragment extends Fragment {
         }
 
         LinearLayout activeCard = ThemeTokens.card(c, ThemeTokens.bgCard(c), ThemeTokens.tonalTealStroke(c), 16, 16, 12);
+        boolean remoteHosted = call.isRemoteCoreHosted();
         StatusBadgeView badge = new StatusBadgeView(c);
-        badge.setBadge(getString(R.string.local_vowifi_label) + " · " + call.phase, StatusBadgeView.Tone.OK);
+        badge.setBadge((remoteHosted ? getString(R.string.hosted_line_badge_generic) : getString(R.string.local_vowifi_label))
+            + " · " + call.phase, StatusBadgeView.Tone.OK);
         activeCard.addView(badge, new LinearLayout.LayoutParams(-2, -2));
 
         TextView peer = ThemeTokens.text(c, call.peer.isEmpty() ? getString(R.string.unknown) : call.peer, 22f);
@@ -348,36 +438,39 @@ public final class CallsFragment extends Fragment {
         activeCard.addView(localTimerView);
         updateLocalCallTimer();
 
-        callAudioDetails = ThemeTokens.text(c, audioRouteLabel(lvState.audioRoute, lvState.audioMuted), 13f);
+        callAudioDetails = ThemeTokens.text(c,
+            remoteHosted ? getString(R.string.hosted_line_badge_generic) : audioRouteLabel(lvState.audioRoute, lvState.audioMuted), 13f);
         callAudioDetails.setId(R.id.call_audio_state);
         callAudioDetails.setTextColor(ThemeTokens.textSecondary(c));
         activeCard.addView(callAudioDetails);
 
-        LinearLayout media = ThemeTokens.horizontalRow(c, 12, 4);
-        MaterialButton mute = ThemeTokens.outlinedButton(c, getString(lvState.audioMuted ? R.string.unmute : R.string.mute));
-        mute.setId(R.id.call_mute);
-        mute.setIconResource(lvState.audioMuted ? R.drawable.ic_mdd_mic_off : R.drawable.ic_mdd_mic);
-        styleMediaButton(c, mute);
-        mute.setOnClickListener(v -> lv.toggleMute());
-        ThemeTokens.addWeighted(media, mute, 0);
+        if (!remoteHosted) {
+            LinearLayout media = ThemeTokens.horizontalRow(c, 12, 4);
+            MaterialButton mute = ThemeTokens.outlinedButton(c, getString(lvState.audioMuted ? R.string.unmute : R.string.mute));
+            mute.setId(R.id.call_mute);
+            mute.setIconResource(lvState.audioMuted ? R.drawable.ic_mdd_mic_off : R.drawable.ic_mdd_mic);
+            styleMediaButton(c, mute);
+            mute.setOnClickListener(v -> lv.toggleMute());
+            ThemeTokens.addWeighted(media, mute, 0);
 
-        MaterialButton speaker = ThemeTokens.outlinedButton(c, audioRouteName(lvState.audioRoute));
-        speaker.setId(R.id.call_speaker);
-        speaker.setIconResource(lvState.audioRoute == LocalAudioBridge.AudioRoute.BLUETOOTH
-            ? R.drawable.ic_mdd_bluetooth
-            : lvState.audioRoute == LocalAudioBridge.AudioRoute.SPEAKER
-                ? R.drawable.ic_mdd_volume_up : R.drawable.ic_mdd_hearing);
-        styleMediaButton(c, speaker);
-        speaker.setOnClickListener(v -> lv.cycleAudioRoute());
-        ThemeTokens.addWeighted(media, speaker, 8);
+            MaterialButton speaker = ThemeTokens.outlinedButton(c, audioRouteName(lvState.audioRoute));
+            speaker.setId(R.id.call_speaker);
+            speaker.setIconResource(lvState.audioRoute == LocalAudioBridge.AudioRoute.BLUETOOTH
+                ? R.drawable.ic_mdd_bluetooth
+                : lvState.audioRoute == LocalAudioBridge.AudioRoute.SPEAKER
+                    ? R.drawable.ic_mdd_volume_up : R.drawable.ic_mdd_hearing);
+            styleMediaButton(c, speaker);
+            speaker.setOnClickListener(v -> lv.cycleAudioRoute());
+            ThemeTokens.addWeighted(media, speaker, 8);
 
-        MaterialButton dtmf = ThemeTokens.outlinedButton(c, getString(R.string.call_keypad));
-        dtmf.setId(R.id.call_dtmf);
-        dtmf.setIconResource(R.drawable.ic_mdd_dialpad);
-        styleMediaButton(c, dtmf);
-        dtmf.setOnClickListener(v -> openLocalDtmfDialog(c, lv));
-        ThemeTokens.addWeighted(media, dtmf, 8);
-        activeCard.addView(media);
+            MaterialButton dtmf = ThemeTokens.outlinedButton(c, getString(R.string.call_keypad));
+            dtmf.setId(R.id.call_dtmf);
+            dtmf.setIconResource(R.drawable.ic_mdd_dialpad);
+            styleMediaButton(c, dtmf);
+            dtmf.setOnClickListener(v -> openLocalDtmfDialog(c, lv));
+            ThemeTokens.addWeighted(media, dtmf, 8);
+            activeCard.addView(media);
+        }
         content.addView(activeCard);
     }
 
@@ -406,7 +499,12 @@ public final class CallsFragment extends Fragment {
 
         // Line & Route selector card
         lineSelector = new LineRouteSelectorHelper(c, content, bridge, false, 40, null,
-            () -> { if (lineSelector != null && getContext() != null) lineSelector.updateCapability(getContext()); });
+            () -> {
+                if (lineSelector != null && getContext() != null) {
+                    lineSelector.updateCapability(getContext());
+                    updateCrossCountryAlert(getContext());
+                }
+            });
         lineSelector.setHasDraftSupplier(() -> numberInput != null && !numberInput.getText().toString().trim().isEmpty());
 
         // Local VoWiFi quick registration card (shown when a LOCAL_OWNED USB reader is attached)
@@ -414,6 +512,9 @@ public final class CallsFragment extends Fragment {
         localControlCard.setVisibility(View.GONE);
         LinearLayout localHdr = ThemeTokens.horizontalRow(c, 0, 4);
         localHdr.addView(ThemeTokens.sectionTitle(c, R.string.local_vowifi_label), new LinearLayout.LayoutParams(0, -2, 1f));
+        ImageButton localInfoBtn = InfoPopoverHelper.createButton(c, getString(R.string.local_vowifi_label), 36,
+            () -> buildLocalControlSpecs(c));
+        localHdr.addView(localInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 36), ThemeTokens.dp(c, 36)));
         localGuideChip = ThemeTokens.chip(c, 0, getString(R.string.guide_reader_guide_chip),
             ThemeTokens.tonalTealText(c), ThemeTokens.tonalTealBg(c), ThemeTokens.tonalTealStroke(c),
             () -> bridge.openTab(AppBridge.TAB_READERS));
@@ -473,7 +574,18 @@ public final class CallsFragment extends Fragment {
         numberInput.setBackground(null);
         numberInput.setMinHeight(ThemeTokens.dp(c, 48));
         numberInput.setText(bridge.getDraftNumber());
+        numberInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                if (getContext() != null) updateCrossCountryAlert(getContext());
+            }
+        });
         entry.addView(numberInput, new LinearLayout.LayoutParams(0, -2, 1));
+
+        ImageButton lineInfoBtn = InfoPopoverHelper.createButton(c, getString(R.string.info_details_desc), 40,
+            () -> InfoPopoverHelper.lineSpecs(c, lineSelector == null ? null : lineSelector.selectedLine()));
+        entry.addView(lineInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 40), ThemeTokens.dp(c, 40)));
 
         ImageButton jumpSms = ThemeTokens.toolButton(c, R.drawable.ic_mdd_message, getString(R.string.sms_number_action), () -> {
             captureDraft();
@@ -497,6 +609,18 @@ public final class CallsFragment extends Fragment {
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
         elp.bottomMargin = ThemeTokens.dp(c, 10);
         dialCard.addView(entry, elp);
+
+        crossCountryBanner = ThemeTokens.card(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 12, 8, 10);
+        TextView ccTitle = ThemeTokens.text(c, getString(R.string.cross_country_dial_title), 12.5f);
+        ccTitle.setTypeface(null, Typeface.BOLD);
+        ccTitle.setTextColor(ThemeTokens.warning(c));
+        crossCountryBanner.addView(ccTitle);
+        crossCountryText = ThemeTokens.text(c, "", 12f);
+        crossCountryText.setTextColor(ThemeTokens.warning(c));
+        crossCountryText.setSingleLine(false);
+        crossCountryBanner.addView(crossCountryText);
+        crossCountryBanner.setVisibility(View.GONE);
+        dialCard.addView(crossCountryBanner);
 
         buildDialPadGrid(c, dialCard);
         content.addView(dialCard);
@@ -613,6 +737,14 @@ public final class CallsFragment extends Fragment {
             bridge.showError(getString(R.string.line_unavailable));
             return;
         }
+        String lineSummary = UiLabels.readableLineSummary(c, line);
+        CountryDialHelper.CrossCountryResult cc = CountryDialHelper.checkCrossCountryDial(enrichLineForCountry(line), target);
+        String targetDisplay = !cc.normalizedTarget.isEmpty() ? cc.normalizedTarget : target.trim();
+        String ccConfirmWarn = cc.crossCountry
+            ? ("\n\n" + getString(R.string.cross_country_dial_confirm_warning,
+                CountryDialHelper.countryDisplayLabel(c, cc.lineCountry),
+                CountryDialHelper.countryDisplayLabel(c, cc.targetCountry)))
+            : "";
         if (line.optBoolean("is_local")) {
             if (!bridge.hasMicrophonePermission()) {
                 bridge.requestMicrophonePermission();
@@ -626,7 +758,7 @@ public final class CallsFragment extends Fragment {
             final String rawCardId = line.optString("card_id").trim();
             final String expectedCardId = rawCardId.equals(expectedReaderKey) ? "" : rawCardId;
             final String expectedSessionToken = line.optString("local_session_token").trim();
-            bridge.showConfirm(getString(R.string.call_confirm) + "\n\n" + UiLabels.line(c, line) + "\n" + target,
+            bridge.showConfirm(getString(R.string.call_confirm) + ccConfirmWarn + "\n\n" + lineSummary + "\n" + targetDisplay,
                 () -> bridge.ioExecutor().execute(() -> {
                     try {
                         lv.dialForCard(expectedReaderKey, expectedCardId, expectedSessionToken, target);
@@ -638,9 +770,13 @@ public final class CallsFragment extends Fragment {
             return;
         }
 
+        if (!UiLabels.canDialOutbound(line)) {
+            bridge.showError(getString(R.string.capability_dial_not_granted));
+            return;
+        }
         String mode = lineSelector.selectedMode();
-        bridge.showConfirm(getString(R.string.call_confirm) + "\n\n" + UiLabels.line(c, line)
-                + " · " + UiLabels.transport(c, mode) + "\n" + target,
+        bridge.showConfirm(getString(R.string.call_confirm) + ccConfirmWarn + "\n\n" + lineSummary
+                + " · " + UiLabels.transport(c, mode) + "\n" + targetDisplay,
             () -> bridge.startRemoteCall(line, mode, target, null));
     }
 
@@ -680,8 +816,11 @@ public final class CallsFragment extends Fragment {
         LocalVowifiController lv = bridge.localVowifi();
         LocalVowifiController.State lvState = lv == null ? null : lv.state();
         if (lvState != null && lvState.activeCall != null) {
+            boolean remoteHosted = lvState.activeCall.isRemoteCoreHosted();
             if (callAudioDetails != null) {
-                callAudioDetails.setText(audioRouteLabel(lvState.audioRoute, lvState.audioMuted));
+                callAudioDetails.setText(remoteHosted
+                    ? getString(R.string.hosted_line_badge_generic)
+                    : audioRouteLabel(lvState.audioRoute, lvState.audioMuted));
             }
             MaterialButton mute = binding.getRoot().findViewById(R.id.call_mute);
             MaterialButton spk = binding.getRoot().findViewById(R.id.call_speaker);
@@ -700,8 +839,76 @@ public final class CallsFragment extends Fragment {
         }
 
         if (lineSelector != null) lineSelector.updateSelection(c);
+        updateCrossCountryAlert(c);
         updateLocalControlCard(c, lv, lvState);
         updateRecentCalls(c, lvState);
+    }
+
+    private JSONObject enrichLineForCountry(JSONObject line) {
+        if (line == null || bridge == null || !line.optBoolean("is_local")) return line;
+        if (!line.optString("mcc").trim().isEmpty() || !line.optString("mcc_mnc").trim().isEmpty()) {
+            return line;
+        }
+        LocalVowifiController lv = bridge.localVowifi();
+        if (lv == null) return line;
+        String id = line.optString("id");
+        String readerKey = id.startsWith("local:") ? id.substring("local:".length()) : "";
+        LocalVowifiController.SimIdentity sim = readerKey.isEmpty() ? null : lv.simForReader(readerKey);
+        if (sim == null && lv.state() != null && readerKey.equals(lv.state().readerKey)) {
+            sim = lv.state().simIdentity;
+        }
+        if (sim == null) return line;
+        try {
+            JSONObject copy = new JSONObject(line.toString());
+            if (!sim.mcc.isEmpty()) copy.put("mcc", sim.mcc);
+            if (!sim.mnc.isEmpty() && !sim.mcc.isEmpty()) copy.put("mcc_mnc", sim.mcc + "-" + sim.mnc);
+            if (!sim.msisdn.isEmpty() && copy.optString("msisdn").isEmpty()) copy.put("msisdn", sim.msisdn);
+            if (!sim.iccid.isEmpty() && copy.optString("iccid").isEmpty()) copy.put("iccid", sim.iccid);
+            return copy;
+        } catch (org.json.JSONException ignored) {
+            return line;
+        }
+    }
+
+    private void updateCrossCountryAlert(Context c) {
+        if (crossCountryBanner == null || crossCountryText == null || lineSelector == null) return;
+        JSONObject line = lineSelector.selectedLine();
+        String target = numberInput == null ? "" : numberInput.getText().toString();
+        CountryDialHelper.CrossCountryResult cc = CountryDialHelper.checkCrossCountryDial(enrichLineForCountry(line), target);
+        if (!cc.crossCountry) {
+            crossCountryBanner.setVisibility(View.GONE);
+            return;
+        }
+        crossCountryText.setText(getString(R.string.cross_country_dial_inline,
+            CountryDialHelper.countryDisplayLabel(c, cc.lineCountry),
+            CountryDialHelper.countryDisplayLabel(c, cc.targetCountry)));
+        crossCountryBanner.setVisibility(View.VISIBLE);
+    }
+
+    private List<InfoPopoverHelper.SpecItem> buildLocalControlSpecs(Context c) {
+        List<InfoPopoverHelper.SpecItem> out = new ArrayList<>();
+        if (bridge == null) return out;
+        UsbReaderArbiter.ReaderSnapshot localReader = LineRouteSelectorHelper.activeLocalReader(bridge);
+        LocalVowifiController lv = bridge.localVowifi();
+        LocalVowifiController.State lvState = lv == null ? null : lv.state();
+        if (localReader != null) {
+            InfoPopoverHelper.addIfPresent(out, getString(R.string.info_usb_path), localReader.readerKey);
+        }
+        if (lv != null && localReader != null) {
+            LocalVowifiController.SimIdentity obs = lv.simForReader(localReader.readerKey);
+            String iccid = (obs != null && !obs.iccid.isEmpty()) ? obs.iccid
+                : (lvState != null && lvState.simIdentity != null ? lvState.simIdentity.iccid : "");
+            InfoPopoverHelper.addIfPresent(out, getString(R.string.info_iccid), iccid);
+            if (obs != null && (!obs.mcc.isEmpty() || !obs.mnc.isEmpty())) {
+                InfoPopoverHelper.addIfPresent(out, getString(R.string.info_mcc_mnc), obs.mcc + "-" + obs.mnc);
+            }
+        }
+        if (lvState != null) {
+            InfoPopoverHelper.addIfPresent(out, getString(R.string.info_local_ip), lvState.localIp);
+            InfoPopoverHelper.addIfPresent(out, getString(R.string.info_proxy_egress),
+                lvState.activeProxyName.isEmpty() ? getString(R.string.local_proxy_direct_tag) : lvState.activeProxyName);
+        }
+        return out;
     }
 
     private void updateLocalControlCard(Context c, LocalVowifiController lv, LocalVowifiController.State lvState) {

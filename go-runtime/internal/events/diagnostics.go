@@ -31,7 +31,7 @@ func (store *BoltStore) DiagnosticEntries(lineID string, limit int) ([]Diagnosti
 	}
 	result := make([]DiagnosticEntry, 0, limit)
 	scanned := 0
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		cursor := tx.Bucket(bucketRecords).Cursor()
 		for _, value := cursor.Last(); value != nil && len(result) < limit && scanned < maximumDiagnosticScan; _, value = cursor.Prev() {
 			scanned++
@@ -67,7 +67,7 @@ func (store *BoltStore) DiagnosticEntriesForLines(lineIDs []string, totalLimit, 
 	}
 	result := make(map[string][]DiagnosticEntry)
 	scanned, collected := 0, 0
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		cursor := tx.Bucket(bucketRecords).Cursor()
 		for _, value := cursor.Last(); value != nil && collected < totalLimit && scanned < maximumDiagnosticScan; _, value = cursor.Prev() {
 			scanned++

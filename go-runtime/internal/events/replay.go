@@ -106,6 +106,28 @@ func (r *Replay) Confirm(checkpoint ProducerCheckpoint) error {
 	return nil
 }
 
+// RefreshLayerDetail updates the in-memory presentation Detail, ObservedAt, and
+// Sequence of an already-observed layer fact for the exact producer generation
+// without persisting a redundant record to disk.
+func (r *Replay) RefreshLayerDetail(checkpoint ProducerCheckpoint, layer state.Layer, detail string) error {
+	if err := checkpoint.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	updated, err := r.reducer.RefreshDetail(
+		checkpoint.LineID, string(checkpoint.ProducerRole), checkpoint.ProducerID,
+		checkpoint.Generation, layer, checkpoint.Sequence, checkpoint.ObservedAt, detail,
+	)
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if updated {
+		r.notifyChanged()
+	}
+	return nil
+}
+
 func (r *Replay) Projections(at time.Time) []LineProjection {
 	r.mu.Lock()
 	defer r.mu.Unlock()

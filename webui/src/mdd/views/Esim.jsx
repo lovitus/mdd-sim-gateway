@@ -6,7 +6,7 @@ import { esimReaders, relatedSIMReaders, downloadView, downloadFailureLabel, rem
 import { useI18n } from '../i18n.jsx'
 import { compactReaderName, euiccActiveProfileMeta, formatMiddleEllipsis } from '../linePresentation.js'
 import { mergeReportedProfiles } from '../esimAdapter.js'
-import { mapReaderCards } from '../../goV1Adapter.js'
+import { isHostOnlyLine, mapReaderCards } from '../../goV1Adapter.js'
 import RichSelect from './RichSelect.jsx'
 
 const DOWNLOAD_STEPS = [
@@ -512,8 +512,13 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
     api.euiccs().then((r) => setEuiccInventory(r?.euiccs || [])).catch(() => {})
   }, [])
   useEffect(() => { reloadEuiccInventory() }, [reloadEuiccInventory, cards])
+  const hostOnlyIccids = useMemo(() => new Set(
+    (instances || [])
+      .filter(inst => isHostOnlyLine(inst))
+      .map(inst => String(inst.iccid || inst.card_id || '').trim())
+      .filter(Boolean),
+  ), [instances])
   const mergedCards = useMemo(() => {
-    if (!euiccInventory.length) return cards || []
     const base = [...(cards || [])]
     const seenEIDs = new Set()
     for (const c of base) {
@@ -522,9 +527,17 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
         if (s?.euicc?.eid) seenEIDs.add(s.euicc.eid)
       }
     }
-    const extra = mapReaderCards([], euiccInventory).filter(c => c.eid && !seenEIDs.has(c.eid))
-    return extra.length ? [...base, ...extra] : base
-  }, [cards, euiccInventory])
+    const extra = euiccInventory.length
+      ? mapReaderCards([], euiccInventory).filter(c => c.eid && !seenEIDs.has(c.eid))
+      : []
+    const combined = extra.length ? [...base, ...extra] : base
+    return combined.filter(c => {
+      const bound = instanceForCard(c, instances || [])
+      if (isHostOnlyLine(bound)) return false
+      if (c?.iccid && hostOnlyIccids.has(String(c.iccid).trim())) return false
+      return true
+    })
+  }, [cards, euiccInventory, instances, hostOnlyIccids])
   const readers = useMemo(() => esimReaders(mergedCards), [mergedCards])
   const [reader, setReader] = useState(() => readers[0]?.name || '')
   const [status, setStatus] = useState(null)
@@ -591,6 +604,7 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
     () => instanceForCard(selectedCard, instances),
     [selectedCard, instances],
   )
+  const hostOnlyCard = isHostOnlyLine(matchedInst) || Boolean(selectedCard?.iccid && hostOnlyIccids.has(String(selectedCard.iccid).trim()))
   const lineRunning = readerOnline && isLineRunning(matchedInst)
   const imeiDefault = meta.imei || matchedInst?.imei || ''
   const dual = ses.length > 1
@@ -699,6 +713,7 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
   }, [reader, t])
 
   const switchProfile = async (profile, se) => {
+    if (hostOnlyCard) { setErr(t('This card is managed exclusively by its hosting Agent (host_only).')); return }
     if ((profile.profileNickname || '').includes('[MDD-DELETED]')) { setErr('请先手动重命名，删除 [MDD-DELETED] 标识；系统不会自动移除标识或启用。'); return }
     if (!readerOnline) { setErr(t('Snapshot unavailable')); return }
     if (operationBusy.current || !(await dialogs.confirm(t('Enable profile {name} on EID {eid}?', {name:profileDisplayName(profile),eid:se.eid})))) return
@@ -715,12 +730,12 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
     finally { operationBusy.current = false; setBusyOp('') }
   }
   const requestLoad = useCallback(async () => {
-    if (!reader || loading || busyOp) return
+    if (!reader || loading || busyOp || hostOnlyCard) return
     await loadAll()
-  }, [reader, loading, busyOp, loadAll])
+  }, [reader, loading, busyOp, hostOnlyCard, loadAll])
   const requestDownload = useCallback(() => {
-    if (reader && !busyOp) { displayOperation.current=''; setShowDl(true) }
-  }, [reader, busyOp])
+    if (reader && !busyOp && !hostOnlyCard) { displayOperation.current=''; setShowDl(true) }
+  }, [reader, busyOp, hostOnlyCard])
   useEffect(() => {
     const receipt = receiptRef.current
     if (!receipt || downloadView(receipt.job).terminal) return
@@ -761,6 +776,7 @@ export default function Esim({ cards, instances, refresh, subscribe, showToast }
   }
 
   const runProfileOp = async (label, fn) => {
+    if (hostOnlyCard) { setErr(t('This card is managed exclusively by its hosting Agent (host_only).')); return }
     if (!readerOnline) { setErr(t('Snapshot unavailable')); return }
     if (operationBusy.current) return
     operationBusy.current = true

@@ -315,11 +315,15 @@ func runServiceAccess(args []string, output io.Writer) error {
 }
 
 type managedServerCloser struct {
-	server  *http.Server
-	restore func()
+	server    *http.Server
+	restore   func()
+	hostedHub *hostedRendezvousHub
 }
 
 func (closer managedServerCloser) Close() error {
+	if closer.hostedHub != nil {
+		closer.hostedHub.DetachAll()
+	}
 	err := closer.server.Close()
 	if closer.restore != nil {
 		closer.restore()
@@ -461,12 +465,14 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 		}
 		return nil, err
 	}
+	hostedHub := lookupHostedRendezvousHub(settings.configPath)
 	handler := &localManagementHandler{
-		settings:      settings,
-		session:       nonce,
-		authorize:     authorizePaths,
-		authorizeWith: authorizeCaller,
-		slots:         make(chan struct{}, 4),
+		settings:           settings,
+		session:            nonce,
+		authorize:          authorizePaths,
+		authorizeWith:      authorizeCaller,
+		slots:              make(chan struct{}, 4),
+		hostedReceiveSlots: make(chan struct{}, defaultHostedReceiveSlotCapacity),
 		ops: localManagementOps{
 			resolveLUID: func(attachmentID string) string {
 				luid, luidErr := windowsdataguard.AttachmentLUID(attachmentID)
@@ -476,6 +482,7 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 				return luid
 			},
 			coordinator: lookupLocalReaderCoordinator(settings.configPath),
+			hostedHub:   hostedHub,
 		},
 	}
 	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -504,9 +511,9 @@ func startLocalManagement(ctx context.Context, settings config) (io.Closer, erro
 	}
 	server.SetKeepAlivesEnabled(false)
 	go func() {
-		_ = server.Serve(&boundedManagementListener{Listener: listener, grant: grant, slots: make(chan struct{}, 8)})
+		_ = server.Serve(&boundedManagementListener{Listener: listener, grant: grant, slots: make(chan struct{}, 16)})
 	}()
-	return managedServerCloser{server: server, restore: restoreProcess}, nil
+	return managedServerCloser{server: server, restore: restoreProcess, hostedHub: hostedHub}, nil
 }
 
 type managedConnContextKey struct{}

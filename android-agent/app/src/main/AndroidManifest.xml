@@ -15,6 +15,26 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <permission
+        android:name="com.lovitus.mddagent.permission.BIND_PHONELINK_COMPANION"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.lovitus.mddagent.permission.BIND_PHONELINK_COMPANION" />
+    <queries>
+        <package android:name="com.lovitus.mddagent.phonelink" />
+        <package android:name="com.lovitus.mddagent.phonelink.qa" />
+        <intent>
+            <action android:name="miui.intent.action.APP_PERM_EDITOR" />
+        </intent>
+        <package android:name="com.miui.securitycenter" />
+        <package android:name="com.miui.powerkeeper" />
+        <package android:name="com.coloros.safecenter" />
+        <package android:name="com.oplus.safecenter" />
+        <package android:name="com.coloros.securitypermission" />
+        <package android:name="com.vivo.permissionmanager" />
+        <package android:name="com.iqoo.secure" />
+        <package android:name="com.huawei.systemmanager" />
+        <package android:name="com.hihonor.systemmanager" />
+    </queries>
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -27,12 +47,24 @@
             <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/usb_readers" />
         </activity>
         <service android:name=".AgentService" android:exported="false" android:foregroundServiceType="connectedDevice|remoteMessaging|microphone" />
+        <service
+            android:name=".KeepAliveJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".NotificationActionReceiver" android:exported="false" />
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".CompanionReviveReceiver"
+            android:exported="true"
+            android:permission="com.lovitus.mddagent.permission.BIND_PHONELINK_COMPANION">
+            <intent-filter>
+                <action android:name="com.lovitus.mddagent.ACTION_COMPANION_REVIVE_HOST" />
             </intent-filter>
         </receiver>
         <service android:name=".AgentTileService"

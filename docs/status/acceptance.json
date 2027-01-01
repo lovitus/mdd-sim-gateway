@@ -96,6 +96,10 @@
       "implementation": "implemented",
       "acceptance": "covered_by_tests",
       "rationale": "Mounted browser control/media use Core same-origin HTTPS/WSS, not direct Agent connections.",
+      "currentRequirement": "Control, authentication, SMS routing, multi-user ACLs, country-code filtering, and billing/CDR accounting remain strictly Core-mediated (never direct to Agent); per 2026-12-26 owner ruling EDGE_HOSTED_MESH_AND_PHONELINK, Phase 3 may authorize Core-signed short-lived per-call encrypted WebRTC voice media P2P between approved endpoints with mandatory relay-only privacy enforcement for delegated/family sub-accounts, deterministic TURN/Core-WSS fallback, bounded disconnect physical-hangup watchdogs (zero runaway charges), and bounded ending_unknown self-healing recovery.",
+      "decisionRefs": [
+        "EDGE_HOSTED_MESH_AND_PHONELINK"
+      ],
       "evidence": [
         "go-runtime/agentlink/client.go",
         "go-runtime/agentlink/server.go",
@@ -103,7 +107,8 @@
         "go-runtime/internal/agentmedia/broker.go",
         "go-runtime/internal/agentmodem/operations.go",
         "providers/vowifi-go/internal/service/call.go",
-        "webui/src/goCallCoordinator.jsx"
+        "webui/src/goCallCoordinator.jsx",
+        "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md"
       ],
       "historicalEvidence": []
     },
@@ -2683,9 +2688,151 @@
           "go-runtime/providerapply/drain_test.go"
         ]
       }
+    },
+    {
+      "id": "EDGE_HOSTED_TELEPHONY_AND_PHONELINK_COMPANION",
+      "state": "needs_verification",
+      "releaseRelevance": "current",
+      "summary": "Owner-approved 2026-12-26 phased architecture program (Phases 0-5 plus 2026-12-28/29 Option A Dual-SIM concurrent hosting / per-subscription isolated voice & SMS, internal-slot removable eSIM local LPA with opt-in Tier-3 root helper, single-IP TURN hairpinning + port-level SSRF isolation, events.db write-suppression/rolling retention/atomic compaction, and vendor ROM OEM SMS permission advisor implemented on Draft PR #80; all checklist tracks A.1-A.4, B.1-B.4, C.1-C.2, and D.1-D.2 live-verified on candidate builds; remains needs_verification solely until Draft PR #80 merges to main) evolving MDD into a centrally controlled, distributed telephony platform with local-owned HostedLine sharing, pluggable WebRTC P2P/TURN/Core-WSS voice with 15s anti-runaway-charge disconnect hangup and 45s bounded quarantine self-healing, portable go-runtime/clientcore consolidation, multi-user family grants/country policy/append-only CDR ledger, and an optional MDD-signed PhoneLink Companion APK (minSdk 29 / targetSdk 32, zero INTERNET). Master index: [2026-12-26-edge-hosted-mesh-and-phonelink.md](docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md) · Plans: [Phase 0](docs/plans/2026-12-26-edge-mesh-phonelink/phase-0-contracts-and-safety-guards.md), [Phase 1](docs/plans/2026-12-26-edge-mesh-phonelink/phase-1-hosted-line-directory-and-sms.md), [Phase 2](docs/plans/2026-12-26-edge-mesh-phonelink/phase-2-core-relayed-voice-and-clientcore.md), [Phase 3](docs/plans/2026-12-26-edge-mesh-phonelink/phase-3-webrtc-p2p-and-turn-fallback.md), [Phase 4](docs/plans/2026-12-26-edge-mesh-phonelink/phase-4-multi-user-country-policy-and-cdr.md), [Phase 5](docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md) · Verification checklist: [Owner-Assisted Verification Checklist](docs/plans/2026-12-26-edge-mesh-phonelink/owner-assisted-verification-checklist.md).",
+      "acceptance": "Phases 0-5 and 2026-12-28/29 Option A + closure hardening implementation and automated behavioral verification are complete across Core, Windows/Desktop, WebUI, Android :app, and optional :phonelink-companion (minSdk 29 / targetSdk 32, INTERNET=0), including 20/20 governing counterexamples in go-runtime/internal/core/edge_mesh_e2e_test.go, single-IP TURN hairpinning + port-level SSRF isolation tests in go-runtime/internal/turnrelay/server_test.go, events.db write-suppression/retention/compaction tests, headless Playwright browser E2E in webui/tests/edgeMeshAccessBrowser.mjs, and Windows CGO_ENABLED=0/AGPL module gates. GitHub Hosted CI passed on Draft PR #80 candidate builds including 2026-12-29 Linux Core 52450953972 (mdd-969348d5e2af-linux-amd64.tar SHA-256 628fc8f4b8b64e8045674d2e657a1f2b8e9a23018bf1da4a2215cc19423c75ed), Windows Agent (MDD-Agent-Windows-amd64.tar.gz SHA-256 19398936ea69a48525a9c0b05148377cfb5c5c7929a89f9637524e62b4e9086b), and signed Android 52450951977 (mdd-agent-preview.apk SHA-256 55cf1270741c5135fe62dcc1d84e41062f62e02af55865bbaef44d7a5d71237d; mdd-phonelink-companion.apk SHA-256 85512c2e30e32538b2c2b0531d33889dc7dc27d089a1707c094e23971440235f, minSdk=29, targetSdk=32, INTERNET=0, stable release cert 8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2). Owner-authorized multi-host candidate verification (2026-12-26 through 2026-12-29 across Linux Core, Windows console Session 1, Dual-SIM Android 13 host + USB VoWiFi, Dual-SIM Android 11 host, accessing Android 15 :app-only client, and offline rooted Android 16 dual removable eSIM handset) passed all checklist tracks: A.1 (8/8 host_only 403 guards, 0 duplicate cards, dormant core_managed <-> live agent_hosted coexistence), A.2 (A.2-a Windows physical console Session 1 WASAPI webrtc_direct host<->prflx live call to public UK toll-free IVR: sip_code=200, 1132/1134 nonzero mic uplink frames, 366 IVR speech downlink frames, 0 host mic FGS, 200 hung_up & settled CDR; A.2-b embedded turnrelay two-layer SSRF probe denying loopback/infra/unlisted RFC1918 403 and dropping 5/5 non-peer local UDP port probe packets 0 bytes delivered while same-call hairpinning is active, plus temporary member principal relay_only webrtc_turn live encrypted call with 100% typ relay raddr 0.0.0.0 rport 9 candidates, 0 peer IP leaks, 1254/1256 nonzero mic frames, 501 IVR speech frames, 659 DTLS-SRTP RTP packets, 200 hung_up, settled CDR, and temporary principal deleted), A.3 (11.14 s <= 15 s autonomous physical hangup, 14.19 s <= 45 s quarantine recovery), A.4 (R2/R3/R4 atomic incoming election & local-host-user-wins races), B.1-B.4 (minSdk 29 Companion install/rebind/1 s Wi-Fi self-healing, Dual-SIM SMS with ACTION_SMS_SENT confirmation & cross-channel zero-dup, honest Android 11 incall_music_unavailable startup fail-closed, and OemSmsPermissionAdvisor + CompanionStatusActivity OEM SMS permission detection/guidance clearing banner once runtime & MIUI AppOps are allowed while documenting Xiaomi MIUI V14 CN ROM per-send CTA dialog & default-SIM re-dispatch boundary), C.1 (member 9/9 admin 403, 0 OTP visibility, 8/8 destination_rejected, relay_only, live WS revocation), C.2 (events.db compacted 2.39 GB -> 8.0 MiB, 0 duplicate steady-state appends, live POST /v1/system/backups HTTP 200 application/zip 676 KB in 0.43 s with redacted access-control.json HAS_SECRET_HASH=False), and D.1-D.2 (read-only isdr_restricted on non-rooted path plus opt-in Tier-3 root RootEsimHelper dual-slot EID/EUICCInfo2/inventory read, non-destructive public test profile download on Slot 0, double-confirmed ESIM_FINAL physical delete restoring NVM and preserving all pre-existing profiles strictly offline). Remains needs_verification solely until Draft PR #80 merges to main.",
+      "evidence": [
+        "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-0-contracts-and-safety-guards.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-1-hosted-line-directory-and-sms.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-2-core-relayed-voice-and-clientcore.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-3-webrtc-p2p-and-turn-fallback.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-4-multi-user-country-policy-and-cdr.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/owner-assisted-verification-checklist.md",
+        "DEPLOYMENT.md",
+        "go-runtime/telephony/ids.go",
+        "go-runtime/callsafety/lease_watchdog.go",
+        "go-runtime/clientcore/hosted/publication.go",
+        "go-runtime/internal/hostedmedia/service.go",
+        "go-runtime/webrtcendpoint/endpoint.go",
+        "go-runtime/internal/signaling/service.go",
+        "go-runtime/internal/turnrelay/server.go",
+        "go-runtime/internal/accesscontrol/store.go",
+        "go-runtime/internal/numberpolicy/policy.go",
+        "go-runtime/internal/usageledger/store.go",
+        "go-runtime/internal/core/edge_mesh_e2e_test.go",
+        "go-runtime/cmd/mdd-agent/hosted_rendezvous.go",
+        "go-runtime/cmd/mdd-agent/hosted_webrtc_desktop.go",
+        "webui/src/webrtcCallMedia.js",
+        "webui/tests/edgeMeshAccessBrowser.mjs",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/local/RootEsimHelper.java",
+        "android-agent/phonelink-companion/build.gradle",
+        "android-agent/phonelink-companion/src/main/java/com/lovitus/mddagent/phonelink/OemSmsPermissionAdvisor.java",
+        "android-agent/app/src/test/java/com/lovitus/mddagent/Phase5PhoneLinkTest.java"
+      ],
+      "decisionRefs": [
+        "EDGE_HOSTED_MESH_AND_PHONELINK",
+        "PHONELINK_OPTION_A_EXPANSION"
+      ]
+    },
+    {
+      "id": "PHONELINK_DUAL_SIM_AND_ESIM_DEFERRED",
+      "state": "deferred",
+      "releaseRelevance": "deferred",
+      "summary": "PhoneLink Companion capabilities remaining deferred beyond Phase 5 and the 2026-12-28 Option A expansion (which delivered Dual-SIM concurrent hosting + per-subscription isolated voice/SMS and internal-slot removable eSIM local LPA under EDGE_HOSTED_TELEPHONY_AND_PHONELINK_COMPANION): (1) concurrent Dual-SIM / personal-phone call-waiting voice via Android InCallService (android.telecom.Call) per-call binding replacing device-global TelecomManager.acceptRingingCall()/endCall(); and (2) StkProfileSwitcher / global airplane-mode / lockscreen-off eSIM switching hacks. Cross-referenced plans: [Phase 5 PhoneLink Plan](docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md#7-explicitly-deferred-scope--2026-12-28-option-a-expansion-cross-referenced-to-postponed-tasksmd) and [Master Decision](docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md).",
+      "acceptance": "Deferred until per-call InCallService (android.telecom.Call) ownership is engineered for concurrent/call-waiting Dual-SIM personal-phone voice; StkProfileSwitcher and global airplane-mode switching remain permanently excluded because they conflict with ESIM_FINAL physical-deletion and retained-notification semantics.",
+      "evidence": [
+        "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md"
+      ],
+      "decisionRefs": [
+        "EDGE_HOSTED_MESH_AND_PHONELINK",
+        "PHONELINK_OPTION_A_EXPANSION",
+        "ESIM_FINAL"
+      ],
+      "resolution": {
+        "basis": "user_decision",
+        "reason": "Owner Ruling 3 (2026-12-26) originally deferred dual-SIM and internal eSIM; on 2026-12-28 Owner Option A (PHONELINK_OPTION_A_EXPANSION) un-deferred Dual-SIM concurrent hosting with per-subscription isolated voice/SMS and internal-slot removable eSIM local LPA (ESIM_FINAL), leaving InCallService concurrent/call-waiting personal-phone voice and StkProfileSwitcher/airplane-mode hacks explicitly deferred/excluded.",
+        "decisionRefs": [
+          "EDGE_HOSTED_MESH_AND_PHONELINK",
+          "PHONELINK_OPTION_A_EXPANSION",
+          "ESIM_FINAL"
+        ],
+        "evidence": [
+          "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md",
+          "docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md"
+        ]
+      }
+    },
+    {
+      "id": "WINDOWS_FYNE_FALLBACK_RETIREMENT",
+      "state": "deferred",
+      "releaseRelevance": "deferred",
+      "summary": "Independent retirement of the legacy Windows -ui=fyne emergency GUI fallback in go-runtime/cmd/mdd-agent (retaining macOS gui_entry_darwin.go), gated on 5 prerequisites documented in [Phase 2 Consolidation Plan](docs/plans/2026-12-26-edge-mesh-phonelink/phase-2-core-relayed-voice-and-clientcore.md#4-separate-deferred-workstream-windows--uifyne-retirement) and [Master Decision](docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md): explicit owner sign-off, native recovery UX when WebView2 Runtime is missing, decoupling residual fyne.App references, verified WebView2 parity, and updating .github/workflows/go-runtime.yml:1918 while keeping AGPL and WebView2 CI gates.",
+      "acceptance": "Deferred as a standalone cleanup milestone separate from HostedLine/WebRTC/PhoneLink changes so WebView2 emergency fallback remains intact until all 5 prerequisites pass Hosted CI.",
+      "evidence": [
+        "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md",
+        "docs/plans/2026-12-26-edge-mesh-phonelink/phase-2-core-relayed-voice-and-clientcore.md",
+        "go-runtime/cmd/mdd-agent/gui_entry_windows.go"
+      ],
+      "decisionRefs": [
+        "EDGE_HOSTED_MESH_AND_PHONELINK",
+        "WINDOWS_DESKTOP_PARITY_ROLLOUT"
+      ],
+      "resolution": {
+        "basis": "user_decision",
+        "reason": "Tracked as an independent deferred consolidation milestone under 2026-12-26 EDGE_HOSTED_MESH_AND_PHONELINK so Fyne removal does not introduce simultaneous variables into hosted-telephony delivery.",
+        "decisionRefs": [
+          "EDGE_HOSTED_MESH_AND_PHONELINK",
+          "WINDOWS_DESKTOP_PARITY_ROLLOUT"
+        ],
+        "evidence": [
+          "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md",
+          "docs/plans/2026-12-26-edge-mesh-phonelink/phase-2-core-relayed-voice-and-clientcore.md",
+          "go-runtime/cmd/mdd-agent/gui_entry_windows.go"
+        ]
+      }
+    },
+    {
+      "id": "PHONELINK_SECONDARY_VOICE_UPLINK_VERIFY",
+      "state": "deferred",
+      "releaseRelevance": "deferred",
+      "summary": "Deferred live hardware verification of zero-module runtime PhoneLink voice-uplink compatibility options (Non-Root voice_tx, Root runtime tinymix Incall_Music mixer, and Root RAM-only mount --bind audio policy without Magisk/KernelSU modules) on the secondary legacy Xiaomi/MIUI hosting phone carrying two 171 virtual-carrier SIMs whose stock vendor audio policy omits incall_music from Telephony Tx.",
+      "acceptance": "Deferred by owner on 2026-12-30 (device remained online on v394 after a brief deep-Doze Wi-Fi reconnect); when scheduled for live voice testing, upgrade to the latest signed Android preview + Companion APKs, open Settings -> Advanced Settings to test Non-Root voice_tx, Root runtime tinymix, or Root RAM-only audio-policy bind on one live call, and mark verified.",
+      "evidence": [
+        "android-agent/app/src/main/java/com/lovitus/mddagent/local/RootCompatManager.java",
+        "android-agent/app/src/main/java/com/lovitus/mddagent/ui/settings/AdvancedCompatDialog.java",
+        "android-agent/phonelink-companion/src/main/java/com/lovitus/mddagent/phonelink/UplinkAudioStrategy.java"
+      ],
+      "decisionRefs": [
+        "EDGE_HOSTED_MESH_AND_PHONELINK",
+        "PHONELINK_OPTION_A_EXPANSION"
+      ],
+      "resolution": {
+        "basis": "user_decision",
+        "reason": "Owner instructed on 2026-12-30 to defer secondary 171-SIM device live voice-uplink hardware verification to a later test window (read-only audit confirmed the device stayed powered on at 83% battery / 141d uptime and auto-reconnected after a screen-off Doze Wi-Fi drop).",
+        "decisionRefs": [
+          "EDGE_HOSTED_MESH_AND_PHONELINK",
+          "PHONELINK_OPTION_A_EXPANSION"
+        ],
+        "evidence": [
+          "android-agent/app/src/main/java/com/lovitus/mddagent/local/RootCompatManager.java",
+          "android-agent/app/src/main/java/com/lovitus/mddagent/ui/settings/AdvancedCompatDialog.java",
+          "android-agent/phonelink-companion/src/main/java/com/lovitus/mddagent/phonelink/UplinkAudioStrategy.java"
+        ]
+      }
     }
   ],
   "decisions": [
+    {
+      "id": "PHONELINK_OPTION_A_EXPANSION",
+      "date": "2026-12-28",
+      "authority": "project_owner",
+      "summary": "Owner approved Option A scope expansion on Draft PR #80 to un-defer and deliver: (1) Dual-SIM concurrent hosting and per-subscription isolated voice/SMS across Android 10-16 (minSdk 29 Companion, per-subscription PhoneAccountHandle / call state / cross-SIM hangup fence, one active cellular voice call at a time rejecting concurrent sibling calls fail-closed, real-time content://sms ContentObserver + dual-channel dedupe, ACTION_SMS_SENT confirmation gate, non-terminal 1008 overlap reconnect, and honest startup Telephony Tx incall_music route verification failing closed to SMS-only on unrouted legacy Android 11 audio policies); and (2) internal physical SIM-slot removable eSIM white-card local LPA management via Tier-1 OMAPI -> Tier-2 Companion MODIFY_PHONE_STATE logical-channel fallback reusing euicc-go and ESIM_FINAL physical deletion + retained notifications (zero StkProfileSwitcher or airplane-mode hacks; honest isdr_restricted reporting where ARA-M allowlists or Android 16 PhoneInterfaceManager block ISD-R). Concurrent/call-waiting personal-phone Dual-SIM voice (InCallService) and StkProfileSwitcher remain deferred/excluded.",
+      "sourcePath": "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md"
+    },
+    {
+      "id": "EDGE_HOSTED_MESH_AND_PHONELINK",
+      "date": "2026-12-26",
+      "authority": "project_owner",
+      "summary": "Owner approved in principle the 2026-12-26 Edge-Hosted Mesh Telephony, Multi-Platform clientcore Reuse, and Optional PhoneLink Companion architecture (pending iterative discussion and revision before Phase 1 coding): (1) narrow amendment to M03 keeping control, auth, SMS, ACLs, country filtering, and billing 100% Core-mediated while allowing Core-authorized short-lived per-call encrypted WebRTC voice P2P with mandatory relay-only privacy support for delegated/family sub-accounts, pluggable TURN/Core-WSS fallback, bounded disconnect physical-hangup watchdogs (preventing runaway carrier charges on drop), and bounded ending_unknown self-healing recovery (preventing permanently wedged lines); (2) approved phased sequence Phase 0 -> Phase 1 (Windows first, then Android HostedLine + SMS) -> Phase 2 (Core-relayed voice + go-runtime/clientcore extractions) -> Phase 3 (WebRTC P2P + TURN + 4G SetInterfaceFilter) -> Phase 4 (multi-user family grants, country policy, append-only CDR ledger) -> Phase 5 (optional PhoneLink Companion); (3) optional standalone MDD-signed PhoneLink Companion APK installed only by the operator on dedicated SIM-hosting spare phones (zero burden on ordinary/family users), prioritizing internal-SIM SMS first and dedicated single-SIM voice second, while explicitly deferring dual-SIM management, dual-SIM voice (InCallService per-call ownership), and internal-slot eSIM/STK switching under PHONELINK_DUAL_SIM_AND_ESIM_DEFERRED.",
+      "sourcePath": "docs/decisions/2026-12-26-edge-hosted-mesh-and-phonelink.md"
+    },
     {
       "id": "WINDOWS_DESKTOP_PARITY_ROLLOUT",
       "date": "2026-12-21",
@@ -2860,6 +3007,12 @@
       "disposition": "deferred",
       "decision": "WINDOWS_DESKTOP_PARITY_ROLLOUT",
       "summary": "Two Round-11 rolling-upgrade availability edge cases (mixed-version Core/provider reader-detach-v2- window and lost BeginDrain reply on undeployed candidates) are deferred by owner Option 1 decision; operationally mitigated in the December 21 rollout by restarting all 12 VoWiFi providers alongside Core."
+    },
+    {
+      "id": "PHONELINK_DUAL_SIM_AND_ESIM",
+      "disposition": "deferred",
+      "decision": "PHONELINK_OPTION_A_EXPANSION",
+      "summary": "2026-12-28 Option A delivered Dual-SIM concurrent hosting + per-subscription isolated voice/SMS and internal-slot removable eSIM local LPA (ESIM_FINAL) on Draft PR #80; concurrent/call-waiting personal-phone Dual-SIM voice via Android InCallService and StkProfileSwitcher/airplane-mode hacks remain deferred/excluded under PHONELINK_DUAL_SIM_AND_ESIM_DEFERRED (see docs/plans/2026-12-26-edge-mesh-phonelink/phase-5-phonelink-companion.md)."
     }
   ],
   "evidenceRecords": [

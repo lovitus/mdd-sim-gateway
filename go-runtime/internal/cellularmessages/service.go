@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/agentlink"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/accesscontrol"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/httpx"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/linecatalog"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/operations"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/usageledger"
 	"github.com/lovitus/mdd-sim-gateway/go-runtime/providermessages"
 )
 
@@ -38,6 +40,16 @@ type Service struct {
 	operations *OperationStore
 	now        func() time.Time
 	allowance  AllowanceDispatchAuthorizer
+	policy     *accesscontrol.PolicyGate
+}
+
+// SetPolicyGate binds LineGrant, numberpolicy, and usageledger enforcement to
+// GET/POST /v1/lines/{lineID}/cellular/messages.
+func (service *Service) SetPolicyGate(gate *accesscontrol.PolicyGate) {
+	if service == nil {
+		return
+	}
+	service.policy = gate
 }
 
 type AllowanceDispatchAuthorizer interface {
@@ -121,6 +133,13 @@ func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Re
 }
 
 func (service *Service) list(response http.ResponseWriter, request *http.Request, lineID, cardID string) {
+	pc := accesscontrol.PrincipalFromRequest(request)
+	if service.policy != nil {
+		if _, grantErr := service.policy.AuthorizeLineCapability(pc, lineID, accesscontrol.CapReadReceivedSMS); grantErr != nil {
+			accesscontrol.WritePolicyError(response, grantErr)
+			return
+		}
+	}
 	target, err := service.agents.ResolveModemTargetForCardAction(cardID, agentlink.ModemSMSList)
 	if err != nil {
 		writeAgentFailure(response, err)
@@ -171,21 +190,54 @@ func (service *Service) send(response http.ResponseWriter, request *http.Request
 	lineID, cardID := line.ID, strings.TrimSpace(line.CardID)
 	var input SendRequest
 	if decodeRequest(request, &input) != nil || !validID(input.OperationID) || !validID(input.MessageID) ||
-		!validTelephone(input.Recipient) || strings.TrimSpace(input.Body) == "" || len(input.Body) > 16<<10 {
+		strings.TrimSpace(input.Recipient) == "" || len(input.Recipient) > 64 || strings.TrimSpace(input.Body) == "" || len(input.Body) > 16<<10 {
+		writeFailure(response, http.StatusBadRequest, "invalid_cellular_sms_submit")
+		return
+	}
+	pc := accesscontrol.PrincipalFromRequest(request)
+	var activeGrantID string
+	var reservedOpID string
+	if service.policy != nil {
+		if input.ReconcileOnly {
+			grant, grantErr := service.policy.AuthorizeLineCapability(pc, lineID, accesscontrol.CapSendSMS)
+			if grantErr != nil {
+				accesscontrol.WritePolicyError(response, grantErr)
+				return
+			}
+			activeGrantID = grant.ID
+		} else {
+			adm, admErr := service.policy.AdmitPaidDispatch(
+				pc, usageledger.KindSMS, lineID, cardID,
+				input.OperationID, input.Recipient,
+				"core_cellular", "", "", input.MessageID, 1,
+			)
+			if admErr != nil {
+				accesscontrol.WritePolicyError(response, admErr)
+				return
+			}
+			activeGrantID = adm.Grant.ID
+			reservedOpID = input.OperationID
+		}
+	}
+	if !validTelephone(input.Recipient) {
+		service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, "invalid_cellular_sms_submit")
 		writeFailure(response, http.StatusBadRequest, "invalid_cellular_sms_submit")
 		return
 	}
 	if strings.TrimSpace(input.ExpectedCardID) != cardID {
+		service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, "cellular_sms_card_mismatch")
 		writeFailure(response, http.StatusConflict, "cellular_sms_card_mismatch")
 		return
 	}
 	if !line.Enabled && !input.ReconcileOnly {
+		service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, "cellular_sms_line_disabled")
 		writeFailure(response, http.StatusPreconditionFailed, "cellular_sms_line_disabled")
 		return
 	}
 	if input.AllowanceQueryID != "" {
 		if service.allowance == nil || service.allowance.AuthorizeDispatch(strings.TrimSpace(input.AllowanceQueryID), "cellular",
 			lineID, cardID, input.OperationID, input.MessageID, input.Recipient, input.Body) != nil {
+			service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, "allowance_query_changed")
 			writeFailure(response, http.StatusConflict, "allowance_query_changed")
 			return
 		}
@@ -207,10 +259,10 @@ func (service *Service) send(response http.ResponseWriter, request *http.Request
 			return
 		}
 		if input.ReconcileOnly && prior.State != "submitted" {
-			service.reconcileReceipt(response, request, prior, input)
+			service.reconcileReceipt(response, request, prior, input, pc.PrincipalID, activeGrantID)
 			return
 		}
-		service.replayOperation(response, prior, input.Body)
+		service.replayOperation(response, prior, input.Body, pc.PrincipalID, activeGrantID)
 		return
 	}
 	if input.ReconcileOnly {
@@ -219,15 +271,18 @@ func (service *Service) send(response http.ResponseWriter, request *http.Request
 	}
 	target, err := service.agents.ResolveModemTargetForCardAction(cardID, agentlink.ModemSMSSend)
 	if err != nil {
+		service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, err.Error())
 		writeAgentFailure(response, err)
 		return
 	}
 	if target.SIMSessionGeneration == "" {
+		service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, "cellular_sms_session_unavailable")
 		writeFailure(response, http.StatusPreconditionFailed, "cellular_sms_session_unavailable")
 		return
 	}
 	if ready, code := operations.CellularSMSCAdmission(line.SIM.SMSC, target.SMSC, target.SMSError,
 		target.SMSConfigured, target.TopologyObservedAt, service.now().UTC()); !ready {
+		service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, code)
 		writeFailure(response, http.StatusPreconditionFailed, code)
 		return
 	}
@@ -246,7 +301,7 @@ func (service *Service) send(response http.ResponseWriter, request *http.Request
 		return
 	}
 	if !created {
-		service.replayOperation(response, operation, input.Body)
+		service.replayOperation(response, operation, input.Body, pc.PrincipalID, activeGrantID)
 		return
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), 135*time.Second)
@@ -259,10 +314,12 @@ func (service *Service) send(response http.ResponseWriter, request *http.Request
 	if err != nil {
 		if definitelyUnsent(err) {
 			_ = service.operations.Delete(input.OperationID)
+			service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateRejected, err.Error())
 			writeAgentFailure(response, err)
 		} else {
 			diagnostic := submissionDiagnostic(err)
 			_, _ = service.operations.Mark(input.OperationID, "uncertain", nil, diagnostic)
+			service.settleSMSLedger(reservedOpID, "", 0, usageledger.StateUncertain, diagnostic)
 			writeSubmissionUncertain(response, diagnostic)
 		}
 		return
@@ -272,14 +329,19 @@ func (service *Service) send(response http.ResponseWriter, request *http.Request
 		writeFailure(response, http.StatusInternalServerError, "cellular_sms_operation_persist_failed")
 		return
 	}
-	if err := service.persistSubmission(operation, input.Body); err != nil {
+	partsSubmitted := len(operation.References)
+	if partsSubmitted <= 0 {
+		partsSubmitted = 1
+	}
+	service.settleSMSLedger(reservedOpID, operation.MessageID, partsSubmitted, usageledger.StateCompleted, "")
+	if err := service.persistSubmission(operation, input.Body, pc.PrincipalID, activeGrantID); err != nil {
 		writeFailure(response, http.StatusInternalServerError, "cellular_sms_persist_failed")
 		return
 	}
 	service.writeSubmitted(response, operation)
 }
 
-func (service *Service) reconcileReceipt(response http.ResponseWriter, request *http.Request, record OperationRecord, input SendRequest) {
+func (service *Service) reconcileReceipt(response http.ResponseWriter, request *http.Request, record OperationRecord, input SendRequest, principalID, grantID string) {
 	agents, ok := service.agents.(interface {
 		Status(string) (agentlink.ConnectionStatus, bool)
 	})
@@ -311,23 +373,35 @@ func (service *Service) reconcileReceipt(response http.ResponseWriter, request *
 		writeFailure(response, http.StatusInternalServerError, "cellular_sms_operation_persist_failed")
 		return
 	}
-	if err := service.persistSubmission(updated, input.Body); err != nil {
+	partsSubmitted := len(updated.References)
+	if partsSubmitted <= 0 {
+		partsSubmitted = 1
+	}
+	service.settleSMSLedger(record.OperationID, updated.MessageID, partsSubmitted, usageledger.StateCompleted, "")
+	if err := service.persistSubmission(updated, input.Body, principalID, grantID); err != nil {
 		writeFailure(response, http.StatusInternalServerError, "cellular_sms_persist_failed")
 		return
 	}
 	service.writeSubmitted(response, updated)
 }
 
-func (service *Service) replayOperation(response http.ResponseWriter, operation OperationRecord, body string) {
+func (service *Service) replayOperation(response http.ResponseWriter, operation OperationRecord, body, principalID, grantID string) {
 	if operation.State != "submitted" {
 		writeSubmissionUncertain(response, operation.DiagnosticCode)
 		return
 	}
-	if err := service.persistSubmission(operation, body); err != nil {
+	if err := service.persistSubmission(operation, body, principalID, grantID); err != nil {
 		writeFailure(response, http.StatusInternalServerError, "cellular_sms_persist_failed")
 		return
 	}
 	service.writeSubmitted(response, operation)
+}
+
+func (service *Service) settleSMSLedger(opID, carrierID string, parts int, state, reason string) {
+	if service == nil || service.policy == nil || service.policy.Ledger == nil || opID == "" {
+		return
+	}
+	_ = service.policy.Ledger.SettleSMS(opID, carrierID, parts, state, reason, service.now().UTC())
 }
 
 func submissionDiagnostic(err error) string {
@@ -349,7 +423,7 @@ func writeSubmissionUncertain(response http.ResponseWriter, diagnostic string) {
 	writeJSON(response, http.StatusConflict, result)
 }
 
-func (service *Service) persistSubmission(operation OperationRecord, body string) error {
+func (service *Service) persistSubmission(operation OperationRecord, body, principalID, grantID string) error {
 	for index, reference := range operation.References {
 		event := providermessages.Event{
 			SchemaVersion: providermessages.SchemaVersion,
@@ -357,7 +431,7 @@ func (service *Service) persistSubmission(operation OperationRecord, body string
 			LineID:        operation.LineID, ProviderID: "cellular", ProcessGeneration: operation.ProcessGeneration,
 			Kind: providermessages.KindSubmitted, ObservedAt: operation.CreatedAt, MessageID: operation.MessageID,
 			Part: index + 1, Recipient: operation.Recipient, CallID: messageReferenceID(reference), RPMR: reference,
-			State: "submitted", Body: body,
+			State: "submitted", Body: body, PrincipalID: principalID, GrantID: grantID, OperationID: operation.OperationID,
 		}
 		if err := service.acceptSubmitted(event); err != nil {
 			return err

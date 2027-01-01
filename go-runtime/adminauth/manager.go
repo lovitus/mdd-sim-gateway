@@ -102,6 +102,7 @@ type Manager struct {
 	loginInFlight     map[string]bool
 	derivePassword    func(password, salt []byte) ([]byte, error)
 	lastFailureSweep  time.Time
+	directory         PrincipalDirectory
 }
 
 type CredentialPersister interface {
@@ -120,10 +121,35 @@ func WithCredentialPersister(persister CredentialPersister) ManagerOption {
 	}
 }
 
+// WithPrincipalDirectory attaches the durable multi-user principal store while
+// preserving auth.json as the authoritative credential for the bootstrap owner.
+func WithPrincipalDirectory(dir PrincipalDirectory) ManagerOption {
+	return func(manager *Manager) error {
+		manager.directory = dir
+		return nil
+	}
+}
+
+// SetPrincipalDirectory attaches or replaces the durable multi-user principal
+// directory after Manager construction.
+func (manager *Manager) SetPrincipalDirectory(dir PrincipalDirectory) {
+	if manager == nil {
+		return
+	}
+	manager.mu.Lock()
+	manager.directory = dir
+	manager.mu.Unlock()
+}
+
 type Session struct {
-	CSRF      string
-	Subject   string
-	ExpiresAt time.Time
+	CSRF          string
+	Subject       string
+	AccountID     string
+	PrincipalID   string
+	Username      string
+	Role          string
+	GrantRevision uint64
+	ExpiresAt     time.Time
 }
 
 type sessionRecord struct{ Session }
@@ -253,8 +279,51 @@ func (manager *Manager) ChangePassword(current, next string) error {
 	manager.salt = salt
 	manager.passwordHash = hash
 	manager.passwordEpoch++
-	manager.sessions = make(map[[32]byte]sessionRecord)
+	for key, record := range manager.sessions {
+		if record.PrincipalID == "" || record.PrincipalID == BootstrapOwnerPrincipalID {
+			delete(manager.sessions, key)
+		}
+	}
 	return nil
+}
+
+// ChangePasswordForSession updates ONLY the calling principal's password and
+// revokes ONLY that principal's active sessions.
+func (manager *Manager) ChangePasswordForSession(session Session, current, next string) error {
+	if session.PrincipalID == "" || session.PrincipalID == BootstrapOwnerPrincipalID {
+		return manager.ChangePassword(current, next)
+	}
+	if !validPassword(current) || !validPassword(next) {
+		return ErrInvalidCredentials
+	}
+	manager.mu.Lock()
+	dir := manager.directory
+	manager.mu.Unlock()
+	if dir == nil {
+		return ErrInvalidCredentials
+	}
+	if err := dir.ChangeMemberPassword(session.PrincipalID, current, next); err != nil {
+		return err
+	}
+	manager.RevokePrincipalSessions(session.PrincipalID)
+	return nil
+}
+
+// RevokePrincipalSessions immediately deletes every active in-memory session
+// belonging to principalID (used when disabling a principal or changing/resetting
+// their password).
+func (manager *Manager) RevokePrincipalSessions(principalID string) {
+	principalID = strings.TrimSpace(principalID)
+	if manager == nil || principalID == "" {
+		return
+	}
+	manager.mu.Lock()
+	for key, record := range manager.sessions {
+		if record.PrincipalID == principalID {
+			delete(manager.sessions, key)
+		}
+	}
+	manager.mu.Unlock()
 }
 
 func validPassword(password string) bool {
@@ -626,18 +695,62 @@ func (manager *Manager) Login(username, password, peer string) (LoginResult, err
 	manager.loginInFlight[peer] = true
 	salt := append([]byte(nil), manager.salt...)
 	passwordHash := append([]byte(nil), manager.passwordHash...)
+	ownerUsername := manager.username
 	epoch := manager.passwordEpoch
 	derive := manager.derivePassword
+	dir := manager.directory
 	manager.mu.Unlock()
-	derived, err := derive([]byte(password), salt)
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	delete(manager.loginInFlight, peer)
-	if err != nil {
-		return LoginResult{}, err
+
+	var (
+		valid     bool
+		principal PrincipalContext
+	)
+	if secureEqual(username, ownerUsername) {
+		derived, err := derive([]byte(password), salt)
+		if err != nil {
+			manager.mu.Lock()
+			delete(manager.loginInFlight, peer)
+			manager.mu.Unlock()
+			return LoginResult{}, err
+		}
+		accountID, principalID, rev := DefaultAccountID, BootstrapOwnerPrincipalID, uint64(1)
+		if dir != nil {
+			if a, p, r := dir.BootstrapOwnerIdentity(); a != "" && p != "" {
+				accountID, principalID, rev = a, p, r
+			}
+		}
+		if rev == 0 {
+			rev = 1
+		}
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		delete(manager.loginInFlight, peer)
+		now = manager.now().UTC()
+		valid = epoch == manager.passwordEpoch && secureEqual(username, manager.username) && secureBytes(derived, passwordHash)
+		principal = PrincipalContext{
+			AccountID:     accountID,
+			PrincipalID:   principalID,
+			Username:      manager.username,
+			Role:          RoleOwner,
+			GrantRevision: rev,
+		}
+	} else {
+		var authErr error
+		if dir != nil {
+			principal, valid, authErr = dir.AuthenticateMember(strings.TrimSpace(username), password)
+		} else {
+			// Run constant-work derivation even for unknown usernames when no directory is configured.
+			_, authErr = derive([]byte(password), salt)
+		}
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		delete(manager.loginInFlight, peer)
+		if authErr != nil {
+			return LoginResult{}, authErr
+		}
+		now = manager.now().UTC()
 	}
-	now = manager.now().UTC()
-	valid := epoch == manager.passwordEpoch && secureEqual(username, manager.username) && secureBytes(derived, passwordHash)
+
 	if !valid {
 		manager.failures[peer] = append(manager.failures[peer], now)
 		return LoginResult{}, ErrInvalidCredentials
@@ -656,7 +769,16 @@ func (manager *Manager) Login(username, password, peer string) (LoginResult, err
 		return LoginResult{}, err
 	}
 	subjectBytes := sha256.Sum256([]byte("mdd-admin-session\x00" + token))
-	session := Session{CSRF: csrf, Subject: base64.RawURLEncoding.EncodeToString(subjectBytes[:]), ExpiresAt: now.Add(SessionTTL)}
+	session := Session{
+		CSRF:          csrf,
+		Subject:       base64.RawURLEncoding.EncodeToString(subjectBytes[:]),
+		AccountID:     principal.AccountID,
+		PrincipalID:   principal.PrincipalID,
+		Username:      principal.Username,
+		Role:          principal.Role,
+		GrantRevision: principal.GrantRevision,
+		ExpiresAt:     now.Add(SessionTTL),
+	}
 	manager.sessions[tokenHash(token)] = sessionRecord{Session: session}
 	return LoginResult{Token: token, Session: session}, nil
 }
@@ -668,15 +790,56 @@ func (manager *Manager) Session(token string) (Session, bool) {
 	now := manager.now().UTC()
 	key := tokenHash(token)
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
 	record, found := manager.sessions[key]
+	dir := manager.directory
 	if !found || !record.ExpiresAt.After(now) {
+		delete(manager.sessions, key)
+		manager.mu.Unlock()
+		return Session{}, false
+	}
+	principalID := record.PrincipalID
+	manager.mu.Unlock()
+
+	// Refresh live principal state & grant_revision outside manager.mu.
+	if dir != nil && principalID != "" {
+		if principalID == BootstrapOwnerPrincipalID {
+			if a, p, r := dir.BootstrapOwnerIdentity(); a != "" && p != "" {
+				record.AccountID, record.PrincipalID = a, p
+				if r > 0 {
+					record.GrantRevision = r
+				}
+			}
+		} else {
+			live, ok, err := dir.LookupPrincipal(principalID)
+			if err != nil || !ok {
+				manager.mu.Lock()
+				delete(manager.sessions, key)
+				manager.mu.Unlock()
+				return Session{}, false
+			}
+			record.AccountID = live.AccountID
+			record.PrincipalID = live.PrincipalID
+			record.Username = live.Username
+			record.Role = live.Role
+			record.GrantRevision = live.GrantRevision
+		}
+	}
+
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	current, stillFound := manager.sessions[key]
+	if !stillFound || !current.ExpiresAt.After(now) {
 		delete(manager.sessions, key)
 		return Session{}, false
 	}
-	record.ExpiresAt = now.Add(SessionTTL)
-	manager.sessions[key] = record
-	return record.Session, true
+	current.AccountID = record.AccountID
+	current.PrincipalID = record.PrincipalID
+	current.Username = record.Username
+	current.Role = record.Role
+	current.GrantRevision = record.GrantRevision
+	current.ExpiresAt = now.Add(SessionTTL)
+	manager.sessions[key] = current
+	return current.Session, true
 }
 
 func (manager *Manager) Logout(token string) {
@@ -685,36 +848,56 @@ func (manager *Manager) Logout(token string) {
 	manager.mu.Unlock()
 }
 
-// VerifyBrowserSession deliberately accepts only the HttpOnly cookie. A CLI
-// header cannot be reproduced by the subsequent browser WebSocket handshake.
-func (manager *Manager) VerifyBrowserSession(_ context.Context, request *http.Request) (string, error) {
+// VerifyBrowserPrincipal verifies the HttpOnly browser session cookie and
+// returns the full durable PrincipalContext alongside ephemeral Subject.
+func (manager *Manager) VerifyBrowserPrincipal(_ context.Context, request *http.Request) (PrincipalContext, error) {
 	cookie, err := request.Cookie(SessionCookie)
 	if err != nil {
-		return "", ErrAuthentication
+		return PrincipalContext{}, ErrAuthentication
 	}
 	session, found := manager.Session(cookie.Value)
 	if !found {
-		return "", ErrAuthentication
+		return PrincipalContext{}, ErrAuthentication
 	}
-	return session.Subject, nil
+	return PrincipalFromSession(session), nil
+}
+
+// VerifyBrowserSession deliberately accepts only the HttpOnly cookie. A CLI
+// header cannot be reproduced by the subsequent browser WebSocket handshake.
+func (manager *Manager) VerifyBrowserSession(ctx context.Context, request *http.Request) (string, error) {
+	pc, err := manager.VerifyBrowserPrincipal(ctx, request)
+	if err != nil {
+		return "", err
+	}
+	return pc.Subject, nil
+}
+
+// AuthorizeBrowserMutationPrincipal validates the HttpOnly session cookie +
+// CSRF header and returns the full durable PrincipalContext.
+func (manager *Manager) AuthorizeBrowserMutationPrincipal(request *http.Request) (PrincipalContext, error) {
+	cookie, err := request.Cookie(SessionCookie)
+	if err != nil {
+		return PrincipalContext{}, ErrAuthentication
+	}
+	session, found := manager.Session(cookie.Value)
+	if !found {
+		return PrincipalContext{}, ErrAuthentication
+	}
+	if !secureEqual(request.Header.Get("X-MDD-CSRF-Token"), session.CSRF) {
+		return PrincipalContext{}, ErrCSRF
+	}
+	return PrincipalFromSession(session), nil
 }
 
 // AuthorizeBrowserMutation is the cookie-only counterpart of Authorize. It is
 // used when an HTTP mutation creates a capability that a browser WebSocket
 // must subsequently consume, because WebSocket cannot reproduce a CLI header.
 func (manager *Manager) AuthorizeBrowserMutation(request *http.Request) (string, error) {
-	cookie, err := request.Cookie(SessionCookie)
+	pc, err := manager.AuthorizeBrowserMutationPrincipal(request)
 	if err != nil {
-		return "", ErrAuthentication
+		return "", err
 	}
-	session, found := manager.Session(cookie.Value)
-	if !found {
-		return "", ErrAuthentication
-	}
-	if !secureEqual(request.Header.Get("X-MDD-CSRF-Token"), session.CSRF) {
-		return "", ErrCSRF
-	}
-	return session.Subject, nil
+	return pc.Subject, nil
 }
 
 // Authorize supports the existing CLI/header and browser/cookie contract.
@@ -734,7 +917,8 @@ func (manager *Manager) Authorize(request *http.Request, mutation bool) (Session
 func (manager *Manager) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		mutation := request.Method != http.MethodGet && request.Method != http.MethodHead && request.Method != http.MethodOptions
-		if _, err := manager.Authorize(request, mutation); err != nil {
+		session, err := manager.Authorize(request, mutation)
+		if err != nil {
 			status, code := http.StatusUnauthorized, "authentication_required"
 			if errors.Is(err, ErrCSRF) {
 				status, code = http.StatusForbidden, "invalid_csrf_token"
@@ -745,8 +929,28 @@ func (manager *Manager) Middleware(next http.Handler) http.Handler {
 			_ = json.NewEncoder(response).Encode(map[string]string{"code": code})
 			return
 		}
-		next.ServeHTTP(response, request)
+		pc := PrincipalFromSession(session)
+		next.ServeHTTP(response, request.WithContext(WithPrincipal(request.Context(), pc)))
 	})
+}
+
+// OwnerMiddleware enforces authentication, CSRF on mutations, AND durable
+// owner role (rejecting members with 403 {code:"owner_required", layer:"authorization"}).
+func (manager *Manager) OwnerMiddleware(next http.Handler) http.Handler {
+	return manager.Middleware(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		pc, ok := PrincipalFromContext(request.Context())
+		if !ok || !pc.IsOwner() {
+			response.Header().Set("Content-Type", "application/json")
+			response.Header().Set("Cache-Control", "no-store")
+			response.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(response).Encode(map[string]string{
+				"code":  "owner_required",
+				"layer": "authorization",
+			})
+			return
+		}
+		next.ServeHTTP(response, request)
+	}))
 }
 
 func TokenFromRequest(request *http.Request) string {

@@ -916,19 +916,6 @@ func (ws *windowsDesktopWorkspace) showLocalSIMPINModal(reader localReaderStatus
 	}, ws.ctrl.window)
 }
 
-func isHexString(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
-}
-
 func (ws *windowsDesktopWorkspace) submitLocalSIMPINVerify(ctx context.Context, reader localReaderStatus, pin string) error {
 	ops := ws.getLocalOps()
 	if ops == nil {

@@ -53,7 +53,7 @@ type Availability struct {
 // upgrading an existing events DB. Old replay facts are not historical samples.
 func (store *BoltStore) AvailabilityNeedsSeed(lineID string) (bool, error) {
 	needed := true
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		data := tx.Bucket(bucketAvailability).Get([]byte(lineID))
 		if data == nil {
 			return nil
@@ -159,7 +159,7 @@ func (store *BoltStore) Availability(lineID string, now time.Time) (Availability
 		return Availability{}, ErrInvalidEvent
 	}
 	var history availabilityHistory
-	err := store.db.View(func(tx *bolt.Tx) error {
+	err := store.view(func(tx *bolt.Tx) error {
 		if data := tx.Bucket(bucketAvailability).Get([]byte(lineID)); data != nil {
 			return json.Unmarshal(data, &history)
 		}

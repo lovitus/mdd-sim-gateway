@@ -1,0 +1,12 @@
+# Keep AIDL interfaces, manifest components, and shell instrumentation entrypoints.
+-keep class com.lovitus.mddagent.phonelink.IMddPhoneLinkCompanion** { *; }
+-keep class com.lovitus.mddagent.phonelink.IMddPhoneLinkCallback** { *; }
+-keep class com.lovitus.mddagent.phonelink.IPrivilegedCore** { *; }
+-keep class com.lovitus.mddagent.phonelink.IPrivilegedEvents** { *; }
+-keep class com.lovitus.mddagent.phonelink.HostInstrumentation { *; }
+-keep class com.lovitus.mddagent.phonelink.BridgeProvider { *; }
+-keep class com.lovitus.mddagent.phonelink.PrivilegeAnchor { *; }
+-keep class com.lovitus.mddagent.phonelink.CompanionService { *; }
+-keep class com.lovitus.mddagent.phonelink.CompanionStatusActivity { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
+-dontwarn org.lsposed.hiddenapibypass.**

@@ -19,9 +19,20 @@ const (
 	maximumSnapshotBytes = 1 << 20
 )
 
-type Handler struct{ store *Store }
+type Handler struct {
+	store            *Store
+	hostOnlyCardFunc func(cardID string) bool
+}
 
 func NewHandler(store *Store) *Handler { return &Handler{store: store} }
+
+// SetHostOnlyCardChecker installs a fail-closed guard blocking cellular_sim
+// egress profiles from targeting host_only Agent-hosted SIM ICCIDs.
+func (handler *Handler) SetHostOnlyCardChecker(fn func(cardID string) bool) {
+	if handler != nil {
+		handler.hostOnlyCardFunc = fn
+	}
+}
 
 func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 	response.Header().Set("Content-Type", "application/json")
@@ -58,6 +69,17 @@ func (handler *Handler) put(response http.ResponseWriter, request *http.Request)
 	if httpx.DecodeStrictJSON(response, request, maximumRequestBytes, &config) != nil {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"code": "invalid_egress_config"})
 		return
+	}
+	if handler.hostOnlyCardFunc != nil {
+		for _, profile := range config.Profiles {
+			if strings.TrimSpace(profile.Type) == "cellular_sim" {
+				iccid := digitsOnly(profile.SIMICCID)
+				if iccid != "" && handler.hostOnlyCardFunc(iccid) {
+					writeJSON(response, http.StatusForbidden, map[string]string{"code": "host_only"})
+					return
+				}
+			}
+		}
 	}
 	snapshot, err := handler.store.PutExpected(config, expected)
 	if errors.Is(err, ErrRevision) {

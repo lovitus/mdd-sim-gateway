@@ -215,6 +215,10 @@ func (s *Server) deviceSMSRefresh(response http.ResponseWriter, request *http.Re
 		writeJSON(response, http.StatusConflict, map[string]string{"code": "device_not_configured"})
 		return
 	}
+	if status, code := s.hostOnlyStatusForLine(lineID); status != 0 {
+		writeJSON(response, status, map[string]string{"code": code})
+		return
+	}
 	refresh, err := http.NewRequestWithContext(context.WithoutCancel(request.Context()), http.MethodGet,
 		"/v1/lines/"+url.PathEscape(lineID)+"/cellular/messages", nil)
 	if err != nil {

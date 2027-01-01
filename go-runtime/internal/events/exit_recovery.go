@@ -57,7 +57,7 @@ func (store *BoltStore) ExitRecovery(lineID string) (ExitRecoverySnapshot, error
 		return ExitRecoverySnapshot{}, errors.New("invalid recovery line")
 	}
 	var result ExitRecoverySnapshot
-	err := store.db.View(func(tx *bolt.Tx) error { var err error; result, err = readExitRecovery(tx, lineID); return err })
+	err := store.view(func(tx *bolt.Tx) error { var err error; result, err = readExitRecovery(tx, lineID); return err })
 	return result, err
 }
 
@@ -81,7 +81,7 @@ func (store *BoltStore) PutExitRecoveryExpected(lineID string, ledger recovery.E
 		return ExitRecoverySnapshot{}, errors.New("exit recovery state exceeds limit")
 	}
 	var result ExitRecoverySnapshot
-	err = store.db.Update(func(tx *bolt.Tx) error {
+	err = store.update(func(tx *bolt.Tx) error {
 		current, err := readExitRecovery(tx, lineID)
 		if err != nil {
 			return err

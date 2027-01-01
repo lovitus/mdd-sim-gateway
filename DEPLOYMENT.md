@@ -196,7 +196,49 @@ server {
 
 ---
 
-## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 至 2026-12-26 定向升级回执）
+## 七、当前已发布版本与生产部署回执（v2.3.0 发布基线 + 2026-12-21 至 2026-12-29 定向升级与候选实机验证回执）
+
+- **边缘托管语音网格与 PhoneLink 伴侣终期实机闭环回执（2026-12-29，Draft PR #80 终期收尾 — 覆盖 `A.2-a`/`A.2-b`/`C.2`/`D.2` 与厂商 ROM 短信检测引导；未合并 `main`、未打发布标签、既有回滚指针完整保留）**：
+  - 源码与签名构建（公开 `Latest` 发布基线维持 `v2.3.0` / `android-preview-v2.3.0` 不变；`mdd-egress` 进程全程零中断）：
+    - **Linux Core 候选包**（Hosted CI `go-runtime.yml` `52450953972`，`mdd-969348d5e2af-linux-amd64.tar`）：`628fc8f4b8b64e8045674d2e657a1f2b8e9a23018bf1da4a2215cc19423c75ed`
+    - **Windows Agent 候选包**（`7c680e71f579`，`MDD-Agent-Windows-amd64.tar.gz`）：`19398936ea69a48525a9c0b05148377cfb5c5c7929a89f9637524e62b4e9086b`
+    - **Android 签名预览包与伴侣包**（Hosted CI `android-agent.yml` 签名构建 `52450951977` 全绿，固定签名证书 SHA-256 `8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2`，非 debuggable）：
+      - `mdd-agent-preview.apk`（`targetSdk=36`）：`55cf1270741c5135fe62dcc1d84e41062f62e02af55865bbaef44d7a5d71237d`
+      - `mdd-phonelink-companion.apk`（`minSdk=29` / `targetSdk=32` / `INTERNET=0`，含 SMS 权限声明与可选 `telephony` feature）：`85512c2e30e32538b2c2b0531d33889dc7dc27d089a1707c094e23971440235f`
+  - **经 owner 明确授权的终期实机闭环核验摘要**：
+    1. **`C.2` `events.db` 心跳去重、滚动保留、原子压缩与在线整包备份**：Linux 网关 `/var/lib/mdd/events.db` 经心跳写入抑制、滚动清理与原子 bbolt 压缩从 `2.39 GB`（`2,387,607,552 B`）缩减至 `8.0 MiB`（`8,388,608 B`，缩减 `284.6×`，权限 `0600`），关键审计/可用性/元数据桶完整保留；15 秒稳态观测 `records` 增量 `0`（同时 `vowifi_runtime` 在线时间戳持续刷新）；现网 `POST /v1/system/backups` 在 `0.43 s` 内返回 `HTTP 200 application/zip`（`676,533 B`，含 `manifest.json` v2、压缩后 `events.db`、`usage-ledger.db` 与脱敏 `access-control.json`，`HAS_SECRET_HASH=False`）。
+    2. **`A.2-a` Windows 本机控制台物理麦克风 `webrtc_direct` 通话**：在 Windows 物理控制台 Session 1 使用真实耳机/麦克风 WASAPI（`8000 Hz 1ch/1ch`）经 Android 13 宿主外置 USB VoWiFi 拨打英国公开免费 IVR 约 12 秒，走 `webrtc_direct`（`host <-> prflx`），`sip_code=200`、物理麦上行 `1,132/1,134` 非零帧、IVR 下行 `366` 语音帧（`540` RTP 包）、宿主 `0` 麦克风前台服务，挂断 `200 hung_up` 且 CDR 结算 `ended`。
+    3. **`A.2-b` 内置 TURN 两层自环 SSRF 隔离与 `member` `relay_only`（`webrtc_turn`）加密通话**：启用 Core 内置 `turnrelay`（`UDP+TCP 3478`、局域网 `turn.allowed_peer_prefixes` 与单 IP 同通话发卡端口隔离）：① 负向 SSRF 探针实证回环、基础设施网段与未授权 RFC1918 返回 `403`，白名单局域网放行，且在同通话发卡激活状态下向 TURN 宿主机非对端本地监听 UDP 端口发送 `5` 个探测包实收 `0` 包（`PORT_SSRF_BLOCKED=True`）；② 创建临时 `member` 账号授予 `relay_only` + `GB` 呼出权限，在 Windows Session 1 物理音频下经 `webrtc_turn` 拨打免费 IVR 约 12 秒，本端 `2/2` 与远端 `4/4` 候选全部为 `typ relay raddr 0.0.0.0 rport 9`（零真实 IP 泄露），`selected_local_type=relay` / `selected_remote_type=relay`，物理麦上行 `1,254/1,256` 帧、IVR 下行 `501` 语音帧（`659` DTLS-SRTP RTP 包），挂断 `200 hung_up` 且 CDR 结算 `ended`，临时账号随即删除（`HTTP 200`）。
+    4. **`D.2` 可选 Tier-3 Root 卡槽内可插拔 eSIM 本地 LPA 实机写入与 `ESIM_FINAL` 物理删除**：在严格离线（`0` 通话、`0` 短信）的已 Root Android 16 双白卡测试机上，开启 opt-in Root 开关后经 `RootEsimHelper`（`IccLogicalChannelRequest`，零 `StkProfileSwitcher`/飞行模式）完整读取 `SIM 1`/`SIM 2` 双槽 `EID`/`EUICCInfo2`/库存，向卡槽 1 无损下载公开测试 Profile（保持禁用，NVM `472 -> 425 kB`）并执行二次确认 `ESIM_FINAL` 物理删除（NVM 恢复 `425 -> 472 kB`），留存安装/删除通知入队且双槽既有 Profile 完整无损。
+    5. **Android 13 厂商 ROM（MIUI V14 CN）短信权限引导与 CTA 实证边界**：`:phonelink-companion` 补齐 SMS 权限声明（严格保持 `INTERNET=0`）并内置 `OemSmsPermissionAdvisor` 与 `CompanionStatusActivity` 一键跳转引导；在 `SEND_SMS`/`RUN_ANY_IN_BACKGROUND`/MIUI `10008`/`10017`/`10021`/`10039` 全放行后，伴侣状态页告警横幅彻底消除；同时实机无线电日志如实记录 Xiaomi MIUI V14 中国区 ROM（`ro.miui.region=CN`）对非默认短信应用仍会每次触发 `SendSmsVerificationActivity` CTA 弹窗（未点击时按预期 `202 sms_sent_ack_timeout` 触发引导提示；点击发送后系统会将副卡 Slot 1 请求重路由至默认短信卡 Slot 0），无该 CTA 限制的原生/非 CN ROM（如 Android 11 宿主）保持双卡无弹窗精确路由。
+
+- **边缘托管语音网格、Option A 双卡隔离与卡槽内可插拔 eSIM 本地 LPA 4 机候选实机回归回执（2026-12-28，Draft PR #80 增量 — 未合并 `main`、未打发布标签、未重启现网 Core）**：
+  - 源码与签名构建（公开 `Latest` 发布基线维持 `v2.3.0` / `android-preview-v2.3.0` 不变，现网 Linux Core 保持 `e209e965` 零重启）：
+    - **Android Option A 签名预览包与伴侣包**（`05f943fa15dae8b197ede87dde1b304c6fa8280b`，Hosted CI `android-agent.yml` 签名构建 `52353559750` 全绿，固定签名证书 SHA-256 `8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2`，均非 debuggable）：
+      - `mdd-agent-preview.apk`（`versionCode=394` / `2.3.0-preview` / `targetSdk=36`）：`53d26e95901d3edd19388b68f8a2c232f3099751594385cef118cc546b3f232d`
+      - `mdd-phonelink-companion.apk`（`versionCode=394` / `2.3.0-companion` / `minSdk=29` / `targetSdk=32` / `INTERNET=0`）：`4dc89a93fb2cdbc16bb64f6118aef5cd9c9205502c4792f4cb67e212d4e845df`
+  - **经 owner 明确授权的 4 台 Android 实机回归核验摘要**（双卡 Android 13 宿主 + 外置 USB VoWiFi、双卡 Android 11 宿主、仅装 `:app` 的 Android 15 访问端、严格离线 `publish_local_lines=false` 的 Android 16 双白卡 eSIM 测试机；全程 `0` 漫游操作、`0` 个人号码打扰、`0` eSIM 写操作）：
+    1. **双卡并发收敛与 Android 11 `voice_tx` 如实硬件降级**：Android 13 宿主 `3/3`（1 路外置 USB VoWiFi + 2 路卡槽国内 SIM）`voice_ready=true / sms_ready=true`；Android 11 宿主在经频谱实测证实其音频策略 `Sink: Telephony Tx` 仅挂接 `voice_tx`（无 `incall_music` 路由、调制解调器上行丢弃 PCM）后，启动即如实上报 `sms_ready=true / voice_ready=false / blocking_reason=incall_music_unavailable`，远端预拨号被 `HTTP 503 host_voice_offline` 拦截（`0` 运营商拨号、`ledger_delta=0`）；访问端收敛于 `Gateway online · 8/8`（`6 call-ready · 8 SMS-ready`，`0` 隔离）。
+    2. **首击接听与双端并发抢答/本机优先竞态（`A.4`）**：`WebRtcCallerAudio` 与 WebUI 补齐 `localPreflightReady && hostPreflightReady` 双栅栏后首击接听全程 `0` 次 `412`；`R3` 双客户端 `Barrier(2)` 并发 `Commit(answer)` 抢答 Android 13 卡槽 2（卡槽 1 保持 `mCallState=0`），胜出方 `200 active`（`104.5 ms`）、败者 `409 incoming_call_already_claimed`（`84.1 ms`），败者 `stop_media` 触发 `0` 次 `endCall()` / `0` 次 `stopCallAudio()`，通话持续 `9.68 s`（`121,280` 帧 `INCALL_MUSIC` 音频）后由胜出方正常挂断回落 `mCallState=0`；`R4` 本机接听优先触发 `answered_elsewhere=true`、远端 `409 answered_elsewhere` 且 `0` 次 MDD `endCall()`。
+    3. **四卡全向国内短信（`S1`–`S4`）、`ACTION_SMS_SENT` 确认门禁与跨通道零重复**：出站同步等待 `ACTION_SMS_SENT` 无线确认（实测瞬时 IMS 重注期间被 fail-closed 拒收返回 `HTTP 422 failed` 并释放账本 `seq=21`，不提前错误结算）；Android 11 宿主通过 `content://sms` `ContentObserver` 实时入站采集 `S1`/`S3`（精确 `(subId, ICCID)`、`origin_event_id=pl-sms-...`）；Android 13 宿主双通道（`pdu` + `content_sms`）跨 3 秒轮询仍保持精确 `in_cnt=1` 零重复、零回声、零串卡（注：Android 13 宿主厂商短信安全拦截窗 `SendSmsVerificationActivity` 会将副卡发信改路由至默认短信卡，而原生 Android 11 宿主严格按指定 `subId` 发送）。
+    4. **1 秒 Wi-Fi 抖动无重启自动自愈**：对 Android 11 宿主执行独立 1 秒断网重连，验证 `Link.java` 不再将瞬态 `1008 "Agent admission changed"` 锁死为永久 `terminal`，在未重启现网 Core 的条件下于 `+32.7 s` 经退避自动重连并恢复 `5/5` 托管线路（`8/8` SMS 就绪）。
+    5. **卡槽内可插拔 eSIM 白卡只读探测（`D.1`）**：在严格离线的 Android 16 双白卡测试机完成只读探测，Tier-1 OMAPI → Tier-2 Companion `MODIFY_PHONE_STATE` 逻辑通道桥正常降级（零 `StkProfileSwitcher` / 飞行模式），因白卡 ARA-M 证书白名单与 Android 16 `PhoneInterfaceManager` ISD-R 过滤如实返回 `isdr_restricted` 且零写操作。
+
+- **边缘托管语音网格、多用户隔离与可选 PhoneLink 伴侣 4 端候选实机验证回执（2026-12-26 至 2026-12-27，Draft PR #80 — 未合并 `main`、未打发布标签）**：
+  - 源码与质量门禁（公开 `Latest` 发布基线维持 `v2.3.0` / `android-preview-v2.3.0` 不变，不合并 `main`、不推送 release tag）：
+    - **Go Core / Windows 候选包**（`e209e9654975e59e8467ae8593e24b9e79683cc2`，Hosted CI `go-runtime.yml` 触发运行 `51970943528` 12/12 全绿；`go-runtime/**` 与 `webui/**` 子树同最终 PR 提交 `449170c17ff1ca44369979adcf375ac3923a8880` 字节级一致）：
+      - `mdd-e209e9654975-linux-amd64.tar`：`80adc7aea1723af54023b09216bc2edb011a03e856baa86a9c13a91b375630ff`
+      - `MDD-Agent-Windows-amd64.tar.gz`：`dffbbe36c52f92f32e1424f0d5a6a4ca829784b28603d1aa924719b5ca7224d9`
+    - **Android 签名预览包与伴侣包**（`449170c17ff1ca44369979adcf375ac3923a8880`，Hosted CI `android-agent.yml` 签名构建 `51978915898` 与 PR 四项门禁 `51978840722` / `51978840736` / `51978840753` / `51978840822` 全绿；固定签名证书 SHA-256 `8b5e818fccfa6f6738cd53658b2df9ab57a014f9a5269decc4104d91894dd5e2`，均非 debuggable）：
+      - `mdd-agent-preview.apk`（`versionCode=382` / `2.3.0-preview` / `targetSdk=36`）：`987d451fc9800e1bfe260591c14ce312236d2097e882e034759f4000be728077`
+      - `mdd-phonelink-companion.apk`（`versionCode=382` / `2.3.0-companion` / `targetSdk=32` / `INTERNET=0`）：`508c837e0b77d78d6531df3995053ff5991502242622484a49a0bfbd66063a56`
+  - **经 owner 明确授权的 4 端候选安装与实网核验摘要**（全部保留既有回滚指针：Linux 网关保留 `mdd-8058f5ae6ac2` 与升级前数据库备份且 `mdd-egress` 进程零中断，Windows 主机保留 `8058f5ae...` 回滚目录；核验结束后 4 端均稳定收敛于 `Gateway online · 5/5`）：
+    1. **托管目录与 `host_only` 共存（`A.1`）**：Windows 与 Android 13 宿主均完成 `Hosted · <HostLabel>` 发布，REST/WS `0` 重复卡片，休眠 `core_managed` 与在线 `agent_hosted` 共存无损，8/8 远端变更接口返回 `403 host_only`。
+    2. **断连看门狗与有界自愈（`A.3`）**：实网主叫 WS 突发断开后，Android 宿主在 `11.14 s`（≤15 s）自主发送物理 `SIP BYE` 止损，并在 `14.19 s`（≤45 s）完成有界隔离自愈回到 `5/5 Ready` 并结算语音 CDR（`seq=2`）。
+    3. **跨网段全双工语音与无宿主麦克风 FGS（`A.2` 部分通过）**：远端 Android 15 客户端经 Android 13 宿主本机 VoWiFi 拨打英国公开免费 IVR，完成跨网段 WebRTC 10 s 超时 → 零重拨 `fallback_wss` → 双向金丝雀 → `Commit`（`Invalid media handshake = 0`），持续全双工 8 kHz 语音 10.26 s（下行 `AudioTrack` 交付 `81,760` 采样、`0` underruns，上行 `AudioRecord` 非静音信号，宿主端 `0` 麦克风前台服务），客户端正常挂断后宿主发出 `SIP BYE` 并结算语音 CDR（`seq=3`）；Windows 端复验 `WM_CLOSE` 释放 WebView2（`6 -> 0`）而托盘与 helper 存活。
+    4. **PhoneLink 伴侣激活、免界面自动重绑与内部卡短信（`B.1` / `B.2` / `B.3` 通过、`B.4` 部分通过）**：Android 13 宿主安装签名 `:app` + `:phonelink-companion`（访问端 Android 15 仅装 `:app`、零伴侣包），非阻塞 ADB 激活达成 `VOICE_READY`；强杀伴侣后仅掉线内部卡（`5/5 -> 4/4`、外置 USB VoWiFi 不受影响），`+5.06 s` 自动重绑 `CompanionService` 并在零触碰设置界面下回放缓存语音配置自动恢复 `VOICE_READY`（`5/5`）；完成 1 条授权出站短信 + 3GPP 送达回执（`seq=1`）+ 1 条真实入站回复单通知防回声；硬件确认 `CAPTURE_AUDIO_OUTPUT=granted`、`INCALL_MUSIC` 路由与 11.5 s 跨网段 `fallback_wss` 双向 PCM 金丝雀（预提交 `DELETE 204`，`0` 运营商拨号）。
+    5. **多用户 `member` 隔离与 CDR 账本（`C.1` 通过、`C.2` 部分通过）**：临时 `member` 账号 9/9 管理接口返回 `403`，真实无头 Chromium 仅呈现 3 个通信标签且入站短信/OTP 可见数为 `0`，8/8 违禁号段/短号/MMI 被 `destination_rejected` 预拦截（`0` 计费），`relay_only` 排除 `webrtc_direct`，撤销授权即时推送 `0` 条线路并完成清理；`usage-ledger.db` 已持久落盘 `seq=1..3` 结算记录。
+  - **边界声明与待闭环项**：工作项 `EDGE_HOSTED_TELEPHONY_AND_PHONELINK_COMPANION` 继续诚实维持 `needs_verification`，公开 `Latest` 标签仍为 `v2.3.0` / `android-preview-v2.3.0`。剩余待白天/后续关闭项：物理本机控制台 Windows 麦克风实网通话（RDP 会话 1 暴露 `0` 个 WASAPI 采集设备并已预提交 fail-closed）、同局域网或公网 TURN 直连 WebRTC 通话、实网 `A.4` 并发接听/本机优先竞态、白天内部 SIM 卡实网摘机通话（`B.4` 夜间礼仪暂缓），以及现网 `2.2 GB` `events.db` 触发 `POST /v1/system/backups` 既有 `128 MiB` 单文件上限（`503 backup_source_too_large`）后的实网整包导出核验。
 
 - **跨平台资源生命周期标准化、USB 物理拓扑去重与 Android 重入前台服务加固 3 端定向升级回执（2026-12-26，PR #78 + PR #79）**：
   - 源码与质量门禁：

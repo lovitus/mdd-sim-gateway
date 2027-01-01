@@ -19,6 +19,7 @@ import androidx.fragment.app.Fragment;
 import com.google.android.material.button.MaterialButton;
 import com.lovitus.mddagent.AgentService;
 import com.lovitus.mddagent.PermissionReadiness;
+import com.lovitus.mddagent.ProcessExitMonitor;
 import com.lovitus.mddagent.R;
 import com.lovitus.mddagent.UiLabels;
 import com.lovitus.mddagent.databinding.FragmentHomeBinding;
@@ -26,6 +27,7 @@ import com.lovitus.mddagent.local.LocalVowifiController;
 import com.lovitus.mddagent.ui.common.AppBridge;
 import com.lovitus.mddagent.ui.common.CardLifecycleGuide;
 import com.lovitus.mddagent.ui.common.CardLifecycleGuideView;
+import com.lovitus.mddagent.ui.common.InfoPopoverHelper;
 import com.lovitus.mddagent.ui.common.InlineErrorBanner;
 import com.lovitus.mddagent.ui.common.ReaderModeSwitcher;
 import com.lovitus.mddagent.ui.common.SimChipView;
@@ -43,8 +45,6 @@ import java.util.Map;
 
 /** Unified Home dashboard supporting both Online Unified Mode and Offline Local Mode. */
 public final class HomeFragment extends Fragment {
-    private static final int MAX_READY_REMOTE_CHIPS = 6;
-    private static final int MAX_ACTIVE_NON_READY_CHIPS = 4;
 
     private FragmentHomeBinding binding;
     private AppBridge bridge;
@@ -141,12 +141,21 @@ public final class HomeFragment extends Fragment {
         if (!bridge.isStorageLoaded() || bridge.isResettingStorage()) return "loading";
         if (!bridge.storageError().isEmpty()) return "storage_error:" + bridge.storageError();
         boolean loggedIn = bridge.isLoggedIn();
-        boolean notifOk = bridge.hasNotificationPermission();
-        boolean batteryOk = bridge.isIgnoringBatteryOptimizations();
-        boolean showPermWarn = !PermissionReadiness.isInstrumentationTestProcess() && (!notifOk || !batteryOk);
+        PermissionReadiness.KeepAliveReadiness kr = bridge.keepAliveReadiness();
+        ProcessExitMonitor.AbnormalKill kill = bridge.lastAbnormalKill();
+        boolean showPermWarn = !PermissionReadiness.isInstrumentationTestProcess() && !kr.isFullyReady();
+        boolean showKillAlert = !PermissionReadiness.isInstrumentationTestProcess() && kill != null;
+        com.lovitus.mddagent.local.CompatibilityPreferences cp = bridge.compatibilityPreferences();
+        com.lovitus.mddagent.local.PhoneLinkCompanionController plc = bridge.isMemberRole() ? null : bridge.phoneLinkCompanion();
+        boolean showVoiceCompat = !PermissionReadiness.isInstrumentationTestProcess()
+            && cp != null && plc != null && cp.needsVoiceCompatAttention(plc.isActivated(), plc.blockingReason());
+        boolean showSmsCompat = !PermissionReadiness.isInstrumentationTestProcess()
+            && cp != null && plc != null && cp.needsSmsCompatAttention(plc.isActivated(), plc.isOemSmsSetupNeeded());
         boolean readerFirst = loggedIn && hasReaderActivity();
-        return "ready:" + loggedIn + ":" + (bridge.service() != null)
-            + ":" + readerFirst + ":" + showPermWarn + ":" + notifOk + ":" + batteryOk;
+        return "ready:" + loggedIn + ":" + bridge.isMemberRole() + ":" + (bridge.service() != null)
+            + ":" + readerFirst + ":" + showPermWarn + ":" + kr.structureKey()
+            + ":" + showKillAlert + ":" + (kill == null ? 0L : kill.timestampMs)
+            + ":" + showVoiceCompat + ":" + showSmsCompat + ":" + (cp == null ? "" : cp.structureKey());
     }
 
     private void rebuildAndBind() {
@@ -259,10 +268,45 @@ public final class HomeFragment extends Fragment {
             content.addView(localCard);
         }
 
-        // 1b. Permission & Background Keepalive Readiness Card (shown on real devices if missing)
-        boolean notifOk = bridge.hasNotificationPermission();
-        boolean batteryOk = bridge.isIgnoringBatteryOptimizations();
-        if (!PermissionReadiness.isInstrumentationTestProcess() && (!notifOk || !batteryOk)) {
+        // 1a. Abnormal Process Exit (System/ROM Background Kill) Alert Banner
+        ProcessExitMonitor.AbnormalKill kill = bridge.lastAbnormalKill();
+        if (!PermissionReadiness.isInstrumentationTestProcess() && kill != null) {
+            LinearLayout killCard = ThemeTokens.card(c, ThemeTokens.errorBg(c), ThemeTokens.errorStroke(c), 14, 12, 12);
+            killCard.setId(R.id.home_kill_alert_card);
+            TextView kTitle = ThemeTokens.text(c, getString(R.string.kill_alert_title), 14.5f);
+            kTitle.setTypeface(null, Typeface.BOLD);
+            kTitle.setTextColor(ThemeTokens.error(c));
+            killCard.addView(kTitle);
+
+            TextView kBody = ThemeTokens.text(c, getString(R.string.kill_alert_body, kill.summaryText()), 12.5f);
+            kBody.setTextColor(ThemeTokens.textSecondary(c));
+            LinearLayout.LayoutParams kblp = new LinearLayout.LayoutParams(-1, -2);
+            kblp.topMargin = ThemeTokens.dp(c, 4);
+            killCard.addView(kBody, kblp);
+
+            LinearLayout kRow1 = ThemeTokens.horizontalRow(c, 8, 0);
+            MaterialButton kAutoBtn = ThemeTokens.tonalButton(c, getString(R.string.perm_open_autostart), 0);
+            kAutoBtn.setOnClickListener(v -> bridge.openAutoStartSettings(c.getPackageName()));
+            ThemeTokens.addWeighted(kRow1, kAutoBtn, 0);
+
+            MaterialButton kBatBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_open_miui_battery));
+            kBatBtn.setOnClickListener(v -> bridge.openVendorBatteryPolicySettings(c.getPackageName(), getString(R.string.app_name)));
+            ThemeTokens.addWeighted(kRow1, kBatBtn, 8);
+            killCard.addView(kRow1);
+
+            MaterialButton kAckBtn = ThemeTokens.outlinedButton(c, getString(R.string.kill_alert_ack));
+            kAckBtn.setId(R.id.home_kill_ack_btn);
+            kAckBtn.setOnClickListener(v -> bridge.acknowledgeAbnormalKill());
+            LinearLayout.LayoutParams kalp = new LinearLayout.LayoutParams(-1, -2);
+            kalp.topMargin = ThemeTokens.dp(c, 6);
+            killCard.addView(kAckBtn, kalp);
+
+            content.addView(killCard);
+        }
+
+        // 1b. Permission & Background Keepalive Readiness Card (includes MIUI op 10008 + PowerKeeper + Companion)
+        PermissionReadiness.KeepAliveReadiness kr = bridge.keepAliveReadiness();
+        if (!PermissionReadiness.isInstrumentationTestProcess() && !kr.isFullyReady()) {
             LinearLayout permCard = ThemeTokens.card(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 14, 12, 12);
             permCard.setId(R.id.home_permission_card);
             TextView pTitle = ThemeTokens.text(c, getString(R.string.perm_readiness_title), 14.5f);
@@ -270,27 +314,126 @@ public final class HomeFragment extends Fragment {
             pTitle.setTextColor(ThemeTokens.warning(c));
             permCard.addView(pTitle);
 
-            TextView pBody = ThemeTokens.text(c, getString(R.string.perm_readiness_body), 12.5f);
+            StringBuilder detail = new StringBuilder();
+            if (!kr.notificationsOk) {
+                detail.append("• ").append(getString(R.string.perm_status_notifications_missing)).append('\n');
+            }
+            if (kr.isAutoStartMissing()) {
+                detail.append("• ").append(getString(R.string.perm_status_miui_autostart_missing)).append('\n');
+            }
+            if (!kr.aospBatteryExempt || !kr.runAnyInBackgroundAllowed) {
+                detail.append("• ").append(getString(R.string.perm_status_battery_missing)).append('\n');
+            } else if (kr.isMiui() && !kr.miuiBatteryPolicyConfirmed) {
+                detail.append("• ").append(getString(R.string.perm_status_miui_battery_pending)).append('\n');
+            }
+            if (kr.isCompanionKeepAliveMissing()) {
+                detail.append("• ").append(getString(R.string.perm_status_companion_keepalive_missing)).append('\n');
+            }
+            if (detail.length() == 0) {
+                detail.append(getString(R.string.perm_readiness_body));
+            }
+            TextView pBody = ThemeTokens.text(c, detail.toString().trim(), 12.5f);
             pBody.setTextColor(ThemeTokens.textSecondary(c));
             LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(-1, -2);
             pblp.topMargin = ThemeTokens.dp(c, 4);
             permCard.addView(pBody, pblp);
 
-            LinearLayout pActions = ThemeTokens.horizontalRow(c, 8, 0);
-            int added = 0;
-            if (!notifOk) {
+            if (!kr.notificationsOk) {
                 MaterialButton nBtn = ThemeTokens.tonalButton(c, getString(R.string.perm_enable_notifications), 0);
                 nBtn.setOnClickListener(v -> bridge.requestNotificationPermissionOrSettings());
-                ThemeTokens.addWeighted(pActions, nBtn, 0);
-                added++;
+                LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+                nlp.topMargin = ThemeTokens.dp(c, 8);
+                permCard.addView(nBtn, nlp);
             }
-            if (!batteryOk) {
-                MaterialButton bBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_allow_background));
-                bBtn.setOnClickListener(v -> bridge.openBatterySettings());
-                ThemeTokens.addWeighted(pActions, bBtn, added > 0 ? 8 : 0);
+
+            if (kr.isAutoStartMissing() || !kr.isBatteryPolicyReady()) {
+                LinearLayout romRow = ThemeTokens.horizontalRow(c, 8, 0);
+                int added = 0;
+                if (kr.isAutoStartMissing()) {
+                    MaterialButton autoBtn = ThemeTokens.tonalButton(c, getString(
+                        kr.isMiui() ? R.string.perm_open_miui_autostart : R.string.perm_open_autostart), 0);
+                    autoBtn.setId(R.id.home_autostart_btn);
+                    autoBtn.setOnClickListener(v -> bridge.openAutoStartSettings(c.getPackageName()));
+                    ThemeTokens.addWeighted(romRow, autoBtn, 0);
+                    added++;
+                }
+                if (!kr.isBatteryPolicyReady()) {
+                    MaterialButton bBtn = ThemeTokens.outlinedButton(c, getString(
+                        kr.isMiui() ? R.string.perm_open_miui_battery : R.string.perm_allow_background));
+                    bBtn.setId(R.id.home_battery_policy_btn);
+                    bBtn.setOnClickListener(v -> bridge.openVendorBatteryPolicySettings(
+                        c.getPackageName(), getString(R.string.app_name)));
+                    ThemeTokens.addWeighted(romRow, bBtn, added > 0 ? 8 : 0);
+                }
+                permCard.addView(romRow);
             }
-            permCard.addView(pActions);
+
+            if (kr.isMiui() && !kr.miuiBatteryPolicyConfirmed && kr.aospBatteryExempt && kr.runAnyInBackgroundAllowed) {
+                MaterialButton confirmBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_confirm_miui_battery));
+                confirmBtn.setId(R.id.home_battery_confirm_btn);
+                confirmBtn.setOnClickListener(v -> bridge.confirmMiuiBatteryPolicyUnrestricted());
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+                clp.topMargin = ThemeTokens.dp(c, 6);
+                permCard.addView(confirmBtn, clp);
+            }
+
+            if (kr.isCompanionKeepAliveMissing()) {
+                LinearLayout compRow = ThemeTokens.horizontalRow(c, 6, 0);
+                MaterialButton cAutoBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_companion_autostart));
+                cAutoBtn.setId(R.id.home_companion_autostart_btn);
+                cAutoBtn.setOnClickListener(v -> bridge.openAutoStartSettings(kr.companionPackage));
+                ThemeTokens.addWeighted(compRow, cAutoBtn, 0);
+
+                MaterialButton cBatBtn = ThemeTokens.outlinedButton(c, getString(R.string.perm_companion_battery));
+                cBatBtn.setId(R.id.home_companion_battery_btn);
+                cBatBtn.setOnClickListener(v -> bridge.openVendorBatteryPolicySettings(
+                    kr.companionPackage, "MDD PhoneLink"));
+                ThemeTokens.addWeighted(compRow, cBatBtn, 8);
+                permCard.addView(compRow);
+            }
             content.addView(permCard);
+        }
+
+        // 1c. Detected OEM Compatibility Prompt (Voice Uplink / OEM SMS Security Popup) -> Settings / Advanced Settings
+        com.lovitus.mddagent.local.CompatibilityPreferences compatPrefs = bridge.compatibilityPreferences();
+        com.lovitus.mddagent.local.PhoneLinkCompanionController plcHome = bridge.isMemberRole() ? null : bridge.phoneLinkCompanion();
+        boolean homeVoiceCompat = !PermissionReadiness.isInstrumentationTestProcess()
+            && compatPrefs != null && plcHome != null
+            && compatPrefs.needsVoiceCompatAttention(plcHome.isActivated(), plcHome.blockingReason());
+        boolean homeSmsCompat = !PermissionReadiness.isInstrumentationTestProcess()
+            && compatPrefs != null && plcHome != null
+            && compatPrefs.needsSmsCompatAttention(plcHome.isActivated(), plcHome.isOemSmsSetupNeeded());
+        if (homeVoiceCompat || homeSmsCompat) {
+            LinearLayout compatCard = ThemeTokens.card(c, ThemeTokens.warningBg(c), ThemeTokens.warningStroke(c), 14, 12, 12);
+            compatCard.setId(R.id.home_compat_alert_card);
+            TextView cTitle = ThemeTokens.text(c, getString(R.string.compat_alert_title), 14.5f);
+            cTitle.setTypeface(null, Typeface.BOLD);
+            cTitle.setTextColor(ThemeTokens.warning(c));
+            compatCard.addView(cTitle);
+
+            StringBuilder cDetail = new StringBuilder();
+            if (homeVoiceCompat) {
+                cDetail.append("• ").append(getString(R.string.compat_alert_voice_bullet)).append('\n');
+            }
+            if (homeSmsCompat) {
+                String missing = plcHome.oemSmsMissingSummary().isEmpty()
+                    ? plcHome.oemVendor() : plcHome.oemSmsMissingSummary();
+                cDetail.append("• ").append(getString(R.string.compat_alert_sms_bullet, missing)).append('\n');
+            }
+            TextView cBody = ThemeTokens.text(c, cDetail.toString().trim(), 12.5f);
+            cBody.setTextColor(ThemeTokens.textSecondary(c));
+            cBody.setSingleLine(false);
+            LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(-1, -2);
+            cblp.topMargin = ThemeTokens.dp(c, 4);
+            compatCard.addView(cBody, cblp);
+
+            MaterialButton openAdvBtn = ThemeTokens.tonalButton(c, getString(R.string.compat_alert_goto_advanced), 0);
+            openAdvBtn.setId(R.id.home_open_advanced_compat_btn);
+            openAdvBtn.setOnClickListener(v -> bridge.openAdvancedCompatSettings());
+            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
+            btnLp.topMargin = ThemeTokens.dp(c, 8);
+            compatCard.addView(openAdvBtn, btnLp);
+            content.addView(compatCard);
         }
 
         // 2 & 3. Reader sharing + Calls and messages cards
@@ -336,6 +479,24 @@ public final class HomeFragment extends Fragment {
         LinearLayout readerHeader = ThemeTokens.horizontalRow(c, 0, 4);
         TextView rTitle = ThemeTokens.sectionTitle(c, R.string.home_readers_optional);
         readerHeader.addView(rTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton readerInfoBtn = InfoPopoverHelper.createButton(c, getString(R.string.home_readers_optional), 36, () -> {
+            List<InfoPopoverHelper.SpecItem> specs = new ArrayList<>();
+            UsbReaderArbiter arb = bridge.arbiter();
+            LocalVowifiController lv = bridge.localVowifi();
+            if (arb != null) {
+                for (UsbReaderArbiter.ReaderSnapshot s : arb.snapshots()) {
+                    if (!s.attached) continue;
+                    String label = s.label.isEmpty() ? s.readerKey : s.label;
+                    LocalVowifiController.SimIdentity sim = lv == null ? null : lv.simForReader(s.readerKey);
+                    StringBuilder val = new StringBuilder(s.readerKey);
+                    if (sim != null && !sim.iccid.isEmpty()) val.append(" · ICCID ").append(sim.iccid);
+                    if (!s.atrHex.isEmpty()) val.append(" · ATR ").append(s.atrHex);
+                    InfoPopoverHelper.addIfPresent(specs, label, val.toString());
+                }
+            }
+            return specs;
+        });
+        readerHeader.addView(readerInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 36), ThemeTokens.dp(c, 36)));
         homeReaderToggleBtn = ThemeTokens.chip(c, 0, getString(R.string.toggle_details),
             ThemeTokens.textSecondary(c), ThemeTokens.bgCard(c), ThemeTokens.strokeCard(c), () -> {
                 readerDetailsExpanded = !readerDetailsExpanded;
@@ -378,7 +539,33 @@ public final class HomeFragment extends Fragment {
 
     private LinearLayout buildCommCard(Context c) {
         LinearLayout commCard = ThemeTokens.surfaceCard(c);
-        commCard.addView(ThemeTokens.sectionTitle(c, R.string.home_communications));
+        LinearLayout commHdr = ThemeTokens.horizontalRow(c, 0, 4);
+        commHdr.addView(ThemeTokens.sectionTitle(c, R.string.home_communications), new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton commInfoBtn = InfoPopoverHelper.createButton(c, getString(R.string.home_communications), 36, () -> {
+            List<InfoPopoverHelper.SpecItem> specs = new ArrayList<>();
+            LocalVowifiController lv = bridge.localVowifi();
+            LocalVowifiController.State lvState = lv == null ? null : lv.state();
+            if (lvState != null && (!lvState.readerKey.isEmpty() || lvState.imsRegistered)) {
+                String iccid = lvState.simIdentity != null ? lvState.simIdentity.iccid : "";
+                String val = (iccid.isEmpty() ? lvState.readerKey : iccid)
+                    + (lvState.localIp.isEmpty() ? "" : " · IP " + lvState.localIp);
+                InfoPopoverHelper.addIfPresent(specs, getString(R.string.local_vowifi_label), val);
+            }
+            JSONArray lines = bridge.linesArray();
+            for (int i = 0; i < lines.length(); i++) {
+                JSONObject line = lines.optJSONObject(i);
+                if (line == null) continue;
+                String card = line.optString("card_id").trim();
+                String host = line.optString("host_label").trim();
+                if (host.isEmpty()) host = line.optString("host_agent_id").trim();
+                String val = (card.isEmpty() ? line.optString("id") : card)
+                    + (host.isEmpty() ? "" : " · " + host);
+                InfoPopoverHelper.addIfPresent(specs, UiLabels.readableLineSummary(c, line), val);
+            }
+            return specs;
+        });
+        commHdr.addView(commInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 36), ThemeTokens.dp(c, 36)));
+        commCard.addView(commHdr);
 
         homeLines = ThemeTokens.text(c, "", 14.5f);
         homeLines.setId(R.id.home_line_state);
@@ -412,6 +599,15 @@ public final class HomeFragment extends Fragment {
         msgBtn.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_MESSAGES));
         ThemeTokens.addWeighted(lineActions, msgBtn, 8);
         commCard.addView(lineActions);
+
+        if (bridge.isLoggedIn()) {
+            MaterialButton usageBtn = ThemeTokens.outlinedButton(c, getString(R.string.my_usage_btn));
+            usageBtn.setId(R.id.my_usage_btn);
+            usageBtn.setOnClickListener(v -> bridge.openMyUsageDialog());
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, -2);
+            ulp.bottomMargin = ThemeTokens.dp(c, 6);
+            commCard.addView(usageBtn, ulp);
+        }
 
         homeActivity = ThemeTokens.text(c, "", 12f);
         homeActivity.setId(R.id.home_activity_state);
@@ -625,11 +821,16 @@ public final class HomeFragment extends Fragment {
 
     private void renderUsbOwnerRows(Context c, List<UsbReaderArbiter.ReaderSnapshot> snaps) {
         if (usbOwnerRows == null) return;
+        LocalVowifiController lv = bridge.localVowifi();
         StringBuilder sig = new StringBuilder();
         for (UsbReaderArbiter.ReaderSnapshot snap : snaps) {
             if (!snap.attached) continue;
+            LocalVowifiController.SimIdentity sim = lv == null ? null : lv.simForReader(snap.readerKey);
+            String simIccid = sim == null ? "" : sim.iccid;
             sig.append(snap.readerKey).append(':')
                 .append(snap.hasPermission).append(':')
+                .append(snap.atrHex).append(':')
+                .append(simIccid).append(':')
                 .append(snap.state == UsbReaderArbiter.ReaderState.LOCAL_OWNED ? "L"
                     : snap.state == UsbReaderArbiter.ReaderState.REMOTE_SHARED ? "R" : "O")
                 .append(';');
@@ -660,18 +861,35 @@ public final class HomeFragment extends Fragment {
             rlp.bottomMargin = ThemeTokens.dp(c, 2);
             row.setLayoutParams(rlp);
 
+            LinearLayout titleRow = ThemeTokens.horizontalRow(c, 0, 2);
             TextView title = ThemeTokens.text(c, snap.label.isEmpty() ? snap.readerKey : snap.label, 13.5f);
             title.setTypeface(null, Typeface.BOLD);
             title.setSingleLine(true);
             title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            row.addView(title);
+            titleRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
 
-            TextView sub = ThemeTokens.text(c, snap.readerKey, 11.5f);
-            sub.setTypeface(Typeface.MONOSPACE);
-            sub.setTextColor(ThemeTokens.textSecondary(c));
-            sub.setSingleLine(true);
-            sub.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-            row.addView(sub);
+            final String rowReaderKey = snap.readerKey;
+            final String rowFallbackTitle = snap.label.isEmpty() ? snap.readerKey : snap.label;
+            ImageButton rowInfoBtn = InfoPopoverHelper.createButton(c, rowFallbackTitle, 34, () -> {
+                    List<InfoPopoverHelper.SpecItem> specs = new ArrayList<>();
+                    UsbReaderArbiter arbNow = bridge.arbiter();
+                    UsbReaderArbiter.ReaderSnapshot freshSnap = arbNow == null ? null : arbNow.snapshot(rowReaderKey);
+                    InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_usb_path), rowReaderKey);
+                    if (freshSnap != null) {
+                        InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_atr), freshSnap.atrHex);
+                    }
+                    LocalVowifiController lvRow = bridge.localVowifi();
+                    LocalVowifiController.SimIdentity simRow = lvRow == null ? null : lvRow.simForReader(rowReaderKey);
+                    if (simRow != null) {
+                        InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_iccid), simRow.iccid);
+                        if (!simRow.mcc.isEmpty() || !simRow.mnc.isEmpty()) {
+                            InfoPopoverHelper.addIfPresent(specs, getString(R.string.info_mcc_mnc), simRow.mcc + "-" + simRow.mnc);
+                        }
+                    }
+                    return specs;
+                });
+            titleRow.addView(rowInfoBtn, new LinearLayout.LayoutParams(ThemeTokens.dp(c, 34), ThemeTokens.dp(c, 34)));
+            row.addView(titleRow);
 
             LinearLayout bottom = ThemeTokens.horizontalRow(c, 8, 0);
             StatusBadgeView ownerBadge = new StatusBadgeView(c);
@@ -703,7 +921,7 @@ public final class HomeFragment extends Fragment {
                     glp.setMarginStart(ThemeTokens.dp(c, 8));
                     bottom.addView(grantBtn, glp);
                 }
-            } else if (isLocal || isRemote) {
+            } else if ((isLocal && !bridge.isMemberRole()) || isRemote) {
                 UsbReaderArbiter.OwnerMode target = isLocal
                     ? UsbReaderArbiter.OwnerMode.REMOTE_SHARED : UsbReaderArbiter.OwnerMode.LOCAL_OWNED;
                 MaterialButton toggle = ThemeTokens.chip(c, 0,
@@ -748,6 +966,39 @@ public final class HomeFragment extends Fragment {
         );
     }
 
+    /**
+     * Returns every ready and active non-ready online line to display on Home without silently
+     * dropping lines past an arbitrary cap, so the rendered list always agrees with the online
+     * count header.
+     */
+    public static List<JSONObject> collectDisplayableOnlineLines(List<JSONObject> readyLines,
+                                                                 List<JSONObject> activeNonReadyLines) {
+        List<JSONObject> out = new ArrayList<>();
+        if (readyLines != null) {
+            for (JSONObject l : readyLines) {
+                if (l != null) out.add(l);
+            }
+        }
+        if (activeNonReadyLines != null) {
+            for (JSONObject l : activeNonReadyLines) {
+                if (l != null) out.add(l);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Chooses the best initial route index (0 = VoWiFi, 1 = Cellular) when jumping from Home or
+     * Messages into Calls/Messages for a specific line: prefers Cellular only when Cellular is
+     * ready and VoWiFi is not ready.
+     */
+    public static int selectPreferredRoute(JSONObject line, boolean smsMode, boolean online) {
+        if (line == null || line.optBoolean("is_local", false)) return 0;
+        boolean wifiReady = UiLabels.routeState(line, "vowifi", smsMode, online) == R.string.route_ready;
+        boolean cellReady = UiLabels.routeState(line, "cellular", smsMode, online) == R.string.route_ready;
+        return (cellReady && !wifiReady) ? 1 : 0;
+    }
+
     private void renderQuickSims(Context c,
                                  List<JSONObject> readyLines,
                                  List<JSONObject> activeNonReadyLines,
@@ -760,30 +1011,37 @@ public final class HomeFragment extends Fragment {
         if (nextSig.equals(lastQuickSimsSig)) return;
         lastQuickSimsSig = nextSig;
 
-        int readyLimit = Math.min(MAX_READY_REMOTE_CHIPS, readyLines.size());
-        int activeLimit = Math.min(MAX_ACTIVE_NON_READY_CHIPS, activeNonReadyLines.size());
-
         quickSimRows.removeAllViews();
         if (lvState != null && (!lvState.readerKey.isEmpty() || lvState.imsRegistered)) {
             SimChipView localChip = new SimChipView(c);
+            String localName = getString(R.string.local_vowifi_label);
             String msisdn = lvState.simIdentity.msisdn.isEmpty()
                 ? getString(R.string.number_unavailable) : lvState.simIdentity.msisdn;
-            String iccid = lvState.simIdentity.iccid.isEmpty()
-                ? lvState.readerKey : UiLabels.middleIccid(lvState.simIdentity.iccid);
+            String localLineId = "local:" + lvState.readerKey;
+            String localCardId = lvState.simIdentity.iccid.isEmpty() ? lvState.readerKey : lvState.simIdentity.iccid;
+            String localToken = lvState.sessionToken();
             localChip.bind(
-                getString(R.string.local_vowifi_label),
-                msisdn + " · " + iccid,
+                localName,
+                msisdn,
                 getString(lvState.imsRegistered ? R.string.route_ready : R.string.route_offline),
                 lvState.imsRegistered ? StatusBadgeView.Tone.OK : StatusBadgeView.Tone.NEUTRAL
             );
-            localChip.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_CALLS));
+            localChip.setQuickActions(
+                true, lvState.imsRegistered && lvState.voiceAvailable,
+                getString(R.string.quick_call_line_desc, localName),
+                () -> bridge.openCallsForLine(localLineId, localCardId, localToken, 0),
+                true, lvState.imsRegistered && lvState.messagingAvailable,
+                getString(R.string.quick_message_line_desc, localName),
+                () -> bridge.openMessagesForLine(localLineId, localCardId, localToken, 0)
+            );
+            localChip.setOnClickListener(v -> bridge.openCallsForLine(localLineId, localCardId, localToken, 0));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
             clp.bottomMargin = ThemeTokens.dp(c, 6);
             quickSimRows.addView(localChip, clp);
         }
 
-        // Ready remote lines first (up to 6)
-        for (int i = 0; i < readyLimit; i++) {
+        // Display ALL ready remote/hosted lines (no silent 6-row truncation)
+        for (int i = 0; i < readyLines.size(); i++) {
             JSONObject line = readyLines.get(i);
             boolean wifiCall = UiLabels.routeState(line, "vowifi", false, online) == R.string.route_ready;
             boolean cellCall = UiLabels.routeState(line, "cellular", false, online) == R.string.route_ready;
@@ -796,16 +1054,16 @@ public final class HomeFragment extends Fragment {
             else if (wifiSms && cellSms) badge = getString(R.string.line_both_available);
             else if (wifiSms) badge = "VoWiFi";
             else badge = getString(R.string.cellular);
-            addRemoteSimChip(c, line, badge, StatusBadgeView.Tone.OK);
+            addRemoteSimChip(c, line, badge, StatusBadgeView.Tone.OK, false, online);
         }
 
-        // Active non-detached non-ready lines next (e.g. registering, busy, or attached fault)
-        for (int i = 0; i < activeLimit; i++) {
+        // Display ALL active non-detached non-ready lines (e.g. registering, busy, or attached fault)
+        for (int i = 0; i < activeNonReadyLines.size(); i++) {
             JSONObject line = activeNonReadyLines.get(i);
             int badgeRes = nonReadyLineBadgeRes(line, online);
             StatusBadgeView.Tone tone = (badgeRes == R.string.route_offline || badgeRes == R.string.route_disabled)
                 ? StatusBadgeView.Tone.NEUTRAL : StatusBadgeView.Tone.WARNING;
-            addRemoteSimChip(c, line, getString(badgeRes), tone);
+            addRemoteSimChip(c, line, getString(badgeRes), tone, false, online);
         }
 
         // Detached offline historical lines hidden behind a subtle neutral toggle chip
@@ -825,37 +1083,47 @@ public final class HomeFragment extends Fragment {
 
             if (offlineLinesExpanded) {
                 for (JSONObject line : offlineDetachedLines) {
-                    addRemoteSimChip(c, line, getString(R.string.route_offline), StatusBadgeView.Tone.NEUTRAL, true);
+                    addRemoteSimChip(c, line, getString(R.string.route_offline), StatusBadgeView.Tone.NEUTRAL, true, online);
                 }
             }
         }
     }
 
-    private void addRemoteSimChip(Context c, JSONObject line, String badgeText, StatusBadgeView.Tone tone) {
-        addRemoteSimChip(c, line, badgeText, tone, false);
-    }
-
-    private void addRemoteSimChip(Context c, JSONObject line, String badgeText, StatusBadgeView.Tone tone, boolean offlineRemovable) {
+    private void addRemoteSimChip(Context c, JSONObject line, String badgeText, StatusBadgeView.Tone tone,
+                                  boolean offlineRemovable, boolean online) {
         SimChipView chip = new SimChipView(c);
-        String name = line.optString("name", line.optString("id"));
-        if (name.isEmpty()) name = line.optString("id");
-        String num = line.optString("number").trim();
+        String name = UiLabels.readableLineName(c, line);
+        String num = UiLabels.resolveLineNumber(line);
+        String lineId = line.optString("id").trim();
         String card = line.optString("card_id").trim();
+        boolean hosted = UiLabels.isAgentHostedLine(line);
         StringBuilder subtitle = new StringBuilder();
+        if (hosted) subtitle.append(getString(R.string.hosted_line_badge_generic)).append(" · ");
         subtitle.append(num.isEmpty() ? getString(R.string.number_unavailable) : num);
-        if (!card.isEmpty()) subtitle.append(" · ").append(UiLabels.middleIccid(card));
-        if ("migrated".equals(line.optString("presence_state").trim())) {
-            String prevAgent = line.optString("previous_agent_id").trim();
-            if (!prevAgent.isEmpty()) {
-                subtitle.append(" · ").append(getString(R.string.migrated_from_agent, prevAgent));
-            }
-        }
         chip.bind(name, subtitle.toString(), badgeText, tone);
+
+        boolean wifiCallReady = UiLabels.routeState(line, "vowifi", false, online) == R.string.route_ready;
+        boolean cellCallReady = UiLabels.routeState(line, "cellular", false, online) == R.string.route_ready;
+        boolean canDial = !offlineRemovable && UiLabels.canDialOutbound(line)
+            && (!hosted || wifiCallReady || cellCallReady);
+        int callRoute = selectPreferredRoute(line, false, online);
+        int smsRoute = selectPreferredRoute(line, true, online);
+
+        chip.setQuickActions(
+            !offlineRemovable, canDial,
+            getString(R.string.quick_call_line_desc, name),
+            () -> bridge.openCallsForLine(lineId, card, "", callRoute),
+            true, true,
+            getString(R.string.quick_message_line_desc, name),
+            () -> bridge.openMessagesForLine(lineId, card, "", smsRoute)
+        );
+
         final String displayName = name;
-        if (offlineRemovable && !card.isEmpty()) {
+        boolean hostOnly = UiLabels.isHostOnlyLine(line);
+        if (offlineRemovable && !hostOnly && !bridge.isMemberRole() && !card.isEmpty()) {
             chip.setOnClickListener(v -> bridge.confirmRemoveRemoteCard(card, displayName));
         } else {
-            chip.setOnClickListener(v -> bridge.openTab(AppBridge.TAB_CALLS));
+            chip.setOnClickListener(v -> InfoPopoverHelper.showPopover(c, v, displayName, InfoPopoverHelper.lineSpecs(c, line)));
         }
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
         clp.bottomMargin = ThemeTokens.dp(c, 6);
@@ -918,7 +1186,13 @@ public final class HomeFragment extends Fragment {
         h = fnvMixString(h, line.optString("name"));
         h = fnvMixString(h, line.optString("number"));
         h = fnvMixString(h, line.optString("card_id"));
+        h = fnvMixString(h, line.optString("execution_mode"));
+        h = fnvMixString(h, line.optString("management"));
+        h = fnvMixString(h, line.optString("host_label"));
+        h = fnvMixString(h, line.optString("host_agent_id"));
         h = fnvMixString(h, line.optString("presence_state"));
+        h = fnvMixString(h, line.optString("blocking_reason"));
+        h = fnvMixLong(h, line.optBoolean("sms_ready") ? 1L : 0L);
         h = fnvMixString(h, line.optString("previous_agent_id"));
         h = fnvMixLong(h, UiLabels.routeState(line, "vowifi", false, online));
         h = fnvMixLong(h, UiLabels.routeState(line, "cellular", false, online));

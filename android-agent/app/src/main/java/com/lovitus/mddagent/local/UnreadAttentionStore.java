@@ -71,6 +71,37 @@ public final class UnreadAttentionStore {
         return "remote:" + safe(scope) + "|" + safe(lineId) + "|" + safe(transport) + "|";
     }
 
+    public static String remoteAnyTransportLinePrefix(String scope, String lineId) {
+        return "remote:" + safe(scope) + "|" + safe(lineId) + "|";
+    }
+
+    public static String remoteScopePrefix(String scope) {
+        return "remote:" + safe(scope) + "|";
+    }
+
+    public static String localMissedCallKey(String tag) {
+        return "local_missed:" + safe(tag);
+    }
+
+    public static String remoteMissedCallKey(String scope, String tag) {
+        return "remote_missed:" + safe(scope) + "|" + safe(tag);
+    }
+
+    private static boolean matchesRemoteScope(String value, String remoteScope) {
+        if (value == null) return false;
+        String sc = safe(remoteScope);
+        if (sc.isEmpty()) return false;
+        return value.startsWith("remote:" + sc + "|") || value.startsWith("remote_missed:" + sc + "|");
+    }
+
+    private static boolean isRemoteKey(String value) {
+        return value != null && (value.startsWith("remote:") || value.startsWith("remote_missed:"));
+    }
+
+    private static boolean isLocalKey(String value) {
+        return value != null && !isRemoteKey(value);
+    }
+
     private void loadFromStore() {
         JSONObject root = store.snapshot();
         synchronized (lock) {
@@ -105,10 +136,32 @@ public final class UnreadAttentionStore {
         }
     }
 
+    public int missedCallCountForScopes(boolean includeLocal, String remoteScope) {
+        int count = 0;
+        synchronized (lock) {
+            for (String k : missedCallIds) {
+                if (includeLocal && isLocalKey(k)) count++;
+                else if (matchesRemoteScope(k, remoteScope)) count++;
+            }
+        }
+        return count;
+    }
+
     public int unreadSmsCount() {
         synchronized (lock) {
             return unreadSmsById.size();
         }
+    }
+
+    public int unreadSmsCountForScopes(boolean includeLocal, String remoteScope) {
+        int count = 0;
+        synchronized (lock) {
+            for (String thread : unreadSmsById.values()) {
+                if (includeLocal && isLocalKey(thread)) count++;
+                else if (matchesRemoteScope(thread, remoteScope)) count++;
+            }
+        }
+        return count;
     }
 
     public int unreadSmsCountForThread(String threadKey) {
@@ -143,6 +196,72 @@ public final class UnreadAttentionStore {
         }
         persist();
         return cleared;
+    }
+
+    public List<String> clearMissedCallsForScopes(boolean includeLocal, String remoteScope) {
+        List<String> cleared = new ArrayList<>();
+        synchronized (lock) {
+            Iterator<String> it = missedCallIds.iterator();
+            while (it.hasNext()) {
+                String k = it.next();
+                if ((includeLocal && isLocalKey(k)) || matchesRemoteScope(k, remoteScope)) {
+                    cleared.add(k);
+                    it.remove();
+                }
+            }
+        }
+        if (!cleared.isEmpty()) persist();
+        return cleared;
+    }
+
+    public List<String> clearRemoteLine(String remoteScope, String lineId) {
+        String sc = safe(remoteScope);
+        String lid = safe(lineId);
+        if (sc.isEmpty() || lid.isEmpty()) return new ArrayList<>();
+        return markThreadPrefixRead(remoteAnyTransportLinePrefix(sc, lid));
+    }
+
+    public List<String> clearRemoteScope(String remoteScope) {
+        String sc = safe(remoteScope);
+        if (sc.isEmpty()) return new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        synchronized (lock) {
+            Iterator<Map.Entry<String, String>> it = unreadSmsById.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, String> e = it.next();
+                if (matchesRemoteScope(e.getValue(), sc)) {
+                    removed.add(e.getKey());
+                    it.remove();
+                }
+            }
+            Iterator<String> cit = missedCallIds.iterator();
+            while (cit.hasNext()) {
+                String k = cit.next();
+                if (matchesRemoteScope(k, sc)) {
+                    removed.add(k);
+                    cit.remove();
+                }
+            }
+        }
+        if (!removed.isEmpty()) persist();
+        return removed;
+    }
+
+    public List<String> clearUnreadSmsForScopes(boolean includeLocal, String remoteScope) {
+        List<String> removed = new ArrayList<>();
+        synchronized (lock) {
+            Iterator<Map.Entry<String, String>> it = unreadSmsById.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, String> e = it.next();
+                String v = e.getValue();
+                if ((includeLocal && isLocalKey(v)) || matchesRemoteScope(v, remoteScope)) {
+                    removed.add(e.getKey());
+                    it.remove();
+                }
+            }
+        }
+        if (!removed.isEmpty()) persist();
+        return removed;
     }
 
     public boolean recordUnreadSms(String smsKey, String threadKey) {

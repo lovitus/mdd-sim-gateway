@@ -45,7 +45,7 @@ func (store *BoltStore) EUICCSoftDelete(eid, iccid string) (EUICCSoftDeleteEvent
 	}
 	var result EUICCSoftDeleteEvent
 	found := false
-	err = store.db.View(func(tx *bolt.Tx) error {
+	err = store.view(func(tx *bolt.Tx) error {
 		raw := tx.Bucket(bucketMetadata).Get(key)
 		if raw == nil {
 			return nil
@@ -68,7 +68,7 @@ func (store *BoltStore) BeginEUICCSoftDelete(event EUICCSoftDeleteEvent) (EUICCS
 	event.NotificationState = "signed_delete_notification_unavailable"
 	event.CreatedAt = time.Now().UTC()
 	event.UpdatedAt = event.CreatedAt
-	err = store.db.Update(func(tx *bolt.Tx) error {
+	err = store.update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketMetadata)
 		historyKey := append(append([]byte("euicc-delete-history-v1\x00"), key...), []byte("\x00"+event.OperationID)...)
 		if raw := bucket.Get(historyKey); raw != nil {
@@ -116,7 +116,7 @@ func (store *BoltStore) EUICCSoftDeleteHistory(eid, iccid string) ([]EUICCSoftDe
 		return nil, err
 	}
 	var history []EUICCSoftDeleteEvent
-	err = store.db.View(func(tx *bolt.Tx) error {
+	err = store.view(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketMetadata)
 		prefix := append(append([]byte("euicc-delete-history-v1\x00"), key...), 0)
 		cursor := bucket.Cursor()
@@ -149,7 +149,7 @@ func (store *BoltStore) FinishEUICCSoftDelete(eid, iccid, operationID, state str
 		return EUICCSoftDeleteEvent{}, errors.New("invalid eUICC deletion outcome")
 	}
 	var event EUICCSoftDeleteEvent
-	err = store.db.Update(func(tx *bolt.Tx) error {
+	err = store.update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketMetadata)
 		raw := bucket.Get(key)
 		if raw == nil {

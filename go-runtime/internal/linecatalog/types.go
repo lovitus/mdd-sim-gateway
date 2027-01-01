@@ -5,9 +5,12 @@ package linecatalog
 
 import (
 	"errors"
-	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/recovery"
 	"sort"
 	"strings"
+
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/clientcore/hosted"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/internal/recovery"
+	"github.com/lovitus/mdd-sim-gateway/go-runtime/telephony"
 )
 
 const SchemaVersion = 1
@@ -70,11 +73,28 @@ type Line struct {
 	Name                   string                    `json:"name,omitempty"`
 	Enabled                bool                      `json:"enabled"`
 	CardID                 string                    `json:"card_id"`
+	ExecutionMode          string                    `json:"execution_mode,omitempty"`
+	Management             string                    `json:"management,omitempty"`
+	ProviderKind           string                    `json:"provider_kind,omitempty"`
+	HostAgentID            string                    `json:"host_agent_id,omitempty"`
+	OwnerPrincipalID       string                    `json:"owner_principal_id,omitempty"`
 	SIM                    SIMConfig                 `json:"sim"`
 	Network                NetworkConfig             `json:"network"`
 	IMS                    IMSConfig                 `json:"ims"`
 	Deleted                bool                      `json:"deleted,omitempty"`
 	HardwareProvisionState string                    `json:"hardware_provision_state,omitempty"`
+}
+
+// IsAgentHosted reports whether this line executes on a remote hosting Agent
+// rather than inside Core's VoWiFi/cellular provider processes.
+func (line Line) IsAgentHosted() bool {
+	return strings.TrimSpace(line.ExecutionMode) == string(telephony.ExecutionAgentHosted)
+}
+
+// IsHostOnly reports whether remote Core/WebUI hardware, config, eSIM, proxy,
+// and IMEI mutations are prohibited for this line.
+func (line Line) IsHostOnly() bool {
+	return line.IsAgentHosted() || strings.TrimSpace(line.Management) == string(telephony.ManagementHostOnly)
 }
 
 type Snapshot struct {
@@ -87,6 +107,33 @@ type Snapshot struct {
 func (line *Line) normalizeAndValidate() error {
 	if line == nil {
 		return errors.New("line is nil")
+	}
+	line.ExecutionMode = strings.TrimSpace(line.ExecutionMode)
+	line.Management = strings.TrimSpace(line.Management)
+	line.ProviderKind = strings.TrimSpace(line.ProviderKind)
+	line.HostAgentID = strings.TrimSpace(line.HostAgentID)
+	line.OwnerPrincipalID = strings.TrimSpace(line.OwnerPrincipalID)
+
+	if line.ExecutionMode == string(telephony.ExecutionAgentHosted) {
+		return line.normalizeAndValidateAgentHosted()
+	}
+	if line.ExecutionMode != "" && line.ExecutionMode != string(telephony.ExecutionCoreManaged) {
+		return errors.New("line execution_mode is invalid")
+	}
+	if line.Management != "" && line.Management != string(telephony.ManagementCoreManaged) {
+		return errors.New("core_managed line cannot use host_only management")
+	}
+	if line.HostAgentID != "" {
+		return errors.New("core_managed line cannot set host_agent_id")
+	}
+	if line.ProviderKind != "" {
+		pk := telephony.ProviderKind(line.ProviderKind)
+		if err := pk.Validate(); err != nil || pk.ExecutionKind() != telephony.ExecutionCoreManaged {
+			return errors.New("core_managed line has invalid provider_kind")
+		}
+	}
+	if line.OwnerPrincipalID != "" && !validIdentifier(line.OwnerPrincipalID) {
+		return errors.New("line owner_principal_id is invalid")
 	}
 	if line.Retry != nil {
 		if _, err := line.Retry.Budget(); err != nil {
@@ -211,6 +258,58 @@ func (line *Line) normalizeAndValidate() error {
 		if len(value) > 512 || containsControl(value) {
 			return errors.New("line IMS endpoint or identity is invalid")
 		}
+	}
+	return nil
+}
+
+func (line *Line) normalizeAndValidateAgentHosted() error {
+	if line.SchemaVersion == 0 {
+		line.SchemaVersion = SchemaVersion
+	}
+	line.ID = strings.TrimSpace(line.ID)
+	line.Name = strings.TrimSpace(line.Name)
+	line.CardID = strings.TrimSpace(line.CardID)
+	if line.Management == "" {
+		line.Management = string(telephony.ManagementHostOnly)
+	}
+	if line.Management != string(telephony.ManagementHostOnly) {
+		return errors.New("agent_hosted line must use host_only management")
+	}
+	if line.SchemaVersion != SchemaVersion || len(line.Name) > 256 || containsControl(line.Name) {
+		return errors.New("hosted line schema or name is invalid")
+	}
+	if err := telephony.ValidateDecimalICCID(line.CardID); err != nil {
+		return errors.New("hosted line ICCID must be 10..22 ASCII digits")
+	}
+	canonicalID, err := hosted.CanonicalLineID(line.CardID)
+	if err != nil || line.ID != canonicalID {
+		return errors.New("hosted line ID must be canonical hosted-<ICCID>")
+	}
+	pk := telephony.ProviderKind(line.ProviderKind)
+	if err := pk.Validate(); err != nil || pk.ExecutionKind() != telephony.ExecutionAgentHosted {
+		return errors.New("hosted line provider_kind is invalid")
+	}
+	if !validIdentifier(line.HostAgentID) {
+		return errors.New("hosted line host_agent_id is invalid")
+	}
+	if line.OwnerPrincipalID != "" && !validIdentifier(line.OwnerPrincipalID) {
+		return errors.New("hosted line owner_principal_id is invalid")
+	}
+	line.SIM.MSISDN = normalizeNumber(line.SIM.MSISDN)
+	if line.SIM.MSISDN != "" && !validNumber(line.SIM.MSISDN) {
+		return errors.New("hosted line MSISDN is invalid")
+	}
+	// Reject any mixed Core-managed SIM/network/IMS/retry/provisioning metadata.
+	if line.Retry != nil || line.HardwareProvisionState != "" ||
+		line.SIM.IMSI != "" || line.SIM.MCC != "" || line.SIM.MNC != "" ||
+		line.SIM.IMEI != "" || line.SIM.IMEISV != "" || line.SIM.SMSC != "" ||
+		line.Network.RekeyMinutes != nil || line.Network.IKERekeyMinutes != nil ||
+		line.Network.EPDGAddress != "" || len(line.Network.PCSCF) > 0 ||
+		line.Network.EgressCountry != "" || len(line.Network.APNProfiles) > 0 ||
+		line.Network.ActiveAPN != "" || line.Network.IMSAPN != "" ||
+		line.Network.IDRMode != "" || line.Network.CPMode != "" ||
+		line.IMS != (IMSConfig{}) {
+		return errors.New("agent_hosted line must not carry core_managed provisioning metadata")
 	}
 	return nil
 }

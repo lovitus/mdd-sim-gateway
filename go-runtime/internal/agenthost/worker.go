@@ -63,6 +63,10 @@ type Config struct {
 	HostHealth            func() agentlink.AgentHostFact
 	RestartHost           func(context.Context) error
 	ReaderSharePolicy     ReaderSharePolicy
+	HostedLines           agentlink.HostedLineSource
+	HostedTelephony       agentlink.HostedTelephonyExecutor
+	HostedEvents          agentlink.HostedTelephonyEventSource
+	MediaSignals          agentlink.MediaSignalHandler
 	ScanEvery             time.Duration
 	Recovery              recovery.Policy
 }
@@ -528,6 +532,7 @@ func (worker *Worker) runAgentLink(ctx context.Context, manager *agentsim.Manage
 			PIN:        pinExecutor, PINConfiguration: worker.config.PINCredentials != nil,
 			Provision: provision,
 			Downloads: simGate, Discovery: simGate, Notifications: simGate,
+			HostedLines: worker.config.HostedLines, HostedTelephony: worker.config.HostedTelephony, HostedEvents: worker.config.HostedEvents, MediaSignals: worker.config.MediaSignals,
 			SessionControl:   worker.sessionControl,
 			Events:           modemEvents,
 			OperationTimeout: 30 * time.Second,
@@ -645,8 +650,16 @@ func (worker *Worker) AuthenticateAKA(ctx context.Context, request agentlink.AKA
 		worker.mu.RLock()
 		manager := worker.manager
 		worker.mu.RUnlock()
-		if manager == nil || !worker.coreShareAllowedForGeneration(manager, request.SessionGeneration) {
+		if manager == nil {
 			response.Failure = &agentlink.RemoteError{Kind: "not_ready", Code: "card_session_replaced", Retryable: true}
+			return response
+		}
+		if allowed, hostOnly := worker.coreShareCheck(manager, request.SessionGeneration, ""); !allowed {
+			if hostOnly {
+				response.Failure = &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+			} else {
+				response.Failure = &agentlink.RemoteError{Kind: "not_ready", Code: "card_session_replaced", Retryable: true}
+			}
 			return response
 		}
 		return manager.AuthenticateAKA(ctx, request)
@@ -825,8 +838,12 @@ func (worker *Worker) executeHardwareSIMPIN(ctx context.Context, request agentli
 			response.Failure = &agentlink.RemoteError{Kind: "not_ready", Code: "sim_pin_reader_unavailable", Retryable: true}
 			return response
 		}
-		if worker.config.ReaderSharePolicy != nil && !worker.config.ReaderSharePolicy.AllowCoreShare(request.ReaderName) {
-			response.Failure = &agentlink.RemoteError{Kind: "conflict", Code: "sim_pin_session_replaced"}
+		if allowed, hostOnly := worker.coreShareCheck(manager, request.SIMSessionGeneration, request.ReaderName); !allowed {
+			if hostOnly {
+				response.Failure = &agentlink.RemoteError{Kind: "rejected", Code: "host_only"}
+			} else {
+				response.Failure = &agentlink.RemoteError{Kind: "conflict", Code: "sim_pin_session_replaced"}
+			}
 			return response
 		}
 		return manager.ExecuteSIMPIN(ctx, request)

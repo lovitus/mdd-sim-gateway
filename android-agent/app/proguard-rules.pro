@@ -59,6 +59,16 @@
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 -dontwarn javax.annotation.**
 
+# PhoneLink Companion shared AIDL client interfaces
+-keep class com.lovitus.mddagent.phonelink.IMddPhoneLinkCompanion** { *; }
+-keep class com.lovitus.mddagent.phonelink.IMddPhoneLinkCallback** { *; }
+
+# Opt-in Tier-3 root app_process eSIM & SMS helper CLI entrypoints
+-keep class com.lovitus.mddagent.local.RootEsimHelper { *; }
+-keep class com.lovitus.mddagent.local.RootEsimHelper$* { *; }
+-keep class com.lovitus.mddagent.local.RootSmsHelper { *; }
+-keep class com.lovitus.mddagent.local.RootSmsHelper$* { *; }
+
 # ZXing QR scanner
 -keep class com.journeyapps.barcodescanner.** { *; }
 -keep class com.google.zxing.** { *; }

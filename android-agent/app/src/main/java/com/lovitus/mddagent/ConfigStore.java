@@ -251,7 +251,7 @@ final class ConfigStore {
                 // The durable intent prevents old XML/base fallback if replacement is interrupted.
                 files.writeSynced(resetMarker(),Json.obj("schema",1,"archive",archive.getName()).toString().getBytes(StandardCharsets.UTF_8));
                 files.syncDirectory(file.base.getParentFile());
-                JSONObject fresh=Json.obj("available",false,"share",false,"retained_recovery_archive",archive.getName());
+                JSONObject fresh=Json.obj("available",false,"share",false,"publish_local_lines",false,"retained_recovery_archive",archive.getName());
                 write(fresh);requireResetCommit(read());writeFault=false;
                 return fresh;
             }catch(Exception failure){throw new IllegalStateException("Local reset not confirmed; recovery material retained",failure);}
@@ -267,8 +267,110 @@ final class ConfigStore {
             for (String key : keys) if(!key.equals("retained_recovery_archive"))current.remove(key);
         });
     }
+    static void applyPrincipalLogin(JSONObject current,
+                                    String origin,
+                                    String pin,
+                                    String username,
+                                    String token,
+                                    String csrf,
+                                    String scope,
+                                    String accountName,
+                                    String accountId,
+                                    String principalId,
+                                    String role,
+                                    long grantRevision,
+                                    String enrollmentOrigin,
+                                    String enrolledID,
+                                    String enrolledToken) throws Exception {
+        String prior = current.optString("server");
+        if (!prior.isEmpty()) prior = new Endpoint(prior, "").origin;
+        String priorRole = UiLabels.normalizeRole(current.optString("role"), current.optString("principal_id"));
+        String priorOwnerPid = current.optString("agent_owner_principal_id").trim();
+        if (priorOwnerPid.isEmpty()) priorOwnerPid = current.optString("principal_id").trim();
+        if (priorOwnerPid.isEmpty()) priorOwnerPid = UiLabels.ROLE_OWNER;
+
+        String nextRole = UiLabels.normalizeRole(role, principalId);
+        boolean nextOwner = UiLabels.isOwnerRole(nextRole);
+        String nextPid = principalId == null ? "" : principalId.trim();
+        String nextOwnerPid = nextPid.isEmpty() ? UiLabels.ROLE_OWNER : nextPid;
+
+        if (!prior.equals(origin)) {
+            current.remove("agent_token");
+            current.remove("agent_id");
+            current.remove("agent_owner_principal_id");
+            current.remove("owner_agent_vault");
+            current.remove("share");
+            current.remove("publish_local_lines");
+        } else {
+            // Quarantine existing owner Agent credentials strictly under their owner principal_id
+            // before switching to a member (or different owner) on the same origin.
+            String curAid = current.optString("agent_id").trim();
+            String curTok = current.optString("agent_token").trim();
+            if (UiLabels.isOwnerRole(priorRole) && !curAid.isEmpty() && !curTok.isEmpty()) {
+                JSONObject vault = current.optJSONObject("owner_agent_vault");
+                if (vault == null) vault = new JSONObject();
+                vault.put(origin + "|" + priorOwnerPid, Json.obj(
+                    "agent_id", curAid,
+                    "agent_token", curTok,
+                    "owner_principal_id", priorOwnerPid
+                ));
+                current.put("owner_agent_vault", vault);
+            }
+            if (!nextOwner) {
+                // Member sessions NEVER inherit owner Agent credentials, reader sharing, or line publishing.
+                current.remove("agent_token");
+                current.remove("agent_id");
+                current.remove("agent_owner_principal_id");
+                current.put("share", false);
+                current.put("publish_local_lines", false);
+            } else {
+                String existingOwner = current.optString("agent_owner_principal_id").trim();
+                if (!existingOwner.isEmpty() && !existingOwner.equals(nextOwnerPid)) {
+                    current.remove("agent_token");
+                    current.remove("agent_id");
+                    current.remove("agent_owner_principal_id");
+                    current.put("share", false);
+                    current.put("publish_local_lines", false);
+                }
+                if (current.optString("agent_token").trim().isEmpty()) {
+                    JSONObject vault = current.optJSONObject("owner_agent_vault");
+                    JSONObject savedOwnerCred = vault == null ? null : vault.optJSONObject(origin + "|" + nextOwnerPid);
+                    if (savedOwnerCred != null && !savedOwnerCred.optString("agent_id").trim().isEmpty()
+                            && !savedOwnerCred.optString("agent_token").trim().isEmpty()) {
+                        current.put("agent_id", savedOwnerCred.optString("agent_id").trim());
+                        current.put("agent_token", savedOwnerCred.optString("agent_token").trim());
+                        current.put("agent_owner_principal_id", nextOwnerPid);
+                    }
+                } else {
+                    current.put("agent_owner_principal_id", nextOwnerPid);
+                }
+            }
+        }
+
+        if (nextOwner && origin.equals(enrollmentOrigin)
+                && enrolledID != null && !enrolledID.trim().isEmpty()
+                && enrolledToken != null && !enrolledToken.trim().isEmpty()) {
+            current.put("agent_id", enrolledID.trim())
+                .put("agent_token", enrolledToken.trim())
+                .put("agent_owner_principal_id", nextOwnerPid);
+        }
+
+        MessageJournal.adoptConfirmedTrustChange(current, origin, pin, accountId, nextPid, accountName);
+        current.put("server", origin)
+            .put("pin", pin)
+            .put("username", username)
+            .put("token", token)
+            .put("csrf", csrf)
+            .put("account_scope", scope)
+            .put("account_user", accountName)
+            .put("account_id", (accountId == null || accountId.trim().isEmpty()) ? "default" : accountId.trim())
+            .put("principal_id", nextPid)
+            .put("role", nextRole)
+            .put("grant_revision", Math.max(0L, grantRevision));
+    }
+
     JSONObject signOut(){return update(current->{
-        for(String key:new String[]{"token","csrf","agent_token","agent_id"})current.remove(key);
-        current.put("available",false).put("share",false);
+        for(String key:new String[]{"token","csrf","agent_token","agent_id","agent_owner_principal_id","owner_agent_vault","principal_id","account_id","role","grant_revision","account_scope","account_user"})current.remove(key);
+        current.put("available",false).put("share",false).put("publish_local_lines",false);
     });}
 }
